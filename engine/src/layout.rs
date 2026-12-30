@@ -24,7 +24,7 @@ use crate::linebreak::{
 };
 use crate::media::ContainerSize;
 use crate::range::RangeBounds;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -1222,16 +1222,75 @@ impl InlineLine {
     }
 
     fn has_content(&self) -> bool {
-        self.fragments
-            .iter()
-            .any(|fragment| fragment.edge.is_none())
-            || self
-                .balance
-                .as_ref()
-                .is_some_and(|buf| !buf.items.is_empty())
+        self.fragments.iter().any(|fragment| match fragment.edge {
+            None => true,
+            Some((_, true)) => false,
+            Some((i, false)) => {
+                let d = &self.decorations[i];
+                fragment.width != 0.0
+                    || d.padding.left != 0.0
+                    || d.padding.right != 0.0
+                    || d.border.left != 0.0
+                    || d.border.right != 0.0
+                    || d.margin.left != 0.0
+                    || d.margin.right != 0.0
+            }
+        }) || self
+            .balance
+            .as_ref()
+            .is_some_and(|buf| !buf.items.is_empty())
     }
 
     // the text just before any element edges, which owns a collapsed space that follows it
+    fn last_content(&self) -> impl Iterator<Item = &InlineFragment> {
+        self.balance
+            .as_ref()
+            .and_then(|b| b.items.last())
+            .map_or(self.fragments.as_slice(), |item| item.fragments.as_slice())
+            .iter()
+            .rev()
+            .filter(|fragment| fragment.edge.is_none())
+    }
+
+    // the closing padding may overflow a word that fit before the inline ended
+    fn break_before_last_cluster(&mut self) {
+        let Some(i) = self.fragments.iter().rposition(|f| f.edge.is_none()) else {
+            return;
+        };
+        let run = &mut self.fragments[i];
+        if run.atomic.is_some()
+            || run.rtl
+            || run.text.is_empty()
+            || run.source_len != run.text.encode_utf16().count()
+        {
+            return;
+        }
+        let mut at = i;
+        let mut boundaries = grapheme_boundaries(&run.text).into_iter().rev();
+        if let Some(cut) = boundaries.nth(1) {
+            let mut last = clone_text_fragment(run);
+            last.text = run.text.split_off(cut);
+            last.source_len = last.text.encode_utf16().count();
+            run.source_len -= last.source_len;
+            last.node_offset += run.source_len;
+            for part in [run, &mut last] {
+                part.width = measure_text(
+                    &part.text,
+                    part.font_stack,
+                    part.font_size,
+                    part.font,
+                    part.letter_spacing,
+                );
+            }
+            at += 1;
+            self.fragments.insert(at, last);
+        }
+        self.last_break = Some(InlineBreak {
+            frag_idx: at,
+            kind: InlineBreakKind::BetweenFragments,
+        });
+    }
+
     fn text_before_edges(&mut self) -> Option<&mut InlineFragment> {
         self.fragments
             .iter_mut()
@@ -1694,10 +1753,18 @@ impl FloatArea {
 }
 
 // boxes that keep their floats to themselves and stay clear of outside floats
+fn scrollable_overflow(style: &Style) -> bool {
+    matches!(
+        style.overflow,
+        Overflow::Hidden | Overflow::Auto | Overflow::Scroll
+    )
+}
+
 fn establishes_formatting_context(style: &Style) -> bool {
     style.float != Float::None
         || style.position.is_out_of_flow()
-        || style.overflow.clips()
+        || scrollable_overflow(style)
+        || style.align_content != Alignment::Normal
         || style.content_visibility != ContentVisibility::Visible
         || style.contain.separates_flow()
         || style.writing_mode.is_vertical()
@@ -2427,71 +2494,13 @@ impl<'a> Subject<'a> {
         parent: &ParentStyle,
         state: &StyleState,
     ) -> Vec<Child<'a>> {
-        if let Some(held) = self.anonymous_children(stylesheet, parent, state) {
-            return held;
-        }
         let mut items = Vec::new();
-        if let Some((_, content)) = self.generated {
-            items.extend(self.content_children(None, content));
-            return items;
-        }
-        // canvas, video and audio children are fallback content for agents that cannot show them
-        if self.svg_root().is_some()
-            || matches!(self.name(), "canvas" | "video" | "audio")
-            || stylesheet.replaces_content(self.document, self.node, state)
-        {
-            return items;
-        }
-        let generated_box = |pseudo: PseudoElement, content: &'a Option<String>| {
-            content.as_deref().map(|content| {
-                Child::Element(Subject {
-                    document: self.document,
-                    node: self.node,
-                    generated: Some((pseudo, content)),
-                })
-            })
-        };
-        items.extend(generated_box(PseudoElement::Before, &generated[0]));
-        items.extend(self.alt_text(state));
-        if !self.document.has_shadow_roots() {
-            let raw = self.document.children(self.node);
-            items.reserve(raw.len() + usize::from(generated[1].is_some()));
-            let has_top_layer = HAS_TOP_LAYER.with(std::cell::Cell::get);
-            for &child in raw {
-                match self.document.kind(child) {
-                    Some(NodeKind::Text(text)) => items.push(Child::Text(Some(child), text)),
-                    Some(NodeKind::Element(_))
-                        if !has_top_layer
-                            || !TOP_LAYER.with(|layer| layer.borrow().contains(&child)) =>
-                    {
-                        items.push(Child::Element(Subject::new(self.document, child)))
-                    }
-                    _ => {}
-                }
-            }
-        } else {
-            push_flat_children(
-                self.document,
-                self.node,
-                stylesheet,
-                parent,
-                state,
-                &mut items,
-                0,
-            );
-        }
-        if let Some(summary) = self.closed_details_summary() {
-            items.retain(|item| match item {
-                Child::Element(subject) if subject.generated.is_some() => true,
-                Child::Element(subject) => Some(subject.node) == summary,
-                Child::Text(..) => false,
-            });
-        }
-        items.extend(generated_box(PseudoElement::After, &generated[1]));
+        self.for_each_child(generated, stylesheet, parent, state, |child| {
+            items.push(child)
+        });
         items
     }
 
-    // zero-allocation child traversal for the common light-dom path
     fn for_each_child(
         self,
         generated: &'a [Option<String>; 2],
@@ -2535,27 +2544,25 @@ impl<'a> Subject<'a> {
             visit(alt_text);
         }
         let summary = self.closed_details_summary();
-        if !self.document.has_shadow_roots() {
-            let raw = self.document.children(self.node);
-            let has_top_layer = HAS_TOP_LAYER.with(std::cell::Cell::get);
-            for &child in raw {
-                if summary.is_some_and(|summary| summary != Some(child)) {
-                    continue;
-                }
-                match self.document.kind(child) {
-                    Some(NodeKind::Text(text)) => visit(Child::Text(Some(child), text)),
-                    Some(NodeKind::Element(_))
-                        if !has_top_layer
-                            || !TOP_LAYER.with(|layer| layer.borrow().contains(&child)) =>
-                    {
-                        visit(Child::Element(Subject::new(self.document, child)))
-                    }
-                    _ => {}
-                }
-            }
+        let raw = if self.document.has_shadow_roots() {
+            self.document.flat_children(self.node)
         } else {
-            for child in self.children(&NO_GENERATED_CONTENT, stylesheet, parent, state) {
-                visit(child);
+            self.document.children(self.node).into()
+        };
+        let has_top_layer = HAS_TOP_LAYER.with(std::cell::Cell::get);
+        for &child in raw.iter() {
+            if summary.is_some_and(|summary| summary != Some(child)) {
+                continue;
+            }
+            match self.document.kind(child) {
+                Some(NodeKind::Text(text)) => visit(Child::Text(Some(child), text)),
+                Some(NodeKind::Element(_))
+                    if !has_top_layer
+                        || !TOP_LAYER.with(|layer| layer.borrow().contains(&child)) =>
+                {
+                    visit(Child::Element(Subject::new(self.document, child)))
+                }
+                _ => {}
             }
         }
         if let Some(content) = generated[1].as_deref() {
@@ -2610,59 +2617,6 @@ fn flat_tree_order(document: &Document, left: NodeId, right: NodeId) -> std::cmp
     }
 }
 
-fn push_flat_children<'a>(
-    document: &'a Document,
-    parent_node: NodeId,
-    stylesheet: &Stylesheet,
-    parent: &ParentStyle,
-    state: &StyleState,
-    items: &mut Vec<Child<'a>>,
-    depth: usize,
-) {
-    let expand_slots = document.has_shadow_roots() && depth < 32;
-    for &child in document.flat_children(parent_node).iter() {
-        match document.kind(child) {
-            Some(NodeKind::Text(text)) => items.push(Child::Text(Some(child), text)),
-            Some(NodeKind::Element(element))
-                if !TOP_LAYER.with(|layer| layer.borrow().contains(&child)) =>
-            {
-                // shadow slots default to display: contents semantics unless explicitly boxed
-                if expand_slots
-                    && element.name == "slot"
-                    && document.shadow_host(document.tree_root(child)).is_some()
-                {
-                    let slot = Subject::new(document, child);
-                    let slot_style = stylesheet.style_for_rc(slot.style_context(parent, state));
-                    match slot_style.display {
-                        Display::None => continue,
-                        Display::Inline | Display::Contents => {
-                            let slot_font = slot_style
-                                .font_size
-                                .resolve(parent.font_size, parent.font_size)
-                                .unwrap_or(parent.font_size)
-                                .max(0.0);
-                            let slot_parent = parent.child(&slot_style, slot_font, 1.0);
-                            push_flat_children(
-                                document,
-                                child,
-                                stylesheet,
-                                &slot_parent,
-                                state,
-                                items,
-                                depth + 1,
-                            );
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-                items.push(Child::Element(Subject::new(document, child)));
-            }
-            _ => {}
-        }
-    }
-}
-
 const NO_GENERATED_CONTENT: [Option<String>; 2] = [None, None];
 
 const MAX_CONTENTS_DEPTH: usize = 32;
@@ -2706,15 +2660,24 @@ fn kept_block_style(el: Subject<'_>, parent: &ParentStyle) -> Option<Rc<Style>> 
     })
 }
 
+// flattened boxes can supply text to a later flex, grid or line layout pass
+#[derive(Default)]
+struct FlatContent {
+    depth: usize,
+    text: [Option<String>; 2],
+    nested: OnceCell<Vec<OnceCell<Box<FlatContent>>>>,
+}
+
 fn for_each_display_child<'a>(
     node: Subject<'a>,
     generated: &'a [Option<String>; 2],
     stylesheet: &Stylesheet,
     parent: &ParentStyle,
     state: &StyleState,
-    depth: usize,
+    flat: Option<&'a FlatContent>,
     visit: &mut impl FnMut(Child<'a>, Option<(Rc<Style>, bool)>, &ParentStyle),
 ) {
+    let mut next = 0;
     node.for_each_child(generated, stylesheet, parent, state, |child| match child {
         Child::Text(text_node, value) => visit(Child::Text(text_node, value), None, parent),
         Child::Element(el) => {
@@ -2733,20 +2696,46 @@ fn for_each_display_child<'a>(
             if el_style.display == Display::None {
                 return;
             }
-            if el_style.display == Display::Contents && depth < MAX_CONTENTS_DEPTH {
+            if el_style.display == Display::Contents
+                && let Some(scope) = flat.filter(|s| s.depth < MAX_CONTENTS_DEPTH)
+            {
                 let el_font = el_style
                     .font_size
                     .resolve(parent.font_size, parent.font_size)
                     .unwrap_or(parent.font_size)
                     .max(0.0);
                 let el_parent = parent.child(&el_style, el_font, el_style.opacity * parent.opacity);
+                if el.generated.is_some() {
+                    for_each_display_child(
+                        el,
+                        &NO_GENERATED_CONTENT,
+                        stylesheet,
+                        &el_parent,
+                        state,
+                        None,
+                        visit,
+                    );
+                    return;
+                }
+                let nested = scope.nested.get_or_init(|| {
+                    let slots = node.document.flat_children(node.node).len();
+                    (0..slots).map(|_| OnceCell::new()).collect()
+                });
+                let entry = nested[next].get_or_init(|| {
+                    Box::new(FlatContent {
+                        depth: scope.depth + 1,
+                        text: el.generated_content(stylesheet, state),
+                        nested: Default::default(),
+                    })
+                });
+                next += 1;
                 for_each_display_child(
                     el,
-                    &NO_GENERATED_CONTENT,
+                    &entry.text,
                     stylesheet,
                     &el_parent,
                     state,
-                    depth + 1,
+                    Some(entry),
                     visit,
                 );
                 return;
@@ -2771,7 +2760,7 @@ fn flow_children<'a>(
         stylesheet,
         parent,
         state,
-        false,
+        None,
         table,
         &mut |child, _, _| children.push(child),
     );
@@ -2791,7 +2780,7 @@ fn for_each_flow_child<'a>(
     stylesheet: &Stylesheet,
     parent: &ParentStyle,
     state: &StyleState,
-    flatten: bool,
+    flat: Option<&'a FlatContent>,
     table: fn(NodeId) -> PseudoElement,
     visit: &mut impl FnMut(Child<'a>, Option<(Rc<Style>, bool)>, &ParentStyle),
 ) {
@@ -2803,7 +2792,7 @@ fn for_each_flow_child<'a>(
         stylesheet,
         parent,
         state,
-        if flatten { 0 } else { MAX_CONTENTS_DEPTH },
+        flat,
         &mut |child, pre_style, parent| {
             match (child, &pre_style) {
                 (Child::Text(_, value), _)
@@ -2964,21 +2953,29 @@ impl InlineContext {
 
     // the same place in the text for a piece that inherits from an element without a box
     fn inheriting(self, inherits: &Inherits) -> Self {
-        let Some(parent) = inherits else {
-            return self;
-        };
-        let hidden = parent.text.visibility != Visibility::Visible;
-        Self {
+        inherits
+            .as_deref()
+            .map_or(self, |parent| self.with_parent(parent))
+    }
+
+    fn with_parent(self, parent: &ParentStyle) -> Self {
+        let mut context = Self {
             font_size: parent.font_size,
-            color: if hidden {
-                Color::transparent()
-            } else {
+            color: if parent.text.visibility == Visibility::Visible {
                 parent.color
+            } else {
+                Color::transparent()
             },
+            opacity: parent.opacity,
             weight: parent.weight,
             text: *parent.text,
             ..self
-        }
+        };
+        context.line_height =
+            resolve_line_height(parent.text.line_height, parent.font_size, || {
+                context.metrics().line_height()
+            });
+        context
     }
 
     fn measures_like(&self, other: &Self) -> bool {
@@ -13754,6 +13751,7 @@ fn layout_element_with_clamp(
     // a block child of a block lets the margins of its first and last children through an
     // edge with no border or padding, where they collapse with its own
     let in_block_flow = floats.is_some();
+    let flat = FlatContent::default();
     let generated = if skip_contents
         || matches!(
             style.display,
@@ -14563,13 +14561,10 @@ fn layout_element_with_clamp(
         if float_area.page.get() == PageProbe::Overflow {
             return;
         }
-        let effective_context = InlineContext {
-            font_size: effective_parent.font_size,
-            color: effective_parent.color,
-            weight: effective_parent.weight,
-            text: *effective_parent.text,
-            opacity: effective_parent.opacity,
-            ..inline_context
+        let effective_context = if std::ptr::eq(effective_parent, &child_parent) {
+            inline_context
+        } else {
+            inline_context.with_parent(effective_parent)
         };
         match child {
             Child::Text(text_node, value) if own_children => {
@@ -14752,7 +14747,7 @@ fn layout_element_with_clamp(
                 stylesheet,
                 &child_parent,
                 style_state,
-                true,
+                Some(&flat),
                 PseudoElement::AnonymousTable,
                 &mut |child, pre_style, effective_parent| {
                     entries.push((child, pre_style, effective_parent.clone()));
@@ -14776,7 +14771,7 @@ fn layout_element_with_clamp(
                 stylesheet,
                 &child_parent,
                 style_state,
-                true,
+                Some(&flat),
                 PseudoElement::AnonymousTable,
                 &mut |child, pre_style, effective_parent| {
                     visit(child, pre_style, effective_parent, None);
@@ -14922,20 +14917,27 @@ fn layout_element_with_clamp(
         "input" if control_value.is_some() || control.is_some() => Some(false),
         _ => None,
     };
-    if let Some(safe) = centring
-        && !matches!(
-            control,
-            Some(ControlType::Checkbox | ControlType::Radio | ControlType::File)
-        )
-    {
-        let scale = crate::font::device_scale();
-        let free = content_height - (line.y - content_y);
-        let free = if safe { free.max(0.0) } else { free };
-        let offset = (free * scale * 32.0).trunc() / 64.0 / scale;
-        if offset != 0.0 {
-            shift_content(&mut text, &mut children, &positioned, offset);
-            line_shift += offset;
+    let free = content_height - (line.y - content_y);
+    let offset = match centring {
+        Some(_)
+            if matches!(
+                control,
+                Some(ControlType::Checkbox | ControlType::Radio | ControlType::File)
+            ) =>
+        {
+            0.0
         }
+        Some(safe) => {
+            let scale = crate::font::device_scale();
+            let free = if safe { free.max(0.0) } else { free };
+            (free * scale * 32.0).trunc() / 64.0 / scale
+        }
+        None if style.display == Display::TableCell || name == "select" => 0.0,
+        None => block_content_offset(style.align_content, free),
+    };
+    if offset != 0.0 {
+        shift_content(&mut text, &mut children, &positioned, offset);
+        line_shift += offset;
     }
     let line_baselines = line.baselines.filter(|_| {
         let mut boxes = children
@@ -14996,6 +14998,21 @@ fn layout_element_with_clamp(
         track_viewport,
     });
     finish_rendered(layout)
+}
+
+fn block_content_offset(align: Alignment, free: f32) -> f32 {
+    let free = if matches!(align, Alignment::Position(_, OverflowAlignment::Unsafe)) {
+        free
+    } else {
+        free.max(0.0)
+    };
+    match align {
+        Alignment::SpaceAround
+        | Alignment::SpaceEvenly
+        | Alignment::Position(AlignEdge::Center, _) => layout_half(free),
+        Alignment::Position(AlignEdge::End | AlignEdge::FlexEnd, _) => free,
+        _ => 0.0,
+    }
 }
 
 fn shift_content(
@@ -16358,21 +16375,9 @@ fn widest_piece(
     };
     let mut narrowest = 0.0_f32;
     for word in value.split_ascii_whitespace() {
-        let simple = !may_break_inside(word) && text.word_break != WordBreak::BreakAll;
-        if simple {
-            narrowest = narrowest.max(measure_segment(word));
-            continue;
+        for piece in word_pieces(word, true, text.word_break) {
+            narrowest = narrowest.max(measure_segment(piece));
         }
-        let mut start = 0;
-        for (offset, _) in break_opportunities(word, text.word_break) {
-            // soft hyphens are handled exclusively by the hyphens mode
-            if word[..offset].ends_with('\u{00AD}') {
-                continue;
-            }
-            narrowest = narrowest.max(measure_segment(&word[start..offset]));
-            start = offset;
-        }
-        narrowest = narrowest.max(measure_segment(&word[start..]));
     }
     narrowest
 }
@@ -16794,6 +16799,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let percent_main = if row { available_width } else { percent_height };
 
     // the items, element children and runs of text, in order-modified document order
+    let flat = FlatContent::default();
     let generated = node.generated_content(stylesheet, style_state);
     let mut items = Vec::new();
     let mut positioned = Vec::new();
@@ -16908,7 +16914,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         stylesheet,
         &child_parent,
         style_state,
-        0,
+        Some(&flat),
         &mut |child, pre_style, parent| match child {
             Child::Text(text_node, value) => {
                 let piece = (text_node, value, inherits_between(parent, &child_parent));
@@ -18081,6 +18087,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         .max(0.0);
 
     // the items, element children and runs of text, in order-modified document order
+    let flat = FlatContent::default();
     let generated = node.generated_content(stylesheet, style_state);
     let mut items = Vec::new();
     let mut positioned = Vec::new();
@@ -18156,7 +18163,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         stylesheet,
         &child_parent,
         style_state,
-        0,
+        Some(&flat),
         &mut |child, pre_style, parent| match child {
             Child::Text(text_node, value) => {
                 let piece = (text_node, value, inherits_between(parent, &child_parent));
@@ -20306,23 +20313,22 @@ fn layout_vertical_block_element(
             }
         }
     }
+    let offset = block_content_offset(style.align_content, final_content_width - used_block);
+    let physical_x = |pos: f32, size: f32| {
+        if is_rl {
+            content_x + final_content_width - offset - pos - size
+        } else {
+            content_x + offset + pos
+        }
+    };
     let mut text = Vec::with_capacity(state.placed_text.len());
     for (block_pos, block_size, mut run) in state.placed_text {
-        run.x = if is_rl {
-            content_x + final_content_width - block_pos - block_size
-        } else {
-            content_x + block_pos
-        };
+        run.x = physical_x(block_pos, block_size);
         text.push(run);
     }
     let mut children = Vec::with_capacity(state.placed_children.len());
     for (block_pos, block_size, mut child) in state.placed_children {
-        let phys_x = if is_rl {
-            content_x + final_content_width - block_pos - block_size
-        } else {
-            content_x + block_pos
-        };
-        let dx = phys_x - child.rect.x;
+        let dx = physical_x(block_pos, block_size) - child.rect.x;
         if dx != 0.0 {
             translate_layout_box(Rc::make_mut(&mut child), dx, 0.0);
         }
@@ -24002,6 +24008,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         .box_length(explicit_width.unwrap_or(content_width), font_size)
         .unwrap_or(0.0)
         .max(0.0);
+    let flat = FlatContent::default();
     let generated = node.generated_content(stylesheet, style_state);
     let mut sources = Vec::new();
     let mut positioned = Vec::new();
@@ -24012,7 +24019,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         stylesheet,
         &child_parent,
         style_state,
-        0,
+        Some(&flat),
         &mut |child, pre_style, parent| match child {
             Child::Text(text_node, value) => {
                 run.push((text_node, value, inherits_between(parent, &child_parent)));
@@ -26616,8 +26623,11 @@ fn cell_content_shift(
     let bottom =
         cell.rect.y + row_height.max(cell.rect.height) - cell.border.widths.bottom - padding.bottom;
     let free = (bottom - top - content).max(0.0);
+    if style.align_content != Alignment::Normal {
+        return block_content_offset(style.align_content, free);
+    }
     match style.vertical_align {
-        VerticalAlign::Middle => free / 2.0,
+        VerticalAlign::Middle => layout_half(free),
         VerticalAlign::Bottom => free,
         _ => 0.0,
     }
@@ -26627,12 +26637,15 @@ fn cell_content_shift(
 // text, a box such as an image stands on the baseline; none for an empty cell or one aligned to
 // the top, middle or bottom
 fn cell_baseline(cell: &LayoutBox, style: &Style) -> Option<f32> {
-    if style.display != Display::TableCell
-        || matches!(
+    let baseline = match style.align_content {
+        Alignment::Normal => !matches!(
             style.vertical_align,
             VerticalAlign::Top | VerticalAlign::Middle | VerticalAlign::Bottom
-        )
-    {
+        ),
+        Alignment::Baseline => true,
+        _ => false,
+    };
+    if style.display != Display::TableCell || !baseline {
         return None;
     }
     let baseline = first_baseline(cell).or_else(|| {
@@ -30987,6 +31000,286 @@ thread_local! {
     static PERCENT_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+// inline box boundaries neither end a word nor discard its pending space
+#[derive(Default)]
+struct IntrinsicLine {
+    minimum: bool,
+    width: f32,
+    widest: f32,
+    occupied: bool,
+
+    text: String,
+    boundaries: Vec<usize>,
+    font: Option<ParentStyle>,
+    space: Option<ParentStyle>,
+    before: f32,
+    after: f32,
+}
+
+impl IntrinsicLine {
+    fn end(&mut self) {
+        self.widest = self.widest.max(self.width);
+        self.width = 0.0;
+        self.occupied = false;
+    }
+
+    fn flush(&mut self) {
+        if let Some(font) = self.font.take() {
+            let text = &font.text;
+            let size = font.font_size;
+            let style = font.font();
+            let spacing = |length: Length| length.resolve(size, size).unwrap_or_default();
+            let letter = spacing(text.letter_spacing);
+            let word = spacing(text.word_spacing);
+            let measure = |s: &str| {
+                measure_text(s, text.family, size, style, letter) + word_spacing_in(s, word)
+            };
+            let anywhere =
+                self.minimum && text.wrap && text.overflow_wrap == OverflowWrap::Anywhere;
+            let fonts = crate::font::active_fonts();
+            if anywhere {
+                let mut first = 0.0;
+                let mut widest = 0.0_f32;
+                let mut count = 0;
+                let last = self.boundaries.last().copied().unwrap_or_default();
+                let mut add = |end: usize, width: f32| {
+                    if count == 0 {
+                        first = width;
+                    }
+                    count += 1;
+                    if end <= last {
+                        self.widest = self.widest.max(snapped_text_width(width));
+                    } else {
+                        widest = widest.max(width);
+                    }
+                };
+                if fonts.is_builtin() {
+                    let mut start = 0;
+                    for end in grapheme_boundaries(&self.text) {
+                        let ch = &self.text[start..end];
+                        if !ch.trim_ascii().is_empty() {
+                            add(end, measure(ch));
+                        }
+                        start = end;
+                    }
+                } else {
+                    let shaped = fonts.shape(&self.text, text.family, size, style, letter == 0.0);
+                    for c in shaped.clusters(&self.text, letter) {
+                        if !self.text[c.bytes.clone()].trim_ascii().is_empty() {
+                            add(c.bytes.end, c.right - c.left);
+                        }
+                    }
+                }
+                if count > 1 {
+                    self.widest = self.widest.max(self.width + snapped_text_width(first));
+                    self.width = 0.0;
+                }
+                self.width += snapped_text_width(widest);
+            } else if self.boundaries.is_empty() || fonts.is_builtin() {
+                self.width += snapped_text_width(measure(&self.text));
+            } else {
+                let mut cuts = self.boundaries.iter().copied().peekable();
+                let mut width = 0.0;
+                let shaped = fonts.shape(&self.text, text.family, size, style, letter == 0.0);
+                for cluster in shaped.clusters(&self.text, letter) {
+                    let end = cluster.bytes.end;
+                    width += cluster.right - cluster.left
+                        + word_spacing_in(&self.text[cluster.bytes], word);
+                    if cuts.next_if(|&offset| offset <= end).is_some() || end == self.text.len() {
+                        self.width += snapped_text_width(width);
+                        width = 0.0;
+                    }
+                }
+            }
+            self.boundaries.clear();
+            self.text.clear();
+        }
+        self.width += std::mem::take(&mut self.after);
+    }
+
+    fn append(&mut self, word: &str, font: &ParentStyle, starts_run: bool) {
+        if let Some(run) = &self.font {
+            let wrapping = self.minimum && (run.text.wrap || font.text.wrap);
+            let can_split = wrapping
+                && (run.text.overflow_wrap == OverflowWrap::Anywhere
+                    || font.text.overflow_wrap == OverflowWrap::Anywhere);
+            let start = self.boundaries.last().copied().unwrap_or_default();
+            let boundary =
+                wrapping && break_between(&self.text[start..], word, font.text.word_break);
+            let changed = run.font_size != font.font_size
+                || run.text.family != font.text.family
+                || run.font() != font.font()
+                || run.text.letter_spacing != font.text.letter_spacing
+                || run.text.word_spacing != font.text.word_spacing
+                || self.minimum && run.text.overflow_wrap != font.text.overflow_wrap;
+            if boundary
+                || changed
+                || self.before != 0.0
+                || self.after != 0.0
+                || can_split && (self.space.is_some() || run.text.wrap != font.text.wrap)
+            {
+                self.flush();
+                if boundary || can_split {
+                    self.end();
+                }
+            }
+        }
+        self.width += std::mem::take(&mut self.before);
+        self.font.get_or_insert_with(|| font.clone());
+        if starts_run && !self.text.is_empty() {
+            self.boundaries.push(self.text.len());
+        }
+        self.text.push_str(word);
+        self.occupied = true;
+    }
+
+    fn gap(&mut self, font: &ParentStyle) {
+        if self.occupied && self.space.is_none() {
+            self.after += std::mem::take(&mut self.before);
+            self.space = Some(font.clone());
+        }
+    }
+
+    fn add_text(&mut self, value: &str, parent: &ParentStyle) -> bool {
+        if value.is_empty() {
+            return true;
+        }
+        if parent.text.space_collapse != SpaceCollapse::Collapse
+            || parent.text.hyphens == Hyphens::Auto
+            || value.contains('\u{00ad}')
+        {
+            return false;
+        }
+        let transformed;
+        let value = match parent.text.transform {
+            crate::css::TextTransform::None => value,
+            transform => {
+                transformed = transform.apply(value);
+                &transformed
+            }
+        };
+        let whitespace = |c: char| c.is_ascii_whitespace();
+        let wrap = self.minimum && parent.text.wrap;
+        if wrap
+            && parent.text.overflow_wrap == OverflowWrap::Anywhere
+            && !value.trim_ascii().is_empty()
+        {
+            if value.starts_with(whitespace) && self.space.is_none() {
+                self.space = Some(parent.clone());
+            }
+            self.append(value.trim_ascii(), parent, true);
+            self.space = None;
+            if value.ends_with(whitespace) {
+                self.gap(parent);
+            }
+            return true;
+        }
+        for (i, word) in value.split_ascii_whitespace().enumerate() {
+            if i > 0 || value.starts_with(whitespace) {
+                self.gap(parent);
+            }
+            if let Some(space) = self.space.take() {
+                if self.minimum
+                    && (space.text.wrap
+                        || self.font.as_ref().is_some_and(|p| {
+                            p.text.wrap && p.text.overflow_wrap == OverflowWrap::Anywhere
+                        }))
+                {
+                    self.flush();
+                    self.end();
+                } else {
+                    let before = std::mem::take(&mut self.before);
+                    self.append(" ", &space, false);
+                    self.before = before;
+                }
+            }
+            for (j, piece) in word_pieces(word, wrap, parent.text.word_break).enumerate() {
+                if j != 0 {
+                    self.flush();
+                    self.end();
+                }
+                self.append(piece, parent, i == 0 && j == 0);
+            }
+        }
+        if value.ends_with(whitespace) {
+            self.gap(parent);
+        }
+        true
+    }
+
+    fn child(
+        &mut self,
+        child: Child<'_>,
+        parent: &ParentStyle,
+        stylesheet: &Stylesheet,
+        state: &StyleState,
+        depth: usize,
+    ) -> bool {
+        let node = match child {
+            Child::Text(_, value) => return self.add_text(value, parent),
+            Child::Element(el) => el,
+        };
+        let style = stylesheet.style_for_rc(node.style_context(parent, state));
+        if style.display == Display::None || style.position.is_out_of_flow() {
+            return true;
+        }
+        if depth >= MAX_CONTENTS_DEPTH
+            || style.float != Float::None
+            || !matches!(style.display, Display::Inline | Display::Contents)
+            || node.replaced(&style)
+        {
+            return false;
+        }
+        if matches!(node.name(), "br" | "wbr") && node.generated.is_none() {
+            if self.minimum || node.name() == "br" {
+                self.flush();
+                self.space = None;
+                self.end();
+            }
+            return true;
+        }
+        let size = style
+            .font_size
+            .resolve(parent.font_size, parent.font_size)
+            .unwrap_or(parent.font_size)
+            .max(0.0);
+        let child_parent = parent.child(&style, size, 1.0);
+        let _zero_font = crate::css::use_zero_font(
+            style.font_family,
+            font_style(&style, size),
+            used_line_height(&style, size),
+        );
+        let mut edges = [0.0, 0.0];
+        if style.display == Display::Inline {
+            let margin = style.used_margin();
+            let padding = style.used_padding();
+            if [margin.left, margin.right, padding.left, padding.right]
+                .into_iter()
+                .any(Length::has_percent)
+            {
+                return false;
+            }
+            let margin = resolve_margins(margin, 0.0, size);
+            let padding = resolve_edges(padding, 0.0, size);
+            edges = [
+                margin.left + padding.left + style.border[3].used_width(),
+                margin.right + padding.right + style.border[1].used_width(),
+            ];
+            if style.rtl {
+                edges.reverse();
+            }
+        }
+        self.before += edges[0];
+        let generated = node.generated_content(stylesheet, state);
+        let mut complete = true;
+        node.for_each_child(&generated, stylesheet, &child_parent, state, |part| {
+            complete = complete && self.child(part, &child_parent, stylesheet, state, depth + 1);
+        });
+        self.after += std::mem::take(&mut self.before) + edges[1];
+        complete
+    }
+}
+
 fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     let _profile = crate::profile::scope("layout: intrinsic width");
     let MaxContentInput {
@@ -31238,6 +31531,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         }
     });
     let child_parent = parent.child(&style, font_size, 1.0);
+    let flat = FlatContent::default();
     let generated = if node.generated.is_none() {
         node.generated_content(stylesheet, style_state)
     } else {
@@ -31283,6 +31577,8 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         );
     let wraps_to_min = minimum && !one_line;
     // each child, and what it inherits when a display: contents element between sets that
+    let mut inline_only = keeps_lines;
+    let mut has_inline = false;
     let mut children: Vec<(Child<'_>, Option<ParentStyle>)> = Vec::new();
     let between = |parent: &ParentStyle| {
         (!parent.measures_like(&child_parent) || parent.color != child_parent.color)
@@ -31310,7 +31606,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             stylesheet,
             &child_parent,
             style_state,
-            0,
+            Some(&flat),
             &mut |child, _, parent| children.push((child, between(parent))),
         ),
         _ => for_each_flow_child(
@@ -31319,14 +31615,48 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             stylesheet,
             &child_parent,
             style_state,
-            true,
+            Some(&flat),
             if style.display == Display::Inline {
                 PseudoElement::AnonymousInlineTable
             } else {
                 PseudoElement::AnonymousTable
             },
-            &mut |child, _, parent| children.push((child, between(parent))),
+            &mut |child, pre_style, parent| {
+                if let Some((style, _)) = pre_style {
+                    inline_only &= style.display == Display::None
+                        || style.position.is_out_of_flow()
+                        || style.display == Display::Inline && style.float == Float::None;
+                    has_inline = true;
+                }
+                children.push((child, between(parent)));
+            },
         ),
+    }
+    if inline_only
+        && (has_inline
+            || minimum
+                && text.wrap
+                && text.overflow_wrap == OverflowWrap::Anywhere
+                && children.iter().all(|(c, _)| matches!(c, Child::Text(..))))
+    {
+        let mut line = IntrinsicLine {
+            minimum,
+            width: indent,
+            ..Default::default()
+        };
+        if children.iter().all(|(child, parent)| {
+            line.child(
+                *child,
+                parent.as_ref().unwrap_or(&child_parent),
+                stylesheet,
+                style_state,
+                0,
+            )
+        }) {
+            line.flush();
+            line.end();
+            return extras + beside_bar(line.widest);
+        }
     }
     if matches!(style.display, Display::Grid | Display::InlineGrid) {
         return extras
@@ -35650,7 +35980,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
             stylesheet,
             &child_parent,
             style_state,
-            false,
+            None,
             PseudoElement::AnonymousInlineTable,
             &mut |child, _, _| match child {
                 Child::Text(text_node, value) => {
@@ -35724,7 +36054,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         stylesheet,
         &child_parent,
         style_state,
-        false,
+        None,
         PseudoElement::AnonymousInlineTable,
         &mut |child, _, _| match child {
             Child::Text(text_node, value) => {
@@ -35756,6 +36086,12 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         && line.balance.is_none()
         && line.overflows(line.used, context.content_width)
     {
+        if line.last_break.is_none()
+            && child_context.text.overflow_wrap != OverflowWrap::Normal
+            && child_context.text.wrap
+        {
+            line.break_before_last_cluster();
+        }
         flush_at_last_break(
             line,
             text,
@@ -35855,14 +36191,60 @@ struct TextPlacer {
 
 // whether the line breaking algorithm could find a break inside a word: ASCII letters, digits
 // and most punctuation hold together, and the rest is left to the full algorithm
-fn may_break_inside(word: &str) -> bool {
-    !word.is_ascii()
-        || word
-            .bytes()
-            .any(|byte| matches!(byte, b'-' | b'/' | b'!' | b'?' | b']' | b'}' | b'|'))
+// normal css wrapping keeps slashes inside paths and signs with following digits
+fn ascii_break(bytes: &[u8], right: u8) -> bool {
+    let at = bytes.len();
+    match bytes[at - 1] {
+        b'-' if right.is_ascii_digit() => at >= 2 && bytes[at - 2].is_ascii_alphanumeric(),
+        b'-' => !b"!$),./:;?]}".contains(&right),
+        b'?' => !b"!\"'),./:;?]}".contains(&right),
+        left => b"(<[{".contains(&right) && b"!\"#%&)*+,.:;=>\\]|}~".contains(&left),
+    }
 }
 
-// spreads per-character levels over the UTF-16 units each character takes
+fn break_between(left: &str, right: &str, word_break: WordBreak) -> bool {
+    let (Some(&last), Some(&first)) = (left.as_bytes().last(), right.as_bytes().first()) else {
+        return false;
+    };
+    if last.is_ascii() && first.is_ascii() && word_break != WordBreak::BreakAll {
+        return ascii_break(left.as_bytes(), first);
+    }
+    let left = &left[left.char_indices().rev().nth(1).map_or(0, |(i, _)| i)..];
+    let right = &right[..right.char_indices().nth(1).map_or(right.len(), |(i, _)| i)];
+    break_opportunities(&[left, right].concat(), word_break)
+        .iter()
+        .any(|&(at, _)| at == left.len())
+}
+
+fn word_pieces(word: &str, wrap: bool, word_break: WordBreak) -> impl Iterator<Item = &str> {
+    let ascii = wrap && word_break != WordBreak::BreakAll && word.is_ascii();
+    let mut breaks = if wrap && !ascii {
+        break_opportunities(word, word_break)
+    } else {
+        Vec::new()
+    }
+    .into_iter();
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        if start == word.len() {
+            return None;
+        }
+        let split = if ascii {
+            (start + 1..word.len())
+                .find(|&at| ascii_break(&word.as_bytes()[..at], word.as_bytes()[at]))
+        } else {
+            breaks
+                .by_ref()
+                .map(|(at, _)| at)
+                .find(|&at| !word[..at].ends_with('\u{00AD}'))
+        };
+        let end = split.unwrap_or(word.len());
+        let piece = &word[start..end];
+        start = end;
+        Some(piece)
+    })
+}
+
 fn levels_by_utf16(value: &str, levels: &[u8]) -> Vec<u8> {
     value
         .chars()
@@ -36004,28 +36386,9 @@ impl TextPlacer {
 
     // where a word may break inside, for scripts without spaces, hyphens and the like
     fn pieces<'a>(&self, word: &'a str) -> impl Iterator<Item = &'a str> + use<'a> {
-        let breaks = if self.context.text.wrap
-            && (may_break_inside(word) || self.context.text.word_break == WordBreak::BreakAll)
-        {
-            break_opportunities(word, self.context.text.word_break)
-        } else {
-            Vec::new()
-        };
-        let mut start = 0;
-        breaks
-            .into_iter()
-            .map(|(offset, _)| offset)
-            // soft hyphens are handled by hyphenation rather than plain line breaks
-            .filter(move |&offset| !word[..offset].ends_with('\u{00AD}'))
-            .chain(std::iter::once(word.len()))
-            .map(move |end| {
-                let piece = &word[start..end];
-                start = end;
-                piece
-            })
+        word_pieces(word, self.context.text.wrap, self.context.text.word_break)
     }
 
-    // a line feed kept by white-space ends the line, or makes an empty one
     fn forced_break(&self, text: &mut Vec<TextRun>, line: &mut InlineLine) {
         break_line(line, text, &self.context);
     }
@@ -36068,6 +36431,20 @@ impl TextPlacer {
             let word_end = rest
                 .find(|character: char| character.is_ascii_whitespace())
                 .unwrap_or(rest.len());
+            let word_end = if !pending_space
+                && self.context.text.wrap
+                && rest.starts_with('-')
+                && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+                && line.last_content().next().is_some_and(|f| {
+                    f.text
+                        .as_bytes()
+                        .last()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                }) {
+                1
+            } else {
+                word_end
+            };
             let word = &rest[..word_end];
             for (index, piece) in self.pieces(word).enumerate() {
                 let first = index == 0;
@@ -36621,14 +36998,32 @@ impl TextPlacer {
         let source_len = source_text.encode_utf16().count();
         // an inline-block or replaced element breaks like an object replacement character: the
         // line may end after it whatever text follows
-        let breakable = breakable
-            || self.context.text.wrap
-                && line
-                    .fragments
-                    .iter()
-                    .rev()
-                    .find(|fragment| fragment.edge.is_none())
-                    .is_some_and(|fragment| fragment.atomic.is_some());
+        let across = line.trailing_space_wraps
+            && (!breakable
+                || space_before
+                    && !self.space_left_before
+                    && self.context.text.overflow_wrap != OverflowWrap::Normal);
+        let wraps = wraps || across;
+        let breakable = (self.context.text.wrap || wraps)
+            && (breakable || {
+                let mut last = line.last_content();
+                last.next().is_some_and(|fragment| {
+                    fragment.atomic.is_some()
+                        || break_between(&fragment.text, visible, self.context.text.word_break)
+                        || fragment.text == "-"
+                            && visible.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                            && last.next().is_some_and(|before| {
+                                before
+                                    .text
+                                    .as_bytes()
+                                    .last()
+                                    .is_some_and(u8::is_ascii_alphanumeric)
+                            })
+                        || across
+                            && !self.context.text.wrap
+                            && self.context.text.overflow_wrap != OverflowWrap::Normal
+                })
+            });
         if line.balance.is_some() {
             self.place_balanced(
                 word,
@@ -36649,6 +37044,15 @@ impl TextPlacer {
         }
         // a space left before an edge of an element, or before text of another font, belongs to the
         // text before it, in that text's font; one the text after starts with stays with that text
+        let keep_opening = space_before
+            && !self.space_left_before
+            && line.fragments.last().is_some_and(|fragment| {
+                fragment.edge.is_some_and(|(i, opening)| {
+                    opening
+                        && (fragment.width != 0.0
+                            || line.decorations[i].style.vertical_align == VerticalAlign::Baseline)
+                }) && line.used <= line.available(content_width) + line_slack()
+            });
         let mut after_edge = self.space_left_before
             && (line.fragments.last()).is_some_and(|fragment| {
                 fragment.edge.is_some() || fragment.atomic.is_none() && !self.shares_font(fragment)
@@ -36750,7 +37154,8 @@ impl TextPlacer {
 
         // hyphenate overflowing words at explicit u+00ad or automatic syllable breaks
         if self.context.text.wrap
-            && self.context.text.hyphens != Hyphens::None
+            && (self.context.text.hyphens == Hyphens::Auto
+                || self.context.text.hyphens == Hyphens::Manual && word.contains('\u{ad}'))
             && line.overflows(line.used + space_width + active_width, content_width)
         {
             let auto = self.context.text.hyphens == Hyphens::Auto;
@@ -36804,7 +37209,11 @@ impl TextPlacer {
                     continue;
                 }
                 if line.has_content() && active_breakable {
-                    wrap_line(line, text, content_x, content_width, self.context.align);
+                    if keep_opening {
+                        flush_line(line, text, content_x, content_width, self.context.align);
+                    } else {
+                        wrap_line(line, text, content_x, content_width, self.context.align);
+                    }
                     space_width = 0.0;
                     after_edge = false;
                     active_breakable = false;
@@ -36826,7 +37235,11 @@ impl TextPlacer {
             && line.overflows(line.used + space_width + active_width, content_width)
         {
             if may_break {
-                wrap_line(line, text, content_x, content_width, self.context.align);
+                if keep_opening {
+                    flush_line(line, text, content_x, content_width, self.context.align);
+                } else {
+                    wrap_line(line, text, content_x, content_width, self.context.align);
+                }
                 space_width = 0.0;
             } else {
                 flush_at_last_break(line, text, content_x, content_width, self.context.align);
@@ -37350,11 +37763,15 @@ fn append_atomic(
     let outer_width = laid_out.rect.width + laid_out.margin.left + laid_out.margin.right;
     let outer_height = laid_out.rect.height + laid_out.margin.top + laid_out.margin.bottom;
     let control = matches!(node.name(), "input" | "textarea" | "select" | "button");
-    let clipped = style.display == Display::InlineBlock && style.overflow.clips() && !control;
+    let scrollable = scrollable_overflow(style);
+    let clipped = style.display == Display::InlineBlock
+        && scrollable
+        && style.overflow_y != Overflow::Clip
+        && !control;
     let baseline = ((!clipped || style.alt_box.is_some()) && !node.replaced(style))
         .then(|| match style.display {
             // an outlined image stands on the outline around its alternative text
-            Display::InlineBlock if clipped => laid_out
+            Display::InlineBlock if style.alt_box.is_some() && style.overflow.clips() => laid_out
                 .children
                 .iter()
                 .find(|child| child.tag == "::alt-text")
@@ -37364,7 +37781,14 @@ fn append_atomic(
         })
         .flatten()
         .map_or(outer_height, |baseline| {
-            laid_out.margin.top + baseline - laid_out.rect.y
+            let offset = baseline - laid_out.rect.y;
+            let clamp = scrollable && !clipped && (!control || node.name() == "button");
+            laid_out.margin.top
+                + if clamp {
+                    offset.clamp(0.0, laid_out.rect.height)
+                } else {
+                    offset
+                }
         });
     let baseline = control_baseline(node, &laid_out, style, font_size).unwrap_or(baseline);
     let line_height = used_line_height(style, font_size);
@@ -38172,6 +38596,9 @@ fn flush_line_inner(
         let start = left.map_or(from, |side| side.0 + margin.left);
         let end = right.map_or(to, |side| side.1 - margin.right);
         let (first, last) = (left.is_some(), right.is_some());
+        if first && !last && start == end && margin.left == 0.0 {
+            continue;
+        }
         let mut fragment = inline_fragment_box(
             &line.decorations[decoration],
             (start, end),
@@ -39702,18 +40129,21 @@ pub(crate) fn root_metrics(
 // chromium keeps line heights in 1/64 px units: a number scales the snapped font
 // size and truncates, a length or normal rounds
 pub(crate) fn used_line_height(style: &Style, font_size: f32) -> f32 {
+    resolve_line_height(style.line_height, font_size, || {
+        style_metrics(style, font_size).line_height()
+    })
+}
+
+fn resolve_line_height(line_height: Length, font_size: f32, normal: impl FnOnce() -> f32) -> f32 {
     let scale = crate::font::device_scale();
-    let units = match style.line_height {
+    let units = match line_height {
         Length::Em(em) => {
             let font_size = (font_size * scale * 64.0).round() / 64.0;
             (font_size * (em * 100.0) / 100.0 * 64.0).trunc()
         }
-        length => (length
-            .resolve(font_size, font_size)
-            .unwrap_or_else(|| style_metrics(style, font_size).line_height())
-            * scale
-            * 64.0)
-            .round(),
+        length => {
+            (length.resolve(font_size, font_size).unwrap_or_else(normal) * scale * 64.0).round()
+        }
     };
     (units / 64.0 / scale).max(0.0)
 }
@@ -44071,6 +44501,135 @@ mod tests {
     }
 
     #[test]
+    fn generated_labels_follow_flattened_children_in_document_order() {
+        let doc=Document::parse_markup(r#"<style>section{display:flex}article{display:contents}article::before{content:attr(data-first)}article::after{content:attr(data-last)}</style><section id="row"><article data-first="A" data-last="E"><article data-first="B" data-last="D"><b>C</b></article></article><article data-first="F" data-last="H"><b>G</b></article></section>"#).unwrap();
+        let sheet = Stylesheet::parse(&doc.style_text()).unwrap();
+        let tree = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 320.0,
+                height: 120.0,
+            },
+        );
+        let row = find_box_by_node(&tree.root, doc.find_element_by_id("row").unwrap()).unwrap();
+        let labels = row
+            .children
+            .iter()
+            .flat_map(|child| &child.text)
+            .map(|run| run.text.as_str())
+            .collect::<String>();
+        assert_eq!(labels, "ABCDEFGH");
+    }
+
+    #[test]
+    fn assigned_text_gets_the_slot_font_and_line_height_once() {
+        let mut doc=Document::parse_markup(r#"<style>x-item{display:block;font:10px/12px sans-serif}</style>
+            <x-item id="label">Label</x-item><x-item id="leaf"><span>Edit</span></x-item>
+            <img id="image" alt="Photo" style="display:block;width:64px;font:10px/14px sans-serif">"#).unwrap();
+        let image = doc.find_element_by_id("image").unwrap();
+        let state = &mut StyleState::default();
+        state
+            .image_sizes
+            .make_mut()
+            .insert(image, crate::image::Natural::FAILED);
+        let sheet = Stylesheet::parse(&doc.style_text()).unwrap();
+        let viewport = Size {
+            width: 320.0,
+            height: 480.0,
+        };
+        let before = layout_with_state(&doc, &sheet, viewport, state);
+        let height = find_box_by_node(&before.root, image).unwrap().rect.height;
+        assert!(height > 0.0);
+        let hosts = ["label", "leaf"].map(|id| doc.find_element_by_id(id).unwrap());
+        for host in hosts {
+            let root = doc.attach_shadow(host, host == hosts[0]).unwrap();
+            let slot = doc.create_element("slot");
+            doc.set_attribute(
+                slot,
+                "style",
+                "font-size:2em;line-height:36px;color:red".to_string(),
+            );
+            doc.append_child(root, slot).unwrap();
+        }
+        let tree = layout_with_state(&doc, &sheet, viewport, state);
+        assert_eq!(
+            find_box_by_node(&tree.root, image).unwrap().rect.height,
+            height
+        );
+        for id in hosts {
+            let label = find_box_by_node(&tree.root, id).unwrap();
+            assert_eq!(label.rect.height, 36.0);
+            let run = &label.text[0];
+            assert_eq!(run.font_size, 20.0);
+            assert_eq!(run.color, Color::opaque(255, 0, 0));
+        }
+    }
+
+    #[test]
+    fn clipping_keeps_floats_in_flow_and_preserves_a_line_baseline() {
+        let doc=Document::parse_markup(r#"<style>section{overflow:clip}i{float:left;width:20px;height:40px}
+            span{display:inline-block;width:60px;height:36px;font:14px/20px sans-serif}
+            b{display:inline-block;width:1px;height:0}</style>
+            <section id="open"><i></i></section><section id="own" style="align-content:start"><i></i></section>
+            <div style="clear:both"><span id="a">Edit</span><span id="b" style="overflow:clip">Edit</span><b id="marker"></b></div>
+            <div><span id="c" style="display:inline-flex;height:6px;overflow:hidden">Edit</span><b id="base"></b></div>"#).unwrap();
+        let sheet = Stylesheet::parse(&doc.style_text()).unwrap();
+        let tree = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 320.0,
+                height: 480.0,
+            },
+        );
+        let index = tree.box_index();
+        let rect = |id| index[&doc.find_element_by_id(id).unwrap()][0].rect;
+        assert_eq!(rect("open").height, 0.0);
+        assert_eq!(rect("own").height, 40.0);
+        assert_eq!(rect("a").y, rect("b").y);
+        assert!(rect("marker").y < rect("b").bottom());
+        assert_eq!(rect("base").y, rect("c").bottom());
+    }
+
+    #[test]
+    fn block_content_uses_free_space_on_its_block_axis() {
+        let doc = Document::parse_markup(r#"<style>
+            article { height:60px; width:80px; align-content:center }
+            b{display:block;width:24px;height:20px}
+            td{height:60px;padding:0;vertical-align:bottom;align-content:space-around}
+            </style>
+            <article id="middle"><b id="a"></b></article>
+            <article id="safe" style="height:10px"><b id="b"></b></article>
+            <article id="overflow" style="height:10px;align-content:unsafe end"><b id="c"></b></article>
+            <article id="vertical" style="writing-mode:vertical-rl;align-content:end"><b id="d"></b></article>
+            <article id="column" style="writing-mode:vertical-lr"><b id="e"></b></article>
+            <table><tr><td id="cell"><b id="f"></b></td></tr></table>"#).unwrap();
+        let sheet = Stylesheet::parse(&doc.style_text()).unwrap();
+        let tree = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 320.0,
+                height: 480.0,
+            },
+        );
+        let index = tree.box_index();
+        let rect = |id| index[&doc.find_element_by_id(id).unwrap()][0].rect;
+        for (outer, inner, dx, dy) in [
+            ("middle", "a", 0.0, 20.0),
+            ("safe", "b", 0.0, 0.0),
+            ("overflow", "c", 0.0, -10.0),
+            ("vertical", "d", 0.0, 0.0),
+            ("column", "e", 28.0, 0.0),
+            ("cell", "f", 0.0, 20.0),
+        ] {
+            let (a, b) = (rect(outer), rect(inner));
+            assert_eq!((b.x - a.x, b.y - a.y), (dx, dy), "{outer}");
+        }
+    }
+
+    #[test]
     fn controls_centre_their_text_as_blink_aligns_block_content() {
         let document = Document::parse_markup(
             r#"<style>* { margin: 0; padding: 0; border: 0; font-size: 10px; line-height: 12px } input, select, button { display: block; height: 30px } .short { height: 4px }</style><input placeholder="p"><select><option>s</option></select><button>b</button><button class="short">t</button>"#,
@@ -48249,6 +48808,111 @@ mod tests {
         let space = apart - joined;
         assert!(space > 0.0);
         assert!((wide - 16.0 - space).abs() < 0.01, "{wide} {space}");
+    }
+
+    #[test]
+    fn paths_dates_and_punctuation_use_the_same_breaks_at_both_widths() {
+        let pieces = |word: &'static str| {
+            super::word_pieces(word, true, super::WordBreak::Normal).collect::<Vec<_>>()
+        };
+        assert_eq!(pieces("owner/repo"), ["owner/repo"]);
+        assert_eq!(pieces("2026-12-30"), ["2026-", "12-", "30"]);
+        assert_eq!(pieces("-32"), ["-32"]);
+        assert_eq!(pieces("x=-12"), ["x=-12"]);
+        assert_eq!(pieces("a?(b)"), ["a?", "(b)"]);
+        assert_eq!(pieces("a?]b"), ["a?]b"]);
+        assert_eq!(pieces("a=[b]"), ["a=", "[b]"]);
+        assert_eq!(pieces("a\u{ad}b"), ["a\u{ad}b"]);
+        assert_eq!(pieces("中文"), ["中", "文"]);
+        let [
+            (_, _, path_width, path_height),
+            (_, _, date_width, date_height),
+            (_, _, whole_width, whole_height),
+        ] = boxes_of(
+            r#"<style>div{width:min-content;font:10px/12px sans-serif}</style><div id="path">owner/repo</div><div id="date">2026-12-30</div><div id="whole">abcdefghij</div>"#,
+            ["path", "date", "whole"],
+        );
+        assert_eq!((path_width, path_height), (whole_width, whole_height));
+        assert!(date_width < path_width);
+        assert!(date_height > path_height);
+    }
+
+    #[test]
+    fn intrinsic_line_follows_fragments_and_collapses_only_one_space() {
+        let size = |css: &str, text: &str| {
+            let [(_, _, w, h)] = boxes_of(
+                &format!(
+                    r#"<style>div{{font:10px/12px sans-serif;{css}}}span::before{{content:attr(data-prefix)}}</style><div id=a>{text}</div>"#
+                ),
+                ["a"],
+            );
+            (w, h)
+        };
+        for width in ["width:min-content", "width:max-content"] {
+            let continuous = size(width, "Projectupdate");
+            for label in [
+                "Project<span>update</span>",
+                "Pro<span>ject<span>up</span></span>date",
+                "Project<span hidden> hidden </span>update",
+                "Project<span style='position:absolute'> old </span>update",
+            ] {
+                assert_eq!(size(width, label), continuous, "{width} {label}");
+            }
+            let separated = size(width, "View all");
+            assert_eq!(
+                size(width, "<span data-prefix='View '></span>all"),
+                separated
+            );
+            assert_eq!(
+                size(width, "<span>View </span><span> all</span>"),
+                separated
+            );
+            assert_eq!(
+                size(width, "<span>2026-</span>12-30"),
+                size(width, "2026-12-30")
+            );
+            let (w, h) = size(width, "<span style='padding:0 4px'>Project</span>update");
+            assert_eq!((w, h), (continuous.0 + 8.0, continuous.1));
+        }
+    }
+
+    #[test]
+    fn wrapping_uses_the_neighbors_on_both_sides_of_an_inline_edge() {
+        let size = |css: &str, text: &str| {
+            let [(_, _, w, h)] = boxes_of(
+                &format!("<div id=a style='font:10px/12px sans-serif;{css}'>{text}</div>"),
+                ["a"],
+            );
+            (w, h)
+        };
+        for width in ["width:20px", "width:min-content"] {
+            for (plain, split) in [
+                ("ab?cd", "ab?<span>cd</span>"),
+                ("text猫", "text<span>猫</span>"),
+                ("中文", "<span>中</span>文"),
+                ("owner/repo", "owner/<span>repo</span>"),
+                ("a-[b]", "a-<span>[b]</span>"),
+            ] {
+                assert_eq!(size(width, split), size(width, plain), "{width} {split}");
+            }
+        }
+        let (_, height) = size(
+            "width:22px",
+            "aaa<span style='line-height:20px'> bbb</span>",
+        );
+        assert_eq!(height, 40.0);
+    }
+
+    #[test]
+    fn wrapping_anywhere_keeps_the_closing_padding_with_the_last_character() {
+        let [(_, _, w, h), (_, _, full, _), (_, _, letter, _)] = boxes_of(
+            r#"<style>div{font:10px/12px sans-serif;overflow-wrap:anywhere;width:min-content}span{padding-right:4px}</style>
+                <div id=a style="width:12px"><span>ab</span></div>
+                <div id=b><span>ab</span></div><div id=c>a</div>"#,
+            ["a", "b", "c"],
+        );
+        assert_eq!((w, h), (12.0, 24.0));
+        assert_eq!(full, letter + 4.0);
     }
 
     #[test]
