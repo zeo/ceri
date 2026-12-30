@@ -7242,6 +7242,10 @@ impl ScriptRuntime {
             find(fragment).or_else(|| decoded.as_deref().and_then(find))
         };
         if let Some(node) = target {
+            self.reveal_ancestors(node)?;
+            if self.document.borrow().shadow_including_root(node) != root {
+                return Ok(None);
+            }
             self.scroll_into_view(node, &Value::Undefined)?;
         } else if fragment.is_empty()
             || decoded.is_some_and(|name| name.eq_ignore_ascii_case("top"))

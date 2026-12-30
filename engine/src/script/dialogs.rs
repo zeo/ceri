@@ -404,6 +404,65 @@ impl ScriptRuntime {
         (first == Some(node) && self.is_details(parent)).then_some(parent)
     }
 
+    pub(super) fn hidden_until_found(&self, node: NodeId) -> bool {
+        self.document.borrow().element(node).is_some_and(|element| {
+            element.namespace == crate::dom::Namespace::Html
+                && element
+                    .attr("hidden")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("until-found"))
+        })
+    }
+
+    pub(super) fn reveal_ancestors(&mut self, target: NodeId) -> Result<(), ScriptError> {
+        enum Reveal {
+            Hidden(NodeId),
+            Details(NodeId),
+        }
+        let mut path = Vec::new();
+        {
+            let document = self.document.borrow();
+            for node in std::iter::once(target).chain(document.event_ancestors(target)) {
+                if self.hidden_until_found(node) {
+                    path.push(Reveal::Hidden(node));
+                }
+                if let Some(parent) = document.parent(node)
+                    && self.is_details(parent)
+                    && document.attribute(parent, "open").is_none()
+                    && self.details_of_summary(node).is_none()
+                {
+                    path.push(Reveal::Details(parent));
+                }
+            }
+        }
+        // a beforematch listener may detach the target or take over opening a panel
+        for item in path {
+            match item {
+                Reveal::Hidden(node) => {
+                    let ready =
+                        |rt: &Self| rt.connected_to_document(node) && rt.hidden_until_found(node);
+                    if !ready(self) {
+                        break;
+                    }
+                    self.dispatch_event(node, "beforematch")?;
+                    if !ready(self) {
+                        break;
+                    }
+                    let handle = self.node_handle(node);
+                    self.remove_element_attribute(&handle, "hidden");
+                }
+                Reveal::Details(node) => {
+                    if !self.connected_to_document(node)
+                        || self.document.borrow().attribute(node, "open").is_some()
+                    {
+                        break;
+                    }
+                    self.toggle_details(node);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn toggle_details(&mut self, details: NodeId) {
         let handle = self.node_handle(details);
         if self.document.borrow().attribute(details, "open").is_some() {

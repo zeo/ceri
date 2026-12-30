@@ -749,7 +749,9 @@ fn event_defaults(event_type: &str) -> (&'static str, bool, bool) {
         }
         "submit" => ("SubmitEvent", true, true),
         "reset" | "selectstart" => ("Event", true, true),
-        "change" | "select" | "selectionchange" | "DOMContentLoaded" => ("Event", true, false),
+        "beforematch" | "change" | "select" | "selectionchange" | "DOMContentLoaded" => {
+            ("Event", true, false)
+        }
         "invalid" => ("Event", false, true),
         "copy" | "cut" | "paste" => ("ClipboardEvent", true, true),
         "popstate" => ("PopStateEvent", false, false),

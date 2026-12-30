@@ -22772,6 +22772,116 @@ b</code></pre>
     }
 
     #[test]
+    fn hidden_until_found_keeps_its_box_and_reflects_the_keyword() {
+        let mut browser = Browser::new(bundle(
+            r#"
+           <section id="panel" hidden="UNTIL-FOUND" style="border:1px solid;padding:4px">
+             <div style="height:48px"></div>
+           </section>
+           <script>
+             const p=document.getElementById('panel');
+             function measure(){
+               const s=getComputedStyle(p);
+               return [p.hidden,s.display,s.contentVisibility,p.offsetHeight].join('/');
+             }
+             console.log(measure());
+             p.hidden=true;
+             console.log(measure());
+             p.hidden='Until-Found';
+             console.log(p.getAttribute('hidden'),measure());
+             p.style.contentVisibility='visible';
+             console.log(measure());
+             p.hidden=[];
+             console.log(p.hidden,p.hasAttribute('hidden'));
+             p.hidden='until-found';
+             p.style.cssText='display:contents';
+             console.log(p.checkVisibility(),p.firstElementChild.checkVisibility());
+           </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(
+            browser.page.as_ref().unwrap().runtime.logs(),
+            [
+                "until-found/block/hidden/10",
+                "true/none/visible/0",
+                "until-found until-found/block/hidden/10",
+                "until-found/block/visible/58",
+                "false false",
+                "false true",
+            ]
+        );
+    }
+
+    #[test]
+    fn fragment_targets_reveal_disclosures_from_the_inside_out() {
+        let mut browser = Browser::new(bundle(
+            r##"
+            <style>*{margin:0}div{height:1500px}</style>
+            <div></div>
+            <section id="outer" hidden="until-found">
+              <details id="more"><summary id="heading">More</summary>
+                <section id="inner" hidden="until-found"><p id="answer">Answer</p></section>
+              </details>
+            </section>
+            <div></div>
+            <script>
+              const get=id=>document.getElementById(id);
+              get('inner').onbeforematch=e=>console.log(e.type,e.bubbles,e.cancelable,e.isTrusted);
+              document.addEventListener('beforematch',e=>console.log(e.target.id,e.target.hidden,get('more').open));
+            </script>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/#answer")
+            .unwrap();
+        browser.advance_time(16).unwrap();
+        assert_eq!(
+            browser.page.as_ref().unwrap().runtime.logs(),
+            [
+                "beforematch true false true",
+                "inner until-found false",
+                "outer until-found true",
+            ]
+        );
+        assert_eq!(browser.evaluate_script("get('more').open && !get('inner').hidden && !get('outer').hidden && scrollY>=1500").unwrap(),"true");
+        browser
+            .evaluate_script("get('more').open=false; location.hash='heading'")
+            .unwrap();
+        assert_eq!(
+            browser.evaluate_script("get('more').open").unwrap(),
+            "false"
+        );
+    }
+
+    #[test]
+    fn beforematch_can_replace_the_state_or_detach_the_target() {
+        for action in ["p.hidden=true", "p.remove()"] {
+            let mut browser = Browser::new(bundle(
+                r#"
+                <section id="outer" hidden="until-found">
+                  <div id="p" hidden="until-found"><span id="target">Answer</span></div>
+                </section>
+                <script>const p=document.getElementById('p')</script>"#,
+            ));
+            browser.navigate("https://app.ceri.invalid/").unwrap();
+            browser
+                .evaluate_script(&format!(
+                    "p.onbeforematch=()=>{{{action}}};location.hash='target'"
+                ))
+                .unwrap();
+            assert_eq!(
+                browser
+                    .evaluate_script("document.getElementById('outer').hidden+' '+p.hidden")
+                    .unwrap(),
+                if action == "p.remove()" {
+                    "until-found until-found"
+                } else {
+                    "until-found true"
+                }
+            );
+        }
+    }
+
+    #[test]
     fn fragment_links_scroll_in_place_and_fire_popstate_then_hashchange() {
         let page = r##"<style>* { margin: 0; padding: 0 } a, h2 { display: block; height: 20px }</style>
             <a id="l" href="#b">to b</a><a id="t" href="#">top</a><a id="tp" href="#top">top2</a>
@@ -25087,6 +25197,25 @@ b</code></pre>
         );
         let clear = pixel_at(&browser.paint(size).unwrap(), 130, 75);
         assert_ne!(clear, green);
+    }
+
+    #[test]
+    fn a_frame_reveals_its_own_fragment_without_moving_the_parent() {
+        let frame = r#"<style>body{margin:0}div{height:400px}p{margin:0}</style>
+            <div></div><section id=panel hidden="until-found"><p id=x>answer</p></section><div></div>
+            <script>document.getElementById('panel').onbeforematch=e=>e.target.setAttribute('seen',e.type)</script>"#;
+        let page = "<iframe id=f src=/f#x style='height:100px;border:0'></iframe>";
+        let mut browser = Browser::with_resource_provider(
+            ResourceBundle::default(),
+            Rc::new(FramedSite(vec![("/", "", "", page), ("/f", "", "", frame)])),
+        )
+        .with_web_mode(true);
+        browser.navigate("https://media.example/").unwrap();
+        for _ in 0..8 {
+            browser.advance_time(10).unwrap();
+        }
+        let status=browser.evaluate_script("const p=f.contentDocument.getElementById('panel');[p.hidden,p.getAttribute('seen'),f.contentWindow.scrollY,scrollY].join('/')").unwrap();
+        assert_eq!(status, "false/beforematch/400/0");
     }
 
     #[test]

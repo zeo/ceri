@@ -31463,7 +31463,8 @@ video { object-fit: contain }
 iframe:fullscreen { border: none !important; padding: 0 !important }
 :not(:root):fullscreen::backdrop { display: block; position: fixed; inset: 0; background-color: black }
 audio:not([controls]) { display: none !important }
-dialog:not([open]), input[type="hidden" i], datalist, template, [hidden]:not([hidden="until-found" i]) { display: none }
+dialog:not([open]), input[type="hidden" i], datalist, template, [hidden]:not([hidden="until-found" i]):not(embed) { display: none }
+[hidden="until-found" i]:not(embed) { content-visibility: hidden }
 noscript { display: none !important }
 dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background-color: white; color: black }
 dialog:modal { position: fixed; overflow: auto; top: 0; bottom: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); user-select: text; visibility: visible; overlay: auto }

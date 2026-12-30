@@ -213,6 +213,7 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onanimationstart", Handler),
     ("onauxclick", Handler),
     ("onbeforeinput", Handler),
+    ("onbeforematch", Handler),
     ("onbeforetoggle", Handler),
     ("onblur", Handler),
     ("oncancel", Handler),
@@ -3266,6 +3267,9 @@ impl ScriptRuntime {
                 }
                 return Ok(Value::Undefined);
             }
+            (Reflect::Flag("hidden"), Access::Get) if self.hidden_until_found(node) => {
+                return Ok(Value::String("until-found".into()));
+            }
             (Reflect::Flag(attribute), Access::Get) => {
                 return Ok(Value::Bool(
                     self.document.borrow().attribute(node, attribute).is_some(),
@@ -3293,6 +3297,25 @@ impl ScriptRuntime {
                     first => self.coerce_string(first)?,
                 };
                 self.set_element_attribute(&handle, attribute, value);
+                return Ok(Value::Undefined);
+            }
+            (Reflect::Flag("hidden"), Access::Set)
+                if !matches!(
+                    first,
+                    Value::Bool(_) | Value::Number(_) | Value::Undefined | Value::Null
+                ) =>
+            {
+                let value = self.coerce_string(first)?;
+                if value.is_empty() {
+                    self.remove_element_attribute(&handle, "hidden");
+                } else {
+                    let hidden = if value.eq_ignore_ascii_case("until-found") {
+                        "until-found"
+                    } else {
+                        ""
+                    };
+                    self.set_element_attribute(&handle, "hidden", hidden.into());
+                }
                 return Ok(Value::Undefined);
             }
             (Reflect::Flag(attribute), Access::Set) => {

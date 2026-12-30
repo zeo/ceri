@@ -2864,7 +2864,7 @@ impl ScriptRuntime {
         if let Some(found) = self.in_frame(node, |rt| rt.renders(node, opacity, visibility)) {
             return found;
         }
-        if self.node_boxes(node).is_empty() {
+        if self.node_boxes(node).is_empty() || self.displays_contents(node) {
             return false;
         }
         if visibility
