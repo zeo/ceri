@@ -10444,8 +10444,9 @@ impl RuleIndex {
 
     fn build_subset(rules: &[Rule], positions: &[usize]) -> Self {
         // count class occurrences on subjects first so multi-class subjects bucket under their rarest class
+        let candidates = || positions.iter().copied().filter(|&p| !rules[p].empty_scope);
         let mut class_counts: HashMap<&str, usize> = HashMap::default();
-        for &position in positions {
+        for position in candidates() {
             for selector in rules[position].selectors.iter() {
                 if let Some(subject) = selector.parts.last().map(|part| &part.compound)
                     && subject.id.is_none()
@@ -10458,7 +10459,7 @@ impl RuleIndex {
             }
         }
         if !class_counts.is_empty() {
-            for &position in positions {
+            for position in candidates() {
                 for selector in rules[position].selectors.iter() {
                     if let Some(subject) = selector.parts.last().map(|part| &part.compound)
                         && subject.id.is_none()
@@ -10471,7 +10472,7 @@ impl RuleIndex {
             }
         }
         let mut index = Self::default();
-        for &position in positions {
+        for position in candidates() {
             let rule = &rules[position];
             for (selector_index, selector) in rule.selectors.iter().enumerate() {
                 let Some(subject) = selector.parts.last().map(|part| &part.compound) else {
@@ -11991,7 +11992,7 @@ fn collect_shadow_selectors(rules: &[Rule]) -> (ShadowSelectors, ShadowSelectors
     let mut slotted = Vec::new();
     let mut part = Vec::new();
     for (rule_index, rule) in rules.iter().enumerate() {
-        if rule.starting_style {
+        if rule.starting_style || rule.empty_scope {
             continue;
         }
         for (selector_index, selector) in rule.selectors.iter().enumerate() {
@@ -19697,6 +19698,7 @@ struct Rule {
     // the rule's rank among cascade layers, with unlayered rules above every layer
     layer: u32,
     starting_style: bool,
+    empty_scope: bool,
     rolls_back: bool,
 }
 
@@ -24322,6 +24324,8 @@ fn matching_brace(source: &str, open: usize) -> Result<usize, String> {
     Err("stylesheet rule has no closing brace".to_string())
 }
 
+pub(crate) const SHADOW_SCOPE: &str = "(:not(*))";
+
 #[derive(Clone, Debug)]
 struct ScopeBlock {
     // none when <scope-start> is omitted; some(empty) matches no roots
@@ -26003,6 +26007,7 @@ struct RuleScope {
     parent: Option<String>,
     parent_header: Range<usize>,
     starting_style: bool,
+    empty_scope: bool,
 }
 
 // a text's rules, whose layers are ids into its layer names until they are ranked
@@ -26167,6 +26172,8 @@ fn parse_at_rule(
             else {
                 return sink.drop_or_fail(format!("unsupported @scope prelude: {header}"));
             };
+            // shadow sheets keep their keyframes and source spans here, but match in their own tree
+            inner.empty_scope |= prelude.eq_ignore_ascii_case(SHADOW_SCOPE);
             inner.scopes = sink.sheet.push_scope(inner.scopes, Rc::new(block));
             return parse_scope_body(sink.span(header), body, &inner, sink);
         }
@@ -28307,6 +28314,7 @@ fn parse_scope_body(
             scopes: scope.scopes,
             layer,
             starting_style: scope.starting_style,
+            empty_scope: scope.empty_scope,
         });
     };
     let mut direct_declarations = Vec::new();
@@ -28426,6 +28434,7 @@ fn parse_rule_body(
             scopes: scope.scopes,
             layer,
             starting_style: scope.starting_style,
+            empty_scope: scope.empty_scope,
         };
         if !used_first_slot {
             used_first_slot = true;
@@ -44706,6 +44715,37 @@ mod tests {
         assert!(style.backface_hidden);
         apply_declaration(&mut style, "backface-visibility", "visible");
         assert!(!style.backface_hidden);
+    }
+
+    #[test]
+    fn rules_without_a_scope_root_stay_out_of_the_match_indexes() {
+        let private = "@media all { @scope (:not(*)) {
+            :host { --ink: blue; animation: pulse 2s }
+            @scope (.inside) { span{--ink:pink} }
+            *::before { content:'shadow' }
+            ::slotted(span) {background:red}
+            @keyframes pulse { from {opacity:0} to {opacity:1} }
+        }}";
+        let public = "@scope (:not(.off)){p{color:red}}";
+        let (sheet, dropped) = Stylesheet::parse_parts([private.into(), public.into()]);
+        assert!(dropped.is_empty(), "{dropped:?}");
+        let span = Element::new("span");
+        let index = &sheet.indexes;
+        assert!(index.index.rule_candidates(&span, None, false).is_empty());
+        assert!(!index.custom_prop_index.has_candidates(&span, None, false));
+        assert!(!index.motion_index.has_candidates(&span, None, false));
+        assert!(!index.generated_content_index.has_candidates(
+            &span,
+            Some(super::PseudoElement::Before),
+            false
+        ));
+        assert!(sheet.slotted_selectors.is_empty());
+        assert!(sheet.has_motion_rules());
+        assert_eq!(sheet.keyframes.len(), 1);
+        let matches = index.index.rule_candidates(&Element::new("p"), None, false);
+        assert_eq!(matches.len(), 1);
+        let source = format!("{private}\n{public}");
+        assert_eq!(&source[sheet.rules[matches[0]].header.clone()], "p");
     }
 
     #[test]

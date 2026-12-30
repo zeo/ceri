@@ -9792,7 +9792,7 @@ fn sheet_parts(
             // a shadow tree's sheet still names keyframes and fonts for the page and tells
             // it what moves, while its style rules are held to a scope nothing is in
             let text: std::borrow::Cow<'_, str> = match scoped {
-                Some(_) => format!("@scope (:not(*)) {{\n{text}\n}}").into(),
+                Some(_) => format!("@scope {} {{\n{text}\n}}", crate::css::SHADOW_SCOPE).into(),
                 None => text.as_str().into(),
             };
             under_media(media.as_deref(), text)
