@@ -14282,6 +14282,16 @@ fn paint_bars(
     (offset, opacity): ((f32, f32), f32),
     clip: Option<Rect>,
 ) {
+    let overlay = match &layout_box.scrollbar {
+        Scrollbar::Overlay { opacity: 0, .. } => return,
+        Scrollbar::Overlay {
+            opacity,
+            expanded,
+            thin,
+            ..
+        } => Some((*opacity, *expanded, *thin)),
+        _ => None,
+    };
     let metrics = scrollbar_metrics(layout_box);
     let bars = [
         (metrics.vertical_track, true),
@@ -14374,6 +14384,13 @@ fn paint_bars(
             }
             return;
         }
+        Scrollbar::Overlay { colors, dark, .. } => colors.unwrap_or_else(|| {
+            if *dark {
+                (Color::rgba(255, 255, 255, 139), Color::opaque(44, 44, 44))
+            } else {
+                (Color::rgba(0, 0, 0, 114), Color::opaque(252, 252, 252))
+            }
+        }),
         Scrollbar::Standard {
             colors: Some(colors),
             ..
@@ -14382,13 +14399,53 @@ fn paint_bars(
             (Color::opaque(139, 139, 139), Color::opaque(252, 252, 252))
         }
     };
+    let opacity = opacity * overlay.map_or(1.0, |(alpha, _, _)| f32::from(alpha) / 255.0);
     let solid = |color: Color| Paint::Solid(color.scale_alpha(opacity));
     for (track, vertical) in bars {
         let (Some(track), Some(placement)) = (track, placed(vertical)) else {
             continue;
         };
         let track = translate_rect(track, offset);
-        canvas.fill_shape(Shape::square(track), &solid(track_color), clip);
+        let draw_thumb = |canvas: &mut Canvas, thumb: Rect| {
+            let radius = thumb.width.min(thumb.height) / 2.0;
+            canvas.fill_shape(
+                Shape::from_rect(thumb, [(radius, radius); 4]),
+                &solid(thumb_color),
+                clip,
+            );
+        };
+        let mut rail = track;
+        if let Some((_, expanded, thin)) = overlay {
+            if !movable(vertical) {
+                continue;
+            }
+            if expanded != Some(vertical) {
+                let mut thumb = placement.thumb;
+                let scale = canvas.scale;
+                let across = if vertical { thumb.width } else { thumb.height };
+                let width = (across * scale * 0.4).ceil() / scale;
+                let inset = crate::font::round_to_device(if thin { 2.0 } else { 3.0 });
+                if vertical {
+                    thumb.width = width.min(thumb.width);
+                    if !layout_box.from_right || layout_box.is_document() {
+                        thumb.x = (track.right() - inset - thumb.width).max(thumb.x);
+                    }
+                } else {
+                    thumb.height = width.min(thumb.height);
+                    thumb.y = (track.bottom() - inset - thumb.height).max(thumb.y);
+                }
+                draw_thumb(canvas, thumb);
+                continue;
+            }
+            if vertical {
+                rail.x += 1.0;
+                rail.width = (rail.width - 2.0).max(0.0);
+            } else {
+                rail.y += 1.0;
+                rail.height = (rail.height - 2.0).max(0.0);
+            }
+        }
+        canvas.fill_shape(Shape::square(rail), &solid(track_color), clip);
         // fluent arrows: a triangle in each end button pointing out of the bar
         let (thickness, start, end) = if vertical {
             (track.width, track.y, track.y + track.height)
@@ -14417,15 +14474,11 @@ fn paint_bars(
         if !movable(vertical) {
             continue;
         }
-        let thumb = placement.thumb;
-        let radius = thumb.width.min(thumb.height) / 2.0;
-        canvas.fill_shape(
-            Shape::from_rect(thumb, [(radius, radius); 4]),
-            &solid(thumb_color),
-            clip,
-        );
+        draw_thumb(canvas, placement.thumb);
     }
-    if let Some(corner) = corner {
+    if overlay.is_none()
+        && let Some(corner) = corner
+    {
         canvas.fill_shape(Shape::square(corner), &solid(track_color), clip);
     }
 }

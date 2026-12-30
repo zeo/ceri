@@ -5669,6 +5669,7 @@ pub(crate) struct StyleState {
     // the user's palette while the system forces colours, as windows high contrast does
     pub(crate) forced_colors: Option<SystemColors>,
     pub(crate) reduced_motion: bool,
+    pub(crate) overlay_scrollbars: bool,
     pub(crate) clock: u64,
     pub(crate) transitions: Shared<BTreeMap<(NodeId, AnimatableProperty), TransitionState>>,
     pub(crate) custom_properties: Shared<HashMap<NodeId, CustomMap>>,
@@ -5767,6 +5768,7 @@ impl StyleState {
             && self.color_scheme == other.color_scheme
             && self.forced_colors == other.forced_colors
             && self.reduced_motion == other.reduced_motion
+            && self.overlay_scrollbars == other.overlay_scrollbars
             && self.transitions == other.transitions
             && self.custom_properties == other.custom_properties
             && self.root == other.root
@@ -5806,6 +5808,7 @@ impl StyleState {
             && self.color_scheme == other.color_scheme
             && self.forced_colors == other.forced_colors
             && self.reduced_motion == other.reduced_motion
+            && self.overlay_scrollbars == other.overlay_scrollbars
             && self.clock == other.clock
             && self.transitions == other.transitions
             && self.custom_properties == other.custom_properties
@@ -5849,6 +5852,7 @@ impl StyleState {
             && self.color_scheme == other.color_scheme
             && self.forced_colors == other.forced_colors
             && self.reduced_motion == other.reduced_motion
+            && self.overlay_scrollbars == other.overlay_scrollbars
             && self.transitions == other.transitions
             && self.image_sizes == other.image_sizes
             && self.marker_images == other.marker_images
@@ -18174,6 +18178,17 @@ impl Stylesheet {
         }
     }
 
+    pub(crate) fn has_scrollbar_style(
+        &self,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+    ) -> bool {
+        !self
+            .cascaded_values(document, node, Some(PseudoElement::ScrollbarBase), state)
+            .is_empty()
+    }
+
     // the cascade of an element or one of its generated boxes, kept from one layout to the
     // next while a style memo is live and nothing a selector reads has changed
     fn cascaded_values(
@@ -20401,6 +20416,7 @@ pub(crate) enum PseudoElement {
     SliderTrack,
     SliderThumb,
     // the parts of a scrollbar; ::-webkit-scrollbar itself sizes the bars
+    ScrollbarBase,
     Scrollbar,
     ScrollbarTrack,
     ScrollbarThumb,
@@ -20467,6 +20483,7 @@ impl PseudoElement {
             Self::AnonymousTable(_) => 26,
             Self::AnonymousCell(_) => 27,
             Self::AnonymousInlineTable(_) => 28,
+            Self::ScrollbarBase => 29,
             Self::Picture(image) => (19 << 27) | image.0,
             Self::Highlight(name) => (20 << 27) | name.0.get(),
         }
@@ -20506,7 +20523,9 @@ impl PseudoElement {
             Self::AnonymousCell(_) => "::table-cell",
             Self::SliderTrack => "::-webkit-slider-runnable-track",
             Self::SliderThumb => "::-webkit-slider-thumb",
-            Self::Scrollbar | Self::HorizontalScrollbar => "::-webkit-scrollbar",
+            Self::ScrollbarBase | Self::Scrollbar | Self::HorizontalScrollbar => {
+                "::-webkit-scrollbar"
+            }
             Self::ScrollbarTrack | Self::HorizontalScrollbarTrack => "::-webkit-scrollbar-track",
             Self::ScrollbarThumb | Self::HorizontalScrollbarThumb => "::-webkit-scrollbar-thumb",
             Self::ScrollbarCorner => "::-webkit-scrollbar-corner",
@@ -20536,7 +20555,7 @@ impl PseudoElement {
             Self::ViewTransitionNew(ViewTransitionTarget::Named(_)) => {
                 Some(Self::ViewTransitionNew(ViewTransitionTarget::Any))
             }
-            Self::HorizontalScrollbar => Some(Self::Scrollbar),
+            Self::ScrollbarBase | Self::HorizontalScrollbar => Some(Self::Scrollbar),
             Self::HorizontalScrollbarTrack => Some(Self::ScrollbarTrack),
             Self::HorizontalScrollbarThumb => Some(Self::ScrollbarThumb),
             _ => None,
@@ -20565,6 +20584,7 @@ impl PseudoElement {
             self,
             Self::SliderTrack
                 | Self::SliderThumb
+                | Self::ScrollbarBase
                 | Self::Scrollbar
                 | Self::ScrollbarTrack
                 | Self::ScrollbarThumb
@@ -21116,12 +21136,10 @@ impl Selector {
         last.compound.shadow_pseudo.is_none()
             && pseudo_matches(last.compound.pseudo_element, pseudo)
             && (!last.compound.part_hover
-                || pseudo.is_some_and(|part| {
-                    let part = part.wildcard_fallback().unwrap_or(part);
-                    state.hovered_part == Some((node, part))
-                }))
+                || pseudo.is_some_and(|part| state.hovered_part == Some((node, part))))
             && last.compound.part_horizontal.is_none_or(|horizontal| {
-                horizontal == pseudo.is_some_and(PseudoElement::is_horizontal_bar)
+                pseudo != Some(PseudoElement::ScrollbarBase)
+                    && horizontal == pseudo.is_some_and(PseudoElement::is_horizontal_bar)
             })
             && (!last.compound.vt_only_child || VT_ONLY_CHILD.with(std::cell::Cell::get))
             && self.matches_part_element(self.parts.len() - 1, element, document, node, state)
@@ -28817,6 +28835,8 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         }
     };
     match property {
+        "scrollbar-width" => style.scrollbar_width = from.scrollbar_width,
+        "scrollbar-gutter" => style.scrollbar_gutter = from.scrollbar_gutter,
         "display" => {
             style.display = from.display;
             style.old_box = from.old_box;
@@ -30397,7 +30417,6 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
             4,
             "anchor-center auto baseline center end first flex-end flex-start last left normal right safe self-end self-start start stretch unsafe",
         ),
-        "scrollbar-gutter" => (2, "auto both-edges stable"),
         _ => return None,
     })
 }
@@ -30463,6 +30482,17 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
         return accepted;
     }
     match property {
+        "scrollbar-gutter" => matches!(
+            lower
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["auto"] | ["stable"] | ["stable", "both-edges"] | ["both-edges", "stable"]
+        ),
+        "scrollbar-color" => {
+            lower == "auto"
+                || matches!(split_words(value).as_slice(), [thumb,track] if is_color(thumb) && is_color(track))
+        }
         "all" => false,
         "display" => Display::parse(&lower).is_some(),
         "-webkit-line-clamp" => parse_line_clamp(value).is_some(),
@@ -31929,7 +31959,10 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             match words.as_slice() {
                 [auto] if auto.eq_ignore_ascii_case("auto") => style.scrollbar_color = None,
                 [thumb, track] => {
-                    if let (Some(thumb), Some(track)) = (parse_color(thumb), parse_color(track)) {
+                    if let (Some(thumb), Some(track)) = (
+                        parse_color_with_current(thumb, style.color),
+                        parse_color_with_current(track, style.color),
+                    ) {
                         style.scrollbar_color = Some((thumb, track));
                     }
                 }
@@ -42125,6 +42158,39 @@ mod tests {
         assert_eq!(style.color, parent_color);
         assert_eq!(style.cursor, Cursor::Pointer);
         assert_eq!(style.border, [BorderSide::INITIAL; 4]);
+    }
+
+    #[test]
+    fn scrollbar_values_validate_as_a_whole_and_inherit_when_requested() {
+        for value in ["auto", "stable", "stable both-edges", "both-edges stable"] {
+            assert!(super::supports_declaration("scrollbar-gutter", value));
+        }
+        for value in [
+            "both-edges",
+            "auto stable",
+            "stable stable",
+            "auto both-edges",
+        ] {
+            assert!(!super::supports_declaration("scrollbar-gutter", value));
+        }
+        assert!(super::supports_declaration(
+            "scrollbar-color",
+            "currentColor rgb(2 3 4)"
+        ));
+        for value in ["red", "none", "auto red", "green blue red"] {
+            assert!(!super::supports_declaration("scrollbar-color", value));
+        }
+        let sheet=Stylesheet::parse("nav{scrollbar-gutter:stable both-edges;scrollbar-width:thin} i{scrollbar-width:inherit;scrollbar-gutter:inherit}").unwrap();
+        let style = style_within(
+            &sheet,
+            &Element::new("i"),
+            &[&Element::new("nav")],
+            16.0,
+            Color::BLACK,
+            FontWeight::NORMAL,
+        );
+        assert_eq!(style.scrollbar_width, super::ScrollbarWidth::Thin);
+        assert_eq!(style.scrollbar_gutter, super::ScrollbarGutter::BothEdges);
     }
 
     #[test]

@@ -3413,7 +3413,7 @@ fn lay_out_document(
         });
         CONTAINERS.with(|containers| containers.borrow_mut().clear());
         let flow = Rc::new(FloatArea::default());
-        let gutter = root.scrollbar.thickness().0.min(viewport.width);
+        let gutter = root.scrollbar.reserved_width().min(viewport.width);
         if bars == ScrollbarRoom::default()
             && gutter > 0.0
             && user_scroll_axes(root)[1]
@@ -3563,6 +3563,7 @@ fn lay_out_document(
             || ((matches!(layout.overflow, Overflow::Auto | Overflow::Hidden)
                 || layout.is_document())
                 && state.scroll_offsets.contains_key(&layout.node))
+            || (layout.scrollbar.overlays() && user_scroll_span(layout) != ScrollSpan::default())
         {
             scroll_paths
                 .entry(layout.node)
@@ -8401,15 +8402,46 @@ impl LayoutDocument {
     }
 
     // maps a pointer over a scrollbar thumb to the drag state that moves it
-    pub(crate) fn thumb_drag_at(&self, x: f32, y: f32) -> Option<ThumbDrag> {
+    pub(crate) fn with_overlay_bars(self: &Rc<Self>, bars: OverlayBars) -> Rc<Self> {
+        let mut shown = self.clone();
+        for (&node, path) in &self.scroll_paths {
+            let Some(layout) = self.scroller(node) else {
+                continue;
+            };
+            let Scrollbar::Overlay {
+                opacity, expanded, ..
+            } = layout.scrollbar
+            else {
+                continue;
+            };
+            let alpha = if bars.shows(node) { bars.opacity } else { 0 };
+            let hover = bars.hover.filter(|h| h.0 == node).map(|h| h.1);
+            if (opacity, expanded) != (alpha, hover)
+                && let Some(changed) = box_mut_at_path(&mut Rc::make_mut(&mut shown).root, path)
+                && let Scrollbar::Overlay {
+                    opacity, expanded, ..
+                } = &mut changed.scrollbar
+            {
+                *opacity = alpha;
+                *expanded = hover;
+            }
+        }
+        shown
+    }
+    pub(crate) fn thumb_drag_at(&self, x: f32, y: f32, bars: OverlayBars) -> Option<ThumbDrag> {
         let root = &self.root;
         if !contains_point(root.rect, x, y) {
             return None;
         }
-        if let Some(drag) = track_press(root, (x, y), (0.0, 0.0)) {
+        if (!root.scrollbar.overlays() || bars.shows(root.node))
+            && let Some(drag) = track_press(root, (x, y), (0.0, 0.0))
+        {
             return Some(drag);
         }
-        let hit = hit_test_box(root, x, y, Some(root.rect), (0.0, 0.0))?;
+        let hit = hit_test_context(root, x, y, Some(root.rect), (0.0, 0.0), bars)?;
+        if hit.layout.scrollbar.overlays() && !bars.shows(hit.layout.node) {
+            return None;
+        }
         if let Some(modal) = self.topmost_modal
             && !self.is_hit_inside_modal_or_above(hit.within.node, modal)
         {
@@ -8564,9 +8596,22 @@ pub struct ThumbDrag {
     // a press off the thumb scrolls by this much instead of dragging: a page of 0.875 of the
     // visible length on the track, or a 40px line on an arrow button
     pub(crate) page: f32,
+    pub(crate) overlay_rail: Option<(f32, f32)>,
 }
 
 // the classic bar edge draws, and its scrollbar-width: thin version
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct OverlayBars {
+    pub(crate) opacity: u8,
+    pub(crate) active: Option<NodeId>,
+    pub(crate) hover: Option<(NodeId, bool)>,
+}
+impl OverlayBars {
+    fn shows(self, node: NodeId) -> bool {
+        self.opacity > 0 && self.active.is_none_or(|active| active == node)
+    }
+}
+
 pub(crate) const SCROLLBAR_THICKNESS: f32 = 15.0;
 const THIN_SCROLLBAR_THICKNESS: f32 = 10.0;
 
@@ -8580,6 +8625,13 @@ pub(crate) enum Scrollbar {
     Standard {
         thin: bool,
         colors: Option<(Color, Color)>,
+    },
+    Overlay {
+        thin: bool,
+        colors: Option<(Color, Color)>,
+        dark: bool,
+        opacity: u8,
+        expanded: Option<bool>,
     },
     // the ::-webkit-scrollbar pieces some rule styles, with no arrow buttons
     Styled(Box<ScrollbarParts>),
@@ -8598,14 +8650,27 @@ pub(crate) struct ScrollbarParts {
 }
 
 impl Scrollbar {
+    pub(crate) fn overlays(&self) -> bool {
+        matches!(self, Self::Overlay { .. })
+    }
+    fn reserved_width(&self) -> f32 {
+        if self.overlays() {
+            0.0
+        } else {
+            self.thickness().0
+        }
+    }
+
     // blink sizes the platform bars in whole device pixels, rounded half up from their dip width
     fn thickness(&self) -> (f32, f32) {
         match self {
-            Self::Native | Self::Standard { thin: false, .. } => {
+            Self::Native
+            | Self::Standard { thin: false, .. }
+            | Self::Overlay { thin: false, .. } => {
                 let bar = crate::font::round_to_device(SCROLLBAR_THICKNESS);
                 (bar, bar)
             }
-            Self::Standard { thin: true, .. } => {
+            Self::Standard { thin: true, .. } | Self::Overlay { thin: true, .. } => {
                 let bar = crate::font::round_to_device(THIN_SCROLLBAR_THICKNESS);
                 (bar, bar)
             }
@@ -8617,8 +8682,10 @@ impl Scrollbar {
     // the native thumb is a pill narrower than its bar, centered across it
     pub(crate) fn native_thumb(&self) -> Option<f32> {
         match self {
-            Self::Native | Self::Standard { thin: false, .. } => Some(9.0),
-            Self::Standard { thin: true, .. } => Some(6.0),
+            Self::Native
+            | Self::Standard { thin: false, .. }
+            | Self::Overlay { thin: false, .. } => Some(9.0),
+            Self::Standard { thin: true, .. } | Self::Overlay { thin: true, .. } => Some(6.0),
             Self::Styled(_) | Self::Hidden => None,
         }
     }
@@ -8639,29 +8706,57 @@ fn scrollbar_for(
     // chromium's bars in a dark color scheme, as (thumb, track)
     let dark = (style.color_scheme.resolve(state.color_scheme) == crate::css::ColorScheme::Dark)
         .then_some((Color::opaque(159, 159, 159), Color::opaque(44, 44, 44)));
-    let native = || match dark {
-        Some(_) => Scrollbar::Standard {
-            thin: false,
-            colors: dark,
-        },
-        None => Scrollbar::Native,
-    };
     let thin = match style.scrollbar_width {
         ScrollbarWidth::None => return Scrollbar::Hidden,
         ScrollbarWidth::Thin => true,
         ScrollbarWidth::Auto => false,
     };
-    if thin || style.scrollbar_color.is_some() {
-        return Scrollbar::Standard {
+    if !thin
+        && style.scrollbar_color.is_none()
+        && stylesheet.styles_pseudo(PseudoElement::Scrollbar)
+    {
+        if document.document_element() == Some(node)
+            && let Some(body) = document.body()
+            && stylesheet.has_scrollbar_style(document, body, state)
+            && let Some((body_style, size)) = stylesheet.computed_style(document, body, state)
+            && body_style.scrollbar_width == ScrollbarWidth::Auto
+            && body_style.scrollbar_color.is_none()
+            && let Some(bar) =
+                styled_scrollbar_for(stylesheet, (document, body), &body_style, size, state)
+        {
+            return bar;
+        }
+        if stylesheet.has_scrollbar_style(document, node, state)
+            && let Some(bar) =
+                styled_scrollbar_for(stylesheet, (document, node), style, font_size, state)
+        {
+            return bar;
+        }
+    }
+    if state.overlay_scrollbars && state.forced_colors.is_none() {
+        let back = style.background;
+        let dark = if back.alpha == 0 {
+            dark.is_some()
+        } else {
+            let lo = back.red.min(back.green).min(back.blue);
+            let hi = back.red.max(back.green).max(back.blue);
+            u16::from(lo) + u16::from(hi) <= 255
+        };
+        Scrollbar::Overlay {
+            thin,
+            colors: style.scrollbar_color,
+            dark,
+            opacity: 0,
+            expanded: None,
+        }
+    } else if thin || style.scrollbar_color.is_some() || dark.is_some() {
+        Scrollbar::Standard {
             thin,
             colors: style.scrollbar_color.or(dark),
-        };
+        }
+    } else {
+        Scrollbar::Native
     }
-    if !stylesheet.styles_pseudo(PseudoElement::Scrollbar) {
-        return native();
-    }
-    styled_scrollbar_for(stylesheet, (document, node), style, font_size, state)
-        .unwrap_or_else(native)
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -8753,21 +8848,42 @@ pub(crate) fn scrollbar_metrics(layout: &LayoutBox) -> ScrollbarMetrics {
     let user_x = user_x && thickness_y > 0.0;
     let user_y = user_y && thickness_x > 0.0;
     // overflow: scroll shows the bar with nothing to scroll
-    let [always_x, always_y] = layout.overflow_axes.map(|axis| axis == Overflow::Scroll);
+    let overlay = layout.scrollbar.overlays();
+    let [always_x, always_y] = layout
+        .overflow_axes
+        .map(|axis| !overlay && axis == Overflow::Scroll);
     let (always_x, always_y) = (always_x && user_x, always_y && user_y);
     let mut vertical = always_y || user_y && layout.scroll_content.height > rect.height;
     let mut horizontal = always_x
         || user_x
             && layout.scroll_content.width
-                > (rect.width - if vertical { thickness_x } else { 0.0 }).max(0.0);
+                > (rect.width
+                    - if vertical && !overlay {
+                        thickness_x
+                    } else {
+                        0.0
+                    })
+                .max(0.0);
     vertical = always_y
         || user_y
             && layout.scroll_content.height
-                > (rect.height - if horizontal { thickness_y } else { 0.0 }).max(0.0);
+                > (rect.height
+                    - if horizontal && !overlay {
+                        thickness_y
+                    } else {
+                        0.0
+                    })
+                .max(0.0);
     horizontal = always_x
         || user_x
             && layout.scroll_content.width
-                > (rect.width - if vertical { thickness_x } else { 0.0 }).max(0.0);
+                > (rect.width
+                    - if vertical && !overlay {
+                        thickness_x
+                    } else {
+                        0.0
+                    })
+                .max(0.0);
     let border = layout.border.widths;
     let inner = Rect {
         x: rect.x + border.left,
@@ -8787,17 +8903,25 @@ pub(crate) fn scrollbar_metrics(layout: &LayoutBox) -> ScrollbarMetrics {
     };
     // a page keeps its bar at the right whichever way it runs
     let bar_on_left = layout.from_right && !layout.is_document();
-    let edges = layout.stable_gutter.edges();
+    let edges = if overlay {
+        1.0
+    } else {
+        layout.stable_gutter.edges()
+    };
     let before = if bar_on_left || edges > 1.0 {
         vertical_width
     } else {
         0.0
     };
-    let scrollport = Rect {
-        x: rect.x + before,
-        y: rect.y,
-        width: (rect.width - vertical_width * edges).max(0.0),
-        height: (rect.height - horizontal_height).max(0.0),
+    let scrollport = if overlay {
+        rect
+    } else {
+        Rect {
+            x: rect.x + before,
+            y: rect.y,
+            width: (rect.width - vertical_width * edges).max(0.0),
+            height: (rect.height - horizontal_height).max(0.0),
+        }
     };
     // a resize grip keeps the corner even beside a single bar
     let corner = |across: f32, other: f32| match layout.resize {
@@ -8880,20 +9004,29 @@ pub(crate) fn thumb_placement(
         Some(pill) => {
             let thickness = if vertical { track.width } else { track.height };
             let length = if vertical { track.height } else { track.width };
-            let inset = ((thickness - pill) / 2.0).max(0.0);
+            let (inset, end) = if let Scrollbar::Overlay { thin, .. } = layout.scrollbar {
+                let snap = crate::font::round_to_device;
+                (
+                    snap(if thin { 2.0 } else { 3.0 }),
+                    snap(if thin { 12.0 } else { 18.0 }),
+                )
+            } else {
+                let inset = ((thickness - pill) / 2.0).max(0.0);
+                (inset, thickness + inset)
+            };
             button = thickness.min(length / 2.0);
-            let along = (length - 2.0 * (button + inset)).max(0.0);
+            let along = (length - 2.0 * end).max(0.0);
             let across = (thickness - 2.0 * inset).max(0.0);
             if vertical {
                 Rect {
                     x: track.x + inset,
-                    y: track.y + button + inset,
+                    y: track.y + end,
                     width: across,
                     height: along,
                 }
             } else {
                 Rect {
-                    x: track.x + button + inset,
+                    x: track.x + end,
                     y: track.y + inset,
                     width: along,
                     height: across,
@@ -8909,20 +9042,39 @@ pub(crate) fn thumb_placement(
     };
     let visible = (client - borders).max(0.0);
     let scrolled = content - borders;
-    let thumb_length = if scrolled > 0.0 {
-        (length * (visible / scrolled).clamp(0.0, 1.0))
-            .round()
-            .max(8.0_f32.min(length))
-            .min(length)
+    let (thumb_length, start) = if let Scrollbar::Overlay { thin, .. } = layout.scrollbar {
+        let scale = crate::font::device_scale();
+        let base = if vertical { track.y } else { track.x };
+        let pixels = |value: f32| ((base + value) * scale).round() - (base * scale).round();
+        let client = pixels(visible);
+        let full = pixels(scrolled).max(client).max(1.0);
+        let track = (length * scale).round();
+        let minimum = (17.0 * scale * if thin { 2.0 / 3.0 } else { 1.0 }).floor();
+        let size = (track * client / full).round().max(minimum).min(track);
+        let at = (offset * scale).round() + (-range.0 * scale).floor();
+        let ratio = if full > client {
+            (at / (full - client)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (size / scale, ((track - size) * ratio).floor() / scale)
     } else {
-        length
+        let thumb_length = if scrolled > 0.0 {
+            (length * (visible / scrolled).clamp(0.0, 1.0))
+                .round()
+                .max(8.0_f32.min(length))
+                .min(length)
+        } else {
+            length
+        };
+        let progress = if max_offset > 0.0 {
+            ((offset - range.0) / max_offset).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let start = ((length - thumb_length) * progress).round();
+        (thumb_length, start)
     };
-    let progress = if max_offset > 0.0 {
-        ((offset - range.0) / max_offset).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let start = ((length - thumb_length) * progress).round();
     let thumb = if vertical {
         Rect {
             y: region.y + start,
@@ -8948,7 +9100,8 @@ pub(crate) fn thumb_placement(
 // whether a box holds the room of its vertical bar without showing it, which one that clips
 // what overflows does too
 fn keeps_gutter(layout: &LayoutBox) -> bool {
-    layout.stable_gutter.is_stable()
+    !layout.scrollbar.overlays()
+        && layout.stable_gutter.is_stable()
         && (user_scroll_axes(layout)[1] || layout.overflow_axes[1] == Overflow::Hidden)
 }
 
@@ -9900,6 +10053,26 @@ fn hit_test_drawing(layout: &LayoutBox, rect: Rect, x: f32, y: f32) -> Option<Hi
     })
 }
 
+fn overlay_hit(
+    layout: &LayoutBox,
+    rect: Rect,
+    offset: (f32, f32),
+    x: f32,
+    y: f32,
+    bars: OverlayBars,
+) -> Option<Hit<'_>> {
+    if bars.opacity != 0
+        && layout.scrollbar.overlays()
+        && bars.shows(layout.node)
+        && contains_point(rect, x, y)
+        && hit_target(layout, rect, x, y)
+        && track_press(layout, (x, y), offset).is_some()
+    {
+        return Some(Hit::on(layout, offset, (x, y)));
+    }
+    None
+}
+
 fn hit_test_box(
     layout: &LayoutBox,
     x: f32,
@@ -9907,7 +10080,7 @@ fn hit_test_box(
     clip: Option<Rect>,
     ancestor_offset: (f32, f32),
 ) -> Option<Hit<'_>> {
-    hit_test_context(layout, x, y, clip, ancestor_offset)
+    hit_test_context(layout, x, y, clip, ancestor_offset, OverlayBars::default())
 }
 
 fn hit_test_context(
@@ -9916,6 +10089,7 @@ fn hit_test_context(
     y: f32,
     clip: Option<Rect>,
     ancestor_offset: (f32, f32),
+    bars: OverlayBars,
 ) -> Option<Hit<'_>> {
     if let Some(clip) = clip
         && !contains_point(clip, x, y)
@@ -9944,7 +10118,7 @@ fn hit_test_context(
                     ));
                 }
             } else if let Some(hit) =
-                hit_test_context_in_local(plane.layout, lx, ly, None, plane.ancestor_offset)
+                hit_test_context_in_local(plane.layout, lx, ly, None, plane.ancestor_offset, bars)
             {
                 return Some(hit);
             }
@@ -9958,7 +10132,7 @@ fn hit_test_context(
     } else {
         clip
     };
-    hit_test_context_in_local(layout, x, y, clip, ancestor_offset)
+    hit_test_context_in_local(layout, x, y, clip, ancestor_offset, bars)
 }
 
 fn hit_test_context_in_local(
@@ -9967,11 +10141,15 @@ fn hit_test_context_in_local(
     y: f32,
     clip: Option<Rect>,
     ancestor_offset: (f32, f32),
+    bars: OverlayBars,
 ) -> Option<Hit<'_>> {
     let visual_offset = visual_offset_for(layout, ancestor_offset);
     let rect = visual_rect_for(layout, ancestor_offset);
     if !inside_clip_path(layout, rect, x, y) {
         return None;
+    }
+    if let Some(hit) = overlay_hit(layout, rect, visual_offset, x, y, bars) {
+        return Some(hit);
     }
     let inside_layout = contains_point(rect, x, y);
     if inside_overflow_corners(layout, rect, x, y) {
@@ -9985,15 +10163,30 @@ fn hit_test_context_in_local(
                 continue;
             }
             let hit = if entry.layout.creates_stacking_context {
-                hit_test_context(entry.layout, x, y, entry.clip, entry.ancestor_offset)
+                hit_test_context(entry.layout, x, y, entry.clip, entry.ancestor_offset, bars)
             } else {
-                hit_test_non_context(entry.layout, x, y, entry.clip, entry.ancestor_offset)
+                hit_test_non_context(entry.layout, x, y, entry.clip, entry.ancestor_offset, bars)
             };
             if let Some(path) = hit {
+                if bars.opacity > 0 {
+                    for &(clipper, ancestor) in &entry.clippers {
+                        let rect = visual_rect_for(clipper, ancestor);
+                        if let Some(hit) = overlay_hit(
+                            clipper,
+                            rect,
+                            visual_offset_for(clipper, ancestor),
+                            x,
+                            y,
+                            bars,
+                        ) {
+                            return Some(hit);
+                        }
+                    }
+                }
                 return Some(path);
             }
         }
-        if let Some(path) = hit_test_non_context_children(layout, x, y, clip, visual_offset) {
+        if let Some(path) = hit_test_non_context_children(layout, x, y, clip, visual_offset, bars) {
             return Some(path);
         }
         for entry in contexts.iter().rev().filter(|entry| entry.z_index < 0) {
@@ -10001,7 +10194,7 @@ fn hit_test_context_in_local(
                 continue;
             }
             if let Some(path) =
-                hit_test_context(entry.layout, x, y, entry.clip, entry.ancestor_offset)
+                hit_test_context(entry.layout, x, y, entry.clip, entry.ancestor_offset, bars)
             {
                 return Some(path);
             }
@@ -10294,6 +10487,7 @@ fn hit_test_non_context_children(
     y: f32,
     clip: Option<Rect>,
     visual_offset: (f32, f32),
+    bars: OverlayBars,
 ) -> Option<Hit<'_>> {
     let child_clip = stacking_child_clip(layout, clip, visual_offset);
     for index in paint_order(&layout.children).into_iter().rev() {
@@ -10301,7 +10495,7 @@ fn hit_test_non_context_children(
         if child.creates_stacking_context || child.paints_positioned() {
             continue;
         }
-        if let Some(path) = hit_test_non_context(child, x, y, child_clip, visual_offset) {
+        if let Some(path) = hit_test_non_context(child, x, y, child_clip, visual_offset, bars) {
             return Some(path);
         }
     }
@@ -10314,6 +10508,7 @@ fn hit_test_non_context(
     y: f32,
     clip: Option<Rect>,
     ancestor_offset: (f32, f32),
+    bars: OverlayBars,
 ) -> Option<Hit<'_>> {
     if let Some(clip) = clip
         && !contains_point(clip, x, y)
@@ -10325,9 +10520,12 @@ fn hit_test_non_context(
     if !inside_clip_path(layout, rect, x, y) {
         return None;
     }
+    if let Some(hit) = overlay_hit(layout, rect, visual_offset, x, y, bars) {
+        return Some(hit);
+    }
     if inside_overflow_corners(layout, rect, x, y)
         && let Some(path) = hit_test_drawing(layout, rect, x, y)
-            .or_else(|| hit_test_non_context_children(layout, x, y, clip, visual_offset))
+            .or_else(|| hit_test_non_context_children(layout, x, y, clip, visual_offset, bars))
     {
         return Some(path);
     }
@@ -11224,10 +11422,25 @@ fn track_press(
             vertical,
             thumb_extent,
             // where the pointer sits inside the thumb, kept through the drag
-            grab: pointer - thumb_start,
+            grab: if layout_box.scrollbar.overlays() && placement.range.1 > placement.range.0 {
+                let (at, start, length) = if vertical {
+                    (layout_box.scroll_offset.1, region.y, region.height)
+                } else {
+                    (layout_box.scroll_offset.0, region.x, region.width)
+                };
+                let progress = (at - placement.range.0) / (placement.range.1 - placement.range.0);
+                pointer - start - (length - thumb_extent) * progress
+            } else {
+                pointer - thumb_start
+            },
             offset: layout_box.scroll_offset,
             range: placement.range,
             page,
+            overlay_rail: layout_box.scrollbar.overlays().then_some(if vertical {
+                (track.x, track.width)
+            } else {
+                (track.y, track.height)
+            }),
         });
     }
     None
@@ -13032,7 +13245,7 @@ fn measured_scrollbar(
     if scrolls == Overflow::Scroll || style.scrollbar_gutter.is_stable() {
         let place = (node.document, node.node);
         let bar = scrollbar_for(stylesheet, place, style, font_size, state);
-        return bar.thickness().0 * style.scrollbar_gutter.edges();
+        return bar.reserved_width() * style.scrollbar_gutter.edges();
     }
     MEASURED_BARS.with(|bars| {
         bars.borrow_mut()
@@ -13056,6 +13269,9 @@ struct ScrollbarRoom {
 impl ScrollbarRoom {
     // the bars a laid out box shows, and the gutter it keeps, where it has room for them
     fn shown(layout: &LayoutBox) -> Self {
+        if layout.scrollbar.overlays() {
+            return Self::default();
+        }
         let metrics = scrollbar_metrics(layout);
         let [scrolls_x, scrolls_y] = user_scroll_axes(layout);
         let width = metrics.vertical_track.map_or_else(
@@ -39665,7 +39881,8 @@ impl LayoutBox {
             && *selection_color == other.selection_color
             && *scroll_offset == other.scroll_offset
             && *svg == other.svg
-            && *scrollbar == other.scrollbar
+            && (*scrollbar == other.scrollbar
+                || scrollbar.overlays() && other.scrollbar.overlays())
             && *stable_gutter == other.stable_gutter
             && *from_right == other.from_right;
         if !style_same
@@ -39676,8 +39893,9 @@ impl LayoutBox {
         {
             return PaintDiff::Visual;
         }
-        let scroll_same = *scroll_content == other.scroll_content
-            || (!self.is_document() && *overflow != Overflow::Auto);
+        let scroll_same = *scrollbar == other.scrollbar
+            && (*scroll_content == other.scroll_content
+                || (!self.is_document() && *overflow != Overflow::Auto));
         match (*rect == other.rect, *text == other.text, scroll_same) {
             (true, true, true) => PaintDiff::Same,
             (true, true, false) => PaintDiff::ScrollContentOnly,
@@ -45442,7 +45660,8 @@ mod tests {
                     height: 480.0,
                 },
             );
-            tree.thumb_drag_at(210.0, 160.0).map(|d| d.node)
+            tree.thumb_drag_at(210.0, 160.0, Default::default())
+                .map(|d| d.node)
         };
         let a = doc.find_element_by_id("a");
         let b = doc.find_element_by_id("b");
@@ -45455,6 +45674,63 @@ mod tests {
         assert_eq!(
             scroller("aside{position:fixed;left:180px;top:16px;width:36px;height:200px;z-index:3}"),
             None
+        );
+    }
+
+    #[test]
+    fn overlay_tracks_do_not_shrink_the_page_or_create_overflow_on_the_other_axis() {
+        let measure = |options: &str, rules: &str| {
+            let markup = format!(
+                "<html><head><style>*{{margin:0}}html{{overflow:auto;scrollbar-gutter:stable}}body{{height:900px}}div{{width:200px;height:160px;overflow:auto;{options}}}p{{width:200px;height:340px}}{rules}</style></head><body><div><p></p></div></body></html>"
+            );
+            let doc = Document::parse_markup(&markup).unwrap();
+            let sheet = Stylesheet::parse(&doc.style_text()).unwrap();
+            let state = StyleState {
+                overlay_scrollbars: true,
+                ..Default::default()
+            };
+            let tree = layout_with_state(
+                &doc,
+                &sheet,
+                Size {
+                    width: 640.0,
+                    height: 480.0,
+                },
+                &state,
+            );
+            let port = find_box(&tree.root, "div").unwrap();
+            (scrollbar_metrics(&tree.root), scrollbar_metrics(port))
+        };
+        let (page, scroller) = measure("scrollbar-gutter:stable both-edges", "");
+        assert_eq!(page.scrollport.width, 640.0);
+        assert!(page.vertical_track.is_some() && page.horizontal_track.is_none());
+        assert_eq!(
+            (scroller.scrollport.width, scroller.scrollport.height),
+            (200.0, 160.0)
+        );
+        assert_eq!(scroller.vertical_track.unwrap().width, 15.0);
+        assert!(scroller.horizontal_track.is_none());
+        let (_, thin) = measure(
+            "scrollbar-width:thin;direction:rtl",
+            "div::-webkit-scrollbar{width:20px}",
+        );
+        assert_eq!(thin.vertical_track.unwrap().x, thin.scrollport.x);
+        assert_eq!(thin.vertical_track.unwrap().width, 10.0);
+        assert!(thin.horizontal_track.is_none());
+        let (page, axis) = measure(
+            "",
+            "html::-webkit-scrollbar{width:20px} body{scrollbar-width:thin} body::-webkit-scrollbar{width:26px} div::-webkit-scrollbar:vertical{width:20px}",
+        );
+        assert_eq!(page.scrollport.width, 620.0);
+        assert_eq!(axis.scrollport.width, 200.0);
+        let (page, styled) = measure(
+            "scrollbar-gutter:stable both-edges",
+            "html::-webkit-scrollbar{width:20px} body::-webkit-scrollbar{width:26px} div::-webkit-scrollbar{width:20px;height:12px}",
+        );
+        assert_eq!(page.scrollport.width, 614.0);
+        assert_eq!(
+            (styled.scrollport.width, styled.scrollport.height),
+            (160.0, 148.0)
         );
     }
 

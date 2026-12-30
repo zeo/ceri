@@ -2683,7 +2683,8 @@ pub struct Browser {
     // where the pointer last pressed, which is what the scrolling keys scroll
     pressed_at: Option<(f32, f32)>,
     // the scrollbar thumb under the pointer, which ::-webkit-scrollbar-thumb:hover matches
-    hovered_thumb: Option<NodeId>,
+    hovered_thumb: Option<(NodeId, bool)>,
+    overlay_scrollbars: Option<OverlayScrollbars>,
     // query container sizes from the last layout, which container queries read
     container_sizes:
         std::cell::RefCell<Shared<std::collections::BTreeMap<NodeId, crate::media::ContainerSize>>>,
@@ -2926,6 +2927,62 @@ struct LayoutKey {
     scale: f32,
     state: StyleState,
     selections: Vec<crate::layout::ProseSpan>,
+}
+
+#[derive(Clone, Copy)]
+struct OverlayScrollbars {
+    active: Option<NodeId>,
+    remaining: u64,
+    hover: Option<(NodeId, bool)>,
+    pressed: bool,
+    released: bool,
+}
+
+impl OverlayScrollbars {
+    const VISIBLE: u64 = 850;
+    const FADE: u64 = 100;
+
+    fn new() -> Self {
+        Self {
+            active: None,
+            remaining: Self::VISIBLE,
+            hover: None,
+            pressed: false,
+            released: false,
+        }
+    }
+
+    fn show(&mut self, node: NodeId) {
+        self.active = Some(node);
+        self.remaining = Self::VISIBLE;
+        self.hover = self.hover.filter(|h| h.0 == node);
+    }
+
+    fn wake(&self, interval: u64, reduced: bool) -> Option<u64> {
+        if self.remaining == 0 || self.hover.is_some() || self.pressed {
+            return None;
+        }
+        Some(if reduced {
+            self.remaining
+        } else if self.remaining > Self::FADE {
+            self.remaining - Self::FADE
+        } else {
+            interval.min(self.remaining)
+        })
+    }
+
+    fn view(&self, reduced: bool) -> crate::layout::OverlayBars {
+        let opacity = match self.remaining {
+            0 => 0,
+            _ if reduced => 255,
+            ms => (ms.min(Self::FADE) * 255 / Self::FADE) as u8,
+        };
+        crate::layout::OverlayBars {
+            opacity,
+            active: self.active,
+            hover: self.hover,
+        }
+    }
 }
 
 struct CachedLayout {
@@ -3226,6 +3283,7 @@ impl Browser {
             media_press: None,
             pressed_at: None,
             hovered_thumb: None,
+            overlay_scrollbars: None,
             container_sizes: std::cell::RefCell::default(),
             cursor: crate::css::Cursor::Default,
             host_runtime_info: None,
@@ -3320,6 +3378,19 @@ impl Browser {
     pub fn with_site_domain(mut self, site: fn(&str) -> &str) -> Self {
         self.site = site;
         self
+    }
+
+    /// show native scrollbars over the content, leaving custom scrollbar sizes intact
+    pub fn with_overlay_scrollbars(mut self, enabled: bool) -> Self {
+        self.overlay_scrollbars = enabled.then(OverlayScrollbars::new);
+        self
+    }
+
+    pub(crate) fn overlay_bars(&self) -> crate::layout::OverlayBars {
+        self.overlay_scrollbars
+            .filter(|_| self.preferences.forced_colors.is_none())
+            .map(|bars| bars.view(self.preferences.reduced_motion))
+            .unwrap_or_default()
     }
 
     pub fn with_web_mode(mut self, enabled: bool) -> Self {
@@ -3768,6 +3839,19 @@ impl Browser {
             .chain(task)
             .chain(images)
             .chain(self.embedded_wake())
+            .chain(
+                self.overlay_scrollbars
+                    .filter(|_| self.visible && self.preferences.forced_colors.is_none())
+                    .and_then(|bars| {
+                        bars.wake(self.frame_interval, self.preferences.reduced_motion)
+                    })
+                    .filter(|_| {
+                        self.layout_cache
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|cached| !cached.layout.scroll_paths.is_empty())
+                    }),
+            )
             .min()
     }
 
@@ -4110,6 +4194,7 @@ impl Browser {
             extras: StyleState {
                 color_scheme: self.preferences.color_scheme,
                 reduced_motion: self.preferences.reduced_motion,
+                overlay_scrollbars: self.overlay_scrollbars.is_some(),
                 forced_colors: self.preferences.forced_colors,
                 ..StyleState::default()
             },
@@ -4785,6 +4870,7 @@ impl Browser {
         }
         self.pressed_at = None;
         self.hovered_thumb = None;
+        self.overlay_scrollbars = self.overlay_scrollbars.map(|_| OverlayScrollbars::new());
         self.embedded_hover = None;
         self.embedded_press = None;
     }
@@ -5026,8 +5112,16 @@ impl Browser {
     }
 
     fn hovered_part(&self) -> Option<(NodeId, crate::css::PseudoElement)> {
-        self.hovered_thumb
-            .map(|node| (node, crate::css::PseudoElement::ScrollbarThumb))
+        self.hovered_thumb.map(|(node, vertical)| {
+            (
+                node,
+                if vertical {
+                    crate::css::PseudoElement::ScrollbarThumb
+                } else {
+                    crate::css::PseudoElement::HorizontalScrollbarThumb
+                },
+            )
+        })
     }
 
     // shows the engine's own recovery document, which a host uses after a failed restart
@@ -5205,6 +5299,21 @@ impl Browser {
         count: u32,
     ) -> Result<bool, NavigationError> {
         let (x, y) = self.unzoom_point(x, y);
+        let bars = self.overlay_bars();
+        if self
+            .overlay_scrollbars
+            .as_mut()
+            .is_some_and(|state| std::mem::take(&mut state.released))
+        {
+            return Ok(true);
+        }
+        if bars.opacity != 0
+            && let Some(drag) = self.layout(viewport)?.thumb_drag_at(x, y, bars)
+            && drag.overlay_rail.is_some()
+        {
+            self.page_by_bar(&drag)?;
+            return Ok(true);
+        }
         let hit = self.input_hit(viewport, x, y)?;
         #[cfg(feature = "media")]
         {
@@ -5363,6 +5472,9 @@ impl Browser {
             }
             changed
         };
+        if changed && let Some(bars) = &mut self.overlay_scrollbars {
+            bars.show(node);
+        }
         if self.process_pending_navigation()?.is_some() {
             Ok(true)
         } else {
@@ -5487,9 +5599,10 @@ impl Browser {
     // returns the scrollbar thumb drag state under a pointer press
     pub fn thumb_at(&mut self, viewport: Size, x: f32, y: f32) -> Option<ThumbDrag> {
         let point = self.unzoom_point(x, y);
+        let bars = self.overlay_bars();
         let pressed = self
             .read_pressed(viewport, point, |layout, x, y| {
-                let drag = layout.thumb_drag_at(x, y)?;
+                let drag = layout.thumb_drag_at(x, y, bars)?;
                 Some((drag.node, drag))
             })
             .ok()??;
@@ -5526,6 +5639,7 @@ impl Browser {
         state.viewport_height = eff_viewport.height;
         state.color_scheme = self.preferences.color_scheme;
         state.reduced_motion = self.preferences.reduced_motion;
+        state.overlay_scrollbars = self.overlay_scrollbars.is_some();
         state.forced_colors = self.preferences.forced_colors;
         let _styles = crate::css::memoize_styles();
         self.stylesheet(page)
@@ -5684,6 +5798,17 @@ impl Browser {
         let (x, y) = self.drag_point(drag.node, x, y)?;
         // the thumb keeps the pointer's offset inside it from the press, so it
         // does not jump to center under the pointer
+        if let Some((edge, width)) = drag.overlay_rail {
+            let across = if drag.vertical { x } else { y };
+            if across < edge - 8.0 * width || across > edge + 9.0 * width {
+                let original = if drag.vertical {
+                    drag.offset.1
+                } else {
+                    drag.offset.0
+                };
+                return self.scroll_from_bar(drag, original);
+            }
+        }
         let travel = (if drag.vertical {
             drag.track.height
         } else {
@@ -5725,9 +5850,6 @@ impl Browser {
         } else {
             (along, drag.offset.1)
         };
-        if offset == drag.offset {
-            return Ok(false);
-        }
         let changed = {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             let changed = page.runtime.set_scroll_offset(drag.node, offset);
@@ -5738,6 +5860,12 @@ impl Browser {
             }
             changed
         };
+        if changed
+            && drag.overlay_rail.is_some()
+            && let Some(bars) = &mut self.overlay_scrollbars
+        {
+            bars.show(drag.node);
+        }
         if self.process_pending_navigation()?.is_some() {
             Ok(true)
         } else {
@@ -6314,6 +6442,28 @@ impl Browser {
         }
     }
 
+    fn set_thumb_hover(&mut self, drag: Option<&ThumbDrag>) -> bool {
+        let thumb = drag
+            .filter(|d| d.overlay_rail.is_none() && d.page == 0.0)
+            .map(|d| (d.node, d.vertical));
+        let mut changed = std::mem::replace(&mut self.hovered_thumb, thumb) != thumb;
+        if let Some(bars) = &mut self.overlay_scrollbars {
+            let hover = drag
+                .filter(|d| d.overlay_rail.is_some())
+                .map(|d| (d.node, d.vertical));
+            if bars.hover != hover && !bars.pressed {
+                bars.hover = hover;
+                bars.remaining = if hover.is_some() {
+                    OverlayScrollbars::VISIBLE
+                } else {
+                    OverlayScrollbars::FADE
+                };
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn dispatch_at(
         &mut self,
         viewport: Size,
@@ -6330,6 +6480,46 @@ impl Browser {
             self.hover_layout = Rc::downgrade(&layout);
         }
         let (x, y) = self.unzoom_point(x, y);
+        let bars = self.overlay_bars();
+        let drag = if event == "pointermove" || bars.opacity > 0 {
+            layout.thumb_drag_at(x, y, bars)
+        } else {
+            None
+        };
+        let on_overlay = drag.as_ref().is_some_and(|d| d.overlay_rail.is_some());
+        let mut captured = false;
+        if let Some(state) = &mut self.overlay_scrollbars {
+            if event == "pointerdown" {
+                state.released = false;
+                state.pressed = on_overlay;
+                if let Some(d) = drag.as_ref().filter(|d| d.overlay_rail.is_some()) {
+                    state.hover = Some((d.node, d.vertical));
+                    state.remaining = OverlayScrollbars::VISIBLE;
+                }
+            }
+            captured = state.pressed;
+            if event == "pointerup" && captured {
+                state.pressed = false;
+                state.released = true;
+                state.hover = drag
+                    .as_ref()
+                    .filter(|d| d.overlay_rail.is_some())
+                    .map(|d| (d.node, d.vertical));
+            }
+        }
+        let thumb_changed = event == "pointermove" && self.set_thumb_hover(drag.as_ref());
+        if captured || on_overlay && matches!(event, "pointermove" | "auxclick") {
+            self.cursor = crate::css::Cursor::Default;
+            self.frame_press = None;
+            if event == "pointermove" {
+                let changed = self.hover(&layout, None, None, (x, y))?;
+                if changed {
+                    self.process_pending_navigation()?;
+                }
+                return Ok(changed || thumb_changed);
+            }
+            return Ok(true);
+        }
         let node = self.hit_in_layout(&layout, viewport, x, y);
         let ended = self.frame_press.is_some_and(|press| press.released);
         if event == "pointerdown" && self.frame_press.is_none_or(|press| press.released)
@@ -6356,13 +6546,6 @@ impl Browser {
             Some(inner) => inner.cursor,
             None => layout.cursor_at(x, y),
         });
-        let thumb_changed = event == "pointermove" && {
-            let thumb = layout
-                .thumb_drag_at(x, y)
-                .filter(|drag| drag.page == 0.0)
-                .map(|drag| drag.node);
-            std::mem::replace(&mut self.hovered_thumb, thumb) != thumb
-        };
         let on_grip = event == "pointerdown"
             && self
                 .read_pressed(viewport, (x, y), LayoutDocument::resize_grip_at)?
@@ -6603,7 +6786,12 @@ impl Browser {
                 (0.0..viewport.width).contains(&x) && (0.0..viewport.height).contains(&y)
             })
             .unwrap_or((viewport.width / 2.0, viewport.height / 2.0));
-        self.scroll_at(viewport, x, y, delta_x, delta_y)
+        let visible = self.overlay_scrollbars;
+        let result = self.scroll_at(viewport, x, y, delta_x, delta_y);
+        if visible.is_some_and(|bars| bars.remaining == 0) {
+            self.overlay_scrollbars = visible;
+        }
+        result
     }
 
     #[cfg(feature = "media")]
@@ -6908,6 +7096,12 @@ impl Browser {
     fn advance(&mut self, milliseconds: u64, one_frame: bool) -> Result<usize, NavigationError> {
         let started = std::time::Instant::now();
         self.sort_out_kept_pages();
+        if let Some(bars) = &mut self.overlay_scrollbars
+            && bars.hover.is_none()
+            && !bars.pressed
+        {
+            bars.remaining = bars.remaining.saturating_sub(milliseconds);
+        }
         let executed = {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             let executed = match one_frame {
@@ -7033,6 +7227,16 @@ impl Browser {
         }
         self.hover_layout = Rc::downgrade(layout);
         let (x, y) = self.unzoom_point(x, y);
+        let drag = layout.thumb_drag_at(x, y, self.overlay_bars());
+        let thumb_changed = self.set_thumb_hover(drag.as_ref());
+        if drag.as_ref().is_some_and(|d| d.overlay_rail.is_some()) {
+            self.cursor = crate::css::Cursor::Default;
+            let changed = self.hover(layout, None, None, (x, y))?;
+            if changed {
+                self.process_pending_navigation()?;
+            }
+            return Ok(changed || thumb_changed);
+        }
         let node = self.hit_in_layout(layout, viewport, x, y);
         let inner = match node {
             Some(owner) => self.frame_hit_at(viewport, owner, (x, y), false)?,
@@ -7040,11 +7244,6 @@ impl Browser {
         };
         let owner = inner.as_ref().map(|inner| inner.owner);
         let hit = inner.as_ref().map(|inner| inner.node).or(node);
-        let thumb = layout
-            .thumb_drag_at(x, y)
-            .filter(|drag| drag.page == 0.0)
-            .map(|drag| drag.node);
-        let thumb_changed = std::mem::replace(&mut self.hovered_thumb, thumb) != thumb;
         let changed = self.hover(layout, owner, hit, (x, y))?;
         self.cursor = inner.map_or_else(|| layout.cursor_at(x, y), |inner| inner.cursor);
         if changed {
@@ -7218,6 +7417,7 @@ impl Browser {
         style_state.viewport_height = viewport.height;
         style_state.color_scheme = self.preferences.color_scheme;
         style_state.reduced_motion = self.preferences.reduced_motion;
+        style_state.overlay_scrollbars = self.overlay_scrollbars.is_some();
         style_state.forced_colors = self.preferences.forced_colors;
         style_state.clock = page.runtime.now();
         {
@@ -7460,6 +7660,7 @@ impl Browser {
             hovered_part: style_state.hovered_part,
             color_scheme: style_state.color_scheme,
             reduced_motion: style_state.reduced_motion,
+            overlay_scrollbars: style_state.overlay_scrollbars,
             forced_colors: style_state.forced_colors,
             transitions: style_state.transitions.clone(),
             animation_clocks: style_state.animation_clocks.clone(),
@@ -7612,6 +7813,12 @@ impl Browser {
                 layout.with_media_displays(&page.runtime.media_displays(self.hovered_node, grabbed))
             }
             None => layout,
+        };
+        let bars = self.overlay_bars();
+        let layout = if bars.opacity > 0 {
+            layout.with_overlay_bars(bars)
+        } else {
+            layout
         };
         let started = std::time::Instant::now();
         let device_pixel_ratio = self.effective_dpr(device_pixel_ratio);
@@ -21152,6 +21359,110 @@ b</code></pre>
     }
 
     #[test]
+    fn overlay_scrollbars_leave_a_short_page_idle() {
+        let mut browser =
+            Browser::new(bundle("<html><body>small</body></html>")).with_overlay_scrollbars(true);
+        let size = Size {
+            width: 640.0,
+            height: 480.0,
+        };
+        browser.set_viewport(size, 1.0);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.paint(size).unwrap();
+        assert_eq!(browser.next_wake(), None);
+    }
+
+    #[test]
+    fn overlay_scrollbars_fade_without_reflow_and_release_the_content_below_them() {
+        let mut browser=Browser::new(bundle(r#"
+            <html><style>*{margin:0}body{height:900px}div{width:200px;height:200px;overflow:auto}p{height:800px;background:white}</style>
+            <body><div id="box"><p></p></div><script>
+            let hits=0;
+            document.querySelector("p").onpointerdown=()=>hits++;
+            let widths=[document.documentElement.clientWidth,document.getElementById("box").clientWidth].join();
+            </script></body></html>
+        "#)).with_overlay_scrollbars(true);
+        let size = Size {
+            width: 640.0,
+            height: 480.0,
+        };
+        browser.set_viewport(size, 1.0);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(browser.evaluate_script("widths").unwrap(), "640,200");
+        let sample = |browser: &Browser, x: usize, y: usize| {
+            let canvas = browser.paint(size).unwrap();
+            canvas.rgba_pixels()[(y * 640 + x) * 4]
+        };
+        let press = |browser: &mut Browser| {
+            browser
+                .dispatch_at(size, 196.0, 39.0, "pointerdown")
+                .unwrap();
+            browser.dispatch_at(size, 196.0, 39.0, "pointerup").unwrap();
+            browser.click_at(size, 196.0, 39.0).unwrap();
+        };
+        assert_eq!(sample(&browser, 194, 39), 141);
+        assert_eq!(sample(&browser, 190, 39), 255);
+        assert!(browser.thumb_at(size, 186.0, 39.0).is_some());
+        browser
+            .dispatch_at(size, 196.0, 39.0, "pointermove")
+            .unwrap();
+        assert!(sample(&browser, 190, 39) < 200);
+        browser.advance_time(1700).unwrap();
+        press(&mut browser);
+        assert_eq!(browser.evaluate_script("hits").unwrap(), "0");
+        browser
+            .dispatch_at(size, 100.0, 39.0, "pointermove")
+            .unwrap();
+        browser.advance_time(50).unwrap();
+        assert!((142..255).contains(&sample(&browser, 194, 39)));
+        browser.advance_time(100).unwrap();
+        assert_eq!(sample(&browser, 194, 39), 255);
+        assert!(browser.thumb_at(size, 196.0, 39.0).is_none());
+        press(&mut browser);
+        assert_eq!(browser.evaluate_script("hits").unwrap(), "1");
+        assert!(browser.scroll_at(size, 120.0, 80.0, 0.0, 100.0).unwrap());
+        assert!(browser.thumb_at(size, 195.0, 66.0).is_some());
+        assert!(browser.thumb_at(size, 635.0, 66.0).is_none());
+        assert_eq!(sample(&browser, 194, 66), 141);
+        assert_eq!(sample(&browser, 194, 27), 255);
+        let drag = browser.thumb_at(size, 195.0, 66.0).unwrap();
+        assert!(browser.drag_thumb(&drag, 195.0, 106.0).unwrap());
+        assert_ne!(
+            browser
+                .evaluate_script("document.getElementById('box').scrollTop.toString()")
+                .unwrap(),
+            "100"
+        );
+        assert!(browser.drag_thumb(&drag, 195.0, 66.0).unwrap());
+        assert_eq!(
+            browser
+                .evaluate_script("Math.round(document.getElementById('box').scrollTop).toString()")
+                .unwrap(),
+            "100"
+        );
+        assert!(browser.drag_thumb(&drag, 195.0, 106.0).unwrap());
+        assert!(browser.drag_thumb(&drag, 20.0, 106.0).unwrap());
+        assert_eq!(
+            browser
+                .evaluate_script("Math.round(document.getElementById('box').scrollTop).toString()")
+                .unwrap(),
+            "100"
+        );
+        browser.advance_time(1000).unwrap();
+        assert_eq!(sample(&browser, 194, 66), 255);
+        browser.set_user_preferences(super::UserPreferences {
+            forced_colors: Some(crate::css::SystemColors::high_contrast()),
+            ..Default::default()
+        });
+        assert_eq!(
+            browser
+                .evaluate_script("document.getElementById('box').clientWidth.toString()")
+                .unwrap(),
+            "185"
+        );
+    }
+
+    #[test]
     fn scrollbars_take_the_colors_of_their_boxs_color_scheme() {
         let mut browser = Browser::new(bundle(
             r#"<html style="color-scheme: dark"><style>
@@ -26771,7 +27082,7 @@ rustup</i></span></p>
                 }).join(" ")"#,
             )
             .expect("the script should run");
-        assert_eq!(bars, "10,30 20,15 12,0");
+        assert_eq!(bars, "10,30 15,15 12,0");
         let layout = browser
             .layout(Size {
                 width: 800.0,

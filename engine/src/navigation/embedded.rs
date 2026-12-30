@@ -411,6 +411,9 @@ impl Browser {
         child.focused = false;
         child.pointer_modifiers = self.pointer_modifiers;
         child.preferences = self.preferences;
+        child.overlay_scrollbars = self
+            .overlay_scrollbars
+            .map(|_| super::OverlayScrollbars::new());
         child.fonts = Rc::new(self.fonts.without_web_faces());
         let url = page.url.clone();
         let answer = DocumentResponse {

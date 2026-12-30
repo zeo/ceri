@@ -54,7 +54,11 @@ impl LayoutInputs {
             notes: Vec::new(),
             fonts: Rc::new(fonts),
             fonts_stamp: 0,
-            extras: StyleState::default(),
+            extras: StyleState {
+                overlay_scrollbars: page.extras.overlay_scrollbars,
+                forced_colors: page.extras.forced_colors,
+                ..Default::default()
+            },
             motion: crate::motion::Motion::default(),
         }
     }
@@ -2022,6 +2026,7 @@ impl ScriptRuntime {
         state.viewport_height = self.viewport.height;
         state.color_scheme = extras.color_scheme;
         state.reduced_motion = extras.reduced_motion;
+        state.overlay_scrollbars = extras.overlay_scrollbars;
         state.forced_colors = extras.forced_colors;
         if !self.in_frame_view {
             state.clock = self.clock;
@@ -4769,6 +4774,7 @@ impl ScriptRuntime {
             in_browser: self.web_mode,
             color_scheme: extras.color_scheme,
             reduced_motion: extras.reduced_motion,
+            overlay_scrollbars: extras.overlay_scrollbars,
             forced_colors: extras.forced_colors,
             ..StyleState::default()
         };

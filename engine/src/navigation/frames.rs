@@ -236,6 +236,7 @@ impl Browser {
         state.resolution = self.effective_dpr(self.viewport.device_pixel_ratio);
         state.color_scheme = self.preferences.color_scheme;
         state.reduced_motion = self.preferences.reduced_motion;
+        state.overlay_scrollbars = self.overlay_scrollbars.is_some();
         state.forced_colors = self.preferences.forced_colors;
         // the runtime settles the frames whose documents it knows
         if sealed {
@@ -347,6 +348,9 @@ impl Browser {
                 .into_iter()
                 .chain(children.values().filter_map(|child| child.wake))
                 .min();
+        }
+        if self.overlay_scrollbars.is_some() {
+            layout = layout.with_overlay_bars(self.overlay_bars());
         }
         let font_changes = fonts.web_face_changes();
         let shown = match held {

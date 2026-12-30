@@ -3315,6 +3315,7 @@ impl EngineHost {
             }
             InputEvent::AdvanceTime(milliseconds) => {
                 self.clock = self.clock.saturating_add(milliseconds);
+                let bars = self.browser.overlay_bars();
                 let tasks_run = match self.ticking {
                     true => self.browser.advance_tick(milliseconds)?,
                     false => self.browser.advance_time(milliseconds)?,
@@ -3322,7 +3323,9 @@ impl EngineHost {
                 let scrolled = !self.ticking && self.step_smooth_scroll(milliseconds)?;
                 InputResult {
                     tasks_run,
-                    frame_requested: scrolled || self.browser.motion_due(),
+                    frame_requested: scrolled
+                        || self.browser.motion_due()
+                        || bars != self.browser.overlay_bars(),
                     ..InputResult::default()
                 }
             }
@@ -8786,7 +8789,7 @@ b
         let thumb = (0..200)
             .rev()
             .map(|x| (x as f32 + 0.5, 4.0))
-            .find(|(x, y)| layout.thumb_drag_at(*x, *y).is_some())
+            .find(|(x, y)| layout.thumb_drag_at(*x, *y, Default::default()).is_some())
             .expect("the pane should paint a thumb at its top");
         press(&mut host, thumb);
         let viewport = host.viewport();
