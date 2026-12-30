@@ -17260,16 +17260,40 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
              <table class=p style='border-spacing:0;table-layout:fixed'><td class=q><b></b><td></table>",
             "for (const box of document.querySelectorAll('.q')) {
                  const { width, paddingLeft, marginTop } = getComputedStyle(box);
-                 console.log(width, paddingLeft, marginTop);
+                 console.log(width, paddingLeft, marginTop, box.getBoundingClientRect().width);
              }",
         );
         assert_eq!(
             logged,
             [
-                "30px 30px 15px",
-                "40px 30px 15px",
-                "40px 27.2px 13.6px",
-                "90px 30px 0px",
+                "30px 30px 15px 90",
+                "40px 30px 15px 100",
+                "40px 27.1875px 13.5938px 94.375",
+                "90px 30px 0px 150",
+            ]
+        );
+    }
+
+    #[test]
+    fn fixed_edges_keep_declared_precision_while_layout_rounds_to_the_grid() {
+        let values = logged(
+            "<section style='width:272px;font-size:16px;display:flow-root'><div id='child' style='width:50px;height:5px'></div></section>",
+            "const el = document.getElementById('child');
+             for (const size of ['13.6px', '.67em', '5%', 'calc(10% + 1.2px)', 'calc(-.2em)']) {
+                 el.style.padding = size;
+                 el.style.margin = size;
+                 const css = getComputedStyle(el);
+                 console.log(css.paddingTop, css.marginLeft, el.getBoundingClientRect().width);
+             }",
+        );
+        assert_eq!(
+            values,
+            [
+                "13.6px 13.6px 77.1875",
+                "10.72px 10.72px 71.4375",
+                "13.5938px 13.5938px 77.1875",
+                "28.3906px 28.3906px 106.78125",
+                "0px -3.2px 50",
             ]
         );
     }

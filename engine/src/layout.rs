@@ -6236,12 +6236,12 @@ fn vt_leaf_rect(
 ) -> Rect {
     let width = style
         .width
-        .resolve(group_rect.width, font_size)
+        .box_length(group_rect.width, font_size)
         .unwrap_or(group_rect.width)
         .max(0.0);
     let height = style
         .height
-        .resolve(group_rect.height, font_size)
+        .box_length(group_rect.height, font_size)
         .unwrap_or(if captured.2 > 0.0 {
             width * captured.3 / captured.2
         } else {
@@ -13328,7 +13328,7 @@ fn layout_element_with_clamp(
     };
     let min_width = style
         .min_width
-        .resolve(percent_width, font_size)
+        .box_length(percent_width, font_size)
         .map(inner_width)
         .or_else(|| {
             let least = match style.min_content_size[0] {
@@ -13345,7 +13345,7 @@ fn layout_element_with_clamp(
         .unwrap_or(0.0);
     let max_width = style
         .max_width
-        .resolve(percent_width, font_size)
+        .box_length(percent_width, font_size)
         .map(inner_width)
         .unwrap_or(f32::INFINITY);
     let min_height = resolve_height(style.min_height, containing_height, font_size)
@@ -13368,7 +13368,7 @@ fn layout_element_with_clamp(
                 .or_else(|| {
                     style
                         .width
-                        .resolve(containing_width, font_size)
+                        .box_length(containing_width, font_size)
                         .map(inner_width)
                 })
                 .or_else(|| {
@@ -13483,7 +13483,7 @@ fn layout_element_with_clamp(
     };
     let specified_width = style
         .width
-        .resolve(containing_width, font_size)
+        .box_length(containing_width, font_size)
         .map(inner_width)
         .or_else(|| {
             let stretch = mode != LayoutMode::Flow && fills_insets(style, 0);
@@ -13557,8 +13557,8 @@ fn layout_element_with_clamp(
             style.margin.right == Length::Auto,
         ) {
             (true, true) => {
-                margin.left = (free / 2.0).max(0.0);
-                margin.right = margin.left;
+                margin.left = layout_half(free.max(0.0));
+                margin.right = free.max(0.0) - margin.left;
             }
             (true, false) => margin.left = free.max(0.0),
             (false, true) => margin.right = free.max(0.0),
@@ -15801,7 +15801,7 @@ fn slider_parts(
     };
     let border_box = |style: &Style, length: Length, containing: f32, inner: f32| {
         length
-            .resolve(containing, font_size)
+            .box_length(containing, font_size)
             .map(|size| match style.box_sizing {
                 crate::css::BoxSizing::BorderBox => size.max(inner),
                 crate::css::BoxSizing::ContentBox => size.max(0.0) + inner,
@@ -16256,7 +16256,7 @@ fn justify_offsets(justify: JustifyContent, free: f32, count: usize) -> (f32, f3
     }
     let count_f = count as f32;
     match justify {
-        JustifyContent::Center => (free / 2.0, 0.0),
+        JustifyContent::Center => (layout_half(free), 0.0),
         JustifyContent::FlexEnd => (free, 0.0),
         JustifyContent::SpaceBetween if count > 1 && free > 0.0 => (0.0, free / (count_f - 1.0)),
         JustifyContent::SpaceAround if free > 0.0 => (free / count_f / 2.0, free / count_f),
@@ -16264,14 +16264,14 @@ fn justify_offsets(justify: JustifyContent, free: f32, count: usize) -> (f32, f3
             (free / (count_f + 1.0), free / (count_f + 1.0))
         }
         // with no room to share, the distributed values fall back to start or center
-        JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => (free / 2.0, 0.0),
+        JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => (layout_half(free), 0.0),
         _ => (0.0, 0.0),
     }
 }
 
 fn align_offset(align: AlignItems, available: f32, item: f32) -> f32 {
     match align {
-        AlignItems::Center => (available - item) / 2.0,
+        AlignItems::Center => layout_half(available - item),
         AlignItems::FlexEnd | AlignItems::Right => available - item,
         AlignItems::FlexStart | AlignItems::Stretch | AlignItems::Baseline | AlignItems::Left => {
             0.0
@@ -16399,6 +16399,24 @@ fn vertical_shift(
     LineShift::Raise(parent.raise + raise)
 }
 
+fn share_auto_margins(space: f32, count: usize, reverse: bool) -> impl FnMut() -> f32 {
+    let grid = crate::font::device_scale() * 64.0;
+    let total = (space.max(0.0) * grid).round() as i64;
+    let count = count.max(1) as i64;
+    let mut slot = if reverse { count } else { 0 };
+    let base = total / count;
+    let extra = total % count;
+    let allocated = move |index: i64| (extra * index + count / 2) / count;
+    let mut previous = allocated(slot);
+    move || {
+        slot += if reverse { -1 } else { 1 };
+        let edge = allocated(slot);
+        let size = base + (edge - previous).abs();
+        previous = edge;
+        size as f32 / grid
+    }
+}
+
 // resolves flexible lengths for one line, as CSS Flexbox section 9.7 describes
 fn resolve_flexible_lengths(items: &mut [FlexItem<'_>], available: f32, gaps: f32, row: bool) {
     let used: f32 = items
@@ -16432,13 +16450,14 @@ fn resolve_flexible_lengths(items: &mut [FlexItem<'_>], available: f32, gaps: f3
                 size + item.main_inner(row) + item.main_margins(row)
             })
             .sum::<f32>();
-    let mut stack_violations = [0.0_f32; 16];
-    let mut heap_violations = Vec::new();
+    let grid = f64::from(crate::font::device_scale()) * 64.0;
+    let mut stack_values = [0.0_f64; 16];
+    let mut heap_values = Vec::new();
     loop {
         if items.iter().all(|item| item.frozen) {
             break;
         }
-        let mut free = available
+        let free = available
             - gaps
             - items
                 .iter()
@@ -16447,68 +16466,59 @@ fn resolve_flexible_lengths(items: &mut [FlexItem<'_>], available: f32, gaps: f3
                     size + item.main_inner(row) + item.main_margins(row)
                 })
                 .sum::<f32>();
-        let factor_sum: f32 = items
-            .iter()
-            .filter(|item| !item.frozen)
-            .map(|item| {
-                if growing {
-                    item.style.flex_grow
-                } else {
-                    item.style.flex_shrink
-                }
-            })
-            .sum();
-        // factors under one only take that share of the space
-        if factor_sum < 1.0 {
-            let scaled = initial_free * factor_sum;
-            if scaled.abs() < free.abs() {
-                free = scaled;
-            }
-        }
-        if growing {
-            for item in items.iter_mut().filter(|item| !item.frozen) {
-                item.target =
-                    item.base + free * item.style.flex_grow / factor_sum.max(f32::EPSILON);
-            }
+        let values: &mut [f64] = if items.len() <= stack_values.len() {
+            &mut stack_values[..items.len()]
         } else {
-            let scaled_sum: f32 = items
-                .iter()
-                .filter(|item| !item.frozen)
-                .map(|item| item.style.flex_shrink * item.base)
-                .sum();
-            for item in items.iter_mut().filter(|item| !item.frozen) {
-                let share = if scaled_sum > 0.0 {
-                    item.style.flex_shrink * item.base / scaled_sum
-                } else {
-                    0.0
-                };
-                item.target = item.base + free * share;
-            }
-        }
-        // clamp to min and max, then freeze the side that violated most
-        let violations: &mut [f32] = if items.len() <= stack_violations.len() {
-            &mut stack_violations[..items.len()]
-        } else {
-            heap_violations.resize(items.len(), 0.0);
-            &mut heap_violations
+            heap_values.resize(items.len(), 0.0);
+            &mut heap_values
         };
-        let mut total_violation = 0.0;
-        for (item, slot) in items.iter_mut().zip(violations.iter_mut()) {
+        let mut factors = 0.0;
+        let mut weights = 0.0;
+        for (item, fraction) in items.iter().zip(values.iter_mut()) {
             if item.frozen {
-                *slot = 0.0;
                 continue;
             }
+            let factor = f64::from(if growing {
+                item.style.flex_grow
+            } else {
+                item.style.flex_shrink
+            });
+            factors += factor;
+            let weight = if growing {
+                factor
+            } else {
+                factor * f64::from(item.base.max(0.0))
+            };
+            weights += weight;
+            *fraction = if weights > 0.0 { weight / weights } else { 0.0 };
+        }
+        let mut units = (f64::from(free) * grid).round();
+        if factors < 1.0 {
+            let scaled = ((f64::from(initial_free) * grid).round() * factors).trunc();
+            if scaled.abs() < units.abs() {
+                units = scaled;
+            }
+        }
+        // subtract each rounded share before distributing the rest
+        let mut total_violation = 0.0;
+        for (item, slot) in items.iter_mut().zip(values.iter_mut()).rev() {
+            if item.frozen {
+                continue;
+            }
+            let extra = (units * *slot).round();
+            units -= extra;
+            item.target = item.base + (extra / grid) as f32;
             let clamped = item
                 .target
                 .min(item.max_main)
                 .max(item.min_main.min(item.max_main))
                 .max(0.0);
             let delta = clamped - item.target;
-            *slot = delta;
+            *slot = f64::from(delta);
             total_violation += delta;
             item.target = clamped;
         }
-        for (item, &violation) in items.iter_mut().zip(violations.iter()) {
+        for (item, &violation) in items.iter_mut().zip(values.iter()) {
             if item.frozen {
                 continue;
             }
@@ -17017,9 +17027,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         // zero percent of a size still to be found is no size either
         let resolve_main = |length: Length| {
             if length.has_percent() || matches!(length, Length::Percent(_)) {
-                percent_main.and_then(|basis| length.resolve(basis, item.font_size))
+                percent_main.and_then(|basis| length.box_length(basis, item.font_size))
             } else {
-                length.resolve(0.0, item.font_size)
+                length.box_length(0.0, item.font_size)
             }
         };
         let main_property = if row {
@@ -17295,7 +17305,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         } else {
             item.style
                 .width
-                .resolve(available_width.unwrap_or(content_width), item.font_size)
+                .box_length(available_width.unwrap_or(content_width), item.font_size)
         };
         let cross = match explicit_cross {
             Some(_) => None,
@@ -17462,13 +17472,11 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             })
             .sum::<usize>();
         // auto margins take positive free space before justify-content sees it
-        let auto_share = if auto_count > 0 && free > 0.0 {
-            let share = free / auto_count as f32;
+        let mut auto_share = (auto_count > 0 && free > 0.0).then(|| {
+            let shares = share_auto_margins(free, auto_count, main_reverse);
             free = 0.0;
-            share
-        } else {
-            0.0
-        };
+            shares
+        });
         let (start, between) = justify_offsets(style.justify_content, free, line.len());
         // in a row, baseline-aligned items share the lowest of their baselines
         let mut line_baseline = 0.0_f32;
@@ -17514,12 +17522,12 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 (phys_cs, phys_ce)
             };
             let start_auto = if item.auto_margins[0] {
-                auto_share
+                auto_share.as_mut().map_or(0.0, |next| next())
             } else {
                 0.0
             };
             let end_auto = if item.auto_margins[1] {
-                auto_share
+                auto_share.as_mut().map_or(0.0, |next| next())
             } else {
                 0.0
             };
@@ -17535,7 +17543,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             };
             let outer_cross = cross_box + cross_start_margin + cross_end_margin;
             let cross_offset = match (item.auto_margins[2], item.auto_margins[3]) {
-                (true, true) => ((cross_size - outer_cross) / 2.0).max(0.0),
+                (true, true) => layout_half(cross_size - outer_cross).max(0.0),
                 (true, false) => (cross_size - outer_cross).max(0.0),
                 (false, true) => 0.0,
                 (false, false)
@@ -17897,12 +17905,12 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let item_block = containing_block;
     let column_gap = style
         .gap
-        .resolve(content_width, font_size)
+        .box_length(content_width, font_size)
         .unwrap_or(0.0)
         .max(0.0);
     let row_gap = style
         .row_gap
-        .resolve(content_height.unwrap_or(0.0), font_size)
+        .box_length(content_height.unwrap_or(0.0), font_size)
         .unwrap_or(0.0)
         .max(0.0);
 
@@ -22806,12 +22814,12 @@ fn layout_multicol_element(
     let mc = style.multicol_data().unwrap_or_default();
     let gap = style
         .gap
-        .resolve(content_width, font_size)
+        .box_length(content_width, font_size)
         .unwrap_or(font_size)
         .max(0.0);
     let opt_w = mc
         .width
-        .resolve(content_width, font_size)
+        .box_length(content_width, font_size)
         .filter(|w| *w > 0.0);
     let n_cols = match (mc.count, opt_w) {
         (Some(c), None) => c.max(1),
@@ -23756,12 +23764,12 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let item_block = containing_block;
     let column_gap = style
         .gap
-        .resolve(content_height.unwrap_or(0.0), font_size)
+        .box_length(content_height.unwrap_or(0.0), font_size)
         .unwrap_or(0.0)
         .max(0.0);
     let row_gap = style
         .row_gap
-        .resolve(explicit_width.unwrap_or(content_width), font_size)
+        .box_length(explicit_width.unwrap_or(content_width), font_size)
         .unwrap_or(0.0)
         .max(0.0);
     let generated = node.generated_content(stylesheet, style_state);
@@ -24677,7 +24685,7 @@ fn grid_item_width_contribution(
             item.style.overflow_axes()[0],
             Overflow::Visible | Overflow::Clip
         );
-        let own = item.style.min_width.resolve(content_width, font_size);
+        let own = item.style.min_width.box_length(content_width, font_size);
         match own {
             _ if preferred => get_min(cache),
             None if !scrolls && need.content_floor => get_min(cache),
@@ -24878,7 +24886,7 @@ fn prepare_subgrid_item<'a>(
     } else {
         style
             .gap
-            .resolve(containing_width, font_size)
+            .box_length(containing_width, font_size)
             .unwrap_or(0.0)
             .max(0.0)
     };
@@ -24887,7 +24895,7 @@ fn prepare_subgrid_item<'a>(
     } else {
         style
             .row_gap
-            .resolve(containing_height.unwrap_or(0.0), font_size)
+            .box_length(containing_height.unwrap_or(0.0), font_size)
             .unwrap_or(0.0)
             .max(0.0)
     };
@@ -29746,7 +29754,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             style.margin.left == Length::Auto,
             style.margin.right == Length::Auto,
         ) {
-            (true, true) if free > 0.0 => free / 2.0,
+            (true, true) if free > 0.0 => layout_half(free),
             (true, false) => free,
             (false, false) if from_right => free,
             (false, false) if style.display == Display::Table => {
@@ -30938,9 +30946,9 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     }
     // a percentage height inside resolves against this box's height when that is definite
     let child_containing_height = if style.height.has_percent() {
-        containing_height.and_then(|height| style.height.resolve(height, font_size))
+        containing_height.and_then(|height| style.height.box_length(height, font_size))
     } else {
-        style.height.resolve(0.0, font_size)
+        style.height.box_length(0.0, font_size)
     }
     .map(|height| {
         let vertical_inner = padding.top
@@ -31342,7 +31350,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         }
     }
     if style.display != Display::TableRow && flex_items > 1 {
-        let gap = style.gap.resolve(0.0, font_size).unwrap_or(0.0).max(0.0);
+        let gap = style.gap.box_length(0.0, font_size).unwrap_or(0.0).max(0.0);
         inline += gap * (flex_items - 1) as f32;
     }
     extras + beside_bar(inline.max(widest_block))
@@ -31361,10 +31369,10 @@ fn measure_grid_intrinsic_width(
     font_size: f32,
     minimum: bool,
 ) -> f32 {
-    let column_gap = style.gap.resolve(0.0, font_size).unwrap_or(0.0).max(0.0);
+    let column_gap = style.gap.box_length(0.0, font_size).unwrap_or(0.0).max(0.0);
     let row_gap = style
         .row_gap
-        .resolve(0.0, font_size)
+        .box_length(0.0, font_size)
         .unwrap_or(0.0)
         .max(0.0);
     let mut sources = Vec::new();
@@ -31676,7 +31684,7 @@ fn fixed_breadth(length: Length, basis: Option<f32>, font_size: f32) -> Option<f
         return None;
     }
     length
-        .resolve(basis.unwrap_or(0.0), font_size)
+        .box_length(basis.unwrap_or(0.0), font_size)
         .map(|size| size.max(0.0))
 }
 
@@ -38662,12 +38670,36 @@ fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLi
     }
 }
 
+#[inline]
+fn layout_half(space: f32) -> f32 {
+    let grid = 64.0 * crate::font::device_scale();
+    ((space * grid).round() * 0.5).trunc() / grid
+}
+
+// resolve box lengths on the layout grid before they become percentage bases
+impl Length {
+    #[inline]
+    fn box_length(self, basis: f32, font_size: f32) -> Option<f32> {
+        let grid = 64.0 * crate::font::device_scale();
+        let percentage = |p: f32| (basis * grid).round() * p / 100.0;
+        let units = match self {
+            Self::Percent(percent) => percentage(percent),
+            Self::Calc(list) => {
+                let percent = list.terms().first()?.percent;
+                self.resolve(0.0, font_size)? * grid + percentage(percent)
+            }
+            _ => self.resolve(basis, font_size)? * grid,
+        };
+        Some(units.trunc() / grid)
+    }
+}
+
 // a height, where a percentage resolves only against a definite containing height
 fn resolve_height(length: Length, containing_height: Option<f32>, font_size: f32) -> Option<f32> {
     if length.has_percent() {
-        length.resolve(containing_height?, font_size)
+        length.box_length(containing_height?, font_size)
     } else {
-        length.resolve(0.0, font_size)
+        length.box_length(0.0, font_size)
     }
 }
 
@@ -38678,7 +38710,11 @@ pub(crate) fn resolve_margins(
     containing_width: f32,
     font_size: f32,
 ) -> ResolvedEdges {
-    let side = |length: Length| length.resolve(containing_width, font_size).unwrap_or(0.0);
+    let side = |length: Length| {
+        length
+            .box_length(containing_width, font_size)
+            .unwrap_or(0.0)
+    };
     ResolvedEdges {
         top: side(edges.top),
         right: side(edges.right),
@@ -39073,22 +39109,22 @@ pub(crate) fn resolve_edges(edges: Edges, containing_width: f32, font_size: f32)
     ResolvedEdges {
         top: edges
             .top
-            .resolve(containing_width, font_size)
+            .box_length(containing_width, font_size)
             .unwrap_or(0.0)
             .max(0.0),
         right: edges
             .right
-            .resolve(containing_width, font_size)
+            .box_length(containing_width, font_size)
             .unwrap_or(0.0)
             .max(0.0),
         bottom: edges
             .bottom
-            .resolve(containing_width, font_size)
+            .box_length(containing_width, font_size)
             .unwrap_or(0.0)
             .max(0.0),
         left: edges
             .left
-            .resolve(containing_width, font_size)
+            .box_length(containing_width, font_size)
             .unwrap_or(0.0)
             .max(0.0),
     }
@@ -39323,7 +39359,7 @@ fn editor_line_height(style: &Style, font_size: f32, line_height: f32) -> f32 {
             && (style.height.has_percent()
                 || style
                     .height
-                    .resolve(0.0, font_size)
+                    .box_length(0.0, font_size)
                     .is_some_and(|height| height * scale > line_pixels)));
     if resets {
         style_metrics(style, font_size).line_height()
@@ -43232,6 +43268,69 @@ mod tests {
             "<style>body { margin: 0 } b { float: right; width: 100px; height: 20px; margin: 0 auto }</style><b></b>",
         );
         assert_eq!(places_of(&result.root, "b"), [(500.0, 0.0)]);
+    }
+
+    #[test]
+    fn centered_boxes_use_the_resolved_width_of_each_parent() {
+        for display in ["block", "flex", "grid"] {
+            let layout = laid_out_page(&format!(
+                "<style>body{{margin:0}}main{{display:{display};width:896px}}section{{width:83.3333%;box-sizing:border-box;padding:0 16px;border:1px solid}}aside{{display:flex}}i{{display:block;width:50%}}i+i{{box-sizing:border-box;padding-left:16px;border-left:1px solid}}b{{display:block;width:285px;height:7px;margin:0 auto}}</style><main><section><aside><i></i><i><b></b></i></aside></section></main>"
+            ));
+            assert_eq!(places_of(&layout.root, "b")[0].0, 417.48438, "{display}");
+        }
+    }
+
+    #[test]
+    fn flex_lines_keep_each_fraction_of_free_space() {
+        for (basis, extra, widths) in [
+            (0, 1, [2560, 2561, 2560]),
+            (0, 2, [2560, 2561, 2561]),
+            (100, -1, [2560, 2559, 2560]),
+            (100, -2, [2560, 2559, 2559]),
+        ] {
+            let width = 120.0 + extra as f32 / 64.0;
+            let page = laid_out_page(&format!(
+                "<style>body{{margin:0}}main{{display:flex;width:{width}px}}i{{flex:1 1 {basis}px;height:2px}}</style><main><i></i><i></i><i></i></main>"
+            ));
+            let boxes = places_of(&page.root, "i");
+            let mut x = 0;
+            for (i, w) in widths.into_iter().enumerate() {
+                assert_eq!(boxes[i].0, x as f32 / 64.0, "{basis} {extra} {i}");
+                x += w;
+            }
+        }
+    }
+
+    #[test]
+    fn percentages_and_flex_shares_round_once_at_fractional_scales() {
+        for scale in [1.25, 1.5, 1.75] {
+            let _scale = crate::font::use_fonts(crate::font::active_fonts(), scale);
+            let unit = 1.0 / (scale * 64.0);
+            let page = laid_out_page(
+                "<style>body{margin:0}main{display:flex;width:120.015625px}i{flex:1;height:1px}</style><main><i></i><i></i><i></i></main>",
+            );
+            let positions = places_of(&page.root, "i");
+            assert_eq!(positions[1].0, 40.0);
+            assert!((positions[2].0 - 80.0 - unit).abs() < 0.0001);
+            let width = Length::px(617.0).box_length(0.0, 16.0).unwrap();
+            let inner =
+                Length::percent(83.3333).box_length(width, 16.0).unwrap() - 32.0 - 2.0 / scale;
+            let resolved = Length::percent(100.0).box_length(inner, 16.0).unwrap();
+            assert!((inner - resolved).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn flex_auto_margins_distribute_the_last_unit_in_paint_order() {
+        let grid = 64.0;
+        for extra in 0..8 {
+            let amount = 24.0 + extra as f32 / grid;
+            let mut share = share_auto_margins(amount, 6, false);
+            let forward: [f32; 6] = std::array::from_fn(|_| share());
+            let mut backwards = share_auto_margins(amount, 6, true);
+            assert_eq!(forward.iter().sum::<f32>(), amount);
+            assert!(forward.into_iter().rev().all(|n| n == backwards()));
+        }
     }
 
     #[test]

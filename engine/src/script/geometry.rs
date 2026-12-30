@@ -5471,7 +5471,14 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
     let border_widths = [border.top, border.right, border.bottom, border.left];
     // a percentage stays one where no box gives it a width to be taken of
     let edge = |length: crate::css::Length, used: f32| {
-        if length.has_percent() && geometry.and_then(|geometry| geometry.edge_base).is_none() {
+        if !length.has_percent() {
+            let value = length.resolve(0.0, font_size).unwrap_or(used);
+            px(if property.starts_with("padding-") {
+                value.max(0.0)
+            } else {
+                value
+            })
+        } else if geometry.and_then(|geometry| geometry.edge_base).is_none() {
             computed_length(length, font_size)
         } else {
             px(used)
