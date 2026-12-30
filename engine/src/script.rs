@@ -1961,7 +1961,7 @@ pub struct ScriptRuntime {
     is_content_script: bool,
     starting_child_scripts: bool,
     extension_page: bool,
-    content_journal: Option<Rc<RefCell<Vec<crate::dom::MutationEntry>>>>,
+    content_journal: Option<Rc<RefCell<crate::dom::MutationJournal>>>,
     content_insertions: Vec<(NodeId, crate::dom::ScriptSource)>,
     content_images: Vec<NodeId>,
     content_frames: Vec<NodeId>,
@@ -1993,7 +1993,6 @@ pub struct ScriptRuntime {
     frame_hovered: Option<NodeId>,
     // a press since the last cancel script was allowed to refuse
     history_activation: bool,
-    observing_mutations: bool,
     slots: slots::Slots,
     custom_definitions: Vec<custom::Definition>,
     // how many of them documents still have
@@ -3583,7 +3582,6 @@ impl ScriptRuntime {
             hovered_node: None,
             frame_hovered: None,
             history_activation: false,
-            observing_mutations: false,
             slots: slots::Slots::default(),
             custom_definitions: Vec::new(),
             custom_registered: 0,
@@ -19986,7 +19984,6 @@ impl ScriptRuntime {
             hovered_node: _,
             frame_hovered: _,
             history_activation: _,
-            observing_mutations: _,
             slots: _,
             custom_definitions: _,
             custom_registered: _,

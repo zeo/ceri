@@ -965,7 +965,6 @@ impl ScriptRuntime {
     pub(super) fn stop_content_observers(&mut self) {
         let _heap = heap::enter(self.heap_id);
         self.content_journal = None;
-        self.observing_mutations = false;
         self.observers.clear();
         self.observers_turn = None;
         self.slots = Default::default();

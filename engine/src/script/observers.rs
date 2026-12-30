@@ -568,12 +568,9 @@ impl ScriptRuntime {
                 return Ok(Self::new_array(records));
             }
         }
-        let observing = self
-            .observers
-            .values()
-            .any(|record| record.kind == ObserverKind::Mutation && !record.observations.is_empty());
-        self.observing_mutations = observing;
-        self.journal_mutations();
+        if kind == ObserverKind::Mutation {
+            self.journal_mutations();
+        }
         Ok(Value::Undefined)
     }
 
@@ -713,7 +710,7 @@ impl ScriptRuntime {
         if self.is_content_script {
             self.content_journal
                 .as_ref()
-                .is_some_and(|journal| !journal.borrow().is_empty())
+                .is_some_and(|journal| !journal.borrow().entries.is_empty())
         } else {
             self.document
                 .try_borrow()
@@ -723,6 +720,27 @@ impl ScriptRuntime {
 
     pub(super) fn mutation_records_waiting(&self) -> bool {
         self.observers.values().any(ObserverRecord::pending) || self.slots.waiting()
+    }
+
+    pub(super) fn mutation_interest(&self) -> Option<crate::dom::TextChanges> {
+        use crate::dom::TextChanges;
+        self.observers
+            .values()
+            .filter(|record| record.kind == ObserverKind::Mutation)
+            .flat_map(|record| &record.observations)
+            .filter_map(|target| {
+                let Observation::Mutation { options, .. } = target else {
+                    return None;
+                };
+                Some(if options.character_data_old_value {
+                    TextChanges::OldValue
+                } else if options.character_data {
+                    TextChanges::Record
+                } else {
+                    TextChanges::Ignore
+                })
+            })
+            .max()
     }
 
     pub(super) fn observes_mutations(&self) -> bool {
@@ -757,7 +775,7 @@ impl ScriptRuntime {
             let Some(journal) = &self.content_journal else {
                 return;
             };
-            journal.take()
+            std::mem::take(&mut journal.borrow_mut().entries)
         } else {
             self.document.borrow_mut().take_mutations()
         };
@@ -1266,6 +1284,47 @@ fn renewing_one_registration_clears_only_its_removed_subtrees() {
     console.log(list.length+":"+list[0].oldValue);
  "#).unwrap();
     assert_eq!(runtime.logs(), ["1:null"]);
+}
+
+#[test]
+fn text_journals_use_the_current_options_across_isolated_worlds() {
+    let doc = Rc::new(RefCell::new(Document::parse("<main>first</main>").unwrap()));
+    let mut page = ScriptRuntime::new(doc.clone());
+    let mut isolated = ScriptRuntime::new(doc.clone());
+    isolated.is_content_script = true;
+    for runtime in [&mut page, &mut isolated] {
+        runtime
+            .execute(
+                "const root=document.querySelector('main'),t=root.firstChild;
+        const a=new MutationObserver(()=>{});
+        a.observe(root,{childList:true,subtree:true});",
+            )
+            .unwrap();
+    }
+    let main = doc
+        .borrow()
+        .descendants(doc.borrow().root())
+        .find(|&id| doc.borrow().is_text(id))
+        .unwrap();
+    doc.borrow_mut().append_character_data(main, "!");
+    assert!(!page.has_mutations() && !isolated.has_mutations());
+    isolated
+        .execute("a.observe(root,{characterDataOldValue:true,subtree:true})")
+        .unwrap();
+    doc.borrow_mut().append_character_data(main, "?");
+    assert!(!page.has_mutations() && isolated.has_mutations());
+    isolated
+        .execute("console.log(a.takeRecords()[0].oldValue);a.disconnect()")
+        .unwrap();
+    assert_eq!(isolated.logs(), ["first!"]);
+    page.execute("a.observe(root,{characterData:true,subtree:true})")
+        .unwrap();
+    doc.borrow_mut().append_character_data(main, ".");
+    let entries = doc.borrow_mut().take_mutations();
+    assert!(
+        matches!(&entries[..],[MutationEntry{mutation:Mutation::CharacterData{old},..}] if old.is_empty())
+    );
+    assert!(!isolated.has_mutations());
 }
 
 #[test]

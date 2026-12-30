@@ -693,6 +693,20 @@ pub struct MutationEntry {
     pub mutation: Mutation,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TextChanges {
+    #[default]
+    Ignore,
+    Record,
+    OldValue,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MutationJournal {
+    pub(crate) text: TextChanges,
+    pub(crate) entries: Vec<MutationEntry>,
+}
+
 // a cloned document starts without live references from the original document
 #[derive(Debug)]
 struct LiveReferences<T>(Vec<Weak<RefCell<T>>>);
@@ -877,8 +891,8 @@ pub struct Document {
     shadow_hosts: HashMap<NodeId, (NodeId, bool)>,
     live_ranges: LiveReferences<LiveRange>,
     // mutations since the observers last looked, recorded only while something observes
-    mutations: Option<Vec<MutationEntry>>,
-    content_journals: LiveReferences<Vec<MutationEntry>>,
+    mutations: Option<MutationJournal>,
+    content_journals: LiveReferences<MutationJournal>,
     // the same changes for custom element reactions, recorded once an element is defined
     element_changes: Option<Vec<MutationEntry>>,
     content_security_policy: Rc<crate::csp::Policies>,
@@ -2357,16 +2371,26 @@ impl Document {
 
     // replaces all of a text or comment node's data, which collapses live boundaries in it
     // to its start
+    fn record_character_data(&mut self, id: NodeId) {
+        let mut interest = self.mutations.as_ref().map(|j| j.text).unwrap_or_default();
+        for journal in self.content_journals.0.iter().filter_map(Weak::upgrade) {
+            interest = interest.max(journal.borrow().text);
+        }
+        let old = match interest {
+            TextChanges::Ignore => return,
+            TextChanges::Record => String::new(),
+            TextChanges::OldValue => self.character_data(id).unwrap().to_owned(),
+        };
+        self.record(id, Mutation::CharacterData { old });
+    }
+
     pub fn set_character_data(&mut self, id: NodeId, data: String) -> bool {
         if self.live_ranges.0.is_empty() {
             let Some(current) = self.character_data(id) else {
                 return false;
             };
             let unchanged = current == data;
-            if self.records_mutations() {
-                let old = current.to_string();
-                self.record(id, Mutation::CharacterData { old });
-            }
+            self.record_character_data(id);
             if unchanged {
                 return true;
             }
@@ -2395,13 +2419,10 @@ impl Document {
     // the DOM's replace data: count UTF-16 units at offset become data, and live boundaries
     // inside the replaced span move to its start while later ones shift
     pub(crate) fn append_character_data(&mut self, id: NodeId, data: &str) -> bool {
-        let Some(current) = self.character_data(id) else {
+        if self.character_data(id).is_none() {
             return false;
-        };
-        if self.records_mutations() {
-            let old = current.to_owned();
-            self.record(id, Mutation::CharacterData { old });
         }
+        self.record_character_data(id);
         if data.is_empty() {
             return true;
         }
@@ -2434,10 +2455,7 @@ impl Document {
         replaced.push_str(data);
         replaced.push_str(&String::from_utf16_lossy(&units[offset + count..]));
         let unchanged = replaced == current;
-        if self.records_mutations() {
-            let old = current.to_string();
-            self.record(id, Mutation::CharacterData { old });
-        }
+        self.record_character_data(id);
         if !unchanged {
             let bidi_text = !self.has_bidi_content && text_has_bidi_trigger(&replaced);
             match &mut self
@@ -2483,15 +2501,19 @@ impl Document {
 
     // starts or stops recording mutations for observers
     pub fn observe_mutations(&mut self, observe: bool) {
-        match (observe, &self.mutations) {
-            (true, None) => self.mutations = Some(Vec::new()),
-            (false, _) => self.mutations = None,
-            _ => {}
+        self.observe_changes(observe.then_some(TextChanges::OldValue));
+    }
+
+    pub(crate) fn observe_changes(&mut self, text: Option<TextChanges>) {
+        if let Some(text) = text {
+            self.mutations.get_or_insert_default().text = text;
+        } else {
+            self.mutations = None;
         }
     }
 
-    pub(crate) fn content_journal(&mut self) -> Rc<RefCell<Vec<MutationEntry>>> {
-        let journal = Rc::new(RefCell::new(Vec::new()));
+    pub(crate) fn content_journal(&mut self) -> Rc<RefCell<MutationJournal>> {
+        let journal = Rc::new(RefCell::new(MutationJournal::default()));
         self.content_journals
             .0
             .retain(|weak| weak.strong_count() != 0);
@@ -2508,13 +2530,13 @@ impl Document {
     pub fn has_mutations(&self) -> bool {
         self.mutations
             .as_ref()
-            .is_some_and(|mutations| !mutations.is_empty())
+            .is_some_and(|journal| !journal.entries.is_empty())
     }
 
     pub fn take_mutations(&mut self) -> Vec<MutationEntry> {
         self.mutations
             .as_mut()
-            .map(std::mem::take)
+            .map(|journal| std::mem::take(&mut journal.entries))
             .unwrap_or_default()
     }
 
@@ -2542,18 +2564,26 @@ impl Document {
             ancestors: self.ancestors(target).collect(),
             mutation,
         };
-        if let Some(changes) = self.element_changes.as_mut() {
+        let text = matches!(entry.mutation, Mutation::CharacterData { .. });
+        if let Some(changes) = self.element_changes.as_mut()
+            && !text
+        {
             changes.push(entry.clone());
         }
         self.content_journals.0.retain(|weak| {
             let Some(journal) = weak.upgrade() else {
                 return false;
             };
-            journal.borrow_mut().push(entry.clone());
+            let mut journal = journal.borrow_mut();
+            if !text || journal.text != TextChanges::Ignore {
+                journal.entries.push(entry.clone());
+            }
             true
         });
-        if let Some(mutations) = self.mutations.as_mut() {
-            mutations.push(entry);
+        if let Some(journal) = self.mutations.as_mut()
+            && (!text || journal.text != TextChanges::Ignore)
+        {
+            journal.entries.push(entry);
         }
     }
 
@@ -5302,15 +5332,16 @@ mod tests {
         let mut doc = Document::parse("<main></main>").unwrap();
         let parent = element_named(&doc, "main");
         let journal = doc.content_journal();
+        journal.borrow_mut().text = TextChanges::OldValue;
         let mut copy = doc.clone();
         copy.set_attribute(parent, "id", "copy".into());
-        assert!(journal.borrow().is_empty());
+        assert!(journal.borrow().entries.is_empty());
 
         let child = doc.create_text("first");
         doc.append_child(parent, child).unwrap();
         doc.set_character_data(child, "second".into());
         doc.remove(child);
-        let entries = journal.take();
+        let entries = std::mem::take(&mut journal.borrow_mut().entries);
         assert_eq!(entries.len(), 3);
         assert!(matches!(
             &entries[0].mutation, Mutation::ChildList { added, .. } if added.as_slice() == [child]

@@ -173,12 +173,18 @@ impl ScriptRuntime {
     // the document logs its changes for mutation observers, and for slots once there are any
     pub(super) fn journal_mutations(&mut self) {
         let mut document = self.document.borrow_mut();
-        let journal = self.observing_mutations || document.has_shadow_roots();
+        let interest = self.mutation_interest().or_else(|| {
+            document
+                .has_shadow_roots()
+                .then_some(crate::dom::TextChanges::Ignore)
+        });
         if !self.is_content_script {
-            document.observe_mutations(journal);
-        } else if journal {
+            document.observe_changes(interest);
+        } else if let Some(text) = interest {
             self.content_journal
-                .get_or_insert_with(|| document.content_journal());
+                .get_or_insert_with(|| document.content_journal())
+                .borrow_mut()
+                .text = text;
         } else {
             self.content_journal = None;
         }
