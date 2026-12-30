@@ -85,12 +85,44 @@ impl Embedded {
 }
 
 // asks for what a page in a frame needs, telling the host which pages it stands in
+pub(crate) fn framed_provider(
+    inner: Rc<dyn ResourceProvider>,
+    link: Rc<WindowLink>,
+) -> Rc<dyn ResourceProvider> {
+    Rc::new(Framed { inner, link })
+}
+
 struct Framed {
     inner: Rc<dyn ResourceProvider>,
     link: Rc<WindowLink>,
 }
 
 impl Framed {
+    fn frame(&self, request: &ResourceRequest) -> ResourceRequest {
+        if !request.framing().is_empty() {
+            return request.clone();
+        }
+        // a new document inherits its parent's filters but the old page still initiates the navigation
+        let context = if request.destination() == super::ResourceDestination::Frame {
+            self.link.parent().map_or(0, |p| p.frame_context())
+        } else {
+            self.link.frame_context()
+        };
+        request
+            .clone()
+            .framed_by(self.link.origins())
+            .with_frame_context(context)
+    }
+    fn external(&self, request: &ExternalRequest) -> ExternalRequest {
+        if !request.framing().is_empty() {
+            return request.clone();
+        }
+        request
+            .clone()
+            .framed_by(self.link.origins())
+            .with_frame_context(self.link.frame_context())
+    }
+
     // a page further in has already named the ones around it, and this one with them
     fn framing(&self, named: &[String]) -> Vec<String> {
         match named {
@@ -104,12 +136,16 @@ impl Framed {
 struct SharedFramed {
     inner: Arc<dyn ResourceProvider + Send + Sync>,
     around: Vec<String>,
+    context: u64,
 }
 
 impl SharedFramed {
     fn framed(&self, request: &ResourceRequest) -> ResourceRequest {
         match request.framing() {
-            [] => request.clone().framed_by(self.around.clone()),
+            [] => request
+                .clone()
+                .framed_by(self.around.clone())
+                .with_frame_context(self.context),
             _ => request.clone(),
         }
     }
@@ -125,7 +161,12 @@ impl ResourceProvider for SharedFramed {
         request: &ExternalRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
         match request.framing() {
-            [] => (self.inner).provide_external(&request.clone().framed_by(self.around.clone())),
+            [] => (self.inner).provide_external(
+                &request
+                    .clone()
+                    .framed_by(self.around.clone())
+                    .with_frame_context(self.context),
+            ),
             _ => self.inner.provide_external(request),
         }
     }
@@ -150,6 +191,7 @@ impl ResourceProvider for Framed {
         Some(Arc::new(SharedFramed {
             inner: self.inner.shared()?,
             around: self.link.origins(),
+            context: self.link.frame_context(),
         }))
     }
 
@@ -161,14 +203,12 @@ impl ResourceProvider for Framed {
         &self,
         request: &ExternalRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
-        let framing = self.framing(request.framing());
-        let request = request.clone().framed_by(framing);
+        let request = self.external(request);
         self.inner.provide_external(&request)
     }
 
     fn spawn_external(&self, request: &ExternalRequest, report: ExternalReport) -> bool {
-        let framing = self.framing(request.framing());
-        let request = request.clone().framed_by(framing);
+        let request = self.external(request);
         self.inner.spawn_external(&request, report)
     }
 
@@ -176,8 +216,7 @@ impl ResourceProvider for Framed {
         &self,
         request: &ResourceRequest,
     ) -> Result<Option<Resource>, NavigationError> {
-        let framing = self.framing(request.framing());
-        let request = request.clone().framed_by(framing);
+        let request = self.frame(request);
         self.inner.provide_request(&request)
     }
 
@@ -185,8 +224,7 @@ impl ResourceProvider for Framed {
         &self,
         request: &ResourceRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
-        let framing = self.framing(request.framing());
-        let request = request.clone().framed_by(framing);
+        let request = self.frame(request);
         self.inner.provide_response(&request)
     }
 
@@ -252,6 +290,7 @@ impl Browser {
             return Ok(false);
         };
         let page = FramePage {
+            frame_context: response.frame_context,
             origin_policy: response.origin_policy.clone(),
             user_agent: response.user_agent.clone(),
             url: loaded.url.clone(),
@@ -264,6 +303,7 @@ impl Browser {
             referrer_policy: response.referrer_policy.clone(),
         };
         around.admits(&page)?;
+        embedding.link.set_frame_context(page.frame_context);
         if around.origin() != page.url.origin() {
             return Ok(true);
         }
@@ -331,12 +371,10 @@ impl Browser {
             frame
         } else {
             let mut child = Browser::new(self.resources.clone());
-            child.resource_provider = self.resource_provider.clone().map(|inner| {
-                Rc::new(Framed {
-                    inner,
-                    link: link.clone(),
-                }) as Rc<dyn ResourceProvider>
-            });
+            child.resource_provider = self
+                .resource_provider
+                .clone()
+                .map(|inner| framed_provider(inner, link.clone()));
             child.file_picker = self.file_picker.clone();
             child.clipboard_provider = self.clipboard_provider.clone();
             child.script_dialogs = self.script_dialogs.clone();
@@ -376,6 +414,7 @@ impl Browser {
         child.fonts = Rc::new(self.fonts.without_web_faces());
         let url = page.url.clone();
         let answer = DocumentResponse {
+            frame_context: page.frame_context,
             origin_policy: page.origin_policy,
             user_agent: page.user_agent,
             policy: page.policy,
@@ -978,7 +1017,7 @@ mod tests {
         host.evaluate(source).expect("script")
     }
 
-    type Named = std::sync::Mutex<Vec<(String, String)>>;
+    type Named = std::sync::Mutex<Vec<(String, String, u64)>>;
 
     // a site that lets its requests run side by side, and notes the framing of each
     #[derive(Clone)]
@@ -1001,7 +1040,11 @@ mod tests {
             request: &ResourceRequest,
         ) -> Result<Option<ResourceResponse>, NavigationError> {
             let url = request.url().to_string();
-            (self.named.lock().unwrap()).push((url.clone(), request.framing().join(" ")));
+            (self.named.lock().unwrap()).push((
+                url.clone(),
+                request.framing().join(" "),
+                request.frame_context(),
+            ));
             if url.contains("/data") {
                 (self.threads.lock().unwrap()).insert(url.clone(), std::thread::current().id());
                 std::thread::sleep(std::time::Duration::from_millis(60));
@@ -1053,7 +1096,68 @@ mod tests {
                 ),
                 _ => (200, "text/plain", "there"),
             };
-            ResourceResponse::new(status, kind, headers, body.as_bytes()).map(Some)
+            let context = match url.as_str() {
+                "https://middle.test/" => 7,
+                "https://inner.test/" => 19,
+                _ => 0,
+            };
+            ResourceResponse::new(status, kind, headers, body.as_bytes())
+                .map(|r| Some(r.with_frame_context(context)))
+        }
+    }
+
+    #[test]
+    fn child_request_context_follows_the_document_not_the_origin() {
+        #[derive(Default)]
+        struct Sources(RefCell<BTreeMap<String, u64>>);
+        impl ResourceProvider for Sources {
+            fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                req: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let path = req.url().path();
+                self.0
+                    .borrow_mut()
+                    .insert(path.to_string(), req.frame_context());
+                let (context, kind, html) = match path {
+                    "/" => (
+                        0,
+                        "text/html",
+                        r#"<iframe src="/one"></iframe><iframe src="/two"></iframe>"#,
+                    ),
+                    "/one" => (
+                        71,
+                        "text/html",
+                        r#"<script src="/one.js"></script><script>fetch('/first')</script><iframe src="/child"></iframe>"#,
+                    ),
+                    "/two" => (0, "text/html", "<script>fetch('/second')</script>"),
+                    "/child" => (0, "text/html", "<script>fetch('/inside')</script>"),
+                    _ => (0, "text/javascript", "void 0"),
+                };
+                ResourceResponse::new(200, kind, BTreeMap::new(), html.as_bytes())
+                    .map(|r| Some(r.with_frame_context(context)))
+            }
+        }
+        let site = Rc::new(Sources::default());
+        let browser =
+            Browser::with_resource_provider(Default::default(), site.clone()).with_web_mode(true);
+        let mut host = EngineHost::new(browser, VIEW);
+        host.navigate("https://page.test/").unwrap();
+        settle(&mut host);
+        let requests = site.0.borrow();
+        for (path, owner) in [
+            ("/one", 0),
+            ("/two", 0),
+            ("/one.js", 71),
+            ("/first", 71),
+            ("/second", 0),
+            ("/child", 71),
+            ("/inside", 71),
+        ] {
+            assert_eq!(requests.get(path), Some(&owner), "{path} {requests:?}");
         }
     }
 
@@ -1081,7 +1185,13 @@ mod tests {
         let heard = read(&mut host, "heard.sort().join()");
         assert_eq!(heard, "added,middle,page load,parsed,there,xhr");
         let named = site.named.lock().unwrap();
-        for (url, framing) in named.iter() {
+        for (url, framing, context) in named.iter() {
+            let owner = match url.as_str() {
+                "https://page.test/" | "https://middle.test/" => 0,
+                "https://inner.test/" | "https://middle.test/data/middle" => 7,
+                _ => 19,
+            };
+            assert_eq!(*context, owner, "{url}");
             let within = match url.split('/').nth(2) {
                 Some("page.test") => "",
                 Some("middle.test") if url.contains("/data") => {
@@ -1097,7 +1207,7 @@ mod tests {
         }
         for path in ["moved", "there", "xhr", "added.js", "parsed.js", "picture"] {
             let url = format!("https://inner.test/data/{path}");
-            let times = named.iter().filter(|(asked, _)| *asked == url).count();
+            let times = named.iter().filter(|(asked, ..)| *asked == url).count();
             assert_eq!(times, 1, "{url}");
         }
         let own = std::thread::current().id();

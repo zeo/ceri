@@ -66,6 +66,7 @@ pub(crate) struct WindowLink {
     opener: RefCell<Option<Rc<WindowLink>>>,
     name: RefCell<String>,
     page: RefCell<Option<AppUrl>>,
+    frame_context: Cell<u64>,
     pub(super) policy: RefCell<PagePolicy>,
     frames: RefCell<Vec<Rc<WindowLink>>>,
     child_worlds: std::cell::OnceCell<Rc<()>>,
@@ -217,6 +218,20 @@ impl WindowLink {
 
     pub(crate) fn show(&self, url: &AppUrl) {
         self.page.replace(Some(url.clone()));
+    }
+
+    pub(crate) fn set_frame_context(&self, context: u64) {
+        self.frame_context.set(context);
+    }
+
+    pub(crate) fn frame_context(&self) -> u64 {
+        let context = self.frame_context.get();
+        if context == 0
+            && let Some(parent) = self.parent()
+        {
+            return parent.frame_context();
+        }
+        context
     }
 
     pub(crate) fn origin(&self) -> String {

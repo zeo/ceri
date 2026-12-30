@@ -105,15 +105,20 @@ impl Pictures {
 impl ScriptRuntime {
     // sends for a picture unless it is on its way. false when it has to be loaded in place,
     // which is also what tells the page of one its policy refuses
-    fn send_for_picture(&self, url: &str, cors: bool, referral: Referral) -> bool {
+    fn send_for_picture(
+        &self,
+        frame: Option<NodeId>,
+        url: &str,
+        cors: bool,
+        referral: Referral,
+    ) -> bool {
         if (self.pictures.coming.borrow().get(url)).is_some_and(|coming| coming.cors || !cors) {
             return true;
         }
         if !self.web_mode {
             return false;
         }
-        let Some(provider) = (self.resource_provider.as_ref()).and_then(|held| held.shared())
-        else {
+        let Some(provider) = self.provider_in(frame).and_then(|held| held.shared()) else {
             return false;
         };
         let Some(address) = AppUrl::parse_web(url).ok().filter(AppUrl::is_web) else {
@@ -183,9 +188,10 @@ impl ScriptRuntime {
             let cors = document.attribute(node, "crossorigin").is_some();
             (cors, super::referrer::asked_policy(&document, node))
         };
-        let (client, own) = self.client(self.frame_around(node));
+        let frame = self.frame_around(node);
+        let (client, own) = self.client(frame);
         let policy = if policy.is_empty() { own } else { policy };
-        if !self.send_for_picture(url, cors, (Some(Box::new(client)), policy)) {
+        if !self.send_for_picture(frame, url, cors, (Some(Box::new(client)), policy)) {
             return None;
         }
         let mut coming = self.pictures.coming.borrow_mut();
@@ -200,7 +206,7 @@ impl ScriptRuntime {
 
     // whether a picture layout draws is on its way, sent for now if need be
     pub(crate) fn send_for_drawn(&self, url: &str, policy: &'static str) -> bool {
-        let sent = self.send_for_picture(url, false, (None, policy));
+        let sent = self.send_for_picture(None, url, false, (None, policy));
         if sent && let Some(coming) = self.pictures.coming.borrow_mut().get_mut(url) {
             coming.drawn = true;
         }

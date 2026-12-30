@@ -264,7 +264,7 @@ impl ScriptRuntime {
             .url(directive, &url.to_string(), initiator)
             .ok()?;
         crate::navigation::read_element_ahead(
-            self.resource_provider.as_deref(),
+            self.provider_in(self.frame_around(node)).as_deref(),
             self.cors_page().as_deref(),
             url,
             asks,
@@ -356,7 +356,7 @@ impl ScriptRuntime {
             return false;
         };
         let resources = self.resources.clone().unwrap_or_default();
-        let provider = self.resource_provider.clone();
+        let provider = self.provider_in(self.frame_around(node));
         let policies = self.script_policies(node);
         let page = self.cors_page();
         let asks = cors::ElementLoad::of(&self.document.borrow(), node).added_later();
@@ -653,7 +653,7 @@ impl ScriptRuntime {
             return false;
         }
         let resources = self.resources.clone().unwrap_or_default();
-        let provider = self.resource_provider.clone();
+        let provider = self.provider_in(self.frame_around(node));
         match crate::navigation::load_for_element(
             &resources,
             provider.as_deref(),

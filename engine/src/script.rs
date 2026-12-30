@@ -14691,17 +14691,15 @@ impl ScriptRuntime {
             policy: options.policy,
             kind,
         };
+        let provider = self.provider_in(self.script_frame());
         if let Some(asker) = asker
             && self.web_mode
             && asked.request.url().is_web()
-            && let Some(shared) = self
-                .resource_provider
-                .as_ref()
-                .and_then(|provider| provider.shared())
+            && let Some(shared) = provider.as_ref().and_then(|provider| provider.shared())
         {
             return self.fetch_apart(shared, sending, asked, asker, options.signal);
         }
-        let answered = sending.send(self.resource_provider.as_deref());
+        let answered = sending.send(provider.as_deref());
         match self.conclude_fetch(asked, answered) {
             Ok(response) => self.fulfilled_promise(response),
             Err(reason) => self.rejected_promise(reason),
@@ -14869,7 +14867,8 @@ impl ScriptRuntime {
         kind: &'static str,
         signal: Option<AbortSignalHandle>,
     ) -> PromiseHandle {
-        let Some(provider) = self.resource_provider.as_deref() else {
+        let provider = self.provider_in(self.script_frame());
+        let Some(provider) = provider.as_deref() else {
             return self
                 .rejected_promise(format!("fetch to {target} needs a host resource provider"));
         };

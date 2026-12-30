@@ -25,6 +25,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 mod embedded;
+pub(crate) use embedded::framed_provider;
 mod frames;
 mod injection;
 mod inspector;
@@ -514,6 +515,7 @@ impl Resource {
 pub struct ResourceResponse {
     status: u16,
     extension_target: Option<Box<AppUrl>>,
+    frame_context: u64,
     user_agent: Option<Arc<str>>,
     mime_type: String,
     headers: BTreeMap<String, String>,
@@ -537,6 +539,7 @@ impl ResourceResponse {
         Ok(Self {
             status,
             extension_target: None,
+            frame_context: 0,
             user_agent: None,
             mime_type,
             headers: normalize_headers(headers)?,
@@ -552,6 +555,7 @@ impl ResourceResponse {
         Self {
             status: 200,
             extension_target: None,
+            frame_context: 0,
             user_agent: None,
             mime_type: resource.mime_type,
             headers,
@@ -560,6 +564,16 @@ impl ResourceResponse {
     }
 
     // request metadata stays separate from headers controlled by the server
+    // a host can attach an opaque context to a frame and receive it back on its requests
+    pub fn with_frame_context(mut self, context: u64) -> Self {
+        self.frame_context = context;
+        self
+    }
+
+    pub fn frame_context(&self) -> u64 {
+        self.frame_context
+    }
+
     // only the host can supply a packaged response, never a network location header
     pub fn with_extension_target(mut self, target: AppUrl) -> Result<Self, NavigationError> {
         if !target
@@ -661,6 +675,7 @@ pub struct ResourceRequest {
     credentials: bool,
     referral: Referral,
     framing: Vec<String>,
+    frame_context: u64,
 }
 
 // the address a request is made from and the referrer policy it asks for, none and empty for
@@ -696,6 +711,7 @@ impl ResourceRequest {
             tainted: false,
             referral: Referral::default(),
             framing: Vec::new(),
+            frame_context: 0,
         })
     }
 
@@ -713,6 +729,7 @@ impl ResourceRequest {
             tainted: false,
             referral: Referral::default(),
             framing: Vec::new(),
+            frame_context: 0,
         }
     }
 
@@ -816,6 +833,15 @@ impl ResourceRequest {
         self
     }
 
+    pub fn with_frame_context(mut self, context: u64) -> Self {
+        self.frame_context = context;
+        self
+    }
+
+    pub fn frame_context(&self) -> u64 {
+        self.frame_context
+    }
+
     pub fn framed_by(mut self, framing: Vec<String>) -> Self {
         self.framing = framing;
         self
@@ -891,6 +917,7 @@ pub struct ExternalRequest {
     body: Vec<u8>,
     credentials: bool,
     framing: Vec<String>,
+    frame_context: u64,
 }
 
 impl ExternalRequest {
@@ -916,6 +943,7 @@ impl ExternalRequest {
             body,
             credentials: true,
             framing: Vec::new(),
+            frame_context: 0,
         })
     }
 
@@ -923,6 +951,15 @@ impl ExternalRequest {
     pub fn with_credentials(mut self, credentials: bool) -> Self {
         self.credentials = credentials;
         self
+    }
+
+    pub fn with_frame_context(mut self, context: u64) -> Self {
+        self.frame_context = context;
+        self
+    }
+
+    pub fn frame_context(&self) -> u64 {
+        self.frame_context
     }
 
     pub fn framed_by(mut self, framing: Vec<String>) -> Self {
@@ -1834,6 +1871,7 @@ fn load_provider_request_at(
 }
 
 struct DocumentResponse {
+    frame_context: u64,
     origin_policy: ResponsePolicy,
     head: Option<Referring>,
     user_agent: Option<Arc<str>>,
@@ -1851,6 +1889,7 @@ struct DocumentResponse {
 impl Default for DocumentResponse {
     fn default() -> Self {
         Self {
+            frame_context: 0,
             head: None,
             user_agent: None,
             status: 200,
@@ -1922,6 +1961,7 @@ fn load_document(
 }
 
 pub(crate) struct FramePage {
+    pub(crate) frame_context: u64,
     pub(crate) origin_policy: ResponsePolicy,
     pub(crate) user_agent: Option<Arc<str>>,
     pub(crate) url: AppUrl,
@@ -1970,6 +2010,7 @@ pub(crate) fn load_frame_page(
         NavigationError::ResourceProvider(format!("HTML resource is not UTF-8: {error}"))
     })?;
     Ok(FramePage {
+        frame_context: served.frame_context,
         origin_policy: served.origin_policy,
         user_agent: served.user_agent,
         url,
@@ -2063,6 +2104,7 @@ fn load_provider_document_at(
     if let Some(served) = served {
         served.status = response.status();
         served.origin_policy = ResponsePolicy::from_headers(response.headers());
+        served.frame_context = response.frame_context;
         served.user_agent = response.user_agent.clone();
         served.policy = response.headers().get("content-security-policy").cloned();
         served.frame_options = response.headers().get("x-frame-options").cloned();
@@ -8619,6 +8661,9 @@ impl Browser {
 
     fn install_error_page(&mut self, url: &AppUrl, status: u16, detail: &str) {
         self.leave_page(false);
+        if let Some(frame) = &self.embedding {
+            frame.link.set_frame_context(0);
+        }
         self.last_navigation_failure = Some(NavigationFailure {
             url: url.clone(),
             status,
@@ -32524,6 +32569,7 @@ c</pre>
                 let response = ResourceResponse {
                     status,
                     extension_target: None,
+                    frame_context: 0,
                     user_agent: None,
                     mime_type: mime,
                     headers,

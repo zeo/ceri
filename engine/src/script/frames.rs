@@ -761,6 +761,7 @@ impl ScriptRuntime {
                 return None;
             }
             let page = FramePage {
+                frame_context: 0,
                 origin_policy: Default::default(),
                 user_agent: None,
                 url: url.clone(),
@@ -777,7 +778,10 @@ impl ScriptRuntime {
             &resources,
             self.resource_provider.clone().as_deref(),
             self.web_mode,
-            &request.clone().framed_by(link.origins()),
+            &request
+                .clone()
+                .framed_by(link.origins())
+                .with_frame_context(link.frame_context()),
         );
         let page = match loaded {
             Ok(page) => page,
@@ -833,6 +837,7 @@ impl ScriptRuntime {
         frame.foreign = true;
         frame.progress = FrameProgress::Loading;
         frame.link.set_sandbox(sandbox);
+        frame.link.set_frame_context(page.frame_context);
         frame.link.show(&page.url);
         self.foreign_loads.push_back(ForeignLoad {
             observation,
@@ -1053,6 +1058,7 @@ impl ScriptRuntime {
         });
         link.set_sandbox(source.sandbox);
         link.policy.replace(policy);
+        link.set_frame_context(page.as_ref().map_or(0, |p| p.frame_context));
         if let Some(page) = &page {
             link.show(&page.url);
         } else {
@@ -1297,6 +1303,7 @@ impl ScriptRuntime {
             .map_or(&self.link, |node| &self.frame_windows[&node].link);
         let link = WindowLink::within(parent, owner, source.link.name());
         link.set_sandbox(source.link.sandbox());
+        link.set_frame_context(source.link.frame_context());
         link.policy.replace(source.link.policy.borrow().clone());
         link.show(&source.page_location().unwrap_or(&self.location).borrow());
         self.frame_globals(owner, id, &inner, Some(&document));
@@ -1684,6 +1691,19 @@ impl ScriptRuntime {
     }
 
     // the frame whose script runs
+    pub(super) fn provider_in(&self, owner: Option<NodeId>) -> Option<Rc<dyn ResourceProvider>> {
+        let inner = self.resource_provider.clone()?;
+        if let Some(frame) = owner.and_then(|id| self.frame_windows.get(&id))
+            && frame.link.frame_context() != 0
+        {
+            return Some(crate::navigation::framed_provider(
+                inner,
+                frame.link.clone(),
+            ));
+        }
+        Some(inner)
+    }
+
     pub(super) fn script_frame(&self) -> Option<NodeId> {
         self.frame_of_realm(self.active_realm)
             .map(|(owner, _)| owner)
