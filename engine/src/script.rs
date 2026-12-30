@@ -2147,6 +2147,7 @@ pub struct ScriptRuntime {
     // what the last look at resized and visible elements took, which bounds how often they
     // are looked at while tasks keep coming
     observers_took: std::time::Duration,
+    resize_retry: Option<u64>,
     // document.fonts.ready while faces are on their way
     fonts_ready: Option<PromiseHandle>,
     // the sheet object of each style element, and the constructed sheets each root adopted
@@ -3721,6 +3722,7 @@ impl ScriptRuntime {
             font_sheet_faces: RefCell::new(Vec::new()),
             font_requests: Vec::new(),
             observers_took: std::time::Duration::ZERO,
+            resize_retry: None,
             fonts_ready: None,
             sheet_objects: RefCell::new(HashMap::default()),
             adopted_sheets: HashMap::default(),
@@ -6842,6 +6844,7 @@ impl ScriptRuntime {
             .iter()
             .filter(|task| self.runs(task))
             .map(|task| task.due.saturating_sub(self.clock))
+            .chain(self.resize_retry.map(|due| due.saturating_sub(self.clock)))
             .chain(
                 self.content_worlds
                     .iter()
@@ -20128,6 +20131,7 @@ impl ScriptRuntime {
             font_sheet_faces: _,
             font_requests: _,
             observers_took: _,
+            resize_retry: _,
             fonts_ready: _,
             sheet_objects: _,
             adopted_sheets: _,

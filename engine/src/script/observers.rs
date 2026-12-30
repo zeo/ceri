@@ -1,5 +1,6 @@
 // MutationObserver, ResizeObserver and IntersectionObserver: the document journals its
 // mutations for the first, and the other two compare a fresh layout at each rendering step
+use super::geometry::ResizeSizes;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::operations::{is_callable, is_primitive, plain_object};
 use super::realm::{Builder, Native};
@@ -112,6 +113,16 @@ enum ResizeBox {
     DevicePixels,
 }
 
+impl ResizeBox {
+    fn size(self, sizes: &ResizeSizes) -> (f32, f32) {
+        match self {
+            Self::Border => sizes.border,
+            Self::Content => sizes.content,
+            Self::DevicePixels => sizes.physical,
+        }
+    }
+}
+
 enum Observation {
     Mutation {
         node: NodeId,
@@ -122,6 +133,7 @@ enum Observation {
         observed: ResizeBox,
         // the last size reported, starting at zero so an empty box reports nothing
         last: (f32, f32),
+        active: Option<ResizeSizes>,
     },
     Intersection {
         node: NodeId,
@@ -539,6 +551,7 @@ impl ScriptRuntime {
                         node,
                         observed: self.resize_box(arguments.get(1))?,
                         last: (-1.0, -1.0),
+                        active: None,
                     },
                     ObserverKind::Intersection => Observation::Intersection {
                         node,
@@ -789,10 +802,6 @@ impl ScriptRuntime {
         self.document.borrow().records_mutations()
     }
 
-    fn observer_ids(&self) -> Vec<u32> {
-        self.observer_ids_where(|_| true)
-    }
-
     // in creation order
     fn observer_ids_where(&self, wanted: impl Fn(&ObserverRecord) -> bool) -> Vec<u32> {
         let mut ids = (self.observers.iter())
@@ -890,24 +899,10 @@ impl ScriptRuntime {
     pub(super) fn run_layout_observers(&mut self) -> Result<(), ScriptError> {
         self.observers
             .retain(|_, record| record.held.is_some() || record.object.is_alive());
-        let ids = self
-            .observer_ids()
-            .into_iter()
-            .filter(|id| {
-                let record = &self.observers[id];
-                record.kind != ObserverKind::Mutation && !record.observations.is_empty()
-            })
-            .collect::<Vec<_>>();
-        let (resize, intersection): (Vec<u32>, Vec<u32>) = ids
-            .into_iter()
-            .partition(|id| self.observers[id].kind == ObserverKind::Resize);
-        for id in resize {
-            let entries = self.resize_entries(id);
-            self.notify_observer(id, entries)?;
-        }
-        // every intersection observer reads the same layout before any callback runs, as the
-        // update intersection observations steps do, so a callback that changes the page
-        // does not lay it out again for each observer after it
+        self.run_resize_observers()?;
+        let intersection = self.observer_ids_where(|record| {
+            record.kind == ObserverKind::Intersection && !record.observations.is_empty()
+        });
         if intersection.is_empty() {
             return Ok(());
         }
@@ -972,37 +967,163 @@ impl ScriptRuntime {
         true
     }
 
-    fn resize_entries(&mut self, id: u32) -> Vec<Value> {
+    fn observed_sizes(&mut self, node: NodeId) -> ResizeSizes {
+        self.in_frame(node, |rt| rt.resize_sizes(node))
+            .unwrap_or_else(|| self.resize_sizes(node))
+            .unwrap_or_default()
+    }
+
+    fn gather_resizes(&mut self, id: u32, depth: usize) -> (usize, bool) {
+        let mut shallowest = usize::MAX;
+        let mut skipped = false;
         if !self.looks_again(id) {
-            return Vec::new();
+            return (shallowest, skipped);
         }
-        let nodes = self.observers[&id]
-            .observations
-            .iter()
-            .map(Observation::node)
-            .collect::<Vec<_>>();
-        let mut entries = Vec::new();
-        for (index, node) in nodes.into_iter().enumerate() {
-            let sizes = self
-                .in_frame(node, |rt| rt.resize_sizes(node))
-                .unwrap_or_else(|| self.resize_sizes(node))
-                .unwrap_or_default();
-            let Some(Observation::Resize { observed, last, .. }) = self
-                .observers
-                .get_mut(&id)
-                .and_then(|record| record.observations.get_mut(index))
+        let mut observations =
+            std::mem::take(&mut self.observers.get_mut(&id).unwrap().observations);
+        for target in &mut observations {
+            let Observation::Resize {
+                node,
+                observed,
+                last,
+                active,
+            } = target
             else {
                 continue;
             };
-            let size = match observed {
-                ResizeBox::Border => sizes.border,
-                ResizeBox::Content => sizes.content,
-                ResizeBox::DevicePixels => sizes.physical,
-            };
-            if size == *last {
+            *active = None;
+            let sizes = self.observed_sizes(*node);
+            if observed.size(&sizes) == *last {
                 continue;
             }
-            *last = size;
+            let document = self.document.borrow();
+            let level = 1 + document
+                .event_ancestors(*node)
+                .filter(|&n| document.is_element(n))
+                .count();
+            if level <= depth {
+                skipped = true;
+                continue;
+            }
+            *active = Some(sizes);
+            shallowest = shallowest.min(level);
+        }
+        let record = self.observers.get_mut(&id).unwrap();
+        record.observations = observations;
+        if skipped {
+            record.looked = Weak::new();
+        }
+        (shallowest, skipped)
+    }
+
+    fn run_resize_observers(&mut self) -> Result<(), ScriptError> {
+        if self.resize_retry.is_some_and(|due| self.clock < due) {
+            return Ok(());
+        }
+        self.resize_retry = None;
+        let mut depth = 0;
+        loop {
+            let mut ids = self.observer_ids_where(|record| {
+                record.kind == ObserverKind::Resize && !record.observations.is_empty()
+            });
+            if ids.is_empty() {
+                return Ok(());
+            }
+            let mut shallowest = usize::MAX;
+            let mut skipped = false;
+            let mut layout = self.with_pinned_measure(|rt| {
+                ids.retain(|&id| {
+                    let (level, deferred) = rt.gather_resizes(id, depth);
+                    shallowest = shallowest.min(level);
+                    skipped |= deferred;
+                    level != usize::MAX
+                });
+                rt.measure_layout()
+                    .as_ref()
+                    .map(Rc::downgrade)
+                    .unwrap_or_default()
+            });
+            if ids.is_empty() {
+                if skipped {
+                    self.resize_retry = Some(self.clock.saturating_add(self.frame_interval));
+                    let message = "ResizeObserver loop completed with undelivered notifications.";
+                    let place = super::debugger::Place {
+                        url: String::new(),
+                        line: 0,
+                        column: 0,
+                    };
+                    if !self.report_error_event(message.into(), Value::Null, place) {
+                        self.report(message);
+                    }
+                }
+                return Ok(());
+            }
+            for (index, &id) in ids.iter().enumerate() {
+                let entries = self.resize_entries(id);
+                self.notify_observer(id, entries)?;
+                if index + 1 < ids.len() {
+                    self.refresh_active_resizes(&mut layout, &ids[index + 1..]);
+                }
+            }
+            depth = shallowest;
+        }
+    }
+
+    // a synchronous geometry read in a callback can flush a newer layout before the next observer
+    fn refresh_active_resizes(&mut self, layout: &mut Weak<LayoutDocument>, ids: &[u32]) {
+        let next = self.measured.borrow().as_ref().and_then(|m| {
+            (!std::ptr::eq(layout.as_ptr(), Rc::as_ptr(&m.layout)))
+                .then(|| Rc::downgrade(&m.layout))
+        });
+        let Some(next) = next else {
+            return;
+        };
+        *layout = next;
+        let pinned = self.measure_pinned.replace(true);
+        for id in ids {
+            let Some(record) = self.observers.get_mut(id) else {
+                continue;
+            };
+            let mut targets = std::mem::take(&mut record.observations);
+            for target in &mut targets {
+                if let Observation::Resize {
+                    node,
+                    active: Some(sizes),
+                    ..
+                } = target
+                {
+                    *sizes = self.observed_sizes(*node);
+                }
+            }
+            self.observers.get_mut(id).unwrap().observations = targets;
+        }
+        self.measure_pinned.set(pinned);
+    }
+
+    fn resize_entries(&mut self, id: u32) -> Vec<Value> {
+        let Some(record) = self.observers.get_mut(&id) else {
+            return Vec::new();
+        };
+        let mut observations = std::mem::take(&mut record.observations);
+        let mut entries = Vec::new();
+        for target in &mut observations {
+            let Observation::Resize {
+                node,
+                observed,
+                last,
+                active,
+            } = target
+            else {
+                continue;
+            };
+            let Some(mut sizes) = active.take() else {
+                continue;
+            };
+            let node = *node;
+            if !self.document.borrow().is_connected(node) {
+                sizes = ResizeSizes::default();
+            }
+            *last = observed.size(&sizes);
             let entry = plain_object([
                 ("target".to_string(), self.node_value(node)),
                 ("contentRect".to_string(), self.rect_object(sizes.rect)),
@@ -1021,6 +1142,7 @@ impl ScriptRuntime {
             ]);
             entries.push(self.observer_entry("ResizeObserverEntry", entry));
         }
+        self.observers.get_mut(&id).unwrap().observations = observations;
         entries
     }
 

@@ -15861,6 +15861,77 @@ r.join('|')"#
     }
 
     #[test]
+    fn resize_observers_share_a_layout_and_repeat_only_below_the_shallowest_target() {
+        let mut browser = Browser::new(bundle(
+            r#"
+            <style>div{width:100px;height:20px}</style>
+            <div id="one"><div id="child"></div></div><div id="two"></div>
+            <script>
+                const one=document.getElementById('one'), two=document.getElementById('two');
+                const child=document.getElementById('child');
+                const watch=(node,cb)=>{
+                    const observer=new ResizeObserver(([entry])=>cb(entry.contentRect.width));
+                    observer.observe(node);
+                    return observer;
+                };
+                addEventListener('error',e=>{ console.log(e.message); e.preventDefault(); });
+                watch(one,()=>{
+                    two.style.width='140px';
+                    queueMicrotask(()=>child.style.width='120px');
+                    stopped.disconnect();
+                    restarted.unobserve(two);
+                    restarted.observe(two);
+                });
+                watch(two,w=>console.log('two '+w));
+                watch(child,w=>console.log('child '+w));
+                const stopped=watch(one,()=>console.log('stopped'));
+                const restarted=watch(two,w=>console.log('again '+w));
+            </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(16).unwrap();
+        let first = [
+            "two 100",
+            "child 100",
+            "child 120",
+            "ResizeObserver loop completed with undelivered notifications.",
+        ];
+        assert_eq!(browser.page.as_ref().unwrap().runtime.logs(), first);
+        browser.advance_time(0).unwrap();
+        assert_eq!(browser.page.as_ref().unwrap().runtime.logs(), first);
+        browser.advance_time(16).unwrap();
+        browser.advance_time(16).unwrap();
+        assert_eq!(
+            &browser.page.as_ref().unwrap().runtime.logs()[first.len()..],
+            ["two 140", "again 140"]
+        );
+    }
+
+    #[test]
+    fn resize_entries_see_layout_flushed_by_an_earlier_callback() {
+        let mut browser = Browser::new(bundle(
+            r#"
+            <div style="width:100px"></div>
+            <script>
+                const box=document.querySelector('div');
+                new ResizeObserver((_,observer)=>{
+                    observer.disconnect();
+                    box.style.width='123px';
+                    console.log(box.offsetWidth);
+                }).observe(box);
+                new ResizeObserver(([e])=>console.log(e.contentRect.width)).observe(box);
+            </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(16).unwrap();
+        browser.advance_time(16).unwrap();
+        assert_eq!(
+            browser.page.as_ref().unwrap().runtime.logs(),
+            ["123", "123"]
+        );
+    }
+
+    #[test]
     fn resize_observer_changes_box_and_reports_integral_device_pixels() {
         let mut browser = Browser::new(bundle(
             r#"<div style="width: 50px; height: 10px; border: 1px solid"></div><script>
