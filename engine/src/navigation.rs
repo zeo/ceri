@@ -617,7 +617,7 @@ impl ResourceResponse {
         &self.body
     }
 
-    pub(crate) fn into_body(self) -> Vec<u8> {
+    pub fn into_body(self) -> Vec<u8> {
         self.body
     }
 }
@@ -2052,17 +2052,15 @@ fn load_provider_document_at(
     } else {
         provider.provide_response(request)?
     };
-    let Some(response) = response else {
+    let Some(mut response) = response else {
         return Ok(None);
     };
-    if let Some(target) = response.extension_target() {
+    if let Some(target) = response.extension_target.take() {
         if served.is_some() || !request.accepts_extension_target() || response.status() != 200 {
             return Err(NavigationError::WrongOrigin);
         }
-        let mut loaded = LoadedResource::new(
-            target.clone(),
-            Resource::new(response.mime_type(), response.body().to_vec()),
-        );
+        let mut loaded =
+            LoadedResource::new(*target, Resource::new(response.mime_type, response.body));
         loaded.crossed_origins = true;
         return Ok(Some(loaded));
     }
@@ -2090,7 +2088,10 @@ fn load_provider_document_at(
         }
         return Ok(loaded);
     }
-    let resource = Resource::new(response.mime_type().to_string(), response.body().to_vec());
+    let resource = Resource::new(
+        std::mem::take(&mut response.mime_type),
+        std::mem::take(&mut response.body),
+    );
     let own_page = served.is_some()
         && request.url().is_web()
         && !resource.body.is_empty()
@@ -2105,7 +2106,7 @@ fn load_provider_document_at(
         served.status = response.status();
         served.origin_policy = ResponsePolicy::from_headers(response.headers());
         served.frame_context = response.frame_context;
-        served.user_agent = response.user_agent.clone();
+        served.user_agent = response.user_agent.take();
         served.policy = response.headers().get("content-security-policy").cloned();
         served.frame_options = response.headers().get("x-frame-options").cloned();
         served.opener_policy = response
@@ -10603,6 +10604,28 @@ mod tests {
         fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
             Ok(self.resources.get(url.path()).cloned())
         }
+    }
+
+    #[test]
+    fn navigation_keeps_the_body_allocation_from_the_provider() {
+        struct Once(Cell<Option<Resource>>);
+        impl ResourceProvider for Once {
+            fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(self.0.take())
+            }
+        }
+        let bytes = vec![b'x'; 64 * 1024];
+        let address = bytes.as_ptr();
+        let provider = Once(Cell::new(Some(Resource::new("text/html", bytes))));
+        let request = ResourceRequest::get(AppUrl::parse_web("https://example.test/").unwrap())
+            .with_top_level(true);
+        let mut served = DocumentResponse::default();
+        let page = load_provider_document_at(&provider, &request, 0, Some(&mut served), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.resource.body().as_ptr(), address);
+        assert_eq!(page.resource.mime_type(), "text/html");
+        assert_eq!(served.status, 200);
     }
 
     struct FailingProvider;
