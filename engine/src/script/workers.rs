@@ -110,10 +110,10 @@ impl ModuleSourceLoader for ExtensionScripts {
 pub(super) const EXTENSION_STEPS: u64 = 5_000_000;
 pub(super) const EXTENSION_MICROTASKS: usize = 10_000;
 
-fn extension_startup_steps(bytes: usize) -> u64 {
+pub(super) fn extension_startup_steps(bytes: usize) -> u64 {
     // large entries can unpack megabytes of bundled data before registering listeners
     (bytes as u64)
-        .saturating_mul(8)
+        .saturating_mul(10)
         .clamp(EXTENSION_STEPS, 5 * EXTENSION_STEPS)
 }
 
@@ -1370,6 +1370,27 @@ mod tests {
     use super::*;
 
     // runs a page with workers in real time until it logged as many lines as asked for
+    #[test]
+    fn large_extension_pages_leave_timer_callbacks_on_the_regular_budget() {
+        let doc = crate::dom::Document::parse("<p>Options</p>").unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(doc)));
+        runtime.enter_extension_page();
+        let source = format!(
+            "{}setTimeout(() => console.log('ready'), 0);",
+            " ".repeat(1 << 20)
+        );
+        let initial = runtime.steps;
+        runtime.execute(&source).unwrap();
+        assert_eq!(
+            runtime.step_limit,
+            Some(initial + extension_startup_steps(source.len()))
+        );
+        let before = runtime.steps;
+        assert_eq!(runtime.advance_time(1).unwrap(), 1);
+        assert_eq!(runtime.logs(), ["ready"]);
+        assert_eq!(runtime.step_limit, Some(before + EXTENSION_STEPS));
+    }
+
     #[test]
     fn large_extension_entries_get_extra_work_only_during_startup() {
         assert_eq!(extension_startup_steps(64), EXTENSION_STEPS);

@@ -843,7 +843,7 @@ impl ScriptRuntime {
         );
         let prev_gc = self.gc_safepoint_allowed;
         self.gc_safepoint_allowed = self.outermost();
-        let outcome = self.run(frame);
+        let outcome = self.run_frame(frame, true);
         self.gc_safepoint_allowed = prev_gc;
         match outcome? {
             RunResult::Return(value) => Ok(value),
@@ -893,7 +893,7 @@ impl ScriptRuntime {
         frame.scope = Some(scope);
         let prev_gc = self.gc_safepoint_allowed;
         self.gc_safepoint_allowed = self.outermost();
-        let outcome = self.run(frame);
+        let outcome = self.run_frame(frame, true);
         self.gc_safepoint_allowed = prev_gc;
         match outcome? {
             RunResult::Return(_) => Ok(None),
@@ -1171,7 +1171,7 @@ impl ScriptRuntime {
         } else {
             this
         };
-        self.enter_nested_run();
+        self.enter_nested_run(0);
         if self.nested_runs == 1 {
             crate::profile::script_entered();
         }
@@ -1315,7 +1315,7 @@ impl ScriptRuntime {
         if !self.enter_nested_stack_check(here) {
             return false;
         }
-        self.enter_nested_run();
+        self.enter_nested_run(0);
         if self.nested_runs == 1 {
             crate::profile::script_entered();
         }
@@ -2187,13 +2187,21 @@ impl ScriptRuntime {
     }
 
     pub(super) fn run(&mut self, frame: Frame) -> Result<RunResult, ScriptError> {
+        self.run_frame(frame, false)
+    }
+
+    fn run_frame(&mut self, frame: Frame, entry: bool) -> Result<RunResult, ScriptError> {
         let _heap = super::heap::enter(self.heap_id);
         let marker = 0u8;
         let here = std::hint::black_box(&marker) as *const u8 as usize;
         if !self.enter_nested_stack_check(here) {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
-        self.enter_nested_run();
+        self.enter_nested_run(if entry && self.extension_page {
+            frame.code.text.len()
+        } else {
+            0
+        });
         if self.nested_runs == 1 {
             crate::profile::script_entered();
         }
@@ -2228,11 +2236,11 @@ impl ScriptRuntime {
         result
     }
 
-    fn enter_nested_run(&mut self) {
+    fn enter_nested_run(&mut self, entry_bytes: usize) {
         if self.nested_runs == 0 {
             self.entry_realm = self.active_realm;
             if self.extension_page {
-                self.set_step_limit(Some(super::workers::EXTENSION_STEPS));
+                self.set_step_limit(Some(super::workers::extension_startup_steps(entry_bytes)));
             } else if self.interrupted
                 && self.step_limit.is_none()
                 && crate::host::interrupt::watching()
