@@ -8402,7 +8402,20 @@ impl LayoutDocument {
 
     // maps a pointer over a scrollbar thumb to the drag state that moves it
     pub(crate) fn thumb_drag_at(&self, x: f32, y: f32) -> Option<ThumbDrag> {
-        thumb_drag_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
+        let root = &self.root;
+        if !contains_point(root.rect, x, y) {
+            return None;
+        }
+        if let Some(drag) = track_press(root, (x, y), (0.0, 0.0)) {
+            return Some(drag);
+        }
+        let hit = hit_test_box(root, x, y, Some(root.rect), (0.0, 0.0))?;
+        if let Some(modal) = self.topmost_modal
+            && !self.is_hit_inside_modal_or_above(hit.within.node, modal)
+        {
+            return None;
+        }
+        track_press(hit.layout, hit.point, hit.offset)
     }
 
     #[cfg(feature = "media")]
@@ -11160,40 +11173,13 @@ fn resize_grip_box(
     contains_point(grip, x, y).then_some((layout_box.node, layout_box.resize))
 }
 
-fn thumb_drag_box(
+fn track_press(
     layout_box: &LayoutBox,
-    x: f32,
-    y: f32,
-    clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    (x, y): (f32, f32),
+    visual_offset: (f32, f32),
 ) -> Option<ThumbDrag> {
-    if let Some(clip) = clip
-        && !contains_point(clip, x, y)
-    {
+    if !layout_box.is_document() && layout_box.overflow != Overflow::Auto {
         return None;
-    }
-    let (x, y) = local_point(layout_box, ancestor_offset, x, y)?;
-    let clip = if layout_box.transform.is_some() {
-        None
-    } else {
-        clip
-    };
-    let visual_offset = visual_offset_for(layout_box, ancestor_offset);
-    let rect = visual_rect_for(layout_box, ancestor_offset);
-    if inside_overflow_corners(layout_box, rect, x, y) {
-        let child_clip = if layout_box.overflow.clips() || layout_box.is_document() {
-            intersect_rect(
-                clip,
-                translate_rect(overflow_clip_rect(layout_box), visual_offset),
-            )
-        } else {
-            clip
-        };
-        for child in &layout_box.children {
-            if let Some(target) = thumb_drag_box(child, x, y, child_clip, visual_offset) {
-                return Some(target);
-            }
-        }
     }
     let metrics = scrollbar_metrics(layout_box);
     for (track_rect, vertical) in [
@@ -45439,6 +45425,37 @@ mod tests {
         };
         assert_eq!(widths("stretch"), [150.0, 400.0]);
         assert_eq!(widths("center"), [150.0, 90.0]);
+    }
+
+    #[test]
+    fn only_the_frontmost_scrollbar_can_take_a_press() {
+        let doc =
+            Document::parse_markup("<div id=a><p></p></div><div id=b><p></p></div><aside></aside>")
+                .unwrap();
+        let scroller = |rules: &str| {
+            let sheet=Stylesheet::parse(&format!("*{{margin:0}}div{{position:absolute;top:16px;left:16px;width:200px;height:200px;overflow:auto}}p{{height:800px}}{rules}")).unwrap();
+            let tree = layout(
+                &doc,
+                &sheet,
+                Size {
+                    width: 640.0,
+                    height: 480.0,
+                },
+            );
+            tree.thumb_drag_at(210.0, 160.0).map(|d| d.node)
+        };
+        let a = doc.find_element_by_id("a");
+        let b = doc.find_element_by_id("b");
+        assert_eq!(scroller(""), b);
+        assert_eq!(scroller("#a{z-index:2}"), a);
+        assert_eq!(scroller("#b{pointer-events:none}"), a);
+        assert_eq!(scroller("div{pointer-events:none}"), None);
+        assert_eq!(scroller("div{visibility:hidden}"), None);
+        assert_eq!(scroller("div{clip-path:inset(0 40px 0 0)}"), None);
+        assert_eq!(
+            scroller("aside{position:fixed;left:180px;top:16px;width:36px;height:200px;z-index:3}"),
+            None
+        );
     }
 
     #[test]
