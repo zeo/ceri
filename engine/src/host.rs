@@ -3474,9 +3474,9 @@ impl EngineHost {
         self.browser.sample_transitions(self.viewport)?;
         self.browser.follow_caret(self.viewport)?;
         self.browser.settle_scroll(self.viewport)?;
-        let (canvas, planes) = self
-            .browser
-            .paint_planes(self.viewport, self.scale, self.planes)?;
+        let (canvas, planes) =
+            self.browser
+                .render_planes(self.viewport, self.scale, self.planes)?;
         let frame = Frame {
             sequence: self.next_frame,
             viewport: self.viewport,
@@ -5211,6 +5211,66 @@ mod tests {
             document.borrow().element_text_content(status).as_deref(),
             Some("high")
         );
+    }
+
+    #[test]
+    fn repaint_retargets_a_stationary_pointer_without_a_move() {
+        let browser = Browser::new(bundle(
+            r#"
+            <style>
+                body { margin: 0 }
+                #a, #b { position: absolute; top: 10px; left: 10px; width: 70px; height: 70px }
+                #a { background: red }
+                #b { background: blue; pointer-events: none; cursor: pointer }
+            </style>
+            <div id="a"></div><div id="b"></div>
+            <script>
+                const a=document.getElementById('a'),b=document.getElementById('b');
+                const seen=[];
+                for (const el of [a,b]) for (const event of ['pointermove','mousemove','pointerover','pointerout','pointerenter','pointerleave','mouseover','mouseout','mouseenter','mouseleave']) {
+                    el.addEventListener(event,e=>seen.push(event+':'+el.id+':'+(e.relatedTarget?.id||'')+':'+e.clientX));
+                }
+                a.onclick=()=>b.style.pointerEvents='auto';
+                b.onpointerenter=()=>document.title='over';
+            </script>"#,
+        ));
+        let mut host = EngineHost::new(
+            browser,
+            Size {
+                width: 320.,
+                height: 180.,
+            },
+        );
+        host.navigate("https://app.ceri.invalid/").unwrap();
+        host.render().unwrap();
+        let pointer = (23., 34.);
+        host.input(InputEvent::PointerMove {
+            x: pointer.0,
+            y: pointer.1,
+        })
+        .unwrap();
+        host.render().unwrap();
+        host.evaluate("seen.length=0").unwrap();
+        host.input(InputEvent::Click {
+            x: pointer.0,
+            y: pointer.1,
+        })
+        .unwrap();
+        let frame = host.render().unwrap().unwrap();
+        assert_eq!(
+            host.evaluate("seen.splice(0).join(',')").unwrap(),
+            "pointerout:a:b:23,pointerleave:a:b:23,pointerover:b:a:23,pointerenter:b:a:23,mouseout:a:b:23,mouseleave:a:b:23,mouseover:b:a:23,mouseenter:b:a:23"
+        );
+        assert_eq!(frame.title.as_deref(), Some("over"));
+        host.evaluate("b.style.display='none'").unwrap();
+        host.render().unwrap();
+        assert_eq!(
+            host.evaluate("seen.splice(0).join(',')").unwrap(),
+            "pointerout:b:a:23,pointerleave:b:a:23,pointerover:a:b:23,pointerenter:a:b:23,mouseout:b:a:23,mouseleave:b:a:23,mouseover:a:b:23,mouseenter:a:b:23"
+        );
+        host.evaluate("a.textContent='same box'").unwrap();
+        host.render().unwrap();
+        assert_eq!(host.evaluate("seen.length").unwrap(), "0");
     }
 
     #[test]

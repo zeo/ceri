@@ -3687,28 +3687,29 @@ impl ScriptRuntime {
             (previous, next, chain(previous), chain(next))
         };
         let mut handled = false;
-        let mut fire = |runtime: &mut Self, node: NodeId, names: [&str; 2], related| {
-            for name in names {
-                let fields = HostEventFields {
-                    related_target: Some(runtime.optional_node_value(related)),
-                    ..HostEventFields::default()
-                };
-                handled |= runtime
-                    .fire(ListenerTarget::Node(node), name, fields)?
-                    .handled;
-            }
+        let mut fire = |node: NodeId, name: &str, related| {
+            let fields = HostEventFields {
+                related_target: Some(self.optional_node_value(related)),
+                ..HostEventFields::default()
+            };
+            handled |= self.fire(ListenerTarget::Node(node), name, fields)?.handled;
             Ok::<(), ScriptError>(())
         };
-        if let Some(previous) = previous {
-            fire(self, previous, ["pointerout", "mouseout"], next)?;
-            for &node in left.iter().filter(|node| !entered.contains(node)) {
-                fire(self, node, ["pointerleave", "mouseleave"], next)?;
+        for [out, leave, over, enter] in [
+            ["pointerout", "pointerleave", "pointerover", "pointerenter"],
+            ["mouseout", "mouseleave", "mouseover", "mouseenter"],
+        ] {
+            if let Some(previous) = previous {
+                fire(previous, out, next)?;
+                for &node in left.iter().filter(|node| !entered.contains(node)) {
+                    fire(node, leave, next)?;
+                }
             }
-        }
-        if let Some(next) = next {
-            fire(self, next, ["pointerover", "mouseover"], previous)?;
-            for &node in entered.iter().rev().filter(|node| !left.contains(node)) {
-                fire(self, node, ["pointerenter", "mouseenter"], previous)?;
+            if let Some(next) = next {
+                fire(next, over, previous)?;
+                for &node in entered.iter().rev().filter(|node| !left.contains(node)) {
+                    fire(node, enter, previous)?;
+                }
             }
         }
         self.drain_microtasks()?;

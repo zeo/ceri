@@ -2671,6 +2671,8 @@ pub struct Browser {
     embedded_hover: Option<NodeId>,
     embedded_press: Option<embedded::EmbeddedPress>,
     hovered_node: Option<NodeId>,
+    hover_point: Option<(f32, f32)>,
+    hover_layout: std::rc::Weak<LayoutDocument>,
     // the iframe under the pointer and the node of its document there
     hovered_in_frame: Option<(NodeId, NodeId)>,
     // the iframe a button went down in, which hears the pointer until the click after the release
@@ -3215,6 +3217,8 @@ impl Browser {
             embedded_hover: None,
             embedded_press: None,
             hovered_node: None,
+            hover_point: None,
+            hover_layout: std::rc::Weak::new(),
             hovered_in_frame: None,
             frame_press: None,
             #[cfg(feature = "media")]
@@ -4770,6 +4774,8 @@ impl Browser {
 
     fn forget_pointer(&mut self) {
         self.hovered_node = None;
+        self.hover_point = None;
+        self.hover_layout = std::rc::Weak::new();
         self.hovered_in_frame = None;
         self.frame_press = None;
         #[cfg(feature = "media")]
@@ -6315,9 +6321,15 @@ impl Browser {
         event: &str,
     ) -> Result<bool, NavigationError> {
         let started = std::time::Instant::now();
-        let (x, y) = self.unzoom_point(x, y);
         let layout = self.layout(viewport)?;
-        let node = self.input_hit(viewport, x, y)?;
+        if event == "pointermove" {
+            self.hover_point = ((0.0..viewport.width).contains(&x)
+                && (0.0..viewport.height).contains(&y))
+            .then_some((x, y));
+            self.hover_layout = Rc::downgrade(&layout);
+        }
+        let (x, y) = self.unzoom_point(x, y);
+        let node = self.hit_in_layout(&layout, viewport, x, y);
         let ended = self.frame_press.is_some_and(|press| press.released);
         if event == "pointerdown" && self.frame_press.is_none_or(|press| press.released)
             || event == "pointermove" && ended
@@ -7001,6 +7013,48 @@ impl Browser {
 
     // the node a pointer at the point lands on, looking through inert content
     // moves the hover to a node of the page, or of the document an iframe shows
+    fn settle_hover(
+        &mut self,
+        viewport: Size,
+        layout: &Rc<LayoutDocument>,
+    ) -> Result<bool, NavigationError> {
+        let Some((x, y)) = self.hover_point else {
+            return Ok(false);
+        };
+        if std::ptr::eq(self.hover_layout.as_ptr(), Rc::as_ptr(layout))
+            || self.pointer_locked()
+            || self.dragging()
+            || self.menu_is_open()
+            || self.frame_press.is_some_and(|press| !press.released)
+            || self
+                .page
+                .as_ref()
+                .is_some_and(|page| page.runtime.pointer_captor().is_some())
+        {
+            return Ok(false);
+        }
+        self.hover_layout = Rc::downgrade(layout);
+        let (x, y) = self.unzoom_point(x, y);
+        let node = self.hit_in_layout(layout, viewport, x, y);
+        let inner = match node {
+            Some(owner) => self.frame_hit_at(viewport, owner, (x, y), false)?,
+            None => None,
+        };
+        let owner = inner.as_ref().map(|inner| inner.owner);
+        let hit = inner.as_ref().map(|inner| inner.node).or(node);
+        let thumb = layout
+            .thumb_drag_at(x, y)
+            .filter(|drag| drag.page == 0.0)
+            .map(|drag| drag.node);
+        let thumb_changed = std::mem::replace(&mut self.hovered_thumb, thumb) != thumb;
+        let changed = self.hover(layout, owner, hit, (x, y))?;
+        self.cursor = inner.map_or_else(|| layout.cursor_at(x, y), |inner| inner.cursor);
+        if changed {
+            self.process_pending_navigation()?;
+        }
+        Ok(changed || thumb_changed)
+    }
+
     fn hover(
         &mut self,
         layout: &LayoutDocument,
@@ -7118,7 +7172,17 @@ impl Browser {
 
     fn input_hit(&self, viewport: Size, x: f32, y: f32) -> Result<Option<NodeId>, NavigationError> {
         let layout = self.layout(viewport)?;
-        Ok(match &self.page {
+        Ok(self.hit_in_layout(&layout, viewport, x, y))
+    }
+
+    fn hit_in_layout(
+        &self,
+        layout: &LayoutDocument,
+        viewport: Size,
+        x: f32,
+        y: f32,
+    ) -> Option<NodeId> {
+        match &self.page {
             Some(page) => {
                 let document = page.document.borrow();
                 let view = self.effective_viewport(viewport);
@@ -7129,7 +7193,7 @@ impl Browser {
                     .or_else(|| document.document_element().filter(|_| within))
             }
             None => layout.hit_test(x, y),
-        })
+        }
     }
 
     pub fn layout(&self, viewport: Size) -> Result<Rc<LayoutDocument>, NavigationError> {
@@ -7516,8 +7580,30 @@ impl Browser {
         device_pixel_ratio: f32,
         planes: bool,
     ) -> Result<(Arc<Canvas>, Vec<crate::paint::PlaneFrame>), NavigationError> {
+        self.paint_layout(self.layout(viewport)?, device_pixel_ratio, planes)
+    }
+
+    pub(crate) fn render_planes(
+        &mut self,
+        viewport: Size,
+        device_pixel_ratio: f32,
+        planes: bool,
+    ) -> Result<(Arc<Canvas>, Vec<crate::paint::PlaneFrame>), NavigationError> {
+        let mut layout = self.layout(viewport)?;
+        if self.settle_hover(viewport, &layout)? {
+            layout = self.layout(viewport)?;
+            self.hover_layout = Rc::downgrade(&layout);
+        }
+        self.paint_layout(layout, device_pixel_ratio, planes)
+    }
+
+    fn paint_layout(
+        &self,
+        layout: Rc<LayoutDocument>,
+        device_pixel_ratio: f32,
+        planes: bool,
+    ) -> Result<(Arc<Canvas>, Vec<crate::paint::PlaneFrame>), NavigationError> {
         let _profile = crate::profile::scope("frame: paint");
-        let layout = self.layout(viewport)?;
         #[cfg(feature = "media")]
         let layout = match &self.page {
             Some(page) => {
