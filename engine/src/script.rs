@@ -4273,11 +4273,22 @@ impl ScriptRuntime {
             Ok(inserted) => inserted,
             Err(error) => return Err(self.dom_error(error)),
         };
+        self.after_insert(parent, node, old_parent, &inserted)?;
+        Ok(inserted)
+    }
+
+    fn after_insert(
+        &mut self,
+        parent: NodeId,
+        node: NodeId,
+        old_parent: Option<NodeId>,
+        inserted: &[NodeId],
+    ) -> Result<(), ScriptError> {
         if self.document.borrow().has_iframes {
-            self.prepare_frame_trees(&inserted);
+            self.prepare_frame_trees(inserted);
         }
         #[cfg(feature = "media")]
-        self.media_children_inserted(parent, &inserted);
+        self.media_children_inserted(parent, inserted);
         match old_parent {
             Some(old_parent) => self.refresh_select_state_after_move(old_parent, node),
             None => {
@@ -4290,7 +4301,7 @@ impl ScriptRuntime {
                     let mut found_script = false;
                     let mut found_link = false;
                     let mut stack = Vec::new();
-                    for &child in &inserted {
+                    for &child in inserted {
                         if let Some(element) = document.element(child) {
                             if element.name == "select" {
                                 found_select = true;
@@ -4335,22 +4346,22 @@ impl ScriptRuntime {
                     (found_select, in_select, found_script, found_link)
                 };
                 if has_select || parent_in_select {
-                    for &child in &inserted {
+                    for &child in inserted {
                         self.refresh_select_state_after_append(parent, child);
                     }
                 }
                 if has_script {
-                    self.prepare_inserted_scripts(&inserted)?;
+                    self.prepare_inserted_scripts(inserted)?;
                 }
                 if has_link {
-                    self.prepare_inserted_links(&inserted);
+                    self.prepare_inserted_links(inserted);
                 }
-                return Ok(inserted);
+                return Ok(());
             }
         }
-        self.prepare_inserted_scripts(&inserted)?;
-        self.prepare_inserted_links(&inserted);
-        Ok(inserted)
+        self.prepare_inserted_scripts(inserted)?;
+        self.prepare_inserted_links(inserted);
+        Ok(())
     }
 
     pub fn execute_scripts(&mut self) -> Result<(), ScriptError> {
@@ -10796,10 +10807,8 @@ impl ScriptRuntime {
     }
 
     fn set_inner_text(&mut self, node: NodeId, text: &str) -> Result<(), ScriptError> {
-        self.replace_children_quietly(node, None)?;
         let fragment = self.rendered_text_fragment(text);
-        self.insert_node(node, fragment, None)?;
-        Ok(())
+        self.replace_children(node, Some(fragment), true)
     }
 
     // outerText replaces the element with the text and joins it to the text either side
@@ -10857,13 +10866,25 @@ impl ScriptRuntime {
         Ok(true)
     }
 
-    // swaps every child of a node for one node or fragment, the way innerHTML and
-    // textContent replace content without firing removal steps for each child
     fn replace_children_quietly(
         &mut self,
         parent: NodeId,
         replacement: Option<NodeId>,
     ) -> Result<(), ScriptError> {
+        self.replace_children(parent, replacement, false)
+    }
+
+    fn replace_children(
+        &mut self,
+        parent: NodeId,
+        replacement: Option<NodeId>,
+        activate: bool,
+    ) -> Result<(), ScriptError> {
+        if self.composition.as_ref().is_some_and(|c| {
+            c.node != parent && self.document.borrow().is_inclusive_ancestor(parent, c.node)
+        }) {
+            self.composition_cancel()?;
+        }
         if self.focused_element.is_some_and(|focused| {
             focused != parent
                 && self
@@ -10886,30 +10907,24 @@ impl ScriptRuntime {
             self.gc_inhibit -= 1;
         }
         let mut document = self.document.borrow_mut();
-        let keep_order = document.records_mutations() || document.has_shadow_roots();
-        let children = document.children(parent).to_vec();
-        if keep_order {
-            for child in children {
-                document.remove(child);
-            }
-        } else {
-            // detach from the tail so siblings.remove stays O(1) when removal order is unobserved
-            for child in children.into_iter().rev() {
-                document.remove(child);
-            }
+        let old_parent = replacement
+            .and_then(|node| document.parent(node))
+            .filter(|&source| source != parent);
+        let result = document.replace_all(parent, replacement);
+        let has_iframes = document.has_iframes;
+        drop(document);
+        let inserted = result.map_err(|error| self.dom_error(error))?;
+        if let Some(node) = replacement
+            && activate
+        {
+            self.refresh_select_state_after_remove(parent);
+            return self.after_insert(parent, node, old_parent, &inserted);
         }
-        if let Some(replacement) = replacement {
-            let inserted = document
-                .append_child(parent, replacement)
-                .expect("a new node always fits under an element");
-            let has_iframes = document.has_iframes;
-            drop(document);
-            if has_iframes {
-                self.prepare_frame_trees(&inserted);
-            }
-            #[cfg(feature = "media")]
-            self.media_children_inserted(parent, &inserted);
+        if has_iframes {
+            self.prepare_frame_trees(&inserted);
         }
+        #[cfg(feature = "media")]
+        self.media_children_inserted(parent, &inserted);
         Ok(())
     }
 
@@ -13675,11 +13690,7 @@ impl ScriptRuntime {
                 if let Err(error) = checked {
                     return Err(self.dom_error(error));
                 }
-                let old_children = self.document.borrow().children(parent.id).to_vec();
-                for child in old_children {
-                    self.remove_node(child)?;
-                }
-                self.insert_node(parent.id, node, None)?;
+                self.replace_children(parent.id, Some(node), true)?;
                 Ok(Value::Undefined)
             }
             Builtin::ElementBefore(anchor) => {

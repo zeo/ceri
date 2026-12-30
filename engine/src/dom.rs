@@ -3594,6 +3594,63 @@ impl Document {
         reference: Option<NodeId>,
     ) -> Result<Vec<NodeId>, DomError> {
         self.validate_insertion(parent, node, reference)?;
+        self.insert_validated(parent, node, reference, true)
+    }
+
+    pub(crate) fn replace_all(
+        &mut self,
+        parent: NodeId,
+        node: Option<NodeId>,
+    ) -> Result<Vec<NodeId>, DomError> {
+        if let Some(node) = node {
+            self.validate_insertion(parent, node, None)?;
+            // keep the source ancestors for a move out of a subtree about to be detached
+            if let Some(source) = self.parent(node)
+                && source != parent
+                && self.is_inclusive_ancestor(parent, source)
+            {
+                self.detach_raw(node);
+            }
+        }
+        let removed = self.children(parent).to_vec();
+        let detach = |document: &mut Self, child| {
+            document.detach_recorded(child, false);
+            document.orphans.push(child);
+        };
+        if self.has_shadow_roots() {
+            for &child in &removed {
+                detach(self, child);
+            }
+        } else {
+            for &child in removed.iter().rev() {
+                detach(self, child);
+            }
+        }
+        let added = match node {
+            Some(node) => self.insert_validated(parent, node, None, false)?,
+            None => Vec::new(),
+        };
+        if (!removed.is_empty() || !added.is_empty()) && self.records_mutations() {
+            self.record(
+                parent,
+                Mutation::ChildList {
+                    added: added.clone(),
+                    removed,
+                    previous: None,
+                    next: None,
+                },
+            );
+        }
+        Ok(added)
+    }
+
+    fn insert_validated(
+        &mut self,
+        parent: NodeId,
+        node: NodeId,
+        reference: Option<NodeId>,
+        record: bool,
+    ) -> Result<Vec<NodeId>, DomError> {
         let from_fragment = matches!(self.kind(node), Some(NodeKind::Fragment));
         let inserted = if from_fragment {
             self.listing_mut(node)
@@ -3634,6 +3691,17 @@ impl Document {
                             boundary.offset = 0;
                         }
                     });
+                }
+                if self.records_mutations() {
+                    self.record(
+                        node,
+                        Mutation::ChildList {
+                            added: Vec::new(),
+                            removed: inserted.clone(),
+                            previous: None,
+                            next: None,
+                        },
+                    );
                 }
                 self.deal_out_anew(node, &inserted);
                 if !self.frame_hosts.is_empty() {
@@ -3703,7 +3771,7 @@ impl Document {
         }
         self.deal_out_anew(parent, &inserted);
         let count = inserted.len();
-        if !inserted.is_empty() && self.records_mutations() {
+        if record && !inserted.is_empty() && self.records_mutations() {
             let siblings = self.children(parent);
             let previous = index.checked_sub(1).map(|previous| siblings[previous]);
             let next = siblings.get(index + count).copied();

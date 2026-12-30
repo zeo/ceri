@@ -1287,6 +1287,43 @@ fn renewing_one_registration_clears_only_its_removed_subtrees() {
 }
 
 #[test]
+fn replacing_children_orders_fragment_and_parent_records() {
+    let document = Rc::new(RefCell::new(
+        Document::parse("<main><b>first</b><i>second</i></main>").unwrap(),
+    ));
+    let mut runtime = ScriptRuntime::new(document);
+    runtime.execute(r#"
+    const root=document.querySelector("main"), first=root.firstChild.firstChild;
+    const frag=document.createDocumentFragment();
+    frag.append(document.createElement('a'),document.createElement('u'));
+    const o=new MutationObserver(()=>{});
+    for(const node of [root,frag])o.observe(node,{childList:true,subtree:true,characterDataOldValue:true});
+    const names=nodes=>Array.from(nodes,n=>n.nodeName).join(',');
+    const read=()=>console.log(o.takeRecords().map(r=>[r.target.nodeName,names(r.removedNodes),names(r.addedNodes),r.previousSibling,r.nextSibling,r.oldValue].join('/')).join('|'));
+    root.replaceChildren(frag);
+    first.data='changed';
+    read();
+    root.innerHTML="<sup>x</sup><b>y</b>";
+    read();
+    root.textContent="new";
+    read();
+    root.replaceChildren(root.firstChild);
+    read();
+    root.replaceChildren();root.replaceChildren();read();
+ "#).unwrap();
+    assert_eq!(
+        runtime.logs(),
+        [
+            "#document-fragment/A,U////|MAIN/B,I/A,U///|#text/////first",
+            "MAIN/A,U/SUP,B///",
+            "MAIN/SUP,B/#text///",
+            "MAIN/#text/#text///",
+            "MAIN/#text////",
+        ]
+    );
+}
+
+#[test]
 fn text_journals_use_the_current_options_across_isolated_worlds() {
     let doc = Rc::new(RefCell::new(Document::parse("<main>first</main>").unwrap()));
     let mut page = ScriptRuntime::new(doc.clone());
