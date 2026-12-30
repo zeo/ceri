@@ -511,6 +511,15 @@ impl FontFace {
         if let Some(&varied) = self.advances.borrow().get(&glyph) {
             return varied;
         }
+        // composite glyphs can use a component's metrics instead of their own variation delta
+        #[cfg(windows)]
+        if let Some(varied) = self
+            .directwrite(false, false)
+            .and_then(|face| crate::dwrite::design_advance(&face, glyph))
+        {
+            self.advances.borrow_mut().insert(glyph, varied);
+            return varied;
+        }
         let delta = variations
             .advance_delta(&self.data, glyph, &self.coordinates)
             .or_else(|| {

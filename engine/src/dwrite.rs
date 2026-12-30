@@ -302,6 +302,12 @@ pub(crate) fn gdi_size(size: f32) -> f32 {
     }
 }
 
+pub(crate) fn design_advance(face: &IDWriteFontFace, glyph: u16) -> Option<f32> {
+    let mut metric = DWRITE_GLYPH_METRICS::default();
+    unsafe { face.GetDesignGlyphMetrics(&glyph, 1, &mut metric, false) }.ok()?;
+    Some(metric.advanceWidth as f32)
+}
+
 pub(crate) fn fitted_advances(
     face: &FontFace,
     dwrite: &IDWriteFontFace,
