@@ -906,7 +906,7 @@ pub struct Document {
     mutations: Option<MutationJournal>,
     content_journals: LiveReferences<MutationJournal>,
     // the same changes for custom element reactions, recorded once an element is defined
-    element_changes: Option<Vec<MutationEntry>>,
+    element_changes: Option<Vec<(MutationEntry, bool)>>,
     content_security_policy: Rc<crate::csp::Policies>,
     content_css: HashMap<NodeId, Vec<String>>,
     meta_referrers: RefCell<MetaReferrers>,
@@ -2563,6 +2563,13 @@ impl Document {
     }
 
     pub fn take_element_changes(&mut self) -> Vec<MutationEntry> {
+        self.take_element_reactions()
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect()
+    }
+
+    pub(crate) fn take_element_reactions(&mut self) -> Vec<(MutationEntry, bool)> {
         self.element_changes
             .as_mut()
             .map(std::mem::take)
@@ -2573,17 +2580,36 @@ impl Document {
         if !self.records_mutations() {
             return;
         }
+        let text = matches!(mutation, Mutation::CharacterData { .. });
+        // lifecycle callbacks follow the host chain, mutation observers stay in their tree
+        let ancestry = (!text && self.element_changes.is_some())
+            .then(|| self.composed_ancestors(target).collect());
+        if let (Some(ancestors), Some(changes)) = (ancestry, &mut self.element_changes) {
+            if self.mutations.is_none() && self.content_journals.0.is_empty() {
+                changes.push((
+                    MutationEntry {
+                        target,
+                        ancestors,
+                        mutation,
+                    },
+                    false,
+                ));
+                return;
+            }
+            changes.push((
+                MutationEntry {
+                    target,
+                    ancestors,
+                    mutation: mutation.clone(),
+                },
+                false,
+            ));
+        }
         let entry = MutationEntry {
             target,
             ancestors: self.ancestors(target).collect(),
             mutation,
         };
-        let text = matches!(entry.mutation, Mutation::CharacterData { .. });
-        if let Some(changes) = self.element_changes.as_mut()
-            && !text
-        {
-            changes.push(entry.clone());
-        }
         self.content_journals.0.retain(|weak| {
             let Some(journal) = weak.upgrade() else {
                 return false;
@@ -3654,6 +3680,60 @@ impl Document {
     ) -> Result<Vec<NodeId>, DomError> {
         self.validate_insertion(parent, node, reference)?;
         self.insert_validated(parent, node, reference, true)
+    }
+
+    pub(crate) fn replace_child(
+        &mut self,
+        parent: NodeId,
+        node: NodeId,
+        old: NodeId,
+    ) -> Result<Vec<NodeId>, DomError> {
+        self.validate_insertion(parent, node, Some(old))?;
+        if old == node {
+            return self.insert_validated(parent, node, Some(old), true);
+        }
+        self.detach_raw(node);
+        let previous = self.sibling(old, false);
+        let next = self.sibling(old, true);
+        self.detach_recorded(old, false);
+        self.orphans.push(old);
+        let added = self.insert_validated(parent, node, next, false)?;
+        if self.records_mutations() {
+            self.record(
+                parent,
+                Mutation::ChildList {
+                    added: added.clone(),
+                    removed: vec![old],
+                    previous,
+                    next,
+                },
+            );
+        }
+        Ok(added)
+    }
+
+    pub(crate) fn move_before(
+        &mut self,
+        parent: NodeId,
+        node: NodeId,
+        reference: Option<NodeId>,
+    ) -> Result<Vec<NodeId>, DomError> {
+        if self.parent(node).is_none()
+            || self.shadow_including_root(node) != self.shadow_including_root(parent)
+            || self
+                .composed_ancestors(parent)
+                .any(|ancestor| ancestor == node)
+        {
+            return Err(DomError::HierarchyRequest);
+        }
+        let start = self.element_changes.as_ref().map_or(0, Vec::len);
+        let inserted = self.insert_before(parent, node, reference)?;
+        if let Some(changes) = &mut self.element_changes {
+            for (_, moved) in &mut changes[start..] {
+                *moved = true;
+            }
+        }
+        Ok(inserted)
     }
 
     pub(crate) fn replace_all(

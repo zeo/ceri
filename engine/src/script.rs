@@ -1999,6 +1999,8 @@ pub struct ScriptRuntime {
     custom_registered: usize,
     // custom elements by the index of their definition
     custom_states: HashMap<NodeId, usize>,
+    failed_custom: HashSet<NodeId>,
+    custom_reactions: HashMap<NodeId, VecDeque<custom::Reaction>>,
     // counts changes to custom_states, which keys the set :defined reads
     custom_version: u64,
     custom_elements: RefCell<Option<(u64, Shared<BTreeSet<NodeId>>)>>,
@@ -3620,6 +3622,8 @@ impl ScriptRuntime {
             custom_definitions: Vec::new(),
             custom_registered: 0,
             custom_states: HashMap::default(),
+            failed_custom: HashSet::default(),
+            custom_reactions: HashMap::default(),
             custom_version: 0,
             custom_elements: RefCell::new(None),
             internals: HashMap::default(),
@@ -4002,7 +4006,8 @@ impl ScriptRuntime {
 
     // frees detached trees that no script value reaches, along with their runtime state
     fn collect_detached_nodes(&mut self) {
-        if self.is_content_script
+        if !self.custom_reactions.is_empty()
+            || self.is_content_script
             || self
                 .content_worlds
                 .iter()
@@ -4103,6 +4108,7 @@ impl ScriptRuntime {
             self.held_targets.remove(&animation);
         }
         self.custom_states.retain(|node, _| !gone(*node));
+        self.failed_custom.retain(|node| !gone(*node));
         self.custom_version += 1;
         self.internals.retain(|node, _| !gone(*node));
         self.forget_adopted(&nodes);
@@ -4185,6 +4191,14 @@ impl ScriptRuntime {
         let Some(parent) = self.document.borrow().parent(node) else {
             return Ok(());
         };
+        self.before_remove(node)?;
+        if self.document.borrow_mut().remove(node).is_some() {
+            self.refresh_select_state_after_remove(parent);
+        }
+        Ok(())
+    }
+
+    fn before_remove(&mut self, node: NodeId) -> Result<(), ScriptError> {
         let inside = |document: &Document, candidate: NodeId| {
             document.is_inclusive_ancestor(node, candidate)
         };
@@ -4203,11 +4217,29 @@ impl ScriptRuntime {
             self.blur_focused()?;
         }
         self.leave_frames_in(node);
-        if self.document.borrow_mut().remove(node).is_none() {
-            return Ok(());
-        }
-        self.refresh_select_state_after_remove(parent);
         Ok(())
+    }
+
+    fn replace_node(
+        &mut self,
+        parent: NodeId,
+        node: NodeId,
+        old: NodeId,
+    ) -> Result<Vec<NodeId>, ScriptError> {
+        let checked = self
+            .document
+            .borrow()
+            .validate_insertion(parent, node, Some(old));
+        if let Err(error) = checked {
+            return Err(self.dom_error(error));
+        }
+        self.before_remove(old)?;
+        let old_parent = self.document.borrow().parent(node);
+        let result = self.document.borrow_mut().replace_child(parent, node, old);
+        let added = result.map_err(|error| self.dom_error(error))?;
+        self.refresh_select_state_after_remove(parent);
+        self.after_insert(parent, node, old_parent, &added)?;
+        Ok(added)
     }
 
     fn node_argument(
@@ -10865,8 +10897,7 @@ impl ScriptRuntime {
                 .append_child(fragment, empty)
                 .expect("a new node always fits under a fragment");
         }
-        let inserted = self.insert_node(parent, fragment, Some(node))?;
-        self.remove_node(node)?;
+        let inserted = self.replace_node(parent, fragment, node)?;
         let (Some(&first), Some(&last)) = (inserted.first(), inserted.last()) else {
             return Ok(());
         };
@@ -10944,10 +10975,22 @@ impl ScriptRuntime {
             }
             self.gc_inhibit -= 1;
         }
-        let mut document = self.document.borrow_mut();
+        let document = self.document.borrow();
         let old_parent = replacement
             .and_then(|node| document.parent(node))
             .filter(|&source| source != parent);
+        // a child promoted out of a removed subtree disconnects in its original tree position
+        let promoted = old_parent.is_some_and(|source| {
+            self.has_custom_elements() && document.is_inclusive_ancestor(parent, source)
+        });
+        drop(document);
+        let order = promoted.then(|| {
+            self.custom_subtree(parent)
+                .into_iter()
+                .filter(|&node| node != parent)
+                .collect()
+        });
+        let mut document = self.document.borrow_mut();
         let result = document.replace_all(parent, replacement);
         let has_iframes = document.has_iframes;
         drop(document);
@@ -10956,7 +10999,11 @@ impl ScriptRuntime {
             && activate
         {
             self.refresh_select_state_after_remove(parent);
-            return self.after_insert(parent, node, old_parent, &inserted);
+            self.after_insert(parent, node, old_parent, &inserted)?;
+            if let Some(order) = order {
+                self.run_ordered_reactions(order)?;
+            }
+            return Ok(());
         }
         if has_iframes {
             self.prepare_frame_trees(&inserted);
@@ -10984,8 +11031,7 @@ impl ScriptRuntime {
             )));
         }
         let fragment = self.parse_fragment_in(parent, &source)?;
-        self.insert_node(parent, fragment, Some(target))?;
-        self.remove_node(target)?;
+        self.replace_node(parent, fragment, target)?;
         Ok(true)
     }
 
@@ -13758,17 +13804,7 @@ impl ScriptRuntime {
                 let reference = self.viable_next_sibling(anchor.id, &arguments);
                 let node = self.nodes_from_arguments(&arguments)?;
                 if self.document.borrow().parent(anchor.id) == Some(parent) {
-                    let checked =
-                        self.document
-                            .borrow()
-                            .validate_insertion(parent, node, Some(anchor.id));
-                    if let Err(error) = checked {
-                        return Err(self.dom_error(error));
-                    }
-                    let next = self.document.borrow().sibling(anchor.id, true);
-                    self.remove_node(anchor.id)?;
-                    let reference = next.filter(|&next| next != node);
-                    self.insert_node(parent, node, reference)?;
+                    self.replace_node(parent, node, anchor.id)?;
                 } else {
                     self.insert_node(parent, node, reference)?;
                 }
@@ -20032,6 +20068,8 @@ impl ScriptRuntime {
             custom_definitions: _,
             custom_registered: _,
             custom_states: _,
+            failed_custom: _,
+            custom_reactions: _,
             custom_version: _,
             custom_elements: _,
             internals: _,
@@ -26091,6 +26129,148 @@ mod tests {
                 "sync:0,TypeError,7:true,childList/root/1/0//,attributes/new/0/0/title/,attributes/new/0/0/class/,attributes/new/0/0/data-x/,childList/new/1/0//,characterData/#text/0/0//hi,childList/root/0/1//,filtered:data-x,taken:1,2:true,childList/root/1/0//,childList/root/1/0//"
             )
         );
+    }
+
+    #[test]
+    fn failed_custom_elements_report_once_and_stay_failed() {
+        let doc = document(
+            r#"<html><body><ui-bad id="before"></ui-bad><p id="status"></p></body></html>"#,
+        );
+        let mut runtime = ScriptRuntime::new(doc.clone());
+        runtime.execute(r#"
+            let errors=0,attempts=0;
+            window.addEventListener('error',e=>{errors++; e.preventDefault()});
+            const before=document.getElementById('before');
+            class Bad extends HTMLElement {
+                constructor(){super();attempts++;throw Error('setup')}
+            }
+            customElements.define('ui-bad',Bad);
+            document.body.append(before);
+            const made=document.createElement('ui-bad');
+            document.body.append(made);
+            customElements.upgrade(document.body);
+            const values=[attempts,errors,before instanceof Bad,before.matches(':defined'),
+                made instanceof HTMLUnknownElement,made.localName,made.matches(':defined')];
+            try{new Bad()}catch(e){values.push(e.message,attempts,errors)}
+            for(const [name,change] of [
+                ['ui-attrs',el=>el.id='changed'],['ui-child',el=>el.append('child')],
+                ['ui-parent',el=>document.body.append(el)]
+            ]){
+                customElements.define(name,class extends HTMLElement{constructor(){super();change(this)}});
+                const el=document.createElement(name);
+                values.push(el instanceof HTMLUnknownElement && !el.id && !el.firstChild && !el.parentNode);
+            }
+            document.getElementById('status').textContent=values.concat(errors).join('/');
+        "#).unwrap();
+        assert_eq!(
+            status_text(&doc).as_deref(),
+            Some("2/2/true/false/true/ui-bad/false/setup/3/2/true/true/true/5")
+        );
+    }
+
+    #[test]
+    fn replaced_children_report_the_move_before_the_replacement() {
+        let doc = document(r#"<html><body><main></main><p id="status"></p></body></html>"#);
+        let mut runtime = ScriptRuntime::new(doc.clone());
+        runtime.execute(r#"
+            const main=document.querySelector('main');
+            const log=[];
+            customElements.define('ui-row',class extends HTMLElement{
+                connectedCallback(){log.push('+'+this.id)}
+                disconnectedCallback(){log.push('-'+this.id)}
+            });
+            main.innerHTML='<ui-row id="a"></ui-row><ui-row id="b"></ui-row><ui-row id="c"></ui-row>';
+            const records=new MutationObserver(()=>{});
+            records.observe(main,{childList:true});
+            const b=main.children[1],c=main.lastChild;
+            main.replaceChild(c,b);
+            const id=n=>n?n.id:'';
+            for(const r of records.takeRecords()){
+                log.push(id(r.removedNodes[0])+'/'+id(r.addedNodes[0])+'/'+id(r.previousSibling)+id(r.nextSibling));
+            }
+            main.innerHTML='<ui-row id="new"></ui-row>';
+            document.getElementById('status').textContent=log.join(',');
+        "#).unwrap();
+        assert_eq!(
+            status_text(&doc).as_deref(),
+            Some("+a,+b,+c,-c,+c,-b,c//b,b/c/a,+new,-a,-c")
+        );
+    }
+
+    #[test]
+    fn replacing_shadow_content_retires_each_listener_once() {
+        let doc = document(r#"<body><main></main><p id="status"></p></body>"#);
+        let mut runtime = ScriptRuntime::new(doc.clone());
+        runtime.execute(r#"
+            const root=document.querySelector('main').attachShadow({mode:'closed'});
+            let added=0,removed=0,updates=0;
+            class Card extends HTMLElement {
+              connectedCallback(){added++;this.update=()=>updates++;document.addEventListener('tick',this.update)}
+              disconnectedCallback(){removed++;document.removeEventListener('tick',this.update)}
+            }
+            customElements.define('ui-card',Card);
+            const observe=node=>{
+              const observer=new MutationObserver(()=>{});
+              observer.observe(node,{subtree:true,childList:true});
+              return observer;
+            };
+            const page=observe(document),shadow=observe(root);
+            for(let i=0;i<32;i++)root.innerHTML='<ui-card>row</ui-card>';
+            document.dispatchEvent(new Event('tick'));
+            document.getElementById('status').textContent=[added,removed,updates,page.takeRecords().length,shadow.takeRecords().length].join('/');
+        "#).unwrap();
+        assert_eq!(status_text(&doc).as_deref(), Some("32/31/1/0/32"));
+    }
+
+    #[test]
+    fn moving_custom_subtrees_orders_reactions_per_element() {
+        for (command, want) in [
+            ("right.append(p)", "-p,+p,-c,+c"),
+            ("removeChild=true;right.append(p)", "-p,-c,+c,-c,+p"),
+            ("right.moveBefore(p,null)", "move:p,-c,+c"),
+            (
+                "left.attachShadow({mode:'open'}).moveBefore(p,null)",
+                "move:p,-c,+c",
+            ),
+            ("right.replaceChildren(p)", "-p,+p,-c,+c"),
+            (
+                "const x=document.createElement('ui-item');x.id='x';p.append(x);log.length=0;left.replaceChildren(x)",
+                "-p,-c,-x,+x",
+            ),
+            ("p.remove();right.append(p)", "-p,-c,+p,+c"),
+        ] {
+            let doc = document(
+                r#"<body><section id="left"></section><section id="right"></section><p id="status"></p></body>"#,
+            );
+            let mut runtime = ScriptRuntime::new(doc.clone());
+            runtime
+                .execute(
+                    r#"
+             const left=document.getElementById('left'),right=document.getElementById('right');
+             const log=[];
+             let removeChild=false;
+             class Item extends HTMLElement {
+                connectedCallback(){log.push('+'+this.id)}
+                disconnectedCallback(){
+                   log.push('-'+this.id);
+                   if(removeChild&&this.id==='p')this.shadowRoot.firstChild.remove();
+                }
+             }
+             class Row extends Item {connectedMoveCallback(){log.push('move:'+this.id)}}
+             customElements.define('ui-row',Row);
+             customElements.define('ui-item',Item);
+             const p=document.createElement('ui-row'),child=document.createElement('ui-item');
+             p.id='p';child.id='c';p.attachShadow({mode:'open'}).append(child);
+             left.append(p);log.length=0;
+            "#,
+                )
+                .unwrap();
+            runtime.execute(command).unwrap();
+            runtime
+                .execute("document.getElementById('status').textContent=log.join(',')")
+                .unwrap();
+            assert_eq!(status_text(&doc).as_deref(), Some(want), "{command}");
+        }
     }
 
     #[test]

@@ -673,18 +673,10 @@ impl ScriptRuntime {
                     Some(Value::Null | Value::Undefined) => None,
                     Some(_) => Some(self.node_argument(arguments, 1, name)?),
                 };
-                let movable = {
-                    let document = self.document.borrow();
-                    document.parent(moved).is_some()
-                        && document.tree_root(moved) == document.tree_root(node)
-                };
-                if !movable {
-                    return Err(self.throw_value(dom_exception(
-                        "HierarchyRequestError",
-                        "State-preserving atomic move cannot be performed on nodes participating in an invalid hierarchy.",
-                    )));
-                }
-                self.insert_node(node, moved, before)?;
+                let old_parent = self.document.borrow().parent(moved);
+                let result = self.document.borrow_mut().move_before(node, moved, before);
+                let inserted = result.map_err(|error| self.dom_error(error))?;
+                self.after_insert(node, moved, old_parent, &inserted)?;
                 Value::Undefined
             }
             "createAttribute" | "createAttributeNS" => self.create_attribute(name, arguments)?,

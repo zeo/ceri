@@ -14,6 +14,18 @@ pub(crate) enum RegistryMethod {
     Upgrade,
 }
 
+pub(super) enum Reaction {
+    Upgrade,
+    Connect,
+    Disconnect,
+    Move,
+    Attribute {
+        name: String,
+        old: Option<String>,
+        new: Option<String>,
+    },
+}
+
 struct Upgrade {
     node: NodeId,
     constructed: bool,
@@ -27,6 +39,7 @@ pub(super) struct Definition {
     observed: Vec<String>,
     connected: Value,
     disconnected: Value,
+    moved: Value,
     attribute_changed: Value,
     construction_stack: Vec<Upgrade>,
     form_associated: bool,
@@ -41,6 +54,7 @@ impl Definition {
         tracer.trace_value(&self.constructor);
         tracer.trace_value(&self.connected);
         tracer.trace_value(&self.disconnected);
+        tracer.trace_value(&self.moved);
         tracer.trace_value(&self.attribute_changed);
         for callback in &self.form_callbacks {
             tracer.trace_value(callback);
@@ -95,6 +109,7 @@ impl ScriptRuntime {
                     observed: Vec::new(),
                     connected: Value::Undefined,
                     disconnected: Value::Undefined,
+                    moved: Value::Undefined,
                     attribute_changed: Value::Undefined,
                     construction_stack: std::mem::take(&mut definition.construction_stack),
                     form_associated: definition.form_associated,
@@ -331,6 +346,7 @@ impl ScriptRuntime {
         };
         let connected = callback(self, "connectedCallback")?;
         let disconnected = callback(self, "disconnectedCallback")?;
+        let moved = callback(self, "connectedMoveCallback")?;
         let attribute_changed = callback(self, "attributeChangedCallback")?;
         let mut observed = Vec::new();
         if !matches!(attribute_changed, Value::Undefined) {
@@ -370,6 +386,7 @@ impl ScriptRuntime {
             observed,
             connected,
             disconnected,
+            moved,
             attribute_changed,
             construction_stack: Vec::new(),
             form_associated,
@@ -445,25 +462,42 @@ impl ScriptRuntime {
             return Ok(None);
         };
         let constructor = self.custom_definitions[index].constructor.clone();
-        let element = self.construct(constructor.clone(), Vec::new(), Some(constructor))?;
-        match element.resolve() {
-            Value::Element(handle)
-                if self
-                    .document
-                    .borrow()
-                    .element(handle.id)
-                    .is_some_and(|element| element.name == name) =>
-            {
-                Ok(Some(Value::Element(handle)))
+        let result = self.construct(constructor.clone(), Vec::new(), Some(constructor));
+        let error = match result {
+            Ok(value) => {
+                if let Value::Element(handle) = value.resolve() {
+                    let node = handle.id;
+                    let doc = self.document.borrow();
+                    if doc.element(node).is_some_and(|el| {
+                        el.name == name
+                            && el.namespace == crate::dom::Namespace::Html
+                            && el.attrs.is_empty()
+                    }) && doc.children(node).is_empty()
+                        && doc.parent(node).is_none()
+                        && self
+                            .custom_definition_of(node)
+                            .is_none_or(|id| self.custom_definitions[id].root == self.active_root())
+                    {
+                        return Ok(Some(Value::Element(handle)));
+                    }
+                }
+                self.throw_value(dom_exception("NotSupportedError","A custom element constructor must return an empty, detached element with its name."))
             }
-            _ => Err(self.throw_value(dom_exception(
-                "NotSupportedError",
-                "The result of constructing a custom element must be a new element with its name.",
-            ))),
-        }
+            Err(error) if self.interrupted => return Err(error),
+            Err(error) => error,
+        };
+        self.report_exception(error);
+        let node = self.document.borrow_mut().create_element(name);
+        self.failed_custom.insert(node);
+        let handle = self.node_handle(node);
+        let prototype = self
+            .intrinsics_of(self.wrapper_realm(node))
+            .dom
+            .prototype("HTMLUnknownElement");
+        handle.object.borrow_mut().set_prototype(Some(prototype));
+        Ok(Some(Value::Element(handle)))
     }
 
-    // upgrades a node and everything below it in tree order, leaving template contents alone
     pub(super) fn upgrade_tree(&mut self, root: NodeId) -> Result<(), ScriptError> {
         if !self.has_custom_elements() {
             return Ok(());
@@ -476,11 +510,16 @@ impl ScriptRuntime {
 
     // upgrades an element whose name has a definition and that is not custom yet
     fn try_upgrade(&mut self, node: NodeId) -> Result<(), ScriptError> {
-        if self.custom_states.contains_key(&node) {
+        if self.custom_states.contains_key(&node) || self.failed_custom.contains(&node) {
             return Ok(());
         }
         let name = match self.document.borrow().element(node) {
-            Some(element) if element.name.contains('-') => element.name.clone(),
+            Some(element)
+                if element.namespace == crate::dom::Namespace::Html
+                    && element.name.contains('-') =>
+            {
+                element.name.clone()
+            }
             _ => return Ok(()),
         };
         let Some(index) = self.definition_index(self.registry_root(node), &name) else {
@@ -495,9 +534,23 @@ impl ScriptRuntime {
             });
         let constructed = self.construct(constructor.clone(), Vec::new(), Some(constructor));
         self.custom_definitions[index].construction_stack.pop();
-        if let Err(error) = constructed {
+        let error = match constructed {
+            Ok(value) if matches!(value.resolve(),Value::Element(handle) if handle.id==node) => {
+                None
+            }
+            Ok(_) => {
+                Some(self.type_error("A custom element upgrade must return the original element"))
+            }
+            Err(error) => Some(error),
+        };
+        if let Some(error) = error {
             self.custom_states.remove(&node);
+            self.custom_reactions.remove(&node);
+            self.failed_custom.insert(node);
             self.custom_version += 1;
+            if self.interrupted {
+                return Err(error);
+            }
             self.report_exception(error);
             return Ok(());
         }
@@ -588,60 +641,169 @@ impl ScriptRuntime {
     }
 
     // the custom element reactions for every change since the last DOM call returned
+    fn enqueue_reaction(&mut self, order: &mut Vec<NodeId>, node: NodeId, action: Reaction) {
+        order.push(node);
+        self.custom_reactions
+            .entry(node)
+            .or_default()
+            .push_back(action);
+    }
+
+    fn invoke_reactions(&mut self, order: Vec<NodeId>) -> Result<(), ScriptError> {
+        // a nested dom call on the same node drains its existing callbacks first
+        for node in order {
+            while let Some(action) = self
+                .custom_reactions
+                .get_mut(&node)
+                .and_then(VecDeque::pop_front)
+            {
+                match action {
+                    Reaction::Upgrade => self.try_upgrade(node)?,
+                    Reaction::Connect => {
+                        self.lifecycle(node, |d| d.connected.clone(), Vec::new())?
+                    }
+                    Reaction::Disconnect => {
+                        self.lifecycle(node, |d| d.disconnected.clone(), Vec::new())?
+                    }
+                    Reaction::Move => self.lifecycle(node, |d| d.moved.clone(), Vec::new())?,
+                    Reaction::Attribute { name, old, new } => {
+                        self.attribute_changed(node, &name, old, new)?
+                    }
+                }
+            }
+            self.custom_reactions.remove(&node);
+        }
+        Ok(())
+    }
+
     pub(super) fn run_element_reactions(&mut self) -> Result<(), ScriptError> {
+        self.run_ordered_reactions(Vec::new())
+    }
+
+    pub(super) fn run_ordered_reactions(
+        &mut self,
+        mut order: Vec<NodeId>,
+    ) -> Result<(), ScriptError> {
         if self.is_content_script {
             return Ok(());
         }
         loop {
-            let entries = self.document.borrow_mut().take_element_changes();
+            let entries = self.document.borrow_mut().take_element_reactions();
             if entries.is_empty() {
                 return Ok(());
             }
-            for entry in entries {
+
+            for (entry, moved) in entries {
                 match entry.mutation {
                     Mutation::ChildList { added, removed, .. } => {
-                        let was_connected = (std::iter::once(&entry.target))
-                            .chain(&entry.ancestors)
-                            .any(|&node| self.is_document_root(node));
-                        for node in removed {
-                            self.report_form_removal(node)?;
-                            if !was_connected || self.connected_to_document(node) {
-                                continue;
-                            }
-                            for element in self.custom_subtree(node) {
-                                self.lifecycle(
-                                    element,
-                                    |definition| definition.disconnected.clone(),
-                                    Vec::new(),
-                                )?;
+                        let connected = self.is_document_root(
+                            entry.ancestors.last().copied().unwrap_or(entry.target),
+                        );
+                        let replacing = !removed.is_empty();
+                        let first = order.len();
+                        let mut upgrades = Vec::new();
+                        if !moved {
+                            for node in removed {
+                                self.report_form_removal(node)?;
+                                if connected {
+                                    for element in self.custom_subtree(node) {
+                                        let definition = self.custom_states[&element];
+                                        if !matches!(
+                                            self.custom_definitions[definition].disconnected,
+                                            Value::Undefined
+                                        ) {
+                                            self.enqueue_reaction(
+                                                &mut order,
+                                                element,
+                                                Reaction::Disconnect,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                         for node in added {
                             for element in self.elements_within(node) {
-                                if self.custom_states.contains_key(&element) {
-                                    if self.connected_to_document(element) {
-                                        self.lifecycle(
-                                            element,
-                                            |definition| definition.connected.clone(),
-                                            Vec::new(),
-                                        )?;
+                                if let Some(&definition) = self.custom_states.get(&element) {
+                                    if !connected {
+                                        continue;
                                     }
-                                } else {
-                                    self.try_upgrade(element)?;
+                                    if moved {
+                                        if !matches!(
+                                            self.custom_definitions[definition].moved,
+                                            Value::Undefined
+                                        ) {
+                                            self.enqueue_reaction(
+                                                &mut order,
+                                                element,
+                                                Reaction::Move,
+                                            );
+                                            continue;
+                                        }
+                                        if !matches!(
+                                            self.custom_definitions[definition].disconnected,
+                                            Value::Undefined
+                                        ) {
+                                            self.enqueue_reaction(
+                                                &mut order,
+                                                element,
+                                                Reaction::Disconnect,
+                                            );
+                                        }
+                                    }
+                                    if !matches!(
+                                        self.custom_definitions[definition].connected,
+                                        Value::Undefined
+                                    ) {
+                                        self.enqueue_reaction(
+                                            &mut order,
+                                            element,
+                                            Reaction::Connect,
+                                        );
+                                    }
+                                } else if !self.failed_custom.contains(&element)
+                                    && self
+                                        .document
+                                        .borrow()
+                                        .element(element)
+                                        .is_some_and(|e| e.name.contains('-'))
+                                {
+                                    self.enqueue_reaction(
+                                        if replacing { &mut upgrades } else { &mut order },
+                                        element,
+                                        Reaction::Upgrade,
+                                    );
                                 }
                             }
                         }
+                        // fragment parsing queues upgrades before the replaced children disconnect
+                        if !upgrades.is_empty() {
+                            order.splice(first..first, upgrades);
+                        }
                     }
                     Mutation::Attribute { name, old } => {
-                        let new = self
-                            .document
-                            .borrow()
-                            .attribute(entry.target, &name)
-                            .map(str::to_string);
-                        self.attribute_changed(entry.target, &name, old, new)?;
+                        let node = entry.target;
+                        if let Some(&definition) = self.custom_states.get(&node)
+                            && self.custom_definitions[definition].observed.contains(&name)
+                        {
+                            let new = self
+                                .document
+                                .borrow()
+                                .attribute(node, &name)
+                                .map(str::to_string);
+                            self.enqueue_reaction(
+                                &mut order,
+                                node,
+                                Reaction::Attribute { name, old, new },
+                            );
+                        }
                     }
                     Mutation::CharacterData { .. } => {}
                 }
+            }
+            if let Err(error) = self.invoke_reactions(std::mem::take(&mut order)) {
+                self.custom_reactions.clear();
+                return Err(error);
             }
             self.report_form_associated()?;
         }

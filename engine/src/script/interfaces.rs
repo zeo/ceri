@@ -4242,29 +4242,7 @@ impl ScriptRuntime {
                         "The node to be replaced is not a child of this node.",
                     )));
                 }
-                if child != old {
-                    let checked = self
-                        .document
-                        .borrow()
-                        .validate_insertion(node, child, Some(old));
-                    if let Err(error) = checked {
-                        return Err(self.dom_error(error));
-                    }
-                    // a replacement that already follows the old node goes where it stood,
-                    // ahead of what came after it
-                    let next = {
-                        let document = self.document.borrow();
-                        document
-                            .sibling(old, true)
-                            .and_then(|next| match next == child {
-                                true => document.sibling(child, true),
-                                false => Some(next),
-                            })
-                    };
-                    self.remove_node(old)?;
-                    let reference = next;
-                    self.insert_node(node, child, reference)?;
-                }
+                self.replace_node(node, child, old)?;
                 self.node_value(old)
             }
             ("insertAdjacentElement", Access::Call) | ("insertAdjacentText", Access::Call) => {
