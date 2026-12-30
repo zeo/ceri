@@ -15853,6 +15853,28 @@ r.join('|')"#
     }
 
     #[test]
+    fn a_tick_before_the_frame_keeps_layout_observers_after_animation_callbacks() {
+        let mut browser = Browser::new(bundle(
+            r#"
+            <style>body{width:100px}</style>
+            <body><script>
+            window.seen=[];
+            new ResizeObserver(entries=>seen.push("resize",entries[0].contentRect.width)).observe(document.body);
+            requestAnimationFrame(()=>{seen.push("frame");document.body.style.width="120px";});
+            </script></body>
+        "#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_tick(0).unwrap();
+        assert_eq!(browser.evaluate_script("seen.join()").unwrap(), "");
+        browser.advance_tick(16).unwrap();
+        assert_eq!(
+            browser.evaluate_script("seen.join()").unwrap(),
+            "frame,resize,120"
+        );
+    }
+
+    #[test]
     fn resize_observers_share_a_layout_and_repeat_only_below_the_shallowest_target() {
         let mut browser = Browser::new(bundle(
             r#"

@@ -7357,6 +7357,18 @@ impl ScriptRuntime {
         let mut next_idle = None;
         let mut idle_end = None;
         while let Some(index) = self.next_due_task(target, next_frame, next_idle) {
+            // the tasks left over stay due, and the window gets to draw and to hear input
+            // before the next turn takes them
+            if self.worker_closing
+                || (one_frame
+                    && (executed == MAX_TASKS_PER_ADVANCE
+                        || (executed > 0 && began.elapsed() >= turn)))
+            {
+                break;
+            }
+            if executed == MAX_TASKS_PER_ADVANCE {
+                return Err(runtime_error("task queue exceeded the deterministic limit"));
+            }
             if one_frame
                 && next_idle.is_none()
                 && matches!(self.tasks[index].kind, TaskKind::Idle(_))
@@ -7370,18 +7382,6 @@ impl ScriptRuntime {
                 // all callbacks share this frame's time, even when their deadlines have passed
                 self.clock = target;
                 next_frame = Some(self.next_task_id);
-            }
-            // the tasks left over stay due, and the window gets to draw and to hear input
-            // before the next turn takes them
-            if self.worker_closing
-                || (one_frame
-                    && (executed == MAX_TASKS_PER_ADVANCE
-                        || (executed > 0 && began.elapsed() >= turn)))
-            {
-                break;
-            }
-            if executed == MAX_TASKS_PER_ADVANCE {
-                return Err(runtime_error("task queue exceeded the deterministic limit"));
             }
             let task = self.tasks.remove(index);
             self.clock = self.clock.max(task.due);
@@ -7476,7 +7476,27 @@ impl ScriptRuntime {
         executed += usize::from(self.run_resize_steps()?);
         {
             let _profile = crate::profile::scope("script: observers");
-            self.run_layout_observers()?;
+            // a wake-up for input or network work may precede the next animation frame
+            let waiting = if one_frame
+                && next_frame.is_none()
+                && self.visible
+                && !self.observers.is_empty()
+            {
+                self.tasks
+                    .iter()
+                    .filter(|task| matches!(task.kind, TaskKind::AnimationFrame))
+                    .map(|task| task.due)
+                    .min()
+            } else {
+                None
+            };
+            if let Some(frame) = waiting {
+                if let Some(retry) = &mut self.resize_retry {
+                    *retry = (*retry).max(frame);
+                }
+            } else {
+                self.run_layout_observers()?;
+            }
             self.start_lazy_images();
         }
         self.observers_took = observed.elapsed();
