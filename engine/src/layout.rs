@@ -32502,28 +32502,37 @@ fn size_grid_tracks(
     if !flex_tracks.is_empty() {
         // the size of an fr that fills so much room with these tracks, where a track already
         // wider than its share keeps its size
+        let units = 64.0 * crate::font::device_scale();
         let fr_in = |range: std::ops::Range<usize>, room: f32| {
+            let mut room = (room * units).round();
             let mut sharing = range
-                .clone()
-                .filter(|track| flexible(*track))
+                .filter(|&track| {
+                    if flexible(track) {
+                        true
+                    } else {
+                        room -= (base[track] * units).round();
+                        false
+                    }
+                })
                 .collect::<Vec<_>>();
-            loop {
-                let kept = range
-                    .clone()
-                    .filter(|track| !sharing.contains(track))
-                    .map(|track| base[track])
-                    .sum::<f32>();
-                if sharing.is_empty() {
-                    return 0.0;
-                }
+            while !sharing.is_empty() {
                 let factors = sharing.iter().copied().map(factor).sum::<f32>().max(1.0);
-                let size = (room - kept).max(0.0) / factors;
+                let size = room.max(0.0) / factors;
                 let before = sharing.len();
-                sharing.retain(|track| size * factor(*track) >= base[*track]);
-                if sharing.len() == before {
+                sharing.retain(|&track| {
+                    let min = (base[track] * units).round();
+                    if size * factor(track) < min {
+                        room -= min;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if before == sharing.len() {
                     return size;
                 }
             }
+            0.0
         };
         let fr_size = match available {
             Some(available) => {
@@ -32536,9 +32545,9 @@ fn size_grid_tracks(
                     .map(|track| {
                         let factor = factor(*track);
                         if factor > 1.0 {
-                            base[*track] / factor
+                            (base[*track] * units).round() / factor
                         } else {
-                            base[*track]
+                            (base[*track] * units).round()
                         }
                     })
                     .fold(0.0, f32::max);
@@ -32549,8 +32558,14 @@ fn size_grid_tracks(
                 size
             }
         };
+        let mut carry = 0.0;
         for track in flex_tracks {
-            base[track] = base[track].max(fr_size * factor(track));
+            let exact = fr_size * factor(track);
+            if exact >= (base[track] * units).round() {
+                let share = exact + carry;
+                base[track] = share.trunc() / units;
+                carry = share.fract();
+            }
         }
     }
 
@@ -32582,7 +32597,21 @@ fn grid_track_offsets(
 ) -> Vec<f32> {
     let visible = collapsed.iter().filter(|collapsed| !**collapsed).count();
     let free = available - grid_tracks_total(sizes, collapsed, gap);
-    let (mut position, between) = justify_offsets(distribution, free, visible);
+    let units = 64.0 * crate::font::device_scale();
+    let share =
+        |count: usize| ((free.max(0.0) * units).round() / count.max(1) as f32).trunc() / units;
+    let (mut position, between) = match distribution {
+        JustifyContent::SpaceBetween if visible > 1 => (0.0, share(visible - 1)),
+        JustifyContent::SpaceAround => {
+            let step = share(visible);
+            (layout_half(step), step)
+        }
+        JustifyContent::SpaceEvenly => {
+            let step = share(visible + 1);
+            (step, step)
+        }
+        _ => justify_offsets(distribution, free, visible),
+    };
     let mut offsets = Vec::with_capacity(sizes.len());
     let mut first = true;
     for (size, collapsed) in sizes.iter().zip(collapsed) {
@@ -44101,6 +44130,48 @@ mod tests {
             let (total, _, b) = render("1fr", tracks, gap, "min-height:40px", "min-height:40px");
             assert_eq!((total, b.y, b.height), (h, y, height));
         }
+    }
+
+    #[test]
+    fn grid_tracks_carry_fractional_space_and_keep_overflow_at_the_start() {
+        let render = |columns: &str, alignment: &str, width: u32| {
+            let document=Document::parse_markup(&format!("<div style='display:grid;width:{width}px;grid-template-columns:{columns};column-gap:2px;justify-content:{alignment}'><i></i><i></i><i></i></div>")).unwrap();
+            let result = layout(
+                &document,
+                &Stylesheet::parse("").unwrap(),
+                Size {
+                    width: 640.0,
+                    height: 120.0,
+                },
+            );
+            result.root.children[0]
+                .children
+                .iter()
+                .map(|b| (b.rect.x, b.rect.width))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            render("repeat(3, 1fr)", "normal", 104),
+            [
+                (0.0, 33.328125),
+                (35.328125, 33.328125),
+                (70.65625, 33.328125)
+            ]
+        );
+        assert_eq!(
+            render("minmax(32px,1fr) 1.5fr 2fr", "normal", 188),
+            [(0.0, 40.875), (42.875, 61.34375), (106.21875, 81.78125)]
+        );
+        for distribution in ["space-between", "space-around", "space-evenly"] {
+            assert_eq!(
+                render("repeat(3,35px)", distribution, 55),
+                [(0.0, 35.0), (37.0, 35.0), (74.0, 35.0)]
+            );
+        }
+        assert_eq!(
+            render("repeat(3, 8px)", "space-around", 128),
+            [(16.65625, 8.0), (59.984375, 8.0), (103.3125, 8.0)]
+        );
     }
 
     #[test]
