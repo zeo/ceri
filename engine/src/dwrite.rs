@@ -295,7 +295,7 @@ fn rendering_mode(
         0.0 => 1.0,
         rounded => rounded,
     };
-    if has_bitmap_strike(face, gdi_size.trunc() as i32) {
+    if face.uses_bitmap_strike(gdi_size.trunc() as i32) {
         return if oblique {
             (
                 gdi_size,
@@ -378,9 +378,26 @@ fn is_hinted(face: &FontFace) -> bool {
     })
 }
 
+// bitmap glyphs in these faces land on whole pixels despite fractional advances
+pub(crate) fn allows_bitmaps(face: &IDWriteFontFace) -> bool {
+    let mut name = [0u16; 12];
+    let Ok(face) = face.cast::<IDWriteFontFace3>() else {
+        return true;
+    };
+    // the buffer includes space for the terminating nul
+    let Ok(names) = (unsafe { face.GetFamilyNames() }) else {
+        return true;
+    };
+    if unsafe { names.GetString(0, &mut name) }.is_err() {
+        return true;
+    }
+    let family = name.into_iter().take_while(|c| *c != 0);
+    !family.clone().eq("Calibri".encode_utf16()) && !family.eq("Courier New".encode_utf16())
+}
+
 // an EBLC strike of at least four glyphs at the size, or the gasp range around it when that
 // range is grid fitted only, or an EBSC scaled strike there
-fn has_bitmap_strike(face: &FontFace, ppem: i32) -> bool {
+pub(crate) fn has_bitmap_strike(face: &FontFace, ppem: i32) -> bool {
     let data = face.data();
     let (minimum, maximum) = gasp_range(face, ppem)
         .filter(|range| range.flags == GASP_GRIDFIT)

@@ -64,6 +64,8 @@ pub struct FontFace {
     #[cfg(windows)]
     axis_values: Vec<([u8; 4], f32)>,
     #[cfg(windows)]
+    bitmap_strike: std::cell::Cell<Option<(i32, bool)>>,
+    #[cfg(windows)]
     directwrite:
         std::cell::OnceCell<Option<windows::Win32::Graphics::DirectWrite::IDWriteFontFace>>,
     // the auto-hinter's widths and blue zones, measured on first use
@@ -225,6 +227,8 @@ impl FontFace {
             axis_values: Vec::new(),
             #[cfg(windows)]
             directwrite: Default::default(),
+            #[cfg(windows)]
+            bitmap_strike: Default::default(),
             autohint: Default::default(),
             outlines: RefCell::default(),
             advances: RefCell::default(),
@@ -307,6 +311,8 @@ impl FontFace {
                 .collect(),
             #[cfg(windows)]
             directwrite: Default::default(),
+            #[cfg(windows)]
+            bitmap_strike: Default::default(),
             autohint: Default::default(),
             outlines: RefCell::default(),
             advances: RefCell::default(),
@@ -426,6 +432,22 @@ impl FontFace {
 
     pub(crate) fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn uses_bitmap_strike(&self, ppem: i32) -> bool {
+        if let Some((previous, allowed)) = self.bitmap_strike.get()
+            && previous == ppem
+        {
+            return allowed;
+        }
+        let allowed = self.table(b"EBLC").is_some()
+            && crate::dwrite::has_bitmap_strike(self, ppem)
+            && self
+                .directwrite()
+                .is_some_and(|face| crate::dwrite::allows_bitmaps(&face));
+        self.bitmap_strike.set(Some((ppem, allowed)));
+        allowed
     }
 
     #[cfg(windows)]
