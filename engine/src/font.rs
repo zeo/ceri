@@ -2741,6 +2741,22 @@ impl FontSet {
         self.forget_answers();
     }
 
+    pub(crate) fn set_script_faces(&self, sheet_count: usize, fonts: &[crate::dom::ScriptFont]) {
+        let mut faces = self.web_faces.borrow_mut();
+        if faces.len() == sheet_count && fonts.is_empty() {
+            return;
+        }
+        faces.truncate(sheet_count);
+        faces.extend(fonts.iter().map(|font| WebFace {
+            family: font.family.to_ascii_lowercase(),
+            used_for: font.used_for,
+            ranges: font.ranges.clone().into(),
+            source: font.face.clone(),
+        }));
+        drop(faces);
+        self.forget_answers();
+    }
+
     // a sheet edit keeps outstanding requests tied to this page's sender
     pub(crate) fn clear_web_faces(&self) -> LoadedFaces {
         let faces = self.replace_web_faces(Vec::new());

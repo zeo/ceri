@@ -10124,21 +10124,12 @@ fn load_web_fonts(
 }
 
 // faces added through document.fonts follow the sheet's own
-fn add_script_fonts(document: &Document, inputs: &mut LayoutInputs) {
+fn set_script_fonts(document: &Document, inputs: &mut LayoutInputs, sheet_count: usize) {
     let (fonts, stamp) = document.script_fonts();
-    for font in fonts {
-        inputs.fonts.push_web_face(
-            &font.family,
-            font.used_for,
-            font.ranges.clone(),
-            font.face.clone(),
-        );
-    }
+    inputs.fonts.set_script_faces(sheet_count, fonts);
     inputs.fonts_stamp = stamp;
 }
 
-// rebuilds the sheet once script added, removed or rewrote a style element or stylesheet link;
-// a sheet still in place keeps the text it loaded with, and one that fails to load stays empty
 pub(crate) fn refresh_stylesheet(
     document: &Document,
     inputs: &RefCell<LayoutInputs>,
@@ -10170,10 +10161,8 @@ pub(crate) fn refresh_stylesheet(
             .all(|((old, _), source)| old == source)
     {
         if fonts_changed {
-            let policies = document.content_security_policy().clone();
-            let stylesheet = inputs.stylesheet.clone();
-            load_web_fonts(load, &inputs.fonts, base, &stylesheet, &policies);
-            add_script_fonts(document, &mut inputs);
+            let sheet_count = inputs.stylesheet.font_faces().len();
+            set_script_fonts(document, &mut inputs, sheet_count);
         }
         return;
     }
@@ -10216,9 +10205,12 @@ pub(crate) fn refresh_stylesheet(
             .into_iter()
             .map(|rule| format!("dropped CSS rule: {rule}")),
     );
-    if stylesheet.font_faces() != inputs.stylesheet.font_faces() || fonts_changed {
+    let sheets_changed = stylesheet.font_faces() != inputs.stylesheet.font_faces();
+    if sheets_changed {
         load_web_fonts(load, &inputs.fonts, base, &stylesheet, &policies);
-        add_script_fonts(document, &mut inputs);
+    }
+    if sheets_changed || fonts_changed {
+        set_script_fonts(document, &mut inputs, stylesheet.font_faces().len());
     }
     inputs.stylesheet = Rc::new(stylesheet);
     let before = std::mem::replace(&mut inputs.sheets, sheets);

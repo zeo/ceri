@@ -617,6 +617,26 @@ impl ScriptRuntime {
                     }
                 });
             }
+            M::Add => {
+                let Value::Object(face) = &first else {
+                    return Err(self.type_error("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'."));
+                };
+                let Some(state) = Self::face_state(&first) else {
+                    return Err(self.type_error("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'."));
+                };
+                if !matches!(state.source, Source::Sheet)
+                    && !self
+                        .font_set_faces
+                        .borrow()
+                        .iter()
+                        .any(|entry| ObjectHandle::ptr_eq(entry, face))
+                {
+                    self.prepare_face(&state);
+                    self.font_set_faces.borrow_mut().push(face.clone());
+                    self.publish_fonts();
+                }
+                return Ok(this);
+            }
             _ => {}
         }
         let sheet = self.sheet_faces();
@@ -627,20 +647,6 @@ impl ScriptRuntime {
             )
         };
         match member {
-            M::Add => {
-                let Value::Object(face) = &first else {
-                    return Err(self.type_error("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'."));
-                };
-                let Some(state) = Self::face_state(&first) else {
-                    return Err(self.type_error("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'."));
-                };
-                if position(&sheet, &first).is_none() && position(&added, &first).is_none() {
-                    self.prepare_face(&state);
-                    self.font_set_faces.borrow_mut().push(face.clone());
-                    self.publish_fonts();
-                }
-                Ok(this)
-            }
             M::Delete => {
                 let Some(index) = position(&added, &first) else {
                     return Ok(Value::Bool(false));
