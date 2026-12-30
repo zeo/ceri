@@ -1922,6 +1922,46 @@ fn parent_display(
         .find(|&display| display != crate::Display::Contents)
 }
 
+fn current_declarations(
+    sheet: &Stylesheet,
+    document: &Document,
+    state: &StyleState,
+    node: NodeId,
+    pseudo: Option<crate::css::PseudoElement>,
+) -> BTreeMap<String, String> {
+    sheet.current_values(crate::css::StyleContext {
+        document,
+        node,
+        pseudo,
+        parent_font_size: 16.0,
+        parent_color: crate::Color::BLACK,
+        parent_weight: FontWeight::NORMAL,
+        parent_text: crate::css::SharedText::default(),
+        state,
+    })
+}
+
+fn css_zoom(
+    sheet: &Stylesheet,
+    document: &Document,
+    state: &StyleState,
+    mut node: NodeId,
+) -> Option<f32> {
+    // svg coordinates stay in user space even when a nested element has its own zoom
+    let mut factor = 1.0;
+    while crate::css::inside_drawing(document, node) {
+        if let Some(zoom) = current_declarations(sheet, document, state, node, None)
+            .get("zoom")
+            .and_then(|v| crate::zoom::parse_factor(v))
+        {
+            factor *= zoom;
+        }
+        node = document.parent(node)?;
+    }
+    let (style, _) = sheet.computed_style(document, node, state)?;
+    Some(factor * style.zoom)
+}
+
 fn is_flex_or_grid(display: Option<crate::Display>) -> bool {
     is_grid(display)
         || matches!(
@@ -3117,7 +3157,7 @@ impl ScriptRuntime {
             let (_, scene) = self.svg_scene(node)?;
             let [x, y, right, bottom] = scene.bounding_box(&self.document.borrow(), node)?;
             let zoom = self.with_styles_as_laid_out(|sheet, document, state| {
-                Some(sheet.computed_style(document, node, state)?.0.zoom)
+                css_zoom(sheet, document, state, node)
             })?;
             let width = right - x;
             let height = bottom - y;
@@ -3603,8 +3643,7 @@ impl ScriptRuntime {
             }
             "currentCSSZoom" => {
                 let zoom = self.with_computed_styles(Some(node), |stylesheet, document, state| {
-                    let (style, _) = stylesheet.computed_style(document, node, state)?;
-                    Some(style.zoom)
+                    css_zoom(stylesheet, document, state, node)
                 });
                 Value::Number(f64::from(zoom.unwrap_or(1.0)))
             }
@@ -3889,16 +3928,7 @@ impl ScriptRuntime {
                 None => stylesheet.computed_style(document, node, state),
             })?;
             let declared_as = |target: NodeId, pseudo| {
-                stylesheet.current_values(crate::css::StyleContext {
-                    document,
-                    node: target,
-                    pseudo,
-                    parent_font_size: 16.0,
-                    parent_color: crate::Color::BLACK,
-                    parent_weight: FontWeight::NORMAL,
-                    parent_text: crate::css::SharedText::default(),
-                    state,
-                })
+                current_declarations(stylesheet, document, state, target, pseudo)
             };
             let own = declared_as(node, pseudo);
             let ancestors = pseudo
@@ -4240,18 +4270,8 @@ impl ScriptRuntime {
             !is_computed || matches!(property, "transform-origin" | "perspective-origin");
         let worked_out = self.with_computed_styles(Some(node), |stylesheet, document, state| {
             document.element(node)?;
-            let declared = |target: NodeId| {
-                stylesheet.current_values(crate::css::StyleContext {
-                    document,
-                    node: target,
-                    pseudo: None,
-                    parent_font_size: 16.0,
-                    parent_color: crate::Color::BLACK,
-                    parent_weight: FontWeight::NORMAL,
-                    parent_text: crate::css::SharedText::default(),
-                    state,
-                })
-            };
+            let declared =
+                |target: NodeId| current_declarations(stylesheet, document, state, target, None);
             let own = if needs_own {
                 declared(node)
             } else {

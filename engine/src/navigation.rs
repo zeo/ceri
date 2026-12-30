@@ -15932,6 +15932,37 @@ r.join('|')"#
     }
 
     #[test]
+    fn drawing_zoom_affects_observed_pixels_but_not_svg_coordinates() {
+        let mut browser = Browser::new(bundle(
+            r#"
+            <style>body{zoom:150%} g{zoom:var(--factor)}</style>
+            <svg viewBox="0 0 200 200" width="100" height="100">
+                <g style="--factor:1.25"><rect id="r" width="60.25" height="30.5" style="zoom:120%"/></g>
+            </svg>
+            <script>
+                const rect=document.getElementById('r');
+                new ResizeObserver(([e])=>{
+                    const size=e.devicePixelContentBoxSize[0],r=e.contentRect;
+                    console.log([rect.currentCSSZoom,r.width,r.height,size.inlineSize,size.blockSize].join(' '));
+                }).observe(rect,{box:'device-pixel-content-box'});
+            </script>"#,
+        ));
+        browser.set_viewport(
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+            1.0,
+        );
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(16).unwrap();
+        assert_eq!(
+            browser.page.as_ref().unwrap().runtime.logs(),
+            ["2.25 60.25 30.5 136 69"]
+        );
+    }
+
+    #[test]
     fn resize_observer_changes_box_and_reports_integral_device_pixels() {
         let mut browser = Browser::new(bundle(
             r#"<div style="width: 50px; height: 10px; border: 1px solid"></div><script>
