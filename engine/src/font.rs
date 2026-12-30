@@ -3030,6 +3030,18 @@ impl FontSet {
             style.features.overrides(ligatures)
         };
         let mut stack_faces: Option<FaceList> = None;
+        let mut previous: Option<(usize, FaceRange, ChosenFace)> = None;
+        let mut choose = |base: &Rc<FontFace>, used_for: FaceRange| {
+            if let Some((id, range, chosen)) = &previous
+                && *id == base.cache_id
+                && *range == used_for
+            {
+                return chosen.clone();
+            }
+            let chosen = ChosenFace::new(base, style, used_for);
+            previous = Some((base.cache_id, used_for, chosen.clone()));
+            chosen
+        };
         let mut faces: Vec<Option<ChosenFace>> = Vec::with_capacity(characters.len());
         for (index, &character) in characters.iter().enumerate() {
             // a selector or joiner stays in its base character's run, so the face sees the sequence
@@ -3049,7 +3061,7 @@ impl FontSet {
                     .or_else(|| {
                         let list =
                             stack_faces.get_or_insert_with(|| self.stack_faces(stack, style));
-                        self.face_for_in_stack(character, stack, style, list)
+                        self.face_for_in_stack(character, stack, style, list, &mut choose)
                     })
             };
             faces.push(face);
@@ -3523,17 +3535,18 @@ impl FontSet {
         stack: FontStack,
         style: FontStyle,
         faces: &[StackFace],
+        choose: impl FnOnce(&Rc<FontFace>, FaceRange) -> ChosenFace,
     ) -> Option<ChosenFace> {
         for entry in faces {
             if let Some(face) = entry.covers(character) {
-                return Some(ChosenFace::new(&face, style, entry.used_for));
+                return Some(choose(&face, entry.used_for));
             }
         }
         if (!character.is_whitespace() || character == '\u{1680}')
             && !character.is_control()
             && let Some(face) = self.fallback(character, style)
         {
-            return Some(ChosenFace::new(&face, style, FaceRange::default()));
+            return Some(choose(&face, FaceRange::default()));
         }
         self.primary_entry(stack, style, faces)
     }
@@ -3545,7 +3558,9 @@ impl FontSet {
         style: FontStyle,
     ) -> Option<ChosenFace> {
         let faces = self.stack_faces(stack, style);
-        self.face_for_in_stack(character, stack, style, &faces)
+        self.face_for_in_stack(character, stack, style, &faces, |face, used_for| {
+            ChosenFace::new(face, style, used_for)
+        })
     }
 
     fn emoji_face(&self, character: char, style: FontStyle) -> Option<ChosenFace> {
