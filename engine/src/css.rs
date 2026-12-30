@@ -19667,6 +19667,13 @@ fn presentation_hints(element: &Element) -> impl Iterator<Item = (&'static str, 
     let is_svg = tag == "svg";
     let positioned = matches!(tag, "svg" | "rect" | "image" | "foreignObject" | "use");
     element.attrs.iter().filter_map(move |(attr_name, raw)| {
+        if attr_name == "xml:space" {
+            return match raw.as_str() {
+                "preserve" => Some(("white-space", Cow::Borrowed("pre"))),
+                "default" => Some(("white-space", Cow::Borrowed("nowrap"))),
+                _ => None,
+            };
+        }
         let name = match attr_name.as_str() {
             "width" if is_svg => "width",
             "height" if is_svg => "height",
@@ -31324,6 +31331,7 @@ input:not([type]), input[type="text" i], input[type="search" i], input[type="ema
 }
 textarea { padding: 2px; border: 1px -ceri-line #767676; background-color: white; cursor: text; font-family: monospace; overflow: auto; white-space: pre-wrap; overflow-wrap: break-word; resize: both }
 svg:not(:root), symbol, image, marker, pattern, foreignObject { overflow: hidden }
+text { white-space: nowrap }
 button, input[type="button" i], input[type="submit" i], input[type="reset" i], input[type="file" i]::file-selector-button {
   padding: 1px 6px; border: 2px -ceri-button black; background-color: #f0f0f0; text-align: center
 }

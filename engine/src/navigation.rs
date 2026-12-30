@@ -24127,6 +24127,29 @@ b</code></pre>
     }
 
     #[test]
+    fn svg_space_handling_tracks_the_text_and_span_styles() {
+        let found = logged(
+            "<svg width='300' height='80' style='white-space:pre'>\
+             <text id='a'>  a  b  </text>\
+             <text id='b' xml:space='preserve'>  a  b  </text>\
+             <text id='c' style='white-space:pre'>a<tspan>  b  </tspan>c</text></svg>",
+            r#"for (const el of document.querySelectorAll('text,tspan')){
+                console.log(getComputedStyle(el).whiteSpace,el.getNumberOfChars());
+            }
+            const b=document.getElementById('b');
+            b.style.whiteSpace='normal';
+            console.log(b.getNumberOfChars());
+            b.style.whiteSpace='';
+            b.setAttribute('xml:space','default');
+            console.log(getComputedStyle(b).whiteSpace,b.getNumberOfChars());"#,
+        );
+        assert_eq!(
+            found,
+            ["nowrap 3", "pre 8", "pre 7", "pre 5", "3", "nowrap 3"]
+        );
+    }
+
+    #[test]
     fn svg_measurements_follow_graphemes_within_each_span() {
         let found = logged(
             r#"<svg width="300" height="100">

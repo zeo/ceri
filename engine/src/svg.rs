@@ -1647,34 +1647,42 @@ fn listed_lengths<'a>(
         })
 }
 
-// text as svg lays it out without xml:space: line breaks and tabs become spaces, runs of
-// spaces become one, and the ends are trimmed
-fn svg_text_content(document: &Document, node: NodeId) -> String {
-    let mut raw = String::new();
+fn keeps_spaces(style: &Style) -> bool {
+    matches!(
+        style.space_collapse,
+        crate::css::SpaceCollapse::Preserve | crate::css::SpaceCollapse::BreakSpaces
+    )
+}
+
+fn text_char(ch: char) -> char {
+    if matches!(ch, '\n' | '\r' | '\t') {
+        ' '
+    } else {
+        ch
+    }
+}
+
+fn svg_text_content(document: &Document, node: NodeId, preserve: bool, wrap: bool) -> String {
+    let mut text = String::new();
     for descendant in document.descendants(node) {
-        if let Some(text) = document.text(descendant) {
-            raw.push_str(text);
-        }
-    }
-    let mut text = String::with_capacity(raw.len());
-    for character in raw.chars() {
-        let character = if matches!(character, '\n' | '\r' | '\t') {
-            ' '
-        } else {
-            character
-        };
-        if character == ' ' && (text.is_empty() || text.ends_with(' ')) {
+        let Some(raw) = document.text(descendant) else {
             continue;
+        };
+        for ch in raw.chars().map(text_char) {
+            if preserve || ch != ' ' || (!text.is_empty() && !text.ends_with(' ')) {
+                text.push(ch);
+            }
         }
-        text.push(character);
     }
-    if text.ends_with(' ') {
+    if !preserve && text.ends_with(' ') {
         text.pop();
+    }
+    if preserve && wrap && text.bytes().all(|c| c == b' ') {
+        text.clear();
     }
     text
 }
 
-// a glyph outline in font units as path segments, quadratic curves raised to cubics
 fn append_glyph(
     path: &mut Vec<Segment>,
     contours: &[Vec<crate::font::OutlinePoint>],
@@ -1848,7 +1856,7 @@ fn text_path(
 ) -> Option<TextOutline> {
     let viewport = frame.size;
     let scale = text_scale(frame);
-    let text = svg_text_content(document, node);
+    let text = svg_text_content(document, node, keeps_spaces(style), style.wrap);
     if text.is_empty() {
         return None;
     }
@@ -3813,20 +3821,15 @@ fn collect_text_spans(
     for child in children {
         if let Some(raw) = document.text(child) {
             let mut first = true;
-            for ch in raw.chars() {
-                let ch = if matches!(ch, '\n' | '\r' | '\t') {
-                    ' '
-                } else {
-                    ch
-                };
-                if ch == ' ' {
-                    if *prev_space {
-                        continue;
-                    }
-                    *prev_space = true;
-                } else {
-                    *prev_space = false;
+            let preserve = keeps_spaces(style);
+            if preserve && style.wrap && raw.chars().all(|ch| text_char(ch) == ' ') {
+                continue;
+            }
+            for ch in raw.chars().map(text_char) {
+                if !preserve && ch == ' ' && *prev_space {
+                    continue;
                 }
+                *prev_space = ch == ' ' && !preserve;
                 let placed = places.next(ch);
                 if !std::mem::take(&mut first)
                     && placed == Placed::default()
@@ -3981,6 +3984,9 @@ fn render_text(
     );
     // trim trailing whitespace across the final span
     while let Some(last) = spans.last_mut() {
+        if keeps_spaces(&last.style) {
+            break;
+        }
         let trimmed_len = last.text.trim_end_matches(' ').len();
         last.text.truncate(trimmed_len);
         if last.text.is_empty() {
@@ -8146,7 +8152,7 @@ mod tests {
             "<svg><text id='t'> \t\u{a0}  \n</text><text id='n'>  a \n b\u{2003}\t </text></svg>",
         )
         .unwrap();
-        let label = |id| svg_text_content(&doc, doc.find_element_by_id(id).unwrap());
+        let label = |id| svg_text_content(&doc, doc.find_element_by_id(id).unwrap(), false, true);
         assert_eq!(label("t"), "\u{a0}");
         assert_eq!(label("n"), "a b\u{2003}");
     }
