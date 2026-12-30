@@ -9935,7 +9935,7 @@ struct Fit {
 impl Fit {
     fn of(compound: &CompoundSelector) -> Self {
         // the host of a shadow tree and what a slot or part names are not told by these
-        if compound.names_host() || compound.shadow_pseudo.is_some() {
+        if compound.mentions_host() || compound.shadow_pseudo.is_some() {
             return Self::default();
         }
         Self {
@@ -16099,13 +16099,36 @@ impl Stylesheet {
                     return;
                 };
                 let selector = &rule.selectors[entry.selector_index()];
-                if host_only && !selector.names_host() {
-                    return;
-                }
                 if !rule.applies(self, document, node, state) {
                     return;
                 }
-                let proximity = if rule.scopes == 0 {
+                let proximity = if host_only {
+                    let [part] = selector.parts.as_slice() else {
+                        return;
+                    };
+                    if !pseudo_matches(part.compound.pseudo_element, pseudo) {
+                        return;
+                    }
+                    let matches =
+                        || part.compound.matches_host(document, node, state) == Some(true);
+                    if rule.scopes == 0 {
+                        if !matches() {
+                            return;
+                        }
+                        0
+                    } else {
+                        let Some(hops) = match_scoped_predicate(
+                            &self.scope_chains[rule.scopes as usize - 1],
+                            document,
+                            node,
+                            state,
+                            matches,
+                        ) else {
+                            return;
+                        };
+                        scope_proximity_bits(hops)
+                    }
+                } else if rule.scopes == 0 {
                     let ok = if pseudo.is_none() {
                         selector.matches_part_element(
                             selector.parts.len() - 1,
@@ -20311,6 +20334,7 @@ enum ShadowPseudo {
 
 #[derive(Clone, Debug)]
 struct CompoundSelector {
+    universal: bool,
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
@@ -20801,7 +20825,8 @@ enum PseudoClass {
     Where(Vec<Selector>),
     Has(Vec<RelativeSelector>),
     // the shadow host, seen from its shadow tree's styles, optionally matching a compound
-    Host(Vec<Selector>),
+    Host(Option<Box<Selector>>),
+    HostContext(Box<Selector>),
 }
 
 fn is_identifier(value: &str) -> bool {
@@ -21037,6 +21062,34 @@ impl Selector {
             .collect()
     }
 
+    fn valid_host_argument(&mut self) -> bool {
+        let [part] = self.parts.as_mut_slice() else {
+            return false;
+        };
+        let compound = &mut part.compound;
+        if compound.shadow_pseudo.is_some() || compound.pseudo_element.is_some() {
+            return false;
+        }
+        for class in &mut compound.pseudo_classes {
+            match class {
+                PseudoClass::Has(_) => return false,
+                PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                    list.retain_mut(Self::valid_host_argument)
+                }
+                PseudoClass::Not(list)
+                | PseudoClass::NthChild(_, list)
+                | PseudoClass::NthLastChild(_, list) => {
+                    if !list.iter_mut().all(Self::valid_host_argument) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.specificity = compound.specificity();
+        true
+    }
+
     fn contains_scope(&self) -> bool {
         fn pseudo_has_scope(pseudo: &PseudoClass) -> bool {
             match pseudo {
@@ -21253,19 +21306,20 @@ impl Selector {
             return true;
         }
         // from inside a shadow tree the host is reachable only through :host
-        let host = || {
-            if !document.has_shadow_roots() {
-                return None;
-            }
-            document
-                .shadow_host(document.tree_root(node))
-                .map(|(host, _)| host)
-                .filter(|_| self.parts[index - 1].compound.names_host())
+        let matches_host = |root| {
+            index == 1
+                && document.has_shadow_roots()
+                && document.shadow_host(root).is_some_and(|(host, _)| {
+                    self.parts[0].compound.matches_host(document, host, state) == Some(true)
+                })
         };
         match self.parts[index].combinator {
             Some(Combinator::Child) => {
-                let candidate = document.parent_element(node).or_else(host);
-                candidate.is_some_and(|c| self.matches_part(index - 1, document, c, state))
+                if let Some(parent) = document.parent_element(node) {
+                    self.matches_part(index - 1, document, parent, state)
+                } else {
+                    document.parent(node).is_some_and(matches_host)
+                }
             }
             Some(Combinator::Descendant) => {
                 let prev = &self.parts[index - 1].compound;
@@ -21282,7 +21336,7 @@ impl Selector {
                     }
                     cur = ancestor;
                 }
-                host().is_some_and(|c| self.matches_part(index - 1, document, c, state))
+                matches_host(cur)
             }
             Some(Combinator::NextSibling) => document
                 .element_sibling(node, false)
@@ -21311,12 +21365,6 @@ impl Selector {
     }
 
     // a selector whose subject is the shadow host, as :host rules are
-    fn names_host(&self) -> bool {
-        self.parts
-            .last()
-            .is_some_and(|part| part.compound.names_host())
-    }
-
     #[inline]
     fn specificity(&self) -> Specificity {
         self.specificity
@@ -21331,7 +21379,7 @@ fn compute_ancestor_bloom(parts: &[SelectorPart]) -> u128 {
             Some(Combinator::Child | Combinator::Descendant) => {
                 let compound = &parts[index - 1].compound;
                 // :host jumps across a shadow boundary that document.parent_element does not cross
-                if compound.names_host() {
+                if compound.mentions_host() {
                     break;
                 }
                 bloom |= u128::from(compound.class_bloom);
@@ -21422,12 +21470,14 @@ fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTree
             | PseudoClass::FirstOfType
             | PseudoClass::LastOfType
             | PseudoClass::OnlyOfType => {}
+            PseudoClass::Host(Some(of)) | PseudoClass::HostContext(of) => {
+                compound_keys(&of.parts[0].compound, keys)
+            }
             PseudoClass::NthChild(_, of)
             | PseudoClass::NthLastChild(_, of)
             | PseudoClass::Not(of)
             | PseudoClass::Is(of)
-            | PseudoClass::Where(of)
-            | PseudoClass::Host(of) => {
+            | PseudoClass::Where(of) => {
                 for part in of.iter().flat_map(|selector| &selector.parts) {
                     compound_keys(&part.compound, keys);
                 }
@@ -21469,9 +21519,10 @@ impl CompoundSelector {
             PseudoClass::NthChild(_, of) | PseudoClass::NthLastChild(_, of) if of.is_empty() => {
                 Around::Place
             }
-            PseudoClass::NthChild(..) | PseudoClass::NthLastChild(..) | PseudoClass::Has(_) => {
-                Around::Anything
-            }
+            PseudoClass::NthChild(..)
+            | PseudoClass::NthLastChild(..)
+            | PseudoClass::Has(_)
+            | PseudoClass::HostContext(_) => Around::Anything,
             class => class
                 .inner()
                 .map(|selector| match &selector.parts[..] {
@@ -21488,7 +21539,7 @@ impl CompoundSelector {
 
     fn mentions_host(&self) -> bool {
         self.pseudo_classes.iter().any(|class| {
-            matches!(class, PseudoClass::Host(_))
+            matches!(class, PseudoClass::Host(_) | PseudoClass::HostContext(_))
                 || class
                     .inner()
                     .flat_map(|selector| &selector.parts)
@@ -21748,10 +21799,54 @@ impl CompoundSelector {
         })
     }
 
-    fn names_host(&self) -> bool {
-        self.pseudo_classes
-            .iter()
-            .any(|pseudo| matches!(pseudo, PseudoClass::Host(_)))
+    // none marks an alternative that cannot select a featureless host, even under :not()
+    fn matches_host(&self, document: &Document, host: NodeId, state: &StyleState) -> Option<bool> {
+        if self.universal
+            || self.tag.is_some()
+            || self.id.is_some()
+            || !self.classes.is_empty()
+            || !self.attributes.is_empty()
+            || self.shadow_pseudo.is_some()
+        {
+            return None;
+        }
+        let mut allowed = false;
+        let mut matched = true;
+        for class in &self.pseudo_classes {
+            if let PseudoClass::Has(relatives) = class {
+                let root = document.shadow_root(host)?;
+                matched &= relatives
+                    .iter()
+                    .any(|relative| relative.matches_from_anchor(document, root, state));
+                continue;
+            }
+            allowed = true;
+            matched &= match class {
+                PseudoClass::Host(None) => true,
+                PseudoClass::Host(Some(argument)) => argument.matches(document, host, None, state),
+                PseudoClass::HostContext(argument) => std::iter::once(host)
+                    .chain(document.composed_ancestors(host))
+                    .any(|node| argument.matches(document, node, None, state)),
+                PseudoClass::Is(list) | PseudoClass::Where(list) | PseudoClass::Not(list) => {
+                    let mut result = None;
+                    for selector in list {
+                        let Some(last) = selector.parts.last() else {
+                            continue;
+                        };
+                        if let Some(ok) = last.compound.matches_host(document, host, state) {
+                            let hit = ok && selector.parts.len() == 1;
+                            result = Some(hit);
+                            if hit {
+                                break;
+                            }
+                        }
+                    }
+                    result? != matches!(class, PseudoClass::Not(_))
+                }
+                _ => return None,
+            };
+        }
+        allowed.then_some(matched)
     }
 
     #[inline]
@@ -21887,7 +21982,8 @@ impl PseudoClass {
             | Self::NthLastOfType(_)
             | Self::Empty
             | Self::Has(_)
-            | Self::Host(_) => false,
+            | Self::Host(_)
+            | Self::HostContext(_) => false,
             Self::Not(selectors) | Self::Is(selectors) | Self::Where(selectors) => {
                 selectors.iter().all(|selector| {
                     selector.parts.len() == 1
@@ -21914,8 +22010,10 @@ impl PseudoClass {
             | Self::NthLastChild(_, selectors)
             | Self::Not(selectors)
             | Self::Is(selectors)
-            | Self::Where(selectors)
-            | Self::Host(selectors) => (selectors, &[]),
+            | Self::Where(selectors) => (selectors, &[]),
+            Self::Host(Some(argument)) | Self::HostContext(argument) => {
+                (std::slice::from_ref(argument.as_ref()), &[])
+            }
             Self::Has(selectors) => (&[], selectors),
             _ => (&[], &[]),
         };
@@ -22185,13 +22283,7 @@ impl PseudoClass {
             Self::Not(selectors) => !selectors
                 .iter()
                 .any(|selector| selector.matches(document, node, None, state)),
-            Self::Host(selectors) => {
-                document.shadow_root(node).is_some()
-                    && (selectors.is_empty()
-                        || selectors
-                            .iter()
-                            .any(|selector| selector.matches(document, node, None, state)))
-            }
+            Self::Host(_) | Self::HostContext(_) => false,
         }
     }
 
@@ -22206,6 +22298,10 @@ impl PseudoClass {
         match self {
             Self::Not(selectors) | Self::Is(selectors) => most(selectors),
             Self::Where(_) => Specificity(0, 0, 0),
+            Self::Host(Some(argument)) | Self::HostContext(argument) => {
+                let Specificity(ids, classes, tags) = argument.specificity();
+                Specificity(ids, classes + 1, tags)
+            }
             Self::Has(relatives) => relatives
                 .iter()
                 .map(|relative| relative.selector.specificity())
@@ -23253,6 +23349,7 @@ fn skip_selector_whitespace(source: &str, cursor: &mut usize) -> bool {
 
 fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundSelector, String> {
     let mut selector = CompoundSelector {
+        universal: false,
         tag: None,
         id: None,
         classes: Vec::new(),
@@ -23555,11 +23652,19 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         ));
                     }
                     PseudoClass::ActiveViewTransitionType(types)
-                } else if name == "host" && source.as_bytes().get(*cursor) == Some(&b'(') {
+                } else if functional && matches!(name.as_str(), "host" | "host-context") {
                     let argument = parse_function_argument(source, cursor)?;
-                    PseudoClass::Host(Selector::parse_list(&argument)?)
+                    let mut inner = Selector::parse(&argument)?;
+                    if !inner.valid_host_argument() {
+                        return Err(format!("invalid :{name}() argument: {source}"));
+                    }
+                    if name == "host" {
+                        PseudoClass::Host(Some(Box::new(inner)))
+                    } else {
+                        PseudoClass::HostContext(Box::new(inner))
+                    }
                 } else if name == "host" {
-                    PseudoClass::Host(Vec::new())
+                    PseudoClass::Host(None)
                 } else {
                     match name.as_str() {
                         "root" => PseudoClass::Root,
@@ -23691,6 +23796,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                 selector.attributes.push(attribute);
             }
             b'*' => {
+                selector.universal = true;
                 if selector.shadow_pseudo.is_some() || selector.pseudo_element.is_some() {
                     return Err(format!(
                         "universal selector cannot follow pseudo-element: {source}"

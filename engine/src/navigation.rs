@@ -30341,6 +30341,75 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn only_a_shadow_tree_can_match_its_own_host() {
+        let mut browser = Browser::new(bundle(
+            r#"<!doctype html>
+        <style>:root,:host{font-size:13px}body{font-size:18px}</style>
+        <section><div id="card" class="open"><em>Light</em></div></section>
+        <script>
+        const card=document.querySelector('#card');
+        const root=card.attachShadow({mode:'open'});
+        root.innerHTML='<style></style><p>Item</p><slot></slot>';
+        const p=root.querySelector('p');
+        function widths(selector){
+            root.querySelector('style').textContent=selector+'{width:111px}'+selector+' > p{width:91px}';
+            return [card.offsetWidth===111,p.offsetWidth===91].join();
+        }
+        </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(
+            browser
+                .evaluate_script("getComputedStyle(card).fontSize")
+                .unwrap(),
+            "18px"
+        );
+        assert_eq!(browser.evaluate_script("[document.querySelectorAll(':host').length,card.matches(':host'),p.matches(':host > p'),root.querySelector(':host')===card,p.closest(':host')===card].join()").unwrap(),"0,false,true,false,false");
+        for s in [
+            ":host",
+            ":host(.open)",
+            ":is(:host(.open),.missing)",
+            ":where(:host)",
+            ":not(:host(.closed))",
+            ":not(:not(:host))",
+            ":host:has(> p)",
+            ":host-context(section)",
+        ] {
+            assert_eq!(
+                browser.evaluate_script(&format!("widths('{s}')")).unwrap(),
+                "true,true",
+                "{s}"
+            );
+        }
+        for s in [
+            "body :host",
+            ":host.open",
+            ":host#card",
+            "*:host",
+            ":host:not(.absent)",
+            ":host:is(.open)",
+            ":host:has(em)",
+            ":is(:host(.closed),#card)",
+            ":host(.closed)",
+            ":not(.missing)",
+            ":host(:host)",
+        ] {
+            assert_eq!(
+                browser.evaluate_script(&format!("widths('{s}')")).unwrap(),
+                "false,false",
+                "{s}"
+            );
+        }
+        assert_eq!(browser.evaluate_script("root.querySelector('style').textContent=':host(.open) {p {width:111px}}';p.offsetWidth").unwrap(),"111");
+        assert_eq!(
+            browser
+                .evaluate_script("card.className='closed';p.offsetWidth===111")
+                .unwrap(),
+            "false"
+        );
+    }
+
+    #[test]
     fn shadow_rules_still_follow_the_hosts_light_children() {
         let mut browser = Browser::new(bundle(
             r#"<!doctype html>
