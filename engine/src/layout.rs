@@ -3024,6 +3024,26 @@ struct GridItem<'a> {
 }
 
 impl GridItem<'_> {
+    fn percentage_edges(&self) -> bool {
+        self.style.margin.has_percent() || self.style.padding.has_percent()
+    }
+
+    fn resolve_edges_in_area(&mut self, width: f32, parent: &ParentStyle) -> bool {
+        if !self.percentage_edges() {
+            return false;
+        }
+        let size = self.parent(parent).font_size;
+        let size = self
+            .style
+            .font_size
+            .resolve(size, size)
+            .unwrap_or(size)
+            .max(0.0);
+        self.margin = resolve_margins(self.style.margin, width, size);
+        self.padding = resolve_edges(self.style.used_padding(), width, size);
+        true
+    }
+
     fn parent<'p>(&'p self, container: &'p ParentStyle) -> &'p ParentStyle {
         self.inherits.as_deref().unwrap_or(container)
     }
@@ -17939,8 +17959,8 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             .resolve(parent_font_size, parent_font_size)
             .unwrap_or(parent_font_size)
             .max(0.0);
-        let margin = resolve_margins(child_style.margin, content_width, child_font_size);
-        let padding = resolve_edges(child_style.used_padding(), content_width, child_font_size);
+        let margin = resolve_margins(child_style.margin, 0.0, child_font_size);
+        let padding = resolve_edges(child_style.used_padding(), 0.0, child_font_size);
         let border = used_border(&child_style);
         GridItem {
             source,
@@ -18212,7 +18232,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         })?
     };
     let mut cached_intrinsic: Vec<(Option<f32>, Option<f32>)> = vec![(None, None); items.len()];
-    let measure_grid_intrinsic = |item: &GridItem<'_>, minimum: bool| -> f32 {
+    let measure_grid_intrinsic = |item: &GridItem<'_>, minimum: bool, cell_width: f32| -> f32 {
         match &item.source {
             FlexSource::Text(pieces) => text_intrinsic_width(pieces, text_context, minimum),
             _ => intrinsic_width(
@@ -18221,7 +18241,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     stylesheet,
                     style_state,
                     parent: item.parent(&child_parent).clone(),
-                    containing_width: content_width,
+                    containing_width: cell_width,
                     containing_height: ortho_height_for(item),
                     own_width: true,
                     definite: false,
@@ -18252,7 +18272,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     &items[index],
                     text_context,
                     &child_parent,
-                    content_width,
+                    None,
                     ortho_height_for(&items[index]),
                     font_size,
                     (stylesheet, style_state),
@@ -18304,7 +18324,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     &items[*index],
                     text_context,
                     &child_parent,
-                    content_width,
+                    None,
                     ortho_height_for(&items[*index]),
                     font_size,
                     (stylesheet, style_state),
@@ -18318,7 +18338,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                         leaf,
                         owner.text_context,
                         &owner.child_parent,
-                        content_width,
+                        None,
                         None,
                         owner.font_size,
                         (stylesheet, style_state),
@@ -18449,6 +18469,9 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let mut row_y_cursor = GridRowYCursor::new();
     for (index, item) in items.iter_mut().enumerate() {
         let cell_width = span_size(&column_offsets, &column_sizes, item.area[0]);
+        if item.resolve_edges_in_area(cell_width, &child_parent) {
+            cached_intrinsic[index] = (None, None);
+        }
         if has_subgrid && let Some(sub) = subgrids[index].as_deref_mut() {
             let col_slice = sub.subgridded[0].then(|| make_col_slice(item.area[0]));
             if sub.subgridded[1] {
@@ -18501,10 +18524,10 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 let cache = cached_intrinsic[index];
                 let minimum = cache
                     .0
-                    .unwrap_or_else(|| measure_grid_intrinsic(item, true));
+                    .unwrap_or_else(|| measure_grid_intrinsic(item, true, cell_width));
                 let maximum = cache
                     .1
-                    .unwrap_or_else(|| measure_grid_intrinsic(item, false));
+                    .unwrap_or_else(|| measure_grid_intrinsic(item, false, cell_width));
                 let extras = if matches!(item.source, FlexSource::Text(_)) {
                     0.0
                 } else {
@@ -18582,7 +18605,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         row_gap,
         style.align_items,
     );
-    let size_rows = |available: Option<f32>| {
+    let size_rows = |available: Option<f32>, row_gap: f32| {
         size_grid_tracks(
             GridAxis {
                 tracks: &row_tracks,
@@ -18635,13 +18658,27 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             },
         )
     };
-    let mut row_sizes = size_rows(content_height);
-    let rows_total = grid_tracks_total(&row_sizes, &row_collapsed, row_gap);
+    let mut row_sizes = size_rows(content_height, row_gap);
+    let mut row_gap = row_gap;
     let content_height = content_height.unwrap_or_else(|| {
-        // an auto height kept within min-height and max-height sizes the rows again in it
-        let bounded = rows_total.min(height_bounds.1).max(height_bounds.0);
-        if bounded != rows_total {
-            row_sizes = size_rows(Some(bounded));
+        let total = grid_tracks_total(&row_sizes, &row_collapsed, row_gap);
+        let bounded = total.min(height_bounds.1).max(height_bounds.0);
+        let percentage =
+            |b| matches!(b,Breadth::Length(l)|Breadth::FitContent(l) if l.has_percent());
+        if style.row_gap.has_percent() {
+            row_gap = style
+                .row_gap
+                .box_length(bounded, font_size)
+                .unwrap_or(0.0)
+                .max(0.0);
+        }
+        if bounded != total
+            || style.row_gap.has_percent()
+            || row_tracks
+                .iter()
+                .any(|t| percentage(t.min) || percentage(t.max))
+        {
+            row_sizes = size_rows(Some(bounded), row_gap);
         }
         bounded
     });
@@ -24634,7 +24671,7 @@ fn grid_item_width_contribution(
     item: &GridItem<'_>,
     text_context: InlineContext,
     child_parent: &ParentStyle,
-    content_width: f32,
+    area_width: Option<f32>,
     containing_height: Option<f32>,
     font_size: f32,
     style_ctx: (&Stylesheet, &StyleState),
@@ -24642,6 +24679,14 @@ fn grid_item_width_contribution(
     cache: &mut (Option<f32>, Option<f32>),
 ) -> [f32; 3] {
     let (stylesheet, style_state) = style_ctx;
+    // percentages in the item's own edges cannot size the tracks that give it a width
+    let content_width = area_width.unwrap_or_else(|| {
+        if item.percentage_edges() {
+            0.0
+        } else {
+            text_context.content_width
+        }
+    });
     let measure = |minimum: bool| match &item.source {
         FlexSource::Text(pieces) => text_intrinsic_width(pieces, text_context, minimum),
         _ => intrinsic_width(
@@ -25014,12 +25059,8 @@ fn prepare_subgrid_item<'a>(
                 .resolve(font_size, font_size)
                 .unwrap_or(font_size)
                 .max(0.0);
-            let margin = resolve_margins(child_style.margin, containing_width, child_font_size);
-            let padding = resolve_edges(
-                child_style.used_padding(),
-                containing_width,
-                child_font_size,
-            );
+            let margin = resolve_margins(child_style.margin, 0.0, child_font_size);
+            let padding = resolve_edges(child_style.used_padding(), 0.0, child_font_size);
             let border = used_border(&child_style);
             GridItem {
                 source,
@@ -25488,7 +25529,7 @@ fn resolve_subgrid_own_columns(
                 &sub.items[*index],
                 sub.text_context,
                 &sub.child_parent,
-                content_width,
+                None,
                 None,
                 sub.font_size,
                 (env.stylesheet, env.style_state),
@@ -25502,7 +25543,7 @@ fn resolve_subgrid_own_columns(
                     leaf,
                     owner.text_context,
                     &owner.child_parent,
-                    content_width,
+                    None,
                     None,
                     owner.font_size,
                     (env.stylesheet, env.style_state),
@@ -25590,6 +25631,7 @@ fn prepare_subgrid_for_rows(
             continue;
         }
         let item = &mut sub.items[index];
+        item.resolve_edges_in_area(cell_width, &sub.child_parent);
         let justify = auto_margin_alignment(item.style.margin.left, item.style.margin.right)
             .unwrap_or(item.style.justify_self.unwrap_or(sub.style.justify_items));
         let width = match (&item.source, justify) {
@@ -25604,7 +25646,7 @@ fn prepare_subgrid_for_rows(
                     item,
                     sub.text_context,
                     &sub.child_parent,
-                    cell_width,
+                    Some(cell_width),
                     None,
                     sub.font_size,
                     (env.stylesheet, env.style_state),
@@ -25762,6 +25804,7 @@ fn finalize_subgrid(
                 continue;
             }
             let item = &mut sub.items[index];
+            item.resolve_edges_in_area(cell_width, &sub.child_parent);
             let justify = auto_margin_alignment(item.style.margin.left, item.style.margin.right)
                 .unwrap_or(item.style.justify_self.unwrap_or(sub.style.justify_items));
             let width = match (&item.source, justify) {
@@ -25776,7 +25819,7 @@ fn finalize_subgrid(
                         item,
                         sub.text_context,
                         &sub.child_parent,
-                        cell_width,
+                        Some(cell_width),
                         None,
                         sub.font_size,
                         (env.stylesheet, env.style_state),
@@ -31439,12 +31482,8 @@ fn measure_grid_intrinsic_width(
                 .resolve(parent_font_size, parent_font_size)
                 .unwrap_or(parent_font_size)
                 .max(0.0);
-            let margin = resolve_margins(child_style.margin, containing_width, child_font_size);
-            let padding = resolve_edges(
-                child_style.used_padding(),
-                containing_width,
-                child_font_size,
-            );
+            let margin = resolve_margins(child_style.margin, 0.0, child_font_size);
+            let padding = resolve_edges(child_style.used_padding(), 0.0, child_font_size);
             let border = used_border(&child_style);
             GridItem {
                 source,
@@ -31619,7 +31658,7 @@ fn measure_grid_intrinsic_width(
                 &items[*index],
                 text_context,
                 child_parent,
-                containing_width,
+                None,
                 containing_height,
                 font_size,
                 (stylesheet, style_state),
@@ -31633,7 +31672,7 @@ fn measure_grid_intrinsic_width(
                     leaf,
                     owner.text_context,
                     &owner.child_parent,
-                    containing_width,
+                    None,
                     None,
                     owner.font_size,
                     (stylesheet, style_state),
@@ -44021,6 +44060,46 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn grid_percentages_resolve_after_intrinsic_tracks_are_sized() {
+        let render = |columns: &str, rows: &str, gap: &str, first: &str, second: &str| {
+            let document=Document::parse_markup(&format!("<div style='display:grid;width:220px;grid-template-columns:{columns};grid-template-rows:{rows};gap:{gap} 12px'><i style='{first}'></i><i style='{second}'></i></div>")).unwrap();
+            let result = layout(
+                &document,
+                &Stylesheet::parse("").unwrap(),
+                Size {
+                    width: 240.0,
+                    height: 180.0,
+                },
+            );
+            let grid = &result.root.children[0];
+            (
+                grid.rect.height,
+                grid.children[0].rect,
+                grid.children[1].rect,
+            )
+        };
+        let (_, a, b) = render("100px 100px", "80px", "0", "margin:10%", "padding:10%");
+        assert_eq!((a.x, a.y, a.width, a.height), (10.0, 10.0, 80.0, 60.0));
+        assert_eq!((b.x, b.y, b.width, b.height), (112.0, 0.0, 100.0, 80.0));
+        let (_, a, b) = render(
+            "auto 1fr",
+            "80px",
+            "0",
+            "width:50px;height:20px;margin:10%",
+            "",
+        );
+        assert_eq!((a.x, a.y, a.width, b.x), (5.0, 5.0, 50.0, 62.0));
+        for (tracks, gap, h, y, height) in [
+            ("auto auto", "10%", 80.0, 48.0, 40.0),
+            ("25% 1fr", "10%", 80.0, 28.0, 52.0),
+            ("auto auto", "calc(25% + 1px)", 81.0, 61.25, 40.0),
+        ] {
+            let (total, _, b) = render("1fr", tracks, gap, "min-height:40px", "min-height:40px");
+            assert_eq!((total, b.y, b.height), (h, y, height));
         }
     }
 
