@@ -4937,12 +4937,7 @@ impl ScriptRuntime {
         filesystem::is_picker(name)
             || matches!(
                 name,
-                "WebAssembly"
-                    | "Worker"
-                    | "SharedWorker"
-                    | "WebSocket"
-                    | "EventSource"
-                    | "BroadcastChannel"
+                "WebAssembly" | "Worker" | "SharedWorker" | "WebSocket" | "EventSource"
             )
     }
 

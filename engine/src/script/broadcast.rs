@@ -14,6 +14,8 @@ pub(crate) enum ChannelMember {
 }
 
 // the command that carries a message to the other windows, and the event it reaches them as
+pub(super) const EXTENSION_EVENT: &str = "extension.broadcast";
+const MAX_BROADCAST_BYTES: usize = 3 * 1024 * 1024;
 const RELAY: &str = "window:broadcast";
 pub(super) const RELAYED: &str = "ceri:broadcast";
 
@@ -72,7 +74,7 @@ pub(super) struct Channels {
     // every channel made, by its event target: its name and whether it is still open
     made: HashMap<u32, (String, bool)>,
     // messages on their way: the channel name, the channel that posted, and the message
-    inbox: Vec<(String, Option<u32>, CloneValue)>,
+    inbox: Vec<(Vec<u32>, CloneValue)>,
 }
 
 // what of a message the other windows can be sent, as JSON text: plain data, where a window
@@ -100,7 +102,45 @@ fn relayed(value: &CloneValue) -> Option<String> {
     })
 }
 
+fn encode_channel(name: &str, message: &CloneValue) -> io::Result<String> {
+    let mut writer = StorageWriter::new();
+    writer.write_string(name, MAX_BROADCAST_BYTES, "channel name")?;
+    write_clone_value(&mut writer, message, 0)?;
+    if writer.bytes.len() > MAX_BROADCAST_BYTES {
+        return Err(storage_invalid("BroadcastChannel message exceeds 3 MiB"));
+    }
+    Ok(canvas::base64(&writer.bytes))
+}
+
+fn decode_channel(payload: &str) -> io::Result<(String, CloneValue)> {
+    let bytes = base64::decode_packet(payload, MAX_BROADCAST_BYTES)
+        .ok_or_else(|| storage_invalid("invalid channel packet"))?;
+    let mut reader = StorageReader::new(&bytes);
+    let name = reader.read_string(MAX_BROADCAST_BYTES, "channel name")?;
+    let mut context = CloneReadContext::new(MAX_BROADCAST_BYTES);
+    let message = read_clone_value(&mut reader, &mut context, 0)?;
+    if !reader.is_exhausted() {
+        return Err(storage_invalid("trailing channel data"));
+    }
+    Ok((name, message))
+}
+
 impl Channels {
+    pub(super) fn prune(&mut self, live: impl Fn(&u32) -> bool) {
+        self.made.retain(|id, _| live(id));
+    }
+
+    fn destinations(&self, name: &str, sender: Option<u32>) -> Vec<u32> {
+        let mut ids: Vec<_> = self
+            .made
+            .iter()
+            .filter(|(id, (other, open))| *open && other == name && Some(**id) != sender)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
     pub(super) fn is_open(&self, id: u32) -> bool {
         self.made.get(&id).is_some_and(|(_, open)| *open)
     }
@@ -157,15 +197,30 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             ChannelMember::PostMessage => {
+                let Some(message) = arguments.first() else {
+                    return Err(self.type_error("Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present."));
+                };
                 if !open {
                     return Err(self.throw_value(dom_exception(
                         "InvalidStateError",
                         "Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed",
                     )));
                 }
-                let message = arguments.first().cloned().unwrap_or(Value::Undefined);
-                let message = self.clone_payload(&message)?;
+                let message = self.clone_payload(message)?;
+                let destinations = self.channels.destinations(&name, Some(id));
                 if let Some(state) = &self.bridge
+                    && (self.extension_page || self.extension_scripts.is_some())
+                {
+                    let payload = match encode_channel(&name, &message) {
+                        Ok(data) => data,
+                        Err(error) => {
+                            return Err(self
+                                .throw_value(dom_exception("DataCloneError", &error.to_string())));
+                        }
+                    };
+                    let (sender, _) = std::sync::mpsc::channel();
+                    state.send("port.broadcast", payload, CommandReply::new(0, sender));
+                } else if let Some(state) = &self.bridge
                     && state.permits(RELAY)
                     && let Some(data) = relayed(&message)
                 {
@@ -174,43 +229,50 @@ impl ScriptRuntime {
                     let (sender, _) = std::sync::mpsc::channel();
                     state.send(RELAY, payload, CommandReply::new(0, sender));
                 }
-                self.channels.inbox.push((name, Some(id), message));
-                self.schedule_native_task(Native::ChannelDeliver);
+                if !destinations.is_empty() {
+                    self.channels.inbox.push((destinations, message));
+                    self.schedule_native_task(Native::ChannelDeliver);
+                }
                 Value::Undefined
             }
         })
     }
 
     // a message another window posted, as the host passes it on
+    pub(super) fn receive_channel(&mut self, payload: &str) -> Result<usize, ScriptError> {
+        let (name, message) =
+            decode_channel(payload).map_err(|error| runtime_error(error.to_string()))?;
+        let destinations = self.channels.destinations(&name, None);
+        let count = destinations.len();
+        if count != 0 {
+            self.channels.inbox.push((destinations, message));
+            self.deliver_broadcasts()?;
+        }
+        Ok(count)
+    }
+
     pub(super) fn receive_broadcast(&mut self, payload: &str) -> Result<usize, ScriptError> {
         let relayed = self.parse_json(payload)?;
         let name = self.get_property(&relayed, "channel")?.string_value();
         let data = self.get_property(&relayed, "data")?;
         let message = self.clone_payload(&data)?;
-        self.channels.inbox.push((name, None, message));
+        let destinations = self.channels.destinations(&name, None);
+        self.channels.inbox.push((destinations, message));
         self.deliver_broadcasts()?;
         Ok(1)
     }
 
     // each waiting message fires at every open channel of its name but the one that posted it
     pub(super) fn deliver_broadcasts(&mut self) -> Result<Value, ScriptError> {
-        for (name, sender, message) in std::mem::take(&mut self.channels.inbox) {
-            // channels script let go of are forgotten here
-            let live = &self.event_targets;
-            self.channels
-                .made
-                .retain(|id, _| live.get(id).is_some_and(|target| target.is_alive()));
-            let mut hearers: Vec<u32> = self
-                .channels
-                .made
-                .iter()
-                .filter(|(id, (other, open))| *open && *other == name && Some(**id) != sender)
-                .map(|(id, _)| *id)
-                .collect();
-            hearers.sort_unstable();
-            for id in hearers {
+        let origin = self.location.borrow().origin().to_string();
+        for (destinations, message) in std::mem::take(&mut self.channels.inbox) {
+            for id in destinations {
+                if !self.channels.is_open(id) {
+                    continue;
+                }
                 let fields = events::HostEventFields {
                     value: Some(message.clone().into_value()?),
+                    origin: Some(origin.clone()),
                     ..events::HostEventFields::default()
                 };
                 self.fire(events::ListenerTarget::Object(id), "message", fields)?;
@@ -277,6 +339,7 @@ mod tests {
                 seen.push(first.name, first instanceof EventTarget, String(first));
                 first.postMessage({ x: 4, when: new Date(7) });
                 seen.push("posted");
+                try { first.postMessage(); } catch (error) { seen.push(error.name); }
                 window.late = new BroadcastChannel("drag");
                 late.onmessage = (event) => (seen.push("late:" + event.data.x), show());
                 window.shut = () => {
@@ -299,7 +362,7 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some(
-                "drag|true|[object BroadcastChannel]|posted|MessageEvent|4:7|late:4|the first heard the other window|late:9|InvalidStateError"
+                "drag|true|[object BroadcastChannel]|posted|TypeError|MessageEvent|4:7|the first heard the other window|late:9|InvalidStateError"
             )
         );
         assert_eq!(

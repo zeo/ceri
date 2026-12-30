@@ -29,7 +29,20 @@ struct Decoded {
     failed: bool,
 }
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const fn decoding_table(alphabet: &[u8; 64]) -> [u8; 256] {
+    let mut table = [u8::MAX; 256];
+    let mut i = 0;
+    while i < alphabet.len() {
+        table[alphabet[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+}
+
+const STANDARD: [u8; 256] =
+    decoding_table(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+const URL_SAFE: [u8; 256] =
+    decoding_table(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
 
 fn skip_whitespace(input: &[u8], mut index: usize) -> usize {
     while index < input.len() && matches!(input[index], b'\t' | b'\n' | b'\x0c' | b'\r' | b' ') {
@@ -39,29 +52,34 @@ fn skip_whitespace(input: &[u8], mut index: usize) -> usize {
 }
 
 // the bytes of a chunk of two to four sextets, none when strict decoding finds bits left over
-fn decode_chunk(chunk: &[u8], strict: bool) -> Option<Vec<u8>> {
-    let word = (0..4).fold(0_u32, |word, index| {
-        word << 6 | u32::from(chunk.get(index).copied().unwrap_or(0))
-    });
-    let bytes = [(word >> 16) as u8, (word >> 8) as u8, word as u8];
-    let kept = chunk.len() - 1;
-    if strict && bytes[kept..].iter().any(|&byte| byte != 0) {
-        return None;
-    }
-    Some(bytes[..kept].to_vec())
+fn decode_chunk([a, b, c, d]: [u8; 4]) -> [u8; 3] {
+    [(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d]
 }
 
 fn from_base64(input: &[u8], url: bool, last: LastChunk, max_length: usize) -> Decoded {
     let mut decoded = Decoded {
         read: 0,
-        bytes: Vec::new(),
+        bytes: Vec::with_capacity((input.len() / 4 * 3).min(max_length)),
         failed: false,
     };
     if max_length == 0 {
         return decoded;
     }
-    let mut chunk = Vec::with_capacity(4);
-    let mut index = 0;
+    let table = if url { &URL_SAFE } else { &STANDARD };
+    for group in input.as_chunks::<4>().0.iter().take(max_length / 3) {
+        let block = group.map(|b| table[b as usize]);
+        if block[0] | block[1] | block[2] | block[3] == u8::MAX {
+            break;
+        }
+        decoded.bytes.extend_from_slice(&decode_chunk(block));
+        decoded.read += 4;
+    }
+    if decoded.bytes.len() == max_length {
+        return decoded;
+    }
+    let mut chunk = [0; 4];
+    let mut len = 0;
+    let mut index = decoded.read;
     let fail = |mut decoded: Decoded| {
         decoded.failed = true;
         decoded
@@ -69,13 +87,13 @@ fn from_base64(input: &[u8], url: bool, last: LastChunk, max_length: usize) -> D
     loop {
         index = skip_whitespace(input, index);
         if index == input.len() {
-            if !chunk.is_empty() {
+            if len != 0 {
                 match last {
                     LastChunk::StopBeforePartial => return decoded,
-                    LastChunk::Loose if chunk.len() > 1 => {
+                    LastChunk::Loose if len > 1 => {
                         decoded
                             .bytes
-                            .extend(decode_chunk(&chunk, false).unwrap_or_default());
+                            .extend_from_slice(&decode_chunk(chunk)[..len - 1]);
                     }
                     _ => return fail(decoded),
                 }
@@ -83,14 +101,14 @@ fn from_base64(input: &[u8], url: bool, last: LastChunk, max_length: usize) -> D
             decoded.read = input.len();
             return decoded;
         }
-        let mut byte = input[index];
+        let byte = input[index];
         index += 1;
         if byte == b'=' {
-            if chunk.len() < 2 {
+            if len < 2 {
                 return fail(decoded);
             }
             index = skip_whitespace(input, index);
-            if chunk.len() == 2 {
+            if len == 2 {
                 if index == input.len() {
                     return if last == LastChunk::StopBeforePartial {
                         decoded
@@ -105,40 +123,42 @@ fn from_base64(input: &[u8], url: bool, last: LastChunk, max_length: usize) -> D
             if index < input.len() {
                 return fail(decoded);
             }
-            let Some(bytes) = decode_chunk(&chunk, last == LastChunk::Strict) else {
+            let bytes = decode_chunk(chunk);
+            if last == LastChunk::Strict && bytes[len - 1..].iter().any(|&v| v != 0) {
                 return fail(decoded);
-            };
-            decoded.bytes.extend(bytes);
+            }
+            decoded.bytes.extend_from_slice(&bytes[..len - 1]);
             decoded.read = input.len();
             return decoded;
         }
-        if url {
-            byte = match byte {
-                b'+' | b'/' => return fail(decoded),
-                b'-' => b'+',
-                b'_' => b'/',
-                other => other,
-            };
-        }
-        let Some(sextet) = ALPHABET.iter().position(|&letter| letter == byte) else {
+        let sextet = table[byte as usize];
+        if sextet == u8::MAX {
             return fail(decoded);
-        };
+        }
         let remaining = max_length - decoded.bytes.len();
-        if (remaining == 1 && chunk.len() == 2) || (remaining == 2 && chunk.len() == 3) {
+        if (remaining == 1 && len == 2) || (remaining == 2 && len == 3) {
             return decoded;
         }
-        chunk.push(sextet as u8);
-        if chunk.len() == 4 {
-            decoded
-                .bytes
-                .extend(decode_chunk(&chunk, false).unwrap_or_default());
-            chunk.clear();
+        chunk[len] = sextet;
+        len += 1;
+        if len == 4 {
+            decoded.bytes.extend_from_slice(&decode_chunk(chunk));
+            chunk = [0; 4];
+            len = 0;
             decoded.read = index;
             if decoded.bytes.len() == max_length {
                 return decoded;
             }
         }
     }
+}
+
+pub(super) fn decode_packet(input: &str, limit: usize) -> Option<Vec<u8>> {
+    if input.len() > limit.div_ceil(3) * 4 || !input.len().is_multiple_of(4) {
+        return None;
+    }
+    let decoded = from_base64(input.as_bytes(), false, LastChunk::Strict, usize::MAX);
+    (!decoded.failed && decoded.bytes.len() <= limit).then_some(decoded.bytes)
 }
 
 fn from_hex(input: &[u8], max_length: usize) -> Decoded {
@@ -370,6 +390,28 @@ mod tests {
         let url = from_base64(b"-_8", true, LastChunk::Loose, usize::MAX);
         assert_eq!(url.bytes, vec![0xfb, 0xff]);
         assert!(from_base64(b"+/8", true, LastChunk::Loose, usize::MAX).failed);
+    }
+
+    #[test]
+    fn packed_groups_stop_at_padding_whitespace_and_invalid_input() {
+        let text = "Zm9vZm9v ABDF //0=";
+        let bytes = b"foofoo\x00\x10\xc5\xff\xfd";
+        assert_eq!(
+            decode(text, LastChunk::Strict, usize::MAX),
+            (text.len(), bytes.to_vec(), false)
+        );
+        assert_eq!(
+            decode("Zm9vZm9v!", LastChunk::Loose, 6),
+            (8, b"foofoo".to_vec(), false)
+        );
+        assert_eq!(
+            decode("Zm9vZm9v!", LastChunk::Loose, 7),
+            (8, b"foofoo".to_vec(), true)
+        );
+        assert_eq!(decode_packet("Zm9vYQ==", 4), Some(b"fooa".to_vec()));
+        assert!(decode_packet("Zm9vYQ==AAAA", 16).is_none());
+        assert!(decode_packet("Zm9vYQ==", 3).is_none());
+        assert!(decode_packet("Zm9vYR==", 4).is_none());
     }
 
     #[test]

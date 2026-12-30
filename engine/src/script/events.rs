@@ -1335,6 +1335,7 @@ impl ScriptRuntime {
         self.animations.retain(|id| live.contains_key(&id));
         self.navigation.prune(|id| live.contains_key(id));
         self.ports.prune(|id| live.contains_key(id));
+        self.channels.prune(|id| live.contains_key(id));
         self.prune_audio();
         self.prune_media_recorder();
         #[cfg(feature = "media")]

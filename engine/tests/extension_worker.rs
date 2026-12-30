@@ -19,6 +19,7 @@ struct Host {
     subscriptions: RefCell<Vec<bool>>,
     read: RefCell<Option<CommandReply>>,
     ports: RefCell<Vec<Value>>,
+    broadcasts: RefCell<Vec<String>>,
     opening: RefCell<Option<CommandReply>>,
     command_reads: Cell<usize>,
     tab_events: RefCell<Vec<Value>>,
@@ -31,6 +32,10 @@ impl CommandRouter for Host {
         assert_eq!(call.window, ID);
         assert_eq!(call.origin, format!("chrome-extension://{ID}"));
         match call.command.as_str() {
+            "port.broadcast" => {
+                self.broadcasts.borrow_mut().push(call.payload);
+                reply.send(Ok("null".into()));
+            }
             "port.connect" | "port.post" | "port.disconnect" | "port.decline" => {
                 let payload: Value = serde_json::from_str(&call.payload).unwrap();
                 self.ports.borrow_mut().push(json!([call.command, payload]));
@@ -1946,5 +1951,53 @@ fn alarms_accept_both_call_styles_and_validate_inputs_before_dispatch() {
     assert_eq!(
         responses[3]["value"],
         json!([true, [alarm], false, 10, true, "undefined"])
+    );
+}
+
+#[test]
+fn extension_channels_deliver_structured_clones_only_to_open_peers() {
+    let (mut sender, source) = classic(
+        r#"
+        const channel = new BroadcastChannel('tools');
+        const record = { tags: new Set(['one']), value: new Uint8Array([9,7]), date: new Date(504) };
+        record.loop=record;
+        channel.postMessage(record);
+        record.tags.clear();
+        channel.close();
+    "#,
+    );
+    sender.pump().unwrap();
+    let packets = source.broadcasts.take();
+    assert_eq!(packets.len(), 1);
+    let (mut receiver, host) = classic(
+        r#"
+        const seen=[];
+        const a=new BroadcastChannel('tools'), b=new BroadcastChannel('tools');
+        const c=new BroadcastChannel('other');
+        const closed=new BroadcastChannel('tools');
+        a.onmessage=({data, origin})=>{
+            seen.push(origin,data.loop===data,data.value[1],data.tags.has('one'),data.date.getTime());
+            data.tags.clear();
+        };
+        b.onmessage=e=>seen.push(e.data.tags.size);
+        c.onmessage=closed.onmessage=()=>seen.push('leaked');
+        closed.close();
+        chrome.runtime.onMessage.addListener((_,sender,respond)=>respond(seen));
+    "#,
+    );
+    receiver
+        .dispatch("extension.broadcast", &packets[0])
+        .unwrap();
+    message(&mut receiver, 1, "read");
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":1,"value":[format!("chrome-extension://{ID}"),true,7,true,504,1]})]
+    );
+    assert!(host.broadcasts.take().is_empty());
+    assert!(receiver.dispatch("extension.broadcast", "////").is_err());
+    assert!(
+        receiver
+            .dispatch("extension.broadcast", &(packets[0].clone() + "AAAA"))
+            .is_err()
     );
 }

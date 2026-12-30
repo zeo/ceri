@@ -227,6 +227,7 @@ impl ExtensionWorker {
         if !matches!(
             name,
             "message"
+                | super::broadcast::EXTENSION_EVENT
                 | "port"
                 | "changed"
                 | "installed"
@@ -562,7 +563,6 @@ pub(super) fn hidden_in_extension(name: &str) -> bool {
                 | "XMLHttpRequestUpload"
                 | "WebSocket"
                 | "EventSource"
-                | "BroadcastChannel"
                 | "requestAnimationFrame"
                 | "cancelAnimationFrame"
                 | "postMessage"
