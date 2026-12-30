@@ -16672,38 +16672,21 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     } else {
         Some(content_width)
     };
-    let gap_ref_main = if !vertical {
-        content_width
-    } else if row {
-        explicit_width.unwrap_or(content_width)
-    } else {
-        content_height.unwrap_or(0.0)
-    };
-    let gap_ref_cross = if !vertical {
-        content_width
-    } else if row {
-        content_height.unwrap_or(0.0)
-    } else {
-        explicit_width.unwrap_or(content_width)
-    };
-    let main_gap = if logical_row {
-        style.gap
-    } else {
-        style.row_gap
-    }
-    .resolve(gap_ref_main, font_size)
-    .unwrap_or(0.0)
-    .max(0.0);
-    let cross_gap = if logical_row {
-        style.row_gap
-    } else {
-        style.gap
-    }
-    .resolve(gap_ref_cross, font_size)
-    .unwrap_or(0.0)
-    .max(0.0);
     let available_main = if row { available_width } else { content_height };
     let available_cross = if row { content_height } else { available_width };
+    let (main, cross) = if logical_row {
+        (style.gap, style.row_gap)
+    } else {
+        (style.row_gap, style.gap)
+    };
+    let gap = |length: Length, axis: Option<f32>| {
+        length
+            .box_length(axis.unwrap_or(0.0), font_size)
+            .unwrap_or(0.0)
+            .max(0.0)
+    };
+    let main_gap = gap(main, available_main);
+    let cross_gap = gap(cross, available_cross);
     let percent_main = if row { available_width } else { percent_height };
 
     // the items, element children and runs of text, in order-modified document order
@@ -44080,6 +44063,22 @@ mod tests {
         assert!(
             row.children[1].rect.x - (row.children[0].rect.x + row.children[0].rect.width) >= 9.9
         );
+    }
+
+    #[test]
+    fn flex_percent_gaps_follow_their_own_axis() {
+        let render = |flow: &str, height: &str| {
+            let page = laid_out_page(&format!(
+                "<style>body{{margin:0}}main{{display:flex;flex-flow:{flow};width:220px;height:{height};gap:calc(10% + 1px) 5%;align-content:start}}i{{flex:none;width:84px;height:36px}}</style><main><i></i><i></i><i></i><i></i></main>"
+            ));
+            places_of(&page.root, "i")
+        };
+        let row = render("row wrap", "100px");
+        assert_eq!((row[1].0, row[2].1), (95.0, 47.0));
+        let column = render("column wrap", "100px");
+        assert_eq!((column[1].1, column[2].0), (47.0, 95.0));
+        assert_eq!(render("column", "auto")[1].1, 37.0);
+        assert_eq!(render("row wrap", "auto")[2].1, 37.0);
     }
 
     #[test]
