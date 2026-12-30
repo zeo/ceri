@@ -2586,7 +2586,17 @@ impl FontSet {
         style: FontStyle,
         ligatures: bool,
     ) -> Rc<ShapedRun> {
-        let size = drawn_size(size);
+        self.shape_at_size(text, stack, drawn_size(size), style, ligatures)
+    }
+
+    pub(crate) fn shape_at_size(
+        &self,
+        text: &str,
+        stack: FontStack,
+        size: f32,
+        style: FontStyle,
+        ligatures: bool,
+    ) -> Rc<ShapedRun> {
         let key = (text.to_string(), stack, size.to_bits(), style, ligatures);
         if let Some(cached) = self.answers.borrow().shaped.borrow().get(&key) {
             return cached.clone();
@@ -3248,7 +3258,11 @@ pub(crate) fn round_to_device(length: f32) -> f32 {
 // blink draws and measures text at its size cut to a hundredth of a device pixel
 fn drawn_size(size: f32) -> f32 {
     let scale = device_scale();
-    (size * scale * 100.0).trunc() / 100.0 / scale
+    pixel_size(size * scale) / scale
+}
+
+pub(crate) fn pixel_size(device: f32) -> f32 {
+    (device * 100.0).trunc() / 100.0
 }
 
 pub(crate) fn clear_active_fonts() {
@@ -4666,6 +4680,23 @@ pub(crate) mod tests {
         let _ = fonts.line_height(stack, 16.0);
         assert_eq!(latin_loads.get(), 1);
         assert_eq!(cyrillic_loads.get(), 0);
+    }
+
+    #[test]
+    fn glyph_advances_are_scaled_once_at_fractional_zoom() {
+        let fonts = Rc::new(FontSet::new(
+            Rc::new(FontFace::parse(synthetic_font()).unwrap()),
+            None,
+        ));
+        let scale = 1.25;
+        let _scale = super::use_fonts(fonts.clone(), scale);
+        let text = "A".repeat(30);
+        let stack = FontStack::default();
+        let width = fonts.measure(&text, stack, 14.0, FontStyle::NORMAL);
+        let size = super::pixel_size(14.0 * scale);
+        let drawn = fonts.shape_at_size(&text, stack, size, FontStyle::NORMAL, true);
+        assert!((drawn.width - 315.0).abs() < 0.001);
+        assert!((drawn.width - width * scale).abs() < 0.001);
     }
 
     #[test]

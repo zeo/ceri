@@ -5421,10 +5421,10 @@ fn glyph_bounds(width: u32, height: u32, clip: Option<Rect>) -> (i32, i32, i32, 
     let (mut min_x, mut max_x) = (0_i32, width as i32);
     let (mut min_y, mut max_y) = (0_i32, height as i32);
     if let Some(clip) = clip {
-        min_x = min_x.max(clip.x.floor().clamp(0.0, width as f32) as i32);
-        max_x = max_x.min((clip.x + clip.width).ceil().clamp(0.0, width as f32) as i32);
-        min_y = min_y.max(clip.y.floor().clamp(0.0, height as f32) as i32);
-        max_y = max_y.min((clip.y + clip.height).ceil().clamp(0.0, height as f32) as i32);
+        min_x = min_x.max(clip.x.round().clamp(0.0, width as f32) as i32);
+        max_x = max_x.min((clip.x + clip.width).round().clamp(0.0, width as f32) as i32);
+        min_y = min_y.max(clip.y.round().clamp(0.0, height as f32) as i32);
+        max_y = max_y.min((clip.y + clip.height).round().clamp(0.0, height as f32) as i32);
     }
     (min_x, max_x, min_y, max_y)
 }
@@ -17168,7 +17168,7 @@ fn paint_outline_text_colored(
     stroke: f32,
 ) {
     let scale = canvas.scale();
-    let device_size = run.font_size * scale;
+    let device_size = crate::font::pixel_size(run.font_size * scale);
     let shift = canvas.shift;
     let baseline = layout_units(
         (run.y + offset.1 - shift.1
@@ -17194,7 +17194,7 @@ fn paint_outline_text_colored(
     } else {
         std::borrow::Cow::Borrowed(run.text.as_str())
     };
-    let shaped = fonts.shape(
+    let shaped = fonts.shape_at_size(
         &text,
         run.font_stack,
         device_size,
@@ -17522,6 +17522,17 @@ fn glyph_rows(character: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     // the pairs edge draws a 2px inset border of each color with
+    #[test]
+    fn glyph_clips_end_at_the_nearest_device_edge() {
+        let rect = Rect {
+            x: 0.75,
+            y: 0.125,
+            width: 18.5,
+            height: 14.5,
+        };
+        assert_eq!(glyph_bounds(100, 50, Some(rect)), (1, 19, 0, 15));
+    }
+
     #[test]
     fn carved_borders_shade_one_edge_and_light_the_other() {
         let gray = |value| Color::opaque(value, value, value);

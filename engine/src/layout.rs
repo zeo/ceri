@@ -35590,6 +35590,10 @@ impl TextPlacer {
         {
             return 0.0;
         }
+        self.pair_kern(last, first)
+    }
+
+    fn pair_kern(&self, last: char, first: char) -> f32 {
         let pair = format!("{last}{first}");
         let (last, first) = pair.split_at(last.len_utf8());
         self.measure(&pair) - self.measure(last) - self.measure(first)
@@ -35748,7 +35752,24 @@ impl TextPlacer {
                         let spaces = kept.find('\t').unwrap_or(kept.len());
                         let (shown, taken, width) = if spaces > 0 {
                             let shown = &kept[..spaces];
-                            (shown, spaces, self.measure(shown))
+                            let next = if spaces == kept.len() {
+                                &rest[space_end..]
+                            } else {
+                                ""
+                            };
+                            let kern = match (line.text_before_edges(), next.chars().next()) {
+                                (Some(prev), Some(_))
+                                    if self.shares_font(prev)
+                                        && !prev.text.ends_with(char::is_whitespace) =>
+                                {
+                                    self.kerns_around_space(prev, next).1
+                                }
+                                (prev, first) => {
+                                    prev.map_or(0.0, |p| self.kern_between(p, shown))
+                                        + first.map_or(0.0, |c| self.pair_kern(' ', c))
+                                }
+                            };
+                            (shown, spaces, self.measure(shown) + kern)
                         } else {
                             let tabs = self.context.text.tab_size;
                             let advance =
@@ -36544,7 +36565,10 @@ impl TextPlacer {
         // with word spacing a space is a run of its own, so the words after it are drawn
         // where the line put them
         if self.levels.is_some()
-            || space_width > 0.0 && (self.word_spacing != 0.0 || space_width != self.space + kern)
+            || space_width > 0.0
+                && (self.word_spacing != 0.0
+                    || space_width != self.space + kern
+                    || kern_before.abs() > 0.0001)
         {
             if space_width > 0.0 {
                 if self.context.text.wrap && active_breakable && line.has_content() {
@@ -36599,7 +36623,7 @@ impl TextPlacer {
             active_visible.to_string()
         };
         let width = if space_width > 0.0 {
-            self.measure(&shown) + kern_before
+            self.measure(&shown)
         } else {
             active_width
         };
@@ -44970,6 +44994,34 @@ mod tests {
             (element("b").rect.y, 125.0)
         );
         assert_eq!(measures("c"), (150.0, 107.0));
+    }
+
+    #[test]
+    fn word_origins_include_the_kerning_on_both_sides_of_spaces() {
+        let face = crate::font::FontFace::parse(crate::font::tests::space_kerning_font()).unwrap();
+        let _fonts =
+            crate::font::use_fonts(Rc::new(crate::font::FontSet::new(Rc::new(face), None)), 1.0);
+        let doc = Document::parse_markup("<div id=a>A A A</div>").unwrap();
+        for ws in ["normal", "pre", "pre-wrap", "break-spaces"] {
+            let sheet = Stylesheet::parse(&format!("div{{font:10px/10px serif;white-space:{ws}}}"))
+                .unwrap();
+            let tree = layout(
+                &doc,
+                &sheet,
+                Size {
+                    width: 300.0,
+                    height: 120.0,
+                },
+            );
+            let item = find_node_box(&tree.root, doc.find_element_by_id("a").unwrap()).unwrap();
+            let starts: Vec<_> = item
+                .text
+                .iter()
+                .filter(|r| r.text.ends_with('A'))
+                .map(|r| r.x - item.rect.x + if r.text.starts_with(' ') { 5.0 } else { 0.0 })
+                .collect();
+            assert_eq!(starts, [0.0, 10.0, 20.0], "{ws}");
+        }
     }
 
     #[test]
