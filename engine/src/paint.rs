@@ -12499,7 +12499,7 @@ pub(crate) fn paint_isolated_box(
 // a scene rasterized over its whole viewport at one scale and subpixel offset
 struct SvgRaster {
     scene: Rc<crate::svg::Scene>,
-    key: [u32; 5],
+    key: [u32; 6],
     image: Rc<Image>,
     used: u64,
 }
@@ -12525,7 +12525,7 @@ impl SvgRasters {
     // a larger scene quicker to draw than this is drawn again each time
     const WORTH: std::time::Duration = std::time::Duration::from_micros(400);
 
-    fn find(&mut self, scene: &Rc<crate::svg::Scene>, key: [u32; 5]) -> Option<Rc<Image>> {
+    fn find(&mut self, scene: &Rc<crate::svg::Scene>, key: [u32; 6]) -> Option<Rc<Image>> {
         self.clock += 1;
         let clock = self.clock;
         let entry = self.entries.iter_mut().find(|entry| {
@@ -12536,7 +12536,7 @@ impl SvgRasters {
         Some(entry.image.clone())
     }
 
-    fn keep(&mut self, scene: &Rc<crate::svg::Scene>, key: [u32; 5], image: Rc<Image>) {
+    fn keep(&mut self, scene: &Rc<crate::svg::Scene>, key: [u32; 6], image: Rc<Image>) {
         let pixels = |image: &Image| image.width as usize * image.height as usize;
         let mut held: usize = self.entries.iter().map(|entry| pixels(&entry.image)).sum();
         while held + pixels(&image) > Self::BUDGET {
@@ -12653,6 +12653,7 @@ fn paint_vector(canvas: &mut Canvas, draw: &ImageDraw<'_>) -> bool {
         scale.1.to_bits(),
         across as u32,
         down as u32,
+        0,
     ];
     let kept = SVG_RASTERS.with(|rasters| rasters.borrow_mut().find(&scene, key));
     let tile = kept.unwrap_or_else(|| {
@@ -12718,6 +12719,74 @@ fn paint_svg(
         (rect.x - shift.0) * scale + nudge.0,
         (rect.y - shift.1) * scale + nudge.1,
     );
+    // only trailing labels can draw over a cached surface without changing paint order
+    let labels = if opacity == 1.0 && area.is_square() && !crate::font::active_fonts().is_builtin()
+    {
+        scene.label_count()
+    } else {
+        0
+    };
+    let draw_labels = |canvas: &mut Canvas| {
+        if labels == 0 {
+            return;
+        }
+        let Some(region) = intersect_clip(
+            Some(bounds),
+            Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: area.height,
+            },
+        ) else {
+            return;
+        };
+        let device_clip = Some(Rect {
+            x: (region.x - shift.0) * scale,
+            y: (region.y - shift.1) * scale,
+            width: region.width * scale,
+            height: region.height * scale,
+        });
+        let run_bounds = glyph_bounds(canvas.width, canvas.height, device_clip);
+        if run_bounds.0 >= run_bounds.1 || run_bounds.2 >= run_bounds.3 {
+            return;
+        }
+        let fonts = crate::font::active_fonts();
+        for label in scene.labels(labels) {
+            let device_size = crate::font::pixel_size(label.size * scale);
+            let pen = origin.0 + label.origin.0 * scale;
+            let baseline = origin.1 + label.origin.1 * scale;
+            if !device_size.is_finite()
+                || device_size <= 0.0
+                || !pen.is_finite()
+                || !baseline.is_finite()
+            {
+                continue;
+            }
+            let shaped = label.shape(&fonts, scale);
+            paint_shaped_line(
+                canvas,
+                &fonts,
+                &shaped,
+                device_clip,
+                run_bounds,
+                GlyphPaint {
+                    device_size,
+                    pen,
+                    baseline,
+                    color: label.color,
+                    rtl: false,
+                    spacing: 0.0,
+                    silhouette: false,
+                    stroke: 0.0,
+                },
+            );
+        }
+    };
+    if !scene.has_graphics(labels) {
+        draw_labels(canvas);
+        return;
+    }
     let draw =
         |canvas: &mut Canvas, image: &Image, (left, top, right, bottom): (f32, f32, f32, f32)| {
             paint_image(
@@ -12738,13 +12807,14 @@ fn paint_svg(
                     nearest: false,
                 },
             );
+            draw_labels(canvas);
         };
     let rasterize = |(left, top, right, bottom): (f32, f32, f32, f32)| {
         let mut image = Image::new((right - left) as u32, (bottom - top) as u32);
-        crate::svg::rasterize(
-            scene,
+        scene.rasterize_below_labels(
             &mut image,
             [scale, 0.0, 0.0, scale, origin.0 - left, origin.1 - top],
+            labels,
         );
         image
     };
@@ -12761,6 +12831,7 @@ fn paint_svg(
             (origin.1 - whole.1).to_bits(),
             whole_width as u32,
             whole_height as u32,
+            labels as u32,
         ];
         let kept = SVG_RASTERS.with(|rasters| rasters.borrow_mut().find(scene, key));
         let image = kept.unwrap_or_else(|| {
@@ -17288,7 +17359,54 @@ fn paint_outline_text_colored(
         run.font,
         run.letter_spacing == 0.0,
     );
-    let spacing = run.letter_spacing * scale;
+    paint_shaped_line(
+        canvas,
+        fonts,
+        &shaped,
+        device_clip,
+        run_bounds,
+        GlyphPaint {
+            device_size,
+            pen,
+            baseline,
+            color,
+            rtl: run.rtl,
+            spacing: run.letter_spacing * scale,
+            silhouette,
+            stroke: stroke * scale,
+        },
+    );
+}
+
+struct GlyphPaint {
+    device_size: f32,
+    pen: f32,
+    baseline: f32,
+    color: Color,
+    rtl: bool,
+    spacing: f32,
+    silhouette: bool,
+    stroke: f32,
+}
+
+fn paint_shaped_line(
+    canvas: &mut Canvas,
+    fonts: &crate::font::FontSet,
+    shaped: &crate::font::ShapedRun,
+    device_clip: Option<Rect>,
+    run_bounds: (i32, i32, i32, i32),
+    ink: GlyphPaint,
+) {
+    let GlyphPaint {
+        device_size,
+        pen,
+        baseline,
+        color,
+        rtl,
+        spacing,
+        silhouette,
+        stroke,
+    } = ink;
     let total = shaped.width + spacing * shaped.glyphs.len() as f32;
     let gamma = text_gamma_table(color);
     let lcd = device_size <= 48.0;
@@ -17297,7 +17415,7 @@ fn paint_outline_text_colored(
     let subpixel_tables = (lcd && canvas.opaque && no_planes).then(|| subpixel_masks(color));
     let baseline_y = baseline.round() as i32;
     let has_clip = device_clip.is_some();
-    let glyph_pad = device_size + stroke * scale + 4.0;
+    let glyph_pad = device_size + stroke + 4.0;
     let clip_left = run_bounds.0 as f32;
     let clip_right = run_bounds.1 as f32;
     let mut last_color_face: usize = 0;
@@ -17306,10 +17424,10 @@ fn paint_outline_text_colored(
         let Some(face) = &glyph.face else {
             continue;
         };
-        let (gx_off, gy_off) = shaped.offset(index, run.rtl);
+        let (gx_off, gy_off) = shaped.offset(index, rtl || glyph.rtl);
         let offset = glyph.x + spacing * index as f32;
         // right-to-left glyphs are laid from the run's right edge leftward
-        let x = if run.rtl {
+        let x = if rtl {
             pen + total - offset - glyph.advance - spacing
         } else {
             pen + offset
@@ -17341,22 +17459,31 @@ fn paint_outline_text_colored(
                 None
             }
         };
+        let origin = |left: i32, top: i32, width: usize, height: usize| {
+            let px = (x.floor() as i32).saturating_add(left);
+            let py = y_base.saturating_add(top);
+            (px < run_bounds.1
+                && py < run_bounds.3
+                && px.saturating_add(width as i32) > run_bounds.0
+                && py.saturating_add(height as i32) > run_bounds.2)
+                .then_some((px, py))
+        };
         if let Some(colored) = colored {
-            canvas.blend_color_glyph(
-                x.floor() as i32 + colored.left,
-                y_base + colored.top,
-                &colored,
-                color,
-                silhouette,
-                device_clip,
-            );
+            let Some((px, py)) = origin(colored.left, colored.top, colored.width, colored.height)
+            else {
+                continue;
+            };
+            canvas.blend_color_glyph(px, py, &colored, color, silhouette, device_clip);
         } else if color.alpha != 0
-            && let Some(bitmap) =
-                fonts.text_glyph(face, glyph.glyph, device_size, x, stroke * scale)
+            && let Some(bitmap) = fonts.text_glyph(face, glyph.glyph, device_size, x, stroke)
         {
+            let Some((px, py)) = origin(bitmap.left, bitmap.top, bitmap.width, bitmap.height)
+            else {
+                continue;
+            };
             canvas.blend_coverage_prepared(
-                x.floor() as i32 + bitmap.left,
-                y_base + bitmap.top,
+                px,
+                py,
                 &bitmap,
                 color,
                 device_clip,
@@ -18574,6 +18701,46 @@ mod tests {
     }
 
     #[test]
+    fn only_plain_trailing_labels_draw_outside_the_svg_raster() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fonts/ceri-test.ttf"
+        );
+        let face = Rc::new(crate::font::FontFace::parse(std::fs::read(path).unwrap()).unwrap());
+        let _fonts = crate::font::use_fonts(Rc::new(crate::font::FontSet::new(face, None)), 1.0);
+        let markup = "<svg width='90' height='45'><text y='24'>A</text><rect width='40' height='45' fill='red'/><text x='45' y='24' fill='green'>A<tspan>B</tspan></text></svg>";
+        let document = Document::parse_markup(markup).unwrap();
+        let stylesheet =
+            Stylesheet::parse("html,body{margin:0}svg{display:block}text{font-size:14px}").unwrap();
+        let layout = crate::layout::layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 128.0,
+                height: 64.0,
+            },
+        );
+        let mut node = &layout.root;
+        while node.svg.is_none() {
+            node = &node.children[0];
+        }
+        let scene = node.svg.as_ref().unwrap();
+        assert_eq!(scene.label_count(), 2);
+        let label = scene.labels(scene.label_count()).next().unwrap();
+        assert_eq!(label.origin, (45.0, 24.0));
+        assert_eq!(label.size, 14.0);
+        for scale in [1.0, 1.5, 2.0] {
+            let frame = paint_with_canvases(&layout, &[], scale, false);
+            let pixels = frame.rgba_pixels();
+            let at =
+                ((17.0 * scale) as usize * frame.width() as usize + (5.0 * scale) as usize) * 4;
+            assert_eq!(pixels[at..at + 4], [255, 0, 0, 255]);
+            let (rgba, _) = pixels.as_chunks::<4>();
+            assert!(rgba.iter().any(|p| p[1] > p[0] && p[1] > p[2]));
+        }
+    }
+
+    #[test]
     fn svg_rasters_are_found_by_scene_and_key_and_evicted_oldest_first() {
         let document = Document::parse_markup(
             "<svg id='a' viewBox='0 0 10 10'><path d='M0 0h10v10z'/></svg><svg id='b' viewBox='0 0 10 10'><path d='M0 0h5v5z'/></svg>",
@@ -18598,13 +18765,13 @@ mod tests {
         assert_eq!(scenes.len(), 2);
         let mut rasters = SvgRasters::default();
         let big = || Rc::new(Image::new(2000, 1400));
-        rasters.keep(&scenes[0], [1, 0, 0, 2000, 1400], big());
-        assert!(rasters.find(&scenes[0], [1, 0, 0, 2000, 1400]).is_some());
-        assert!(rasters.find(&scenes[1], [1, 0, 0, 2000, 1400]).is_none());
-        assert!(rasters.find(&scenes[0], [2, 0, 0, 2000, 1400]).is_none());
+        rasters.keep(&scenes[0], [1, 0, 0, 2000, 1400, 0], big());
+        assert!(rasters.find(&scenes[0], [1, 0, 0, 2000, 1400, 0]).is_some());
+        assert!(rasters.find(&scenes[1], [1, 0, 0, 2000, 1400, 0]).is_none());
+        assert!(rasters.find(&scenes[0], [2, 0, 0, 2000, 1400, 0]).is_none());
         // an equal scene built again by a later layout finds the raster too
         let again = Rc::new((*scenes[0]).clone());
-        assert!(rasters.find(&again, [1, 0, 0, 2000, 1400]).is_some());
+        assert!(rasters.find(&again, [1, 0, 0, 2000, 1400, 0]).is_some());
         // so does the same drawing in an element made anew
         let copy =
             Document::parse_markup("<p></p><svg viewBox='0 0 10 10'><path d='M0 0h5v5z'/></svg>")
@@ -18625,14 +18792,14 @@ mod tests {
         }
         let anew = anew.expect("the copy should have a scene");
         assert!(anew != scenes[0]);
-        assert!(rasters.find(&anew, [1, 0, 0, 2000, 1400]).is_some());
-        rasters.keep(&scenes[1], [1, 0, 0, 2000, 1400], big());
-        rasters.find(&scenes[0], [1, 0, 0, 2000, 1400]);
+        assert!(rasters.find(&anew, [1, 0, 0, 2000, 1400, 0]).is_some());
+        rasters.keep(&scenes[1], [1, 0, 0, 2000, 1400, 0], big());
+        rasters.find(&scenes[0], [1, 0, 0, 2000, 1400, 0]);
         // a third raster passes the budget, and the one used longest ago goes
-        rasters.keep(&scenes[1], [3, 0, 0, 2000, 1400], big());
-        assert!(rasters.find(&scenes[0], [1, 0, 0, 2000, 1400]).is_some());
-        assert!(rasters.find(&scenes[1], [1, 0, 0, 2000, 1400]).is_none());
-        assert!(rasters.find(&scenes[1], [3, 0, 0, 2000, 1400]).is_some());
+        rasters.keep(&scenes[1], [3, 0, 0, 2000, 1400, 0], big());
+        assert!(rasters.find(&scenes[0], [1, 0, 0, 2000, 1400, 0]).is_some());
+        assert!(rasters.find(&scenes[1], [1, 0, 0, 2000, 1400, 0]).is_none());
+        assert!(rasters.find(&scenes[1], [3, 0, 0, 2000, 1400, 0]).is_some());
     }
     #[test]
     fn changes_far_apart_damage_separate_rectangles() {

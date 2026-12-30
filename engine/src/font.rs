@@ -1376,7 +1376,7 @@ pub(crate) struct ShapedRun {
     pub(crate) width: f32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct LineOptions {
     pub(crate) rtl: bool,
     pub(crate) letter_spacing: f32,
@@ -2764,8 +2764,20 @@ impl FontSet {
         style: FontStyle,
         options: LineOptions,
     ) -> Rc<ShapedRun> {
-        let shape =
-            |part: &str| self.shape(part, stack, size, style, options.letter_spacing == 0.0);
+        self.shape_line_at_size(text, stack, drawn_size(size), style, options)
+    }
+
+    pub(crate) fn shape_line_at_size(
+        &self,
+        text: &str,
+        stack: FontStack,
+        size: f32,
+        style: FontStyle,
+        options: LineOptions,
+    ) -> Rc<ShapedRun> {
+        let shape = |part: &str| {
+            self.shape_at_size(part, stack, size, style, options.letter_spacing == 0.0)
+        };
         let bidi = crate::dom::text_has_bidi_trigger(text);
         let split = options.split_words && !bidi && text.contains(' ');
         let spaced = options.letter_spacing != 0.0 || options.word_spacing != 0.0;

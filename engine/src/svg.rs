@@ -1540,7 +1540,45 @@ pub(crate) fn parse_path(data: &str) -> Vec<Segment> {
 
 type CachedPath = (Rc<[Segment]>, Option<Extent>);
 // a text's glyph outlines, the box it reports, and where its characters stand
-type TextOutline = (Rc<[Segment]>, Rc<[Segment]>, Vec<Character>);
+struct TextOutline {
+    path: Rc<[Segment]>,
+    cell: Rc<[Segment]>,
+    characters: Vec<Character>,
+    text: String,
+    origin: Point,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Label {
+    text: Box<str>,
+    pub(crate) origin: Point,
+    pub(crate) size: f32,
+    pub(crate) color: Color,
+    stack: crate::font::FontStack,
+    font: crate::font::FontStyle,
+    options: crate::font::LineOptions,
+}
+
+impl Label {
+    pub(crate) fn shape(
+        &self,
+        fonts: &crate::font::FontSet,
+        scale: f32,
+    ) -> Rc<crate::font::ShapedRun> {
+        let options = crate::font::LineOptions {
+            letter_spacing: self.options.letter_spacing * scale,
+            word_spacing: self.options.word_spacing * scale,
+            ..self.options
+        };
+        fonts.shape_line_at_size(
+            &self.text,
+            self.stack,
+            crate::font::pixel_size(self.size * scale),
+            self.font,
+            options,
+        )
+    }
+}
 
 thread_local! {
     static PATH_CACHE: RefCell<HashMap<String, CachedPath>> = RefCell::new(HashMap::default());
@@ -1746,19 +1784,23 @@ fn span_width(width: f32, scale: f32) -> f32 {
     (width * (scale * 64.0)).ceil() / (scale * 64.0)
 }
 
-fn spaced_run(text: &str, style: &Style, font_size: f32) -> Rc<crate::font::ShapedRun> {
+fn label_options(style: &Style, font_size: f32) -> crate::font::LineOptions {
     let spacing = |length: Length| length.resolve(font_size, font_size).unwrap_or(0.0);
+    crate::font::LineOptions {
+        rtl: style.rtl,
+        letter_spacing: spacing(style.letter_spacing),
+        word_spacing: spacing(style.word_spacing),
+        split_words: false,
+    }
+}
+
+fn spaced_run(text: &str, style: &Style, font_size: f32) -> Rc<crate::font::ShapedRun> {
     crate::font::active_fonts().shape_line(
         text,
         style.font_family,
         font_size,
         crate::layout::font_style(style, font_size),
-        crate::font::LineOptions {
-            rtl: style.rtl,
-            letter_spacing: spacing(style.letter_spacing),
-            word_spacing: spacing(style.word_spacing),
-            split_words: false,
-        },
+        label_options(style, font_size),
     )
 }
 
@@ -1889,7 +1931,13 @@ fn text_path(
     let ink = append_shaped_run(&mut path, &run, font_size, (start, y), None, scale);
     let cell = text_cell(&metrics, (start, y), width, ink);
     let characters = run_characters(&text, &run, style, font_size, (start, y), scale);
-    Some((Rc::from(path), cell, characters))
+    Some(TextOutline {
+        path: path.into(),
+        cell,
+        characters,
+        text,
+        origin: (start, y),
+    })
 }
 
 // where a text's character stands in its user space, one for each utf-16 unit
@@ -2310,6 +2358,7 @@ struct Stroke {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Shape {
+    label: Option<Box<Label>>,
     path: Rc<[Segment]>,
     transform: Affine,
     fill: Option<(FillPaint, bool)>,
@@ -2993,6 +3042,7 @@ pub(crate) fn build(
     if style.background.alpha > 0 {
         let (x, y, width, height) = viewport;
         let canvas = Shape {
+            label: None,
             path: rounded_rect(x, y, width, height, 0.0, 0.0).into(),
             transform: IDENTITY,
             fill: Some((FillPaint::Solid(style.background), false)),
@@ -3917,6 +3967,30 @@ fn collect_text_spans(
     }
 }
 
+impl Shape {
+    fn retain_label(&mut self, text: &str, origin: Point, style: &Style, size: f32) {
+        let [a, b, c, d, _, _] = self.transform;
+        let Some((FillPaint::Solid(color), _)) = &self.fill else {
+            return;
+        };
+        if self.stroke.is_some() || a <= 0.0 || b != 0.0 || c != 0.0 || a != d || !a.is_finite() {
+            return;
+        }
+        let mut options = label_options(style, size);
+        options.letter_spacing *= a;
+        options.word_spacing *= a;
+        self.label = Some(Box::new(Label {
+            text: text.into(),
+            origin: map(self.transform, origin),
+            size: size * a,
+            color: *color,
+            stack: style.font_family,
+            font: crate::layout::font_style(style, size),
+            options,
+        }));
+    }
+}
+
 fn render_text(
     walk: &mut Walk<'_>,
     node: NodeId,
@@ -3930,7 +4004,13 @@ fn render_text(
     let mut places = TextPlaces::default();
     places.enter(element, frame.size, font_size);
     if !has_parts && places.places.len() <= 1 {
-        let (path, cell, characters) = text_path(document, node, element, style, font_size, frame)?;
+        let TextOutline {
+            path,
+            cell,
+            characters,
+            text,
+            origin,
+        } = text_path(document, node, element, style, font_size, frame)?;
         let shape_bbox = if matches!(style.svg.fill, Paint::Server(_))
             || matches!(style.svg.stroke, Paint::Server(_))
         {
@@ -3947,15 +4027,9 @@ fn render_text(
         walk.outlines
             .push((walk.use_owner.unwrap_or(node), cell, frame.transform));
         if style.visibility == Visibility::Visible && !path.is_empty() {
-            target.push(Item::Shape(painted(
-                walk,
-                path,
-                shape_bbox,
-                frame,
-                style,
-                parent_text,
-                font_size,
-            )));
+            let mut shape = painted(walk, path, shape_bbox, frame, style, parent_text, font_size);
+            shape.retain_label(&text, origin, style, font_size);
+            target.push(Item::Shape(shape));
         }
         return ext;
     }
@@ -4142,7 +4216,7 @@ fn render_text(
                 None
             };
             if span.style.visibility == Visibility::Visible {
-                let shape_item = Item::Shape(painted(
+                let mut shape = painted(
                     walk,
                     path,
                     shape_bbox,
@@ -4150,7 +4224,16 @@ fn render_text(
                     &span.style,
                     &span.parent_text,
                     span.font_size,
-                ));
+                );
+                if track.is_none() {
+                    shape.retain_label(
+                        &span.text,
+                        (span_x + anchor_shift, base_y),
+                        &span.style,
+                        span.font_size,
+                    );
+                }
+                let shape_item = Item::Shape(shape);
                 if span.from_tspan && span.style.opacity < 1.0 {
                     target.push(Item::Group(span.style.opacity.max(0.0), vec![shape_item]));
                 } else {
@@ -4739,6 +4822,7 @@ fn painted(
         .flatten()
         .map(|paint| stroke_of(style, frame.size, font_size, paint));
     Shape {
+        label: None,
         path,
         transform: frame.transform,
         fill,
@@ -5265,7 +5349,7 @@ fn collect_clip_shapes(
                                     t_font,
                                     t_frame,
                                 )
-                                .map(|(path, ..)| path)
+                                .map(|outline| outline.path)
                                 .filter(|path| !path.is_empty())
                             } else {
                                 shape_path(target_el, t_frame.size, t_font).map(|(p, _)| p)
@@ -5293,7 +5377,7 @@ fn collect_clip_shapes(
                 font_size,
                 child_frame,
             )
-            .map(|(path, ..)| path)
+            .map(|outline| outline.path)
             .filter(|path| !path.is_empty())
         } else {
             shape_path(element, child_frame.size, font_size).map(|(p, _)| p)
@@ -6130,6 +6214,43 @@ fn build_filter(
     (!primitives.is_empty()).then_some((primitives, region))
 }
 
+impl Scene {
+    pub(crate) fn label_count(&self) -> usize {
+        self.items
+            .iter()
+            .rev()
+            .take_while(|item| matches!(item, Item::Shape(shape) if shape.label.is_some()))
+            .count()
+    }
+
+    pub(crate) fn labels(&self, count: usize) -> impl Iterator<Item = &Label> {
+        self.items[self.items.len() - count..]
+            .iter()
+            .filter_map(|item| match item {
+                Item::Shape(shape) => shape.label.as_deref(),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn has_graphics(&self, labels: usize) -> bool {
+        labels < self.items.len()
+    }
+    pub(crate) fn rasterize_below_labels(
+        &self,
+        image: &mut Image,
+        transform: Affine,
+        labels: usize,
+    ) {
+        paint_items(
+            &self.items[..self.items.len() - labels],
+            image,
+            transform,
+            1.0,
+            0,
+        );
+    }
+}
+
 // whether both rasterize alike, whichever elements they were built from
 pub(crate) fn draws_same(one: &Scene, other: &Scene) -> bool {
     one.items == other.items
@@ -6138,7 +6259,7 @@ pub(crate) fn draws_same(one: &Scene, other: &Scene) -> bool {
 // paints the scene into the image, with `transform` mapping the scene's border box space to
 // image pixels
 pub(crate) fn rasterize(scene: &Scene, image: &mut Image, transform: Affine) {
-    paint_items(&scene.items, image, transform, 1.0, 0);
+    scene.rasterize_below_labels(image, transform, 0);
 }
 
 fn paint_items(items: &[Item], image: &mut Image, transform: Affine, fade: f32, layers: usize) {
@@ -8382,6 +8503,7 @@ mod tests {
 
         // deeply nested clips/masks/filters terminate and still paint leaf shapes at MAX_LAYERS
         let leaf = Item::Shape(Shape {
+            label: None,
             path: Rc::from([
                 Segment::Move((2.0, 2.0)),
                 Segment::Line((8.0, 2.0)),
