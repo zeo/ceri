@@ -501,16 +501,11 @@ mod tests {
                     headers.insert("location".to_string(), "/data".to_string());
                     (302, "text/plain", String::new())
                 }
-                "/left.css" => (
-                    200,
-                    "text/css",
-                    "@import 'children/left.css?ms=160';".into(),
-                ),
+                "/left.css" => (200, "text/css", "@import 'children/left.css?ms=0';".into()),
                 "/right.css" => (
                     200,
                     "text/css",
-                    "@import 'children/middle.css?ms=160'; @import 'children/right.css?ms=160';"
-                        .into(),
+                    "@import 'children/middle.css?ms=0'; @import 'children/right.css?ms=0';".into(),
                 ),
                 "/children/right.css" => (200, "text/css", "body { margin-left: 31px }".into()),
                 "/theme.css" => {
@@ -728,6 +723,9 @@ mod tests {
                 <link rel="stylesheet" href="/theme.css"><body>page"#,
             );
             site.shares = shares;
+            if shares {
+                site.batch(2);
+            }
             let mut browser = site.open();
             let result = browser
                 .evaluate_script(
@@ -755,6 +753,7 @@ mod tests {
     #[test]
     fn imports_from_separate_branches_load_together() {
         let site = Site::new("<style>@import '/left.css'; @import '/right.css';</style><body>page");
+        site.batch(3);
         let mut browser = site.open();
         assert_eq!(
             browser
