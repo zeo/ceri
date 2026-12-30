@@ -2150,8 +2150,8 @@ pub struct ScriptRuntime {
     // are looked at while tasks keep coming
     observers_took: std::time::Duration,
     resize_retry: Option<u64>,
-    // document.fonts.ready while faces are on their way
     fonts_ready: Option<PromiseHandle>,
+    font_loading: Option<fontfaces::LoadCycle>,
     // the sheet object of each style element, and the constructed sheets each root adopted
     sheet_objects: RefCell<HashMap<NodeId, object::ObjectHandle>>,
     adopted_sheets: HashMap<NodeId, cssom::AdoptedSheets>,
@@ -3728,6 +3728,7 @@ impl ScriptRuntime {
             observers_took: std::time::Duration::ZERO,
             resize_retry: None,
             fonts_ready: None,
+            font_loading: None,
             sheet_objects: RefCell::new(HashMap::default()),
             adopted_sheets: HashMap::default(),
             lock_queue: RefCell::new(Vec::new()),
@@ -20175,6 +20176,7 @@ impl ScriptRuntime {
             observers_took: _,
             resize_retry: _,
             fonts_ready: _,
+            font_loading: _,
             sheet_objects: _,
             adopted_sheets: _,
             lock_queue: _,
@@ -20496,6 +20498,9 @@ impl ScriptRuntime {
         }
         for (face, _) in &self.font_requests {
             tracer.mark_object(face.clone());
+        }
+        if let Some(cycle) = &self.font_loading {
+            cycle.trace(tracer);
         }
         if let Some(ready) = &self.fonts_ready {
             tracer.trace_promise(ready);

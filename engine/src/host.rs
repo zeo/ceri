@@ -11102,7 +11102,13 @@ b
                     const face = Array.from(document.fonts)[0];
                     log.push(face.status);
                     let single, group;
-                    document.fonts.ready.then(() => log.push('ready', width()));
+                    const ready=document.fonts.ready;
+                    const events=[];
+                    document.fonts.onloading=e=>events.push(e.type,e.fontfaces.length);
+                    document.fonts.addEventListener('loadingdone',e=>events.push(
+                      e.type,e.fontfaces.length,e instanceof FontFaceSetLoadEvent,e.target===document.fonts,
+                      Object.isFrozen(e.fontfaces),e.fontfaces.includes(face),document.fonts.status));
+                    ready.then(() => log.push('ready', width()));
                     </script>"
                         .to_vec(),
                 ),
@@ -11163,6 +11169,47 @@ b
     }
 
     #[test]
+    fn removing_a_sheet_does_not_strand_its_ready_promise() {
+        let site = FontSite::default();
+        let arrives = site.0.clone();
+        let mut worker = font_worker(site);
+        let blocked = arrives.lock().unwrap();
+        worker.navigate("https://font.test/script").unwrap();
+        let during = worker_script(
+            &mut worker,
+            r#"
+          const el=document.createElement('span');
+          el.style.font='20px Slow';el.textContent='AA';
+          const style=document.createElement('style');
+          document.head.append(style);document.body.append(el);
+          const fs=document.fonts;
+          const before=fs.ready;
+          style.textContent='@font-face{font-family:Slow;src:url(/slow.woff2)}';
+          const trace=[];
+          const a=fs.ready;
+          a.then(()=>trace.push('first'));
+          style.remove();
+          void el.offsetWidth;
+          const b=fs.ready;
+          b.then(()=>trace.push('second'));
+          [before!==a,a===b].join()
+        "#,
+        );
+        drop(blocked);
+        assert_eq!(during, "true,true");
+        let start = Instant::now();
+        loop {
+            let report = worker_script(&mut worker, "trace.join()");
+            if report == "first,second" {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(12), "{report}");
+            std::thread::yield_now();
+        }
+        worker.shutdown();
+    }
+
+    #[test]
     fn text_is_drawn_while_its_font_is_on_its_way() {
         let site = FontSite::default();
         let arrives = site.0.clone();
@@ -11197,12 +11244,19 @@ b
         assert!(wait_for(&mut worker, picture) != before);
         let log = loop {
             let log = worker_script(&mut worker, "log.join()");
-            if log.contains("load,") {
+            if log.contains("load,") && log.contains("ready,") {
                 break log;
             }
             assert!(started.elapsed() < Duration::from_secs(20), "{log}");
         };
-        assert_eq!(log, "36,loading,loading,ready,30,load,30");
+        assert_eq!(log, "36,loading,loading,load,30,ready,30");
+        assert_eq!(
+            worker_script(
+                &mut worker,
+                "events.concat(ready===document.fonts.ready).join()"
+            ),
+            "loading,0,loadingdone,1,true,true,true,true,loaded,true"
+        );
         assert_eq!(
             worker_script(&mut worker, "[face.status, single, group].join()"),
             "loaded,true,true"

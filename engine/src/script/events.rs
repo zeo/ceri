@@ -381,6 +381,11 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         ],
     },
     EventInterface {
+        name: "FontFaceSetLoadEvent",
+        parent: "Event",
+        members: &[("fontfaces", Any)],
+    },
+    EventInterface {
         name: "OfflineAudioCompletionEvent",
         parent: "Event",
         members: &[("renderedBuffer", Any)],
@@ -3014,9 +3019,21 @@ impl ScriptRuntime {
                 }
                 let value = read(self, name)?;
                 if matches!(value, Value::Undefined) {
+                    if name == "fontfaces" {
+                        event.set_field(name, Self::frozen_array(Vec::new()));
+                    }
                     continue;
                 }
                 let value = match field {
+                    _ if name == "fontfaces" => {
+                        let faces = self.iterate_to_vec(value)?;
+                        if faces.iter().any(|face| Self::face_state(face).is_none()) {
+                            return Err(self.type_error(
+                                "FontFaceSetLoadEvent requires a sequence of FontFace objects",
+                            ));
+                        }
+                        Self::frozen_array(faces)
+                    }
                     Number(_) => Value::Number(self.coerce_number(value)?),
                     Flag => Value::Bool(value.truthy()),
                     Text => Value::String(self.coerce_string(value)?.into()),

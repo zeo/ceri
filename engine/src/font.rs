@@ -2141,23 +2141,39 @@ impl LazyWebFace {
 pub(crate) enum FaceSource {
     Failed,
     Ready(Rc<FontFace>),
-    Lazy(Rc<LazyWebFace>),
+    Lazy {
+        file: Rc<LazyWebFace>,
+        requested: Rc<Cell<bool>>,
+    },
 }
 
 impl FaceSource {
     pub(crate) fn lazy(source: WebFontSource) -> Self {
-        Self::Lazy(Rc::new(LazyWebFace {
+        Self::linked(Rc::new(LazyWebFace {
             source,
             waiting: Cell::new(false),
             loaded: std::cell::OnceCell::new(),
         }))
     }
 
+    // rules can share a download and still have independent loading states
+    fn linked(file: Rc<LazyWebFace>) -> Self {
+        Self::Lazy {
+            file,
+            requested: Rc::new(Cell::new(false)),
+        }
+    }
+
     pub(crate) fn status(&self) -> FaceStatus {
         let face = match self {
             Self::Ready(_) => return FaceStatus::Loaded,
             Self::Failed => return FaceStatus::Error,
-            Self::Lazy(face) => face,
+            Self::Lazy { file, requested } => {
+                if !requested.get() {
+                    return FaceStatus::Unloaded;
+                }
+                file
+            }
         };
         match face.loaded.get() {
             Some(Some(_)) => FaceStatus::Loaded,
@@ -2171,7 +2187,11 @@ impl FaceSource {
         match self {
             Self::Failed => None,
             Self::Ready(face) => Some(face.clone()),
-            Self::Lazy(face) => {
+            Self::Lazy {
+                file: face,
+                requested,
+            } => {
+                requested.set(true);
                 if face.loaded.get().is_none() && !face.waiting.get() {
                     face.poll(false);
                 }
@@ -2184,7 +2204,9 @@ impl FaceSource {
         match (self, other) {
             (Self::Failed, Self::Failed) => true,
             (Self::Ready(left), Self::Ready(right)) => Rc::ptr_eq(left, right),
-            (Self::Lazy(left), Self::Lazy(right)) => Rc::ptr_eq(left, right),
+            (Self::Lazy { file: left, .. }, Self::Lazy { file: right, .. }) => {
+                Rc::ptr_eq(left, right)
+            }
             _ => false,
         }
     }
@@ -2230,8 +2252,7 @@ pub(crate) struct WebFaces(Vec<WebFace>);
 impl WebFaces {
     // whether bytes of a face are still on their way
     pub(crate) fn awaited(&self) -> bool {
-        (self.0.iter())
-            .any(|web| matches!(&web.source, FaceSource::Lazy(lazy) if lazy.waiting.get()))
+        (self.0.iter()).any(|web| web.source.status() == FaceStatus::Loading)
     }
 }
 
@@ -2243,7 +2264,7 @@ impl WebFace {
         let face = match &self.source {
             FaceSource::Failed => None,
             FaceSource::Ready(face) => Some(face),
-            FaceSource::Lazy(lazy) => lazy.loaded.get().and_then(|loaded| loaded.as_ref()),
+            FaceSource::Lazy { file, .. } => file.loaded.get().and_then(|loaded| loaded.as_ref()),
         };
         let weights = self.used_for.weights;
         let (light, heavy) = weights
@@ -2291,7 +2312,11 @@ enum StackSource {
 impl StackSource {
     fn resolve(&self, pending: &mut bool) -> Option<Rc<FontFace>> {
         match self {
-            Self::Face(FaceSource::Lazy(face)) if *pending => face.loaded.get()?.clone(),
+            Self::Face(FaceSource::Lazy { file, requested }) if *pending => {
+                let ready = file.loaded.get()?;
+                requested.set(true);
+                ready.clone()
+            }
             Self::Face(face) => {
                 let ready = face.resolve();
                 if ready.is_none() && face.status() == FaceStatus::Loading {
@@ -2584,7 +2609,7 @@ impl FontSet {
         self.web_faces
             .borrow()
             .iter()
-            .any(|web| matches!(&web.source, FaceSource::Lazy(face) if face.waiting.get()))
+            .any(|web| web.source.status() == FaceStatus::Loading)
     }
 
     // takes the faces whose bytes have come, or waits for all of them, and answers whether text
@@ -2596,7 +2621,11 @@ impl FontSet {
     ) -> bool {
         let mut settled = false;
         let mut poll = |source: &FaceSource| {
-            if let FaceSource::Lazy(face) = source
+            if let FaceSource::Lazy {
+                file: face,
+                requested,
+            } = source
+                && requested.get()
                 && face.waiting.get()
             {
                 settled |= face.poll(wait);
@@ -2675,14 +2704,20 @@ impl FontSet {
             return false;
         }
         // prefer a face covering space so unused unicode-range subsets stay unloaded
+        let usable = |web: &WebFace| match &web.source {
+            FaceSource::Lazy { file, .. } if file.source.sender.is_some() => {
+                file.loaded.get().is_some_and(Option::is_some)
+            }
+            source => source.resolve().is_some(),
+        };
         let has_usable = faces
             .iter()
             .filter(|web| range_contains(&web.ranges, ' '))
-            .any(|web| web.source.resolve().is_some())
+            .any(usable)
             || faces
                 .iter()
                 .filter(|web| !range_contains(&web.ranges, ' '))
-                .any(|web| web.source.resolve().is_some());
+                .any(usable);
         self.has_usable_web_face.set(Some(has_usable));
         !has_usable
     }
@@ -2711,7 +2746,7 @@ impl FontSet {
         let known = {
             let faces = self.web_faces.borrow();
             let named = faces.iter().filter_map(|web| match &web.source {
-                FaceSource::Lazy(face) => Some(face),
+                FaceSource::Lazy { file, .. } => Some(file),
                 FaceSource::Ready(_) | FaceSource::Failed => None,
             });
             loaded
@@ -2721,7 +2756,7 @@ impl FontSet {
                 .find(|face| face.source.key == source.key)
                 .cloned()
         };
-        let source = known.map_or_else(|| FaceSource::lazy(source), FaceSource::Lazy);
+        let source = known.map_or_else(|| FaceSource::lazy(source), FaceSource::linked);
         self.push_web_face(family, used_for, ranges, source);
     }
 
@@ -2765,7 +2800,7 @@ impl FontSet {
             faces
                 .into_iter()
                 .filter_map(|web| {
-                    let FaceSource::Lazy(face) = web.source else {
+                    let FaceSource::Lazy { file: face, .. } = web.source else {
                         return None;
                     };
                     let pending = face.waiting.get()
@@ -2852,7 +2887,7 @@ impl FontSet {
     }
 
     pub fn measure(&self, text: &str, stack: FontStack, size: f32, style: FontStyle) -> f32 {
-        if self.is_builtin() {
+        if self.source.is_none() && self.web_faces.borrow().is_empty() {
             return text.chars().count() as f32 * builtin_advance(size);
         }
         self.shape(text, stack, size, style, true).width

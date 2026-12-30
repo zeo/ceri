@@ -28,6 +28,9 @@ pub(super) enum FontMember {
     Ready,
     SetStatus,
     SetLoad,
+    Loading,
+    CheckReady,
+    Complete,
     Check,
 }
 
@@ -60,6 +63,7 @@ pub(super) struct FaceState {
     descriptors: RefCell<Descriptors>,
     source: Source,
     status: Cell<Status>,
+    tracked: Cell<bool>,
     loaded: PromiseHandle,
     face: RefCell<Option<FaceSource>>,
 }
@@ -70,6 +74,22 @@ impl FaceState {
             return;
         }
         tracer.trace_promise(&self.loaded);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LoadCycle {
+    pending: usize,
+    loaded: Vec<ObjectHandle>,
+    failed: Vec<ObjectHandle>,
+    queued: bool,
+}
+
+impl LoadCycle {
+    pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
+        for object in self.loaded.iter().chain(&self.failed) {
+            tracer.mark_object(object.clone());
+        }
     }
 }
 
@@ -218,7 +238,7 @@ fn rule_descriptors(rule: &crate::css::FontFaceRule) -> Descriptors {
 }
 
 impl ScriptRuntime {
-    fn face_state(value: &Value) -> Option<Rc<FaceState>> {
+    pub(super) fn face_state(value: &Value) -> Option<Rc<FaceState>> {
         match value {
             Value::Object(object) => match &object.borrow().class {
                 ObjectClass::FontFace(state) => Some(state.clone()),
@@ -335,10 +355,101 @@ impl ScriptRuntime {
                 descriptors: RefCell::new(descriptors),
                 source,
                 status: Cell::new(Status::Unloaded),
+                tracked: Cell::new(false),
                 loaded: Self::pending_promise(),
                 face: RefCell::new(None),
             })),
         ))
+    }
+
+    fn track_font(&mut self, state: &FaceState) {
+        if state.tracked.replace(true) {
+            return;
+        }
+        if self.font_loading.is_none() {
+            self.fonts_ready = Some(Self::pending_promise());
+            self.font_loading = Some(LoadCycle::default());
+            self.schedule_native_task(native(FontMember::Loading));
+        }
+        if let Some(cycle) = &mut self.font_loading {
+            cycle.pending += 1;
+        }
+    }
+
+    fn untrack_font(&mut self, object: &ObjectHandle) {
+        if let Some(state) = Self::face_state(&Value::Object(object.clone()))
+            && state.tracked.replace(false)
+            && let Some(cycle) = &mut self.font_loading
+        {
+            cycle.pending -= 1;
+            self.queue_font_check();
+        }
+    }
+
+    fn queue_font_check(&mut self) {
+        if let Some(cycle) = &mut self.font_loading
+            && cycle.pending == 0
+            && !cycle.queued
+        {
+            cycle.queued = true;
+            self.schedule_native_task(native(FontMember::CheckReady));
+        }
+    }
+
+    fn font_event(&mut self, kind: &str, faces: Vec<ObjectHandle>) -> Result<(), ScriptError> {
+        let Value::Object(set) = self.font_set() else {
+            return Ok(());
+        };
+        let ObjectClass::EventTarget(id) = set.borrow().class else {
+            return Ok(());
+        };
+        let event = self.new_event(
+            "FontFaceSetLoadEvent",
+            kind.into(),
+            false,
+            false,
+            false,
+            true,
+        );
+        event.set_field(
+            "fontfaces",
+            Self::frozen_array(faces.into_iter().map(Value::Object).collect()),
+        );
+        self.dispatch(&event, events::ListenerTarget::Object(id))?;
+        Ok(())
+    }
+
+    fn check_fonts_ready(&mut self) -> Result<(), ScriptError> {
+        let Some(cycle) = &mut self.font_loading else {
+            return Ok(());
+        };
+        cycle.queued = false;
+        if cycle.pending != 0 {
+            return Ok(());
+        }
+        // load handlers may have changed the layout or requested another face
+        drop(self.measure());
+        self.sheet_faces();
+        if self.fonts_pending()
+            || self
+                .font_loading
+                .as_ref()
+                .is_some_and(|cycle| cycle.pending != 0)
+        {
+            return Ok(());
+        }
+        if let Some(cycle) = self.font_loading.take() {
+            let set = self.font_set();
+            let ready = self.fonts_ready.clone();
+            self.font_event("loadingdone", cycle.loaded)?;
+            if !cycle.failed.is_empty() {
+                self.font_event("loadingerror", cycle.failed)?;
+            }
+            if let Some(ready) = ready {
+                self.settle_promise(&ready, PromiseOutcome::Fulfilled(set));
+            }
+        }
+        Ok(())
     }
 
     fn set_face_status(&mut self, object: &ObjectHandle, status: Status) {
@@ -354,7 +465,27 @@ impl ScriptRuntime {
             return;
         }
         state.status.set(status);
+        if status != Status::Loading
+            && state.tracked.replace(false)
+            && let Some(cycle) = &mut self.font_loading
+        {
+            cycle.pending -= 1;
+            if status == Status::Loaded {
+                cycle.loaded.push(object.clone())
+            } else {
+                cycle.failed.push(object.clone())
+            }
+        }
         if status == Status::Loading {
+            if matches!(state.source, Source::Sheet)
+                || self
+                    .font_set_faces
+                    .borrow()
+                    .iter()
+                    .any(|face| ObjectHandle::ptr_eq(object, face))
+            {
+                self.track_font(&state);
+            }
             if let Some(source) = state.face.borrow().clone() {
                 self.font_requests.push((object.clone(), source));
             }
@@ -438,10 +569,32 @@ impl ScriptRuntime {
     pub(crate) fn settle_web_faces(&mut self, wait: bool) -> bool {
         let _heap = heap::enter(self.heap_id);
         let fonts = self.canvas_fonts();
+        if self.font_loading.is_none()
+            && self.font_set.borrow().is_some()
+            && fonts.awaits_web_faces()
+        {
+            self.sheet_faces();
+        }
         let requests = self.font_requests.iter().map(|(_, source)| source);
         if !fonts.settle_web_faces(wait, requests) {
+            if self.load_held && !fonts.awaits_web_faces() {
+                self.release_page_load();
+            }
+            self.queue_font_check();
             return false;
         }
+        self.invalidate_sizes();
+        let held = self.load_held;
+        self.release_page_load();
+        if held && !self.load_held && !self.font_requests.is_empty() {
+            self.schedule_native_task(native(FontMember::Complete));
+        } else {
+            self.complete_font_requests();
+        }
+        true
+    }
+
+    fn complete_font_requests(&mut self) {
         let mut requests = std::mem::take(&mut self.font_requests);
         requests.retain(|(object, source)| {
             let status = source.status();
@@ -452,16 +605,8 @@ impl ScriptRuntime {
             false
         });
         self.font_requests = requests;
-        self.invalidate_sizes();
         self.sheet_faces();
-        if !fonts.awaits_web_faces() {
-            if let Some(ready) = self.fonts_ready.take() {
-                let set = self.font_set();
-                self.settle_promise(&ready, PromiseOutcome::Fulfilled(set));
-            }
-            self.release_page_load();
-        }
-        true
+        self.queue_font_check();
     }
 
     fn prepare_face(&mut self, state: &FaceState) -> Option<FaceSource> {
@@ -564,6 +709,18 @@ impl ScriptRuntime {
         use FontMember as M;
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
         match member {
+            M::Complete => {
+                self.complete_font_requests();
+                return Ok(Value::Undefined);
+            }
+            M::Loading => {
+                self.font_event("loading", Vec::new())?;
+                return Ok(Value::Undefined);
+            }
+            M::CheckReady => {
+                self.check_fonts_ready()?;
+                return Ok(Value::Undefined);
+            }
             M::FaceConstructor | M::SetConstructor => {
                 return Err(self.type_error("Illegal constructor"));
             }
@@ -633,11 +790,17 @@ impl ScriptRuntime {
                 {
                     self.prepare_face(&state);
                     self.font_set_faces.borrow_mut().push(face.clone());
+                    if state.status.get() == Status::Loading {
+                        self.track_font(&state);
+                    }
                     self.publish_fonts();
                 }
                 return Ok(this);
             }
             _ => {}
+        }
+        if member == M::Ready {
+            drop(self.measure());
         }
         let sheet = self.sheet_faces();
         let added = self.font_set_faces.borrow().clone();
@@ -651,12 +814,15 @@ impl ScriptRuntime {
                 let Some(index) = position(&added, &first) else {
                     return Ok(Value::Bool(false));
                 };
-                self.font_set_faces.borrow_mut().remove(index);
+                let removed = self.font_set_faces.borrow_mut().remove(index);
+                self.untrack_font(&removed);
                 self.publish_fonts();
                 Ok(Value::Bool(true))
             }
             M::Clear => {
-                self.font_set_faces.borrow_mut().clear();
+                for face in self.font_set_faces.take() {
+                    self.untrack_font(&face);
+                }
                 self.publish_fonts();
                 Ok(Value::Undefined)
             }
@@ -683,18 +849,18 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             M::Ready => {
-                // the page's text sends for the faces it needs
-                drop(self.measure());
-                if !self.fonts_pending() {
-                    return Ok(Value::Promise(self.fulfilled_promise(this)));
+                if let Some(ready) = &self.fonts_ready {
+                    return Ok(Value::Promise(ready.clone()));
                 }
-                let ready = self.fonts_ready.get_or_insert_with(Self::pending_promise);
-                Ok(Value::Promise(ready.clone()))
+                let ready = self.fulfilled_promise(this);
+                self.fonts_ready = Some(ready.clone());
+                Ok(Value::Promise(ready))
             }
             M::SetStatus => Ok(Value::String(
-                match self.fonts_pending() {
-                    true => "loading",
-                    false => "loaded",
+                if self.font_loading.is_some() || self.fonts_pending() {
+                    "loading"
+                } else {
+                    "loaded"
                 }
                 .into(),
             )),
