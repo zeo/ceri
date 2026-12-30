@@ -1337,6 +1337,43 @@ impl InlineLine {
         breaks
     }
 
+    fn joins_text(&self, edges: std::ops::Range<usize>) -> bool {
+        self.fragments[edges].iter().all(|edge| {
+            let Some((index, opening)) = edge.edge else {
+                return false;
+            };
+            let d = &self.decorations[index];
+            if d.style.vertical_align != VerticalAlign::Baseline || d.tag == "wbr" {
+                return false;
+            }
+            if opening != d.style.rtl {
+                d.padding.left == 0.0 && d.border.left == 0.0 && d.margin.left == 0.0
+            } else {
+                d.padding.right == 0.0 && d.border.right == 0.0 && d.margin.right == 0.0
+            }
+        })
+    }
+
+    fn snap_text_widths(&mut self) {
+        // a text node can span several words, round only at the end of each run
+        for run in self.fragments.chunk_by_mut(|left, right| {
+            left.edge.is_none()
+                && right.edge.is_none()
+                && left.atomic.is_none()
+                && right.atomic.is_none()
+                && left.node == right.node
+                && left.level == right.level
+        }) {
+            if run[0].edge.is_some() || run[0].atomic.is_some() {
+                continue;
+            }
+            let width = run.iter().map(|f| f.width).sum::<f32>();
+            let extra = snapped_text_width(width) - width;
+            self.used += extra;
+            run.last_mut().unwrap().width += extra;
+        }
+    }
+
     fn keep_widths(&mut self, align: TextAlign) {
         if self.left != 0.0
             || self.right != 0.0
@@ -16204,6 +16241,11 @@ fn text_run_width(
 // a text's min-content width, its widest unbreakable piece, or its max-content width, its
 // widest line, as its white-space and word breaking settings shape them. before is what
 // stands ahead of it on its first line, which its tabs are counted from
+fn snapped_text_width(width: f32) -> f32 {
+    let scale = crate::font::device_scale();
+    (width * scale * 64.0 - 1e-3).ceil() / 64.0 / scale
+}
+
 fn text_extent(
     value: &str,
     before: f32,
@@ -16214,13 +16256,12 @@ fn text_extent(
 ) -> f32 {
     // blink takes a shaped run's width up to the next 1/64 of a device pixel, so a box sized
     // to its text never comes out narrower than the text it then lays out
-    let scale = crate::font::device_scale();
-    let snapped = |width: f32| ((width * scale * 64.0 - 1e-3).ceil() / 64.0 / scale).max(0.0);
-    snapped(if minimum {
+    snapped_text_width(if minimum {
         widest_piece(value, before, text, font_size, measure)
     } else {
         widest_line(value, before, text, font_size, measure)
     })
+    .max(0.0)
 }
 
 fn widest_line(
@@ -36614,40 +36655,91 @@ impl TextPlacer {
             });
         let spaced = space_before && line.has_content();
         let (mut kern_before, mut kern) = (0.0, 0.0);
-        let mut space_width = match line.text_before_edges() {
-            _ if !spaced => 0.0,
-            Some(previous) if after_edge => {
-                measure_text(
-                    " ",
-                    previous.font_stack,
-                    previous.font_size,
-                    previous.font,
-                    previous.letter_spacing,
-                ) + line.trailing_word_spacing
+        let last = line
+            .fragments
+            .iter()
+            .rposition(|fragment| fragment.edge.is_none())
+            .filter(|&i| line.fragments[i].atomic.is_none());
+        let end = line.fragments.len();
+        let boundary =
+            self.levels.is_none() && line.fragments.last().is_some_and(|f| f.edge.is_some());
+        let mut space_width = if spaced {
+            if self.space_left_before {
+                line.trailing_space_fragment.as_ref().map_or(
+                    self.space - self.word_spacing + line.trailing_word_spacing,
+                    |f| f.width,
+                )
+            } else {
+                self.space
             }
-            _ if self.space_left_before => {
-                self.space - self.word_spacing + line.trailing_word_spacing
-            }
-            Some(previous) => {
-                (kern_before, kern) = self.kerns_around_space(previous, visible);
-                self.space + kern
-            }
-            None => self.space,
+        } else {
+            0.0
         };
-        let joined = match line.fragments.last() {
-            Some(previous)
-                if !space_before
-                    && self.levels.is_none()
-                    && previous.edge.is_none()
-                    && previous.atomic.is_none() =>
-            {
+        if let Some(i) = last {
+            let previous = &line.fragments[i];
+            let joined = if !space_before && self.levels.is_none() && line.joins_text(i + 1..end) {
                 self.kern_between(previous, visible)
+            } else if spaced && boundary {
+                let at = if self.space_left_before {
+                    line.trailing_space_at.clamp(i + 1, end)
+                } else {
+                    end
+                };
+                let gap = if self.space_left_before {
+                    line.trailing_space_fragment.as_ref()
+                } else {
+                    None
+                };
+                let left = if line.joins_text(i + 1..at)
+                    && gap.map_or_else(
+                        || self.shares_font(previous),
+                        |g| {
+                            g.font == previous.font
+                                && g.font_stack == previous.font_stack
+                                && g.font_size == previous.font_size
+                                && g.letter_spacing == previous.letter_spacing
+                        },
+                    ) {
+                    previous.text.chars().next_back().map_or(0.0, |c| {
+                        let pair = format!("{c} ");
+                        let width = |s| {
+                            measure_text(
+                                s,
+                                previous.font_stack,
+                                previous.font_size,
+                                previous.font,
+                                previous.letter_spacing,
+                            )
+                        };
+                        width(&pair) - width(&pair[..c.len_utf8()]) - width(" ")
+                    })
+                } else {
+                    0.0
+                };
+                if line.joins_text(at..end)
+                    && gap.is_none_or(|g| self.shares_font(g))
+                    && let Some(first) = visible.chars().next()
+                {
+                    let right = self.pair_kern(' ', first);
+                    space_width += right;
+                    if self.space_left_before
+                        && let Some(space) = &mut line.trailing_space_fragment
+                    {
+                        space.width = space_width;
+                    }
+                }
+                left
+            } else if spaced && !self.space_left_before {
+                (kern_before, kern) = self.kerns_around_space(previous, visible);
+                space_width += kern - kern_before;
+                kern_before
+            } else {
+                0.0
+            };
+            if joined != 0.0 {
+                line.fragments[i].width += joined;
+                line.used += joined;
             }
-            _ => 0.0,
-        };
-        if let Some(previous) = line.fragments.last_mut().filter(|_| joined != 0.0) {
-            previous.width += joined;
-            line.used += joined;
         }
         let mut active_word = word;
         let mut active_offset = offset;
@@ -36860,7 +36952,7 @@ impl TextPlacer {
             && line.overflows(line.used + active_width, content_width)
         {
             let bounds = grapheme_boundaries(active_visible);
-            if bounds.len() > 1 {
+            if !bounds.is_empty() {
                 if space_width > 0.0 {
                     let space_level = self.space_level_at(active_offset, line);
                     self.push_at_level(
@@ -37361,6 +37453,7 @@ fn append_atomic(
     }
     // a collapsed space before the box is drawn unless the line breaks there
     let mut space_wrapped = 0.0;
+    let can_wrap = context.text.wrap || line.trailing_space && line.trailing_space_wraps;
     if line.trailing_space && line.has_content() {
         // a space left by text after a closed element stays outside that element
         let at = line.trailing_space_at.min(line.fragments.len());
@@ -37391,15 +37484,21 @@ fn append_atomic(
                 ) + line.trailing_word_spacing
             }
         };
-        if !context.text.wrap
-            || !line.overflows(line.used + space + outer_width, context.content_width)
-        {
+        if !can_wrap || !line.overflows(line.used + space + outer_width, context.content_width) {
             if line.bidi.is_none()
                 && own_text
                 && let Some(previous) = line.text_before_edges()
             {
                 previous.text.push(' ');
                 previous.width += space;
+                if can_wrap
+                    && let Some(index) = line.fragments.iter().rposition(|f| f.edge.is_none())
+                {
+                    line.last_break = Some(InlineBreak {
+                        frag_idx: index,
+                        kind: InlineBreakKind::TrimTrailingSpace(space),
+                    });
+                }
             } else if let Some(mut pending) = pending {
                 pending.width = space;
                 pending.level = if line.bidi.is_some() {
@@ -37408,13 +37507,19 @@ fn append_atomic(
                     line.base_level()
                 };
                 line.fragments.insert(at, pending);
+                if can_wrap {
+                    line.last_break = Some(InlineBreak {
+                        frag_idx: at,
+                        kind: InlineBreakKind::DropSpaceFrag,
+                    });
+                }
             }
             line.used += space;
         } else {
             space_wrapped = space;
         }
     }
-    if context.text.wrap
+    if can_wrap
         && line.has_content()
         && line.overflows(
             line.used + space_wrapped + outer_width,
@@ -37852,6 +37957,7 @@ fn flush_line_inner(
     if !line.has_content() {
         return 0.0;
     }
+    line.snap_text_widths();
     line.keep_widths(align);
     let available = line.available(content_width);
     let clamp = line.clamp();
@@ -45735,6 +45841,24 @@ mod tests {
             (element("b").rect.y, 125.0)
         );
         assert_eq!(measures("c"), (150.0, 107.0));
+    }
+
+    #[test]
+    fn inline_edges_kern_only_when_text_can_shape_across_them() {
+        for (markup, want) in [
+            ("<i>A</i><i>A</i>", 5.0),
+            (
+                "<i>A</i><i style='margin-left:-1px;padding-left:1px'>A</i>",
+                6.0,
+            ),
+            ("<i>A</i> <i>A</i>", 6.0),
+            ("<style>i{font-style:normal}</style><i>A</i> <i>A</i>", 5.0),
+            ("<i>A </i><i>A</i>", 10.0),
+            ("<i>A</i><i> A</i>", 5.0),
+        ] {
+            let rects = measured_in_squares(markup);
+            assert_eq!(rects[0][2], want, "{markup}");
+        }
     }
 
     #[test]
