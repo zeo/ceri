@@ -1960,6 +1960,24 @@ impl Color {
     pub const BLACK: Self = Self::opaque(0, 0, 0);
     pub const WHITE: Self = Self::opaque(255, 255, 255);
 
+    pub(crate) fn contrast_against(self, other: Self) -> f32 {
+        let luminance = |color: Color| {
+            let channel = |value: u8| {
+                let value = f32::from(value) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(color.red)
+                + 0.7152 * channel(color.green)
+                + 0.0722 * channel(color.blue)
+        };
+        let (text, canvas) = (luminance(self), luminance(other));
+        (text.max(canvas) + 0.05) / (text.min(canvas) + 0.05)
+    }
+
     pub fn mix(self, other: Self, ratio: f32) -> Self {
         let ratio = ratio.clamp(0.0, 1.0);
         let blend = |from: u8, to: u8| {
@@ -3259,6 +3277,16 @@ impl Marks {
         let mut found = self.rechecked(last, document);
         found.extend(self.revalued(last));
         found.extend(self.reabled(last, document));
+        if self.active.first() != last.active.first() {
+            found.extend(
+                self.active
+                    .first()
+                    .into_iter()
+                    .chain(last.active.first())
+                    .copied()
+                    .filter(|&node| document.element(node).is_some_and(checkable_input)),
+            );
+        }
         found.retain(|&node| document.is_element(node));
         found
     }
@@ -15160,6 +15188,18 @@ impl Stylesheet {
             )
         {
             let native = !style.appearance_none;
+            if native && checkable_input(element) {
+                style.padding = Edges::zero();
+                style.border = [BorderSide::INITIAL; 4];
+                style.border_radius = if element
+                    .attr("type")
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("radio"))
+                {
+                    [(Length::percent(50.0), Length::percent(50.0)); 4]
+                } else {
+                    SQUARE_CORNERS
+                };
+            }
             style.display = match style.display {
                 _ if name == "input"
                     && element
@@ -16845,6 +16885,9 @@ impl Stylesheet {
                 let Some(element) = document.element(node) else {
                     continue;
                 };
+                if checkable_input(element) {
+                    roots.push(node);
+                }
                 for sheet in [self, ua] {
                     for hover in sheet.hovers()? {
                         let fits = hover.tag.as_deref().is_none_or(|tag| tag == element.name)
@@ -19745,21 +19788,7 @@ impl SystemColors {
 
     // the wcag contrast ratio of the page's text against its background, from 1 to 21
     pub(crate) fn contrast(&self) -> f32 {
-        let luminance = |color: Color| {
-            let channel = |value: u8| {
-                let value = f32::from(value) / 255.0;
-                if value <= 0.04045 {
-                    value / 12.92
-                } else {
-                    ((value + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * channel(color.red)
-                + 0.7152 * channel(color.green)
-                + 0.0722 * channel(color.blue)
-        };
-        let (text, canvas) = (luminance(self.canvas_text), luminance(self.canvas));
-        (text.max(canvas) + 0.05) / (text.min(canvas) + 0.05)
+        self.canvas_text.contrast_against(self.canvas)
     }
 }
 
@@ -22641,6 +22670,13 @@ fn element_validity_matches(
         return want_valid != any_invalid;
     }
     control_constraint_valid(element, document, node, state) == Some(want_valid)
+}
+
+fn checkable_input(element: &Element) -> bool {
+    element.name == "input"
+        && element.attr("type").is_some_and(|kind| {
+            kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio")
+        })
 }
 
 // whether a number or range input with range limits holds a value within them, none for a
@@ -40562,6 +40598,16 @@ mod color5 {
 
     fn xyz_to_oklab(xyz: [f64; 3]) -> [f64; 3] {
         mat_mul(&LMS_TO_OKLAB, mat_mul(&XYZ_TO_LMS, xyz).map(f64::cbrt))
+    }
+
+    impl Color {
+        pub(crate) fn shift_lightness(self, points: f64) -> Self {
+            let rgb = [self.red, self.green, self.blue].map(|v| f64::from(v) / 255.0);
+            let [h, s, l] = srgb_to_hsl(rgb);
+            let [r, g, b] = hsl_to_srgb([h, s, (l + points).clamp(0.0, 100.0)])
+                .map(|v| (v * 255.0).round() as u8);
+            Self::rgba(r, g, b, self.alpha)
+        }
     }
 
     fn hsl_to_srgb([h, s, l]: [f64; 3]) -> [f64; 3] {

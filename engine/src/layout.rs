@@ -30154,6 +30154,86 @@ fn number_attribute(element: &Element, name: &str) -> Option<f32> {
         .filter(|value| value.is_finite())
 }
 
+fn check_colors(
+    node: NodeId,
+    style: &Style,
+    state: &StyleState,
+    disabled: bool,
+    checked: bool,
+    filled: bool,
+) -> (Color, Color) {
+    use crate::css::{ColorScheme, SystemColors};
+    if let Some(palette) = state.forced_colors.filter(|_| !style.keep_colors) {
+        return if disabled {
+            (palette.field, palette.gray_text)
+        } else if filled {
+            (palette.highlight_text, palette.highlight)
+        } else {
+            (palette.field, palette.field_text)
+        };
+    }
+    let scheme = style.color_scheme.resolve(state.color_scheme);
+    let dark = scheme == ColorScheme::Dark;
+    let palette = SystemColors::for_scheme(scheme);
+    let gray = |v| Color::opaque(v, v, v);
+    if disabled {
+        if dark {
+            return (palette.field, gray(if filled { 117 } else { 98 }));
+        }
+        return (
+            Color::rgba(245, 245, 245, 174),
+            crate::border::DISABLED_LOOK.0,
+        );
+    }
+    let active = state.active == Some(node);
+    let hovered = state.hovered == Some(node);
+    if !filled {
+        let line = match (dark, active, hovered) {
+            (true, true, _) => 110,
+            (true, _, true) => 172,
+            (true, _, _) => 133,
+            (false, true, _) => 141,
+            (false, _, true) => 79,
+            _ => 118,
+        };
+        return (palette.field, gray(line));
+    }
+    if let Some(accent) = style.accent_color {
+        let accent = if accent.alpha == 255 {
+            accent
+        } else {
+            palette.canvas.mix(
+                Color {
+                    alpha: 255,
+                    ..accent
+                },
+                f32::from(accent.alpha) / 255.0,
+            )
+        };
+        let face = if checked && palette.field.contrast_against(accent) < 3.0 {
+            if dark { Color::WHITE } else { gray(59) }
+        } else {
+            palette.field
+        };
+        let accent = if hovered || active {
+            let darken = active != (face == Color::WHITE);
+            accent.shift_lightness(if darken { -11.0 } else { 11.0 })
+        } else {
+            accent
+        };
+        return (face, accent);
+    }
+    let color = match (dark, active, hovered) {
+        (true, true, _) => Color::opaque(97, 169, 255),
+        (true, _, true) => Color::opaque(209, 230, 255),
+        (true, _, _) => Color::opaque(153, 200, 255),
+        (false, true, _) => Color::opaque(55, 147, 255),
+        (false, _, true) => Color::opaque(0, 92, 200),
+        _ => Color::opaque(0, 117, 255),
+    };
+    (palette.field, color)
+}
+
 // what paint draws on top of a control's box
 fn control_paint(
     node: Subject<'_>,
@@ -30180,29 +30260,20 @@ fn control_paint(
     let accent = style.accent_color.unwrap_or(Color::opaque(0, 117, 255));
     let disabled = style_state.is_disabled(element, node.node);
     let checked = style_state.is_checked(element, node.node);
-    let (face, line, on) = if disabled {
-        let (line, face) = crate::border::DISABLED_LOOK;
-        (face, line, line)
-    } else {
-        (Color::WHITE, Color::opaque(118, 118, 118), accent)
-    };
+    let colors = |filled| check_colors(node.node, style, style_state, disabled, checked, filled);
     let mark = text_color(style);
     Some(match control {
         ControlType::Checkbox => {
             let indeterminate = style_state.indeterminate.contains(&node.node);
-            let colors = match checked || indeterminate {
-                true => (on, on),
-                false => (face, line),
-            };
             ControlPaint::Checkbox {
                 checked,
                 indeterminate,
-                colors,
+                colors: colors(checked || indeterminate),
             }
         }
         ControlType::Radio => ControlPaint::Radio {
             checked,
-            colors: (face, if checked { on } else { line }),
+            colors: colors(checked),
         },
         ControlType::Select(_) => ControlPaint::Select { color: mark },
         ControlType::Range => {
@@ -42412,6 +42483,27 @@ mod tests {
     }
 
     #[test]
+    fn only_native_checkable_controls_ignore_author_padding_and_borders() {
+        let doc=Document::parse_markup(
+           "<div><input id=a type=checkbox><input id=b type=radio><input id=c type=checkbox style='appearance:none'></div>"
+        ).unwrap();
+        let sheet =
+            Stylesheet::parse("input{padding:8px 12px;border:1px solid red;margin:0}").unwrap();
+        let tree = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 320.0,
+                height: 120.0,
+            },
+        );
+        for (id, w, h) in [("a", 13.0, 13.0), ("b", 13.0, 13.0), ("c", 26.0, 18.0)] {
+            let rect = tree.box_index()[&doc.find_element_by_id(id).unwrap()][0].rect;
+            assert_eq!((rect.width, rect.height), (w, h), "{id}");
+        }
+    }
+
+    #[test]
     fn form_controls_take_their_default_sizes_labels_and_drawn_parts() {
         let document = Document::parse_markup(
             r#"<html><body><input id="text"><input id="short" size="5"><input type="submit"><select><option>First</option><option selected>Second</option></select><input type="checkbox" checked><input type="range" min="0" max="10" value="5"><input type="checkbox" style="appearance: none"><textarea rows="3"></textarea></body></html>"#,
@@ -42466,7 +42558,7 @@ mod tests {
             Some(ControlPaint::Checkbox {
                 checked: true,
                 indeterminate: false,
-                colors: (Color::opaque(0, 117, 255), Color::opaque(0, 117, 255))
+                colors: (Color::WHITE, Color::opaque(0, 117, 255))
             })
         );
         assert_eq!(checkbox.rect.width, 13.0);

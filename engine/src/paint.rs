@@ -7887,7 +7887,7 @@ fn paint_control(
         left: 1.0,
     };
     // the frame of a checkbox or radio button, and what is inside its line
-    let mut frame = |(fill, edge): (Color, Color), radius: f32| {
+    let mut frame = |(fill, edge): (Color, Color), radius: f32, solid: bool| {
         let size = rect.width.min(rect.height);
         let square = Rect {
             x: rect.x + (rect.width - size) / 2.0,
@@ -7896,20 +7896,21 @@ fn paint_control(
             height: size,
         };
         let outer = Shape::from_rect(square, round(radius.min(size / 2.0)));
-        let border = BoxBorder {
-            widths: line,
-            styles: [BorderStyle::Solid; 4],
-            colors: [edge; 4],
-        };
-        let fill = Paint::Solid(fill.scale_alpha(opacity));
-        canvas.fill_shape(outer, &fill, clip);
-        paint_border(canvas, outer, outer.inset(line), &border, opacity, clip);
-        Rect {
-            x: square.x + 1.0,
-            y: square.y + 1.0,
-            width: (size - 2.0).max(0.0),
-            height: (size - 2.0).max(0.0),
+        let solid = solid || size <= 2.0;
+        if !solid || edge.alpha < 255 {
+            canvas.fill_shape(outer, &Paint::Solid(fill.scale_alpha(opacity)), clip);
         }
+        if solid {
+            canvas.fill_shape(outer, &Paint::Solid(edge.scale_alpha(opacity)), clip);
+        } else {
+            let border = BoxBorder {
+                widths: line,
+                styles: [BorderStyle::Solid; 4],
+                colors: [edge; 4],
+            };
+            paint_border(canvas, outer, outer.inset(line), &border, opacity, clip);
+        }
+        square
     };
     match control {
         #[cfg(feature = "media")]
@@ -7919,28 +7920,40 @@ fn paint_control(
             indeterminate,
             colors,
         } => {
-            let inner = frame(colors, 2.0);
-            let point = |x: f32, y: f32| (inner.x + inner.width * x, inner.y + inner.height * y);
-            let strokes: &[_] = match (indeterminate, checked) {
-                (true, _) => &[(point(0.25, 0.5), point(0.75, 0.5))],
-                (_, true) => &[
-                    (point(0.22, 0.52), point(0.42, 0.72)),
-                    (point(0.42, 0.72), point(0.8, 0.3)),
-                ],
-                _ => &[],
-            };
-            let stroke = (inner.width * 0.14).max(1.5);
-            for &ends in strokes {
-                canvas.fill_segment(ends, stroke, Color::WHITE.scale_alpha(opacity), clip);
+            let filled = checked || indeterminate;
+            let square = frame(colors, 2.0, filled);
+            let size = square.width;
+            if !filled || size <= 2.0 {
+                return;
+            }
+            let mark = colors.0.scale_alpha(opacity);
+            let point = |x: f32, y: f32| (square.x + size * x, square.y + size * y);
+            if indeterminate {
+                let (x, y) = point(2.5 / 13.0, 5.5 / 13.0);
+                canvas.fill_shape(
+                    Shape::square(Rect {
+                        x,
+                        y,
+                        width: size * 8.0 / 13.0,
+                        height: size * 2.0 / 13.0,
+                    }),
+                    &Paint::Solid(mark),
+                    clip,
+                );
+            } else {
+                let corner = point(0.4, 0.7);
+                for ends in [(point(0.2, 0.5), corner), (corner, point(0.8, 0.2))] {
+                    canvas.fill_segment(ends, size * 0.16, mark, clip);
+                }
             }
         }
         ControlPaint::Radio { checked, colors } => {
-            let inner = frame(colors, f32::INFINITY);
-            if checked {
-                let size = inner.width * 0.5;
+            let square = frame(colors, f32::INFINITY, false);
+            if checked && square.width > 2.0 {
+                let size = square.width * 0.6;
                 let dot = Rect {
-                    x: inner.x + (inner.width - size) / 2.0,
-                    y: inner.y + (inner.height - size) / 2.0,
+                    x: square.x + (square.width - size) / 2.0,
+                    y: square.y + (square.height - size) / 2.0,
                     width: size,
                     height: size,
                 };
@@ -18269,6 +18282,107 @@ mod tests {
         // a css pixel is a pixel and a half at 1.5x
         assert!(scroll_repaint(&canvas, &old, &scroll_layout(1.0, 0.0)).is_none());
         assert!(scroll_repaint(&canvas, &old, &scroll_layout(6.0, 12.0)).is_none());
+    }
+
+    #[test]
+    fn native_checks_respond_to_hover_press_and_disabled_states() {
+        let doc = Document::parse_markup(
+           "<div><input id=a type=checkbox checked><input id=b type=radio checked disabled><input id=c type=checkbox disabled></div>"
+        ).unwrap();
+        let sheet = Stylesheet::parse(
+           "body{margin:0}div{display:flex;background:white} input{width:32px;height:32px;margin:0}"
+        ).unwrap();
+        let a = doc.find_element_by_id("a").unwrap();
+        for (hovered, active, fill) in [
+            (None, None, [0, 117, 255]),
+            (Some(a), None, [0, 92, 200]),
+            (Some(a), Some(a), [55, 147, 255]),
+            (None, None, [0, 117, 255]),
+        ] {
+            let state = crate::css::StyleState {
+                hovered,
+                active,
+                ..Default::default()
+            };
+            let tree = crate::layout::layout_with_state(
+                &doc,
+                &sheet,
+                Size {
+                    width: 100.0,
+                    height: 40.0,
+                },
+                &state,
+            );
+            let image = paint(&tree);
+            let pixel = |x: usize| {
+                let at = (16 * image.width() as usize + x) * 4;
+                &image.rgba_pixels()[at..at + 3]
+            };
+            assert_eq!(pixel(2), &fill);
+            for (x, level) in [(48, 209u8), (80, 248)] {
+                assert!(
+                    pixel(x).iter().all(|v| v.abs_diff(level) <= 2),
+                    "{:?}",
+                    pixel(x)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_marks_stay_visible_across_light_and_dark_accents() {
+        let gray = |n| [n; 3];
+        let white = gray(255);
+        let dark = gray(59);
+        for (scheme, accent, fill, ink) in [
+            ("light", "white", white, dark),
+            ("light", "#ff0", [255, 255, 0], dark),
+            ("light", "#f00", [255, 0, 0], white),
+            ("light", "#949494", gray(148), white),
+            ("light", "#959595", gray(149), dark),
+            ("light", "auto", [0, 117, 255], white),
+            ("dark", "auto", [153, 200, 255], dark),
+            ("dark", "#00f", [0, 0, 255], white),
+            ("dark", "#949494", gray(148), dark),
+            ("dark", "transparent", gray(18), white),
+        ] {
+            let doc=Document::parse_markup(
+              "<div><input type=checkbox checked><input type=radio checked><input id=m type=checkbox checked></div>"
+            ).unwrap();
+            let sheet=Stylesheet::parse(&format!(
+              "body{{margin:0}} div{{display:flex}} input{{width:32px;height:32px;margin:0;color-scheme:{scheme};accent-color:{accent}}}"
+            )).unwrap();
+            let mut state = crate::css::StyleState::default();
+            state
+                .indeterminate
+                .make_mut()
+                .insert(doc.find_element_by_id("m").unwrap());
+            let tree = crate::layout::layout_with_state(
+                &doc,
+                &sheet,
+                Size {
+                    width: 100.0,
+                    height: 40.0,
+                },
+                &state,
+            );
+            let image = paint(&tree);
+            for (x, color) in [
+                (2, fill),
+                (16, ink),
+                (35, ink),
+                (48, fill),
+                (66, fill),
+                (80, ink),
+            ] {
+                let at = (16 * image.width() as usize + x) * 4;
+                assert_eq!(
+                    &image.rgba_pixels()[at..at + 3],
+                    &color,
+                    "{scheme} {accent} at {x}"
+                );
+            }
+        }
     }
 
     #[test]
