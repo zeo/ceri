@@ -5345,6 +5345,7 @@ impl JustifyContent {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AlignItems {
+    Normal,
     Stretch,
     FlexStart,
     Center,
@@ -5357,6 +5358,14 @@ pub(crate) enum AlignItems {
 }
 
 impl AlignItems {
+    pub(crate) fn normal_as_stretch(self) -> Self {
+        if self == Self::Normal {
+            Self::Stretch
+        } else {
+            self
+        }
+    }
+
     // left and right as the start or end of a row, which runs from the right in rtl
     pub(crate) fn along_row(self, rtl: bool) -> Self {
         match self {
@@ -9020,7 +9029,7 @@ impl Style {
             font_weight: parent_weight,
             flex_direction: FlexDirection::Row,
             justify_content: JustifyContent::Normal,
-            align_items: AlignItems::Stretch,
+            align_items: AlignItems::Normal,
             align_self: None,
             align_content: AlignContent::Stretch,
             flex_wrap: FlexWrap::NoWrap,
@@ -9042,7 +9051,7 @@ impl Style {
             grid_auto_flow_dense: false,
             grid_column: GridPlacement::AUTO,
             grid_row: GridPlacement::AUTO,
-            justify_items: AlignItems::Stretch,
+            justify_items: AlignItems::Normal,
             justify_self: None,
             translate: (Length::px(0.0), Length::px(0.0)),
             border_radius: SQUARE_CORNERS,
@@ -32962,7 +32971,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "justify-content" => {
             style.justify_content = JustifyContent::of(&last_keyword(value));
         }
-        "align-items" => style.align_items = parse_align(value).unwrap_or(AlignItems::Stretch),
+        "align-items" => style.align_items = parse_align(value).unwrap_or(AlignItems::Normal),
         "align-self" => {
             if value.trim().eq_ignore_ascii_case("anchor-center") {
                 style.align_self = None;
@@ -33071,7 +33080,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "justify-items" => {
-            style.justify_items = parse_justify(value).unwrap_or(AlignItems::Stretch);
+            style.justify_items = parse_justify(value).unwrap_or(AlignItems::Normal);
         }
         "justify-self" => {
             if value.trim().eq_ignore_ascii_case("anchor-center") {
@@ -33090,7 +33099,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "place-items" => {
             let mut words = value.split_ascii_whitespace();
             if let Some(first) = words.next() {
-                let align = parse_align(first).unwrap_or(AlignItems::Stretch);
+                let align = parse_align(first).unwrap_or(AlignItems::Normal);
                 style.align_items = align;
                 style.justify_items = words.next().and_then(parse_justify).unwrap_or(align);
             }
@@ -38977,13 +38986,14 @@ fn last_keyword(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
-// align-items and align-self; auto and normal give None
+// auto defers to the container while normal can preserve a preferred ratio
 fn parse_align(value: &str) -> Option<AlignItems> {
     Some(match last_keyword(value).as_str() {
         "flex-start" | "start" | "self-start" => AlignItems::FlexStart,
         "center" => AlignItems::Center,
         "flex-end" | "end" | "self-end" => AlignItems::FlexEnd,
         "baseline" => AlignItems::Baseline,
+        "normal" => AlignItems::Normal,
         "stretch" => AlignItems::Stretch,
         _ => return None,
     })

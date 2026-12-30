@@ -5841,10 +5841,8 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             JustifyContent::SpaceEvenly => "space-evenly".to_string(),
         },
         "align-items" => match style.align_items {
-            AlignItems::Stretch => own
-                .get("align-items")
-                .cloned()
-                .unwrap_or_else(|| "normal".to_string()),
+            AlignItems::Normal => "normal".to_string(),
+            AlignItems::Stretch => "stretch".to_string(),
             AlignItems::FlexStart => "flex-start".to_string(),
             AlignItems::Center => "center".to_string(),
             AlignItems::FlexEnd => "flex-end".to_string(),
