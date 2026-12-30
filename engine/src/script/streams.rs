@@ -1092,10 +1092,8 @@ impl ScriptRuntime {
         let bytes = std::mem::take(&mut *collect.bytes.borrow_mut());
         let outcome = match collect.kind {
             BodyKind::FormData => form_data_from_body(&bytes, &collect.mime_type),
-            BodyKind::Text => Ok(Value::String(
-                String::from_utf8_lossy(&bytes).into_owned().into(),
-            )),
-            BodyKind::Json => self.parse_json(&String::from_utf8_lossy(&bytes)),
+            BodyKind::Text => Ok(Value::String(body_text(&bytes).as_ref().into())),
+            BodyKind::Json => self.parse_json(&body_text(&bytes)),
             BodyKind::Bytes => Ok(Value::Bytes(Rc::new(RefCell::new(bytes.into())))),
             BodyKind::Uint8 => Ok(typed::uint8_array(bytes)),
             BodyKind::Blob => Ok(Value::Blob(Rc::new(BlobData {
@@ -3874,6 +3872,7 @@ mod tests {
             crate::dom::Document::parse(r#"<p id="out"></p>"#).expect("document should parse");
         let document = Rc::new(RefCell::new(document));
         let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.set_location(AppUrl::parse_web("https://app.ceri.invalid/").unwrap());
         runtime
             .execute(&format!(
                 "(async () => {{ {source} }})().then((value) => {{ document.getElementById('out').textContent = String(value); }}, (error) => {{ document.getElementById('out').textContent = 'threw ' + error; }});"
@@ -4255,6 +4254,40 @@ mod tests {
             return out.join('|');
         "#),
             "true|true|true|true|true|true||true"
+        );
+    }
+
+    #[test]
+    fn text_and_json_decode_one_utf8_marker_across_body_types() {
+        assert_eq!(
+            run(r#"
+                const input = new Uint8Array([239,187,191,123,125]);
+                const bodies = [
+                    b => new Request('https://app.ceri.invalid/', {method:'POST', body:b}),
+                    b => new Response(b),
+                    b => new Response(ReadableStream.from([b.slice(0,1),b.slice(1,2),b.slice(2)]))
+                ];
+                const results = [];
+                for (const body of bodies) {
+                    const value = body(input);
+                    const bytes = new Uint8Array(await body(input).arrayBuffer());
+                    results.push(await body(input).text(), JSON.stringify(await value.json()), value.bodyUsed, bytes[0]);
+                    results.push((await body(new Uint8Array([239,187,191,...input])).text()).charCodeAt(0));
+                    results.push((await body(new Uint8Array([34,255,34])).json()).charCodeAt(0));
+                    for (const item of [value, body(new Uint8Array([123]))]) {
+                        try { await item.json(); } catch (e) { results.push(e.name); }
+                    }
+                }
+                return results.join('|');
+            "#),
+            ["{}|{}|true|239|65279|65533|TypeError|SyntaxError"; 3].join("|")
+        );
+        assert_eq!(
+            run(r#"
+                const bytes = new Uint8Array([239,187,191,111,107]);
+                return [await new Blob([bytes]).text(), await new File([bytes], 'file').text()].join();
+            "#),
+            "ok,ok"
         );
     }
 

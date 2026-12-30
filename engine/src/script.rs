@@ -12897,9 +12897,9 @@ impl ScriptRuntime {
             }
             Builtin::BlobStream(blob) => Ok(self.bytes_stream(blob.bytes.clone())),
             Builtin::FileStream(file) => Ok(self.bytes_stream(file.bytes.clone())),
-            Builtin::BlobText(blob) => Ok(Value::Promise(self.fulfilled_promise(Value::String(
-                String::from_utf8_lossy(&blob.bytes).into_owned().into(),
-            )))),
+            Builtin::BlobText(blob) => Ok(Value::Promise(
+                self.fulfilled_promise(Value::String(body_text(&blob.bytes).as_ref().into())),
+            )),
             Builtin::BlobUint8(blob) => Ok(Value::Promise(
                 self.fulfilled_promise(typed::uint8_array(blob.bytes.clone())),
             )),
@@ -12944,9 +12944,9 @@ impl ScriptRuntime {
                     mime_type,
                 })))
             }
-            Builtin::FileText(file) => Ok(Value::Promise(self.fulfilled_promise(Value::String(
-                String::from_utf8_lossy(&file.bytes).into_owned().into(),
-            )))),
+            Builtin::FileText(file) => Ok(Value::Promise(
+                self.fulfilled_promise(Value::String(body_text(&file.bytes).as_ref().into())),
+            )),
             Builtin::FileBytes(file) => Ok(Value::Promise(self.fulfilled_promise(Value::Bytes(
                 Rc::new(RefCell::new(file.bytes.clone().into())),
             )))),
@@ -13195,24 +13195,13 @@ impl ScriptRuntime {
             }
             Builtin::RequestClone(request) => Ok(Value::Request(clone_request(&request)?)),
             Builtin::RequestText(request) => match self.consume_request_body(&request) {
-                Ok(body) => Ok(Value::Promise(self.fulfilled_promise(Value::String(
-                    String::from_utf8_lossy(&body).into_owned().into(),
-                )))),
+                Ok(body) => Ok(Value::Promise(
+                    self.fulfilled_promise(Value::String(body_text(&body).as_ref().into())),
+                )),
                 Err(error) => Ok(Value::Promise(self.rejected_promise(error.message))),
             },
             Builtin::RequestJson(request) => match self.consume_request_body(&request) {
-                Ok(body) => match String::from_utf8(body) {
-                    Ok(text) => match self.parse_json(&text) {
-                        Ok(value) => Ok(Value::Promise(self.fulfilled_promise(value))),
-                        Err(error) => {
-                            let reason = self.take_thrown(error);
-                            Ok(Value::Promise(self.rejected_promise_value(reason)))
-                        }
-                    },
-                    Err(_) => Ok(Value::Promise(
-                        self.rejected_promise("request body is not UTF-8".to_string()),
-                    )),
-                },
+                Ok(body) => Ok(Value::Promise(self.body_json_promise(&body))),
                 Err(error) => Ok(Value::Promise(self.rejected_promise(error.message))),
             },
             Builtin::RequestBytes(request) => match self.consume_request_body(&request) {
@@ -13479,26 +13468,19 @@ impl ScriptRuntime {
                 self.collect_body(&stream, streams::BodyKind::Text, response.mime_type.clone())
             }
             Builtin::ResponseText(response) => match self.consume_response_body(&response) {
-                Ok(body) => Ok(Value::Promise(self.fulfilled_promise(Value::String(
-                    String::from_utf8_lossy(&body).into_owned().into(),
-                )))),
+                Ok(body) => Ok(Value::Promise(
+                    self.fulfilled_promise(Value::String(body_text(&body).as_ref().into())),
+                )),
                 Err(error) => Ok(Value::Promise(self.rejected_promise(error.message))),
             },
             Builtin::ResponseJson(response) if Self::script_body(&response.stream).is_some() => {
                 let stream = Self::script_body(&response.stream).expect("checked above");
                 self.collect_body(&stream, streams::BodyKind::Json, response.mime_type.clone())
             }
-            Builtin::ResponseJson(response) => {
-                let body = match self.consume_response_body(&response) {
-                    Ok(body) => body,
-                    Err(error) => return Ok(Value::Promise(self.rejected_promise(error.message))),
-                };
-                let source = String::from_utf8_lossy(&body);
-                match self.parse_json(&source) {
-                    Ok(value) => Ok(Value::Promise(self.fulfilled_promise(value))),
-                    Err(error) => Ok(Value::Promise(self.rejected_promise(error.message))),
-                }
-            }
+            Builtin::ResponseJson(response) => match self.consume_response_body(&response) {
+                Ok(body) => Ok(Value::Promise(self.body_json_promise(&body))),
+                Err(error) => Ok(Value::Promise(self.rejected_promise(error.message))),
+            },
             Builtin::ResponseBytes(response) if Self::script_body(&response.stream).is_some() => {
                 let stream = Self::script_body(&response.stream).expect("checked above");
                 self.collect_body(
@@ -14960,6 +14942,16 @@ impl ScriptRuntime {
         body.consumed = true;
         body.disturbed = true;
         Ok(body.empty())
+    }
+
+    fn body_json_promise(&mut self, bytes: &[u8]) -> PromiseHandle {
+        match self.parse_json(&body_text(bytes)) {
+            Ok(value) => self.fulfilled_promise(value),
+            Err(error) => {
+                let reason = self.take_thrown(error);
+                self.rejected_promise_value(reason)
+            }
+        }
     }
 
     fn parse_json(&mut self, source: &str) -> Result<Value, ScriptError> {
@@ -17600,6 +17592,10 @@ fn dom_exception(name: &str, message: &str) -> Value {
         code: None,
         class_name: "DOMException".to_string(),
     }))
+}
+
+fn body_text(bytes: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
 }
 
 fn response_body(bytes: Vec<u8>) -> ResponseBodyHandle {
