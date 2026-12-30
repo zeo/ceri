@@ -161,6 +161,9 @@ fn grapheme_class(character: char) -> Grapheme {
     if point < 0x20 || (0x7f..=0x9f).contains(&point) || matches!(point, 0x2028 | 0x2029) {
         return Grapheme::Control;
     }
+    if character.is_ascii() {
+        return Grapheme::Other;
+    }
     if in_ranges(CONJUNCT_LINKERS, point) {
         return Grapheme::Linker;
     }
@@ -184,18 +187,32 @@ fn grapheme_class(character: char) -> Grapheme {
 
 // the code unit offsets where grapheme clusters start, with the length of the text last
 pub(crate) fn grapheme_boundaries(units: &[u16]) -> Vec<usize> {
-    let characters: Vec<(usize, char)> = {
-        let mut offset = 0;
-        char::decode_utf16(units.iter().copied())
-            .map(|decoded| {
-                let character = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
-                let start = offset;
-                offset += character.len_utf16();
-                (start, character)
-            })
-            .collect()
-    };
-    let mut boundaries = Vec::new();
+    let mut offset = 0;
+    let characters = char::decode_utf16(units.iter().copied()).map(|decoded| {
+        let character = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let start = offset;
+        offset += character.len_utf16();
+        (start, character)
+    });
+    let mut boundaries = vec![0];
+    grapheme_ends(characters, units.len(), &mut boundaries);
+    boundaries
+}
+
+pub(crate) fn text_graphemes(text: &str) -> Vec<usize> {
+    if text.is_ascii() && !text.contains("\r\n") {
+        return (1..=text.len()).collect();
+    }
+    let mut ends = Vec::with_capacity(text.len());
+    grapheme_ends(text.char_indices(), text.len(), &mut ends);
+    ends
+}
+
+fn grapheme_ends(
+    characters: impl Iterator<Item = (usize, char)>,
+    length: usize,
+    boundaries: &mut Vec<usize>,
+) {
     let mut previous: Option<Grapheme> = None;
     // an emoji with its extends so far, which a joiner may tie to the next emoji
     let mut emoji_run = false;
@@ -204,7 +221,7 @@ pub(crate) fn grapheme_boundaries(units: &[u16]) -> Vec<usize> {
     // a conjunct so far: a consonant, then extends with at least one linker
     let mut conjunct = false;
     let mut linked = false;
-    for &(start, character) in &characters {
+    for (start, character) in characters {
         let class = grapheme_class(character);
         let keep = match (previous, class) {
             (None, _) => false,
@@ -222,7 +239,7 @@ pub(crate) fn grapheme_boundaries(units: &[u16]) -> Vec<usize> {
             (_, Grapheme::Consonant) if conjunct && linked => true,
             _ => false,
         };
-        if !keep {
+        if !keep && start != 0 {
             boundaries.push(start);
         }
         // follow the emoji, regional indicator and conjunct sequences the rules look back on
@@ -256,8 +273,9 @@ pub(crate) fn grapheme_boundaries(units: &[u16]) -> Vec<usize> {
         }
         previous = Some(class);
     }
-    boundaries.push(units.len());
-    boundaries
+    if length > 0 {
+        boundaries.push(length);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -481,6 +499,33 @@ mod tests {
                 .map(|pair| (pair[0], pair[1]))
                 .collect()
         })
+    }
+
+    #[test]
+    fn layout_and_script_break_the_same_graphemes() {
+        for text in [
+            "",
+            "a\r\nb",
+            "A\u{200d}V",
+            "a\u{301}",
+            "👩\u{200d}💻",
+            "🇺🇸🇨🇦",
+            "한글",
+            "क्\u{200d}ष",
+        ] {
+            let ends = text_graphemes(text);
+            let mut from = 0;
+            let pieces = ends
+                .into_iter()
+                .map(|end| {
+                    let piece = &text[from..end];
+                    from = end;
+                    piece
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(pieces, graphemes(text));
+        }
+        assert_eq!(text_graphemes("A\u{200d}V"), [4, 5]);
     }
 
     #[test]
