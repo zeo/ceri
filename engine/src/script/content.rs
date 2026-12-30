@@ -95,6 +95,15 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
     if has("idle") {
         commands.extend(["idle.queryState", "idle.setDetectionInterval"]);
     }
+    if has("declarativeNetRequest") || has("declarativeNetRequestWithHostAccess") {
+        commands.extend([
+            "declarativeNetRequest.getEnabledRulesets",
+            "declarativeNetRequest.getDynamicRules",
+            "declarativeNetRequest.getSessionRules",
+            "declarativeNetRequest.updateDynamicRules",
+            "declarativeNetRequest.updateSessionRules",
+        ]);
+    }
     if has("webNavigation") {
         commands.extend(["webNavigation.getAllFrames", "webNavigation.getFrame"]);
     }

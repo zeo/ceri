@@ -50,6 +50,26 @@ impl CommandRouter for Host {
                 assert_eq!(call.payload, r#""theme""#);
                 reply.send(Ok(r#"{"theme":"amber"}"#.into()));
             }
+            "declarativeNetRequest.getEnabledRulesets" => {
+                assert_eq!(call.payload, "null");
+                reply.send(Ok(r#"["base"]"#.into()));
+            }
+            "declarativeNetRequest.getDynamicRules" => {
+                assert_eq!(call.payload, "{}");
+                reply.send(Ok("[]".into()));
+            }
+            "declarativeNetRequest.getSessionRules" => {
+                assert_eq!(call.payload, r#"{"ruleIds":[8]}"#);
+                reply.send(Ok(r#"[{"id":8}]"#.into()));
+            }
+            "declarativeNetRequest.updateSessionRules" => {
+                assert_eq!(call.payload, r#"{"removeRuleIds":[8]}"#);
+                reply.send(Ok("null".into()));
+            }
+            "declarativeNetRequest.updateDynamicRules" => {
+                assert_eq!(call.payload, r#"{"removeRuleIds":[9]}"#);
+                reply.send(Err("Update denied".into()));
+            }
             "runtime.openOptionsPage" => {
                 assert_eq!(call.payload, "null");
                 reply.send(Ok("null".into()));
@@ -277,6 +297,52 @@ fn message(worker: &mut ExtensionWorker, id: u64, message: &str) {
     let request = json!({"id": id, "message": message, "sender": {"id": ID, "tab": {"id": 13}}});
     worker.dispatch("message", &request.to_string()).unwrap();
     worker.pump().unwrap();
+}
+
+#[test]
+fn network_rule_commands_require_permission_and_support_callbacks_and_promises() {
+    let code = r#"
+        chrome.runtime.onMessage.addListener(async () => {
+            const api = browser.declarativeNetRequest;
+            if (!api) return typeof chrome.declarativeNetRequest;
+            const sets = await api.getEnabledRulesets();
+            const rules = await api.getDynamicRules();
+            const selected = await new Promise(resolve => api.getSessionRules({ruleIds:[8]}, resolve));
+            const done = await api.updateSessionRules({removeRuleIds:[8]});
+            const error = await new Promise(resolve => api.updateDynamicRules({removeRuleIds:[9]},
+                () => resolve(chrome.runtime.lastError.message)));
+            return [sets, rules, selected, done === undefined, error, !chrome.runtime.lastError];
+        });
+    "#;
+    for permissions in [
+        json!([]),
+        json!(["declarativeNetRequestFeedback"]),
+        json!(["declarativeNetRequest"]),
+        json!(["declarativeNetRequestWithHostAccess"]),
+    ] {
+        let (mut worker, host) = start(
+            &[("worker.js", code)],
+            false,
+            json!({"permissions":permissions}),
+        )
+        .unwrap();
+        message(&mut worker, 1, "rules");
+        for _ in 0..10 {
+            if !host.responses.borrow().is_empty() {
+                break;
+            }
+            worker.pump().unwrap();
+        }
+        let value = if matches!(
+            permissions[0].as_str(),
+            Some("declarativeNetRequest" | "declarativeNetRequestWithHostAccess")
+        ) {
+            json!([["base"],[],[{"id":8}],true,"Update denied",true])
+        } else {
+            json!("undefined")
+        };
+        assert_eq!(host.responses.take(), [json!({"id":1,"value":value})]);
+    }
 }
 
 #[test]

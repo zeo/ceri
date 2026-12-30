@@ -490,6 +490,26 @@
         };
         listen("idle", event => fire(idleListeners, event.payload));
     }
+    if (manifest.permissions?.includes("declarativeNetRequest") ||
+        manifest.permissions?.includes("declarativeNetRequestWithHostAccess")) {
+        const api = chrome.declarativeNetRequest = {
+            DYNAMIC_RULESET_ID: "_dynamic",
+            SESSION_RULESET_ID: "_session",
+            MAX_NUMBER_OF_DYNAMIC_RULES: 30000,
+            MAX_NUMBER_OF_SESSION_RULES: 5000,
+            MAX_NUMBER_OF_STATIC_RULESETS: 100,
+            MAX_NUMBER_OF_ENABLED_STATIC_RULESETS: 50,
+            getEnabledRulesets: method("declarativeNetRequest.getEnabledRulesets")
+        };
+        function options(value) {
+            if (value && typeof value === "object" && !Array.isArray(value)) return value;
+        }
+        for (const scope of ["DynamicRules", "SessionRules"]) {
+            api["get" + scope] = method("declarativeNetRequest.get" + scope, (value = {}) => options(value));
+            api["update" + scope] = method("declarativeNetRequest.update" + scope, options);
+        }
+    }
+
     if (manifest.permissions?.includes("webNavigation")) {
         function frame(input, all = false) {
             if (!input || typeof input !== "object" || Array.isArray(input)) return;
