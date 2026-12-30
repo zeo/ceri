@@ -88,6 +88,7 @@ pub(super) fn extension_commands(manifest: &serde_json::Value) -> Vec<String> {
     let mut commands = vec![
         "network.fetch",
         "runtime.openOptionsPage",
+        "runtime.sendMessageExternal",
         "runtime.setUninstallURL",
         "tabs.query",
         "windows.get",

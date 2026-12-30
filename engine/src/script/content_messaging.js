@@ -37,9 +37,14 @@
             (target != null && typeof target !== "string")) {
             throw new TypeError("Invalid arguments for runtime.sendMessage");
         }
-        const result = invoke && (!target || target === id)
-            ? invoke("sendMessage", args[0] ?? null)
-            : Promise.reject(new Error("Could not establish connection. Receiving end does not exist."));
+        let result;
+        if (invoke && (!target || target === id)) {
+            result = invoke("sendMessage", args[0] ?? null);
+        } else if (invoke && runtime.onMessageExternal && /^[a-p]{32}$/.test(target)) {
+            result = invoke("runtime.sendMessageExternal", {target, message: args[0] ?? null});
+        } else {
+            result = Promise.reject(new Error("Could not establish connection. Receiving end does not exist."));
+        }
         if (!callback) return result.then(reply => reply.value);
         result.then(reply => {
             if (Object.hasOwn(reply, "value")) callback(reply.value);

@@ -1,23 +1,30 @@
 (function(invoke, listen, emit) {
     "use strict";
-    const messages = new Set();
+    const ownId = chrome.runtime.id;
+    const internal = new Set();
+    const external = new Set();
     const page = emit && typeof document !== "undefined" && location.protocol === "chrome-extension:";
-    chrome.runtime.onMessage = {
-        addListener(fn) {
-            if (typeof fn !== "function") throw new TypeError("Expected a listener function");
-            if (page && !messages.size) emit("message.watch", true);
-            messages.add(fn);
-        },
-        removeListener(fn) {
-            if (messages.delete(fn) && page && !messages.size) emit("message.watch", false);
-        },
-        hasListener(fn) { return messages.has(fn); },
-        hasListeners() { return messages.size !== 0; }
-    };
+    function event(listeners) {
+        return {
+            addListener(fn) {
+                if (typeof fn !== "function") throw new TypeError("Expected a listener function");
+                if (page && !internal.size && !external.size) emit("message.watch", true);
+                listeners.add(fn);
+            },
+            removeListener(fn) {
+                if (listeners.delete(fn) && page && !internal.size && !external.size) emit("message.watch", false);
+            },
+            hasListener(fn) { return listeners.has(fn); },
+            hasListeners() { return listeners.size !== 0; }
+        };
+    }
+    chrome.runtime.onMessage = event(internal);
+    if (chrome.tabs) chrome.runtime.onMessageExternal = event(external);
     if (!listen) return;
 
     listen("message", event => {
         const {id, message, sender} = event.payload;
+        const messages = sender?.id && sender.id !== ownId ? external : internal;
         let done = false;
         let pending = false;
         function finish(response) {

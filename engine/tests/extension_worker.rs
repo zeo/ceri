@@ -177,6 +177,16 @@ impl CommandRouter for Host {
                     reply.send(Ok(json!({"value":{"received":message}}).to_string()));
                 }
             }
+            "runtime.sendMessageExternal" => {
+                let args: Value = serde_json::from_str(&call.payload).unwrap();
+                if args["target"] == "cccccccccccccccccccccccccccccccc" {
+                    reply.send(Ok(json!({"value":args["message"]}).to_string()));
+                } else {
+                    reply.send(Err(
+                        "Could not establish connection. Receiving end does not exist.".into(),
+                    ));
+                }
+            }
             "tabs.sendMessage" => {
                 let args: Value = serde_json::from_str(&call.payload).unwrap();
                 if args["tabId"] == 99 {
@@ -371,6 +381,42 @@ fn workers_send_to_other_extension_contexts_and_reject_unavailable_destinations(
     assert_eq!(
         host.responses.take(),
         [json!({"id":1,"value":[{"open":true},"panel","No extension page",true,true]})]
+    );
+}
+
+#[test]
+fn workers_keep_external_message_listeners_separate_from_local_ones() {
+    let (mut worker, host) = classic(
+        r#"
+        const outside=chrome.runtime.onMessageExternal;
+        const listener=async (value,sender)=>{
+            outside.removeListener(listener);
+            const reply=await chrome.runtime.sendMessage(sender.id,{count:value+1});
+            return [reply.count,outside.hasListeners(),chrome.runtime.onMessage.hasListeners()];
+        };
+        outside.addListener(listener);
+        browser.runtime.onMessage.addListener((_,sender,respond)=>respond(outside.hasListener(listener)));
+    "#,
+    );
+    let send = |w: &mut ExtensionWorker, id| {
+        let packet = json!({"id":id,"sender":{"id":"c".repeat(32)},"message":6});
+        w.dispatch("message", &packet.to_string()).unwrap();
+        for _ in 0..8 {
+            w.pump().unwrap();
+        }
+    };
+    message(&mut worker, 1, "internal");
+    send(&mut worker, 2);
+    send(&mut worker, 3);
+    message(&mut worker, 4, "after");
+    assert_eq!(
+        host.responses.take(),
+        [
+            json!({"id":1,"value":true}),
+            json!({"id":2,"value":[7,false,true]}),
+            json!({"id":3,"error":"Could not establish connection. Receiving end does not exist."}),
+            json!({"id":4,"value":false}),
+        ]
     );
 }
 
