@@ -26187,6 +26187,16 @@ struct TableCellSlot<'a> {
     layout: Option<Rc<LayoutBox>>,
 }
 
+impl TableCellSlot<'_> {
+    fn font_size(&self, parent: f32) -> f32 {
+        self.style
+            .font_size
+            .resolve(parent, parent)
+            .unwrap_or(parent)
+            .max(0.0)
+    }
+}
+
 // how far down its row a cell's vertical-align takes its content, with the baseline the row's
 // baseline-aligned cells share
 fn cell_content_shift(
@@ -27773,6 +27783,7 @@ fn fixed_column_widths(
         if cell.row > 0 || cell.columns > 1 || widths[cell.column].is_some() {
             continue;
         }
+        let font_size = cell.font_size(font_size);
         widths[cell.column] = cell.style.width.resolve(available, font_size).map(|width| {
             let outer = if cell.style.box_sizing == crate::css::BoxSizing::BorderBox {
                 width
@@ -28089,7 +28100,12 @@ fn table_column_limits(
                 let least = intrinsic(cell, true, true);
                 (least, intrinsic(cell, false, true).max(least))
             };
-            let at = |basis: f32| cell.style.width.resolve(basis, font_size).unwrap_or(0.0);
+            let at = |basis: f32| {
+                cell.style
+                    .width
+                    .resolve(basis, cell.font_size(font_size))
+                    .unwrap_or(0.0)
+            };
             let meta = TableAutoCellMeta {
                 column: cell.column,
                 columns: cell.columns,
@@ -28257,10 +28273,7 @@ fn sized_cell_limits(
     widest: impl FnOnce() -> f32,
 ) -> (f32, f32) {
     let style = &cell.style;
-    let font_size = style
-        .font_size
-        .resolve(parent.font_size, parent.font_size)
-        .unwrap_or(parent.font_size);
+    let font_size = cell.font_size(parent.font_size);
     let padding = resolve_edges(style.used_padding(), 0.0, font_size);
     let edges =
         padding.left + padding.right + style.border[1].used_width() + style.border[3].used_width();
@@ -28414,7 +28427,11 @@ impl TableRowLayoutCtx<'_> {
     }
 
     fn cell_padding(&self, cell: &TableCellSlot<'_>) -> ResolvedEdges {
-        resolve_edges(cell.style.padding, self.percent_width(), self.font_size)
+        resolve_edges(
+            cell.style.padding,
+            self.percent_width(),
+            cell.font_size(self.font_size),
+        )
     }
 
     fn span_width(&self, cell: &TableCellSlot<'_>) -> f32 {
@@ -28582,7 +28599,7 @@ impl TableRowLayoutCtx<'_> {
     // the cell as tall as its content; percentages of its height count for nothing yet
     fn measure_cell(&self, cell: &TableCellSlot<'_>, cell_y: f32) -> Option<Rc<LayoutBox>> {
         let cell_x = self.cell_x(cell);
-        let asked = resolve_height(cell.style.height, None, self.font_size);
+        let asked = resolve_height(cell.style.height, None, cell.font_size(self.font_size));
         // scrollers that fill a cell of a set height do not stretch it to their content
         let collapses = cell.style.display == Display::TableCell
             && (self.sized || asked.is_some())
@@ -28616,7 +28633,8 @@ impl TableRowLayoutCtx<'_> {
         let taller = height > layout.rect.height;
         let positioned =
             taller && layout.has_stacking_descendant && layout.anchoring.contains_absolute();
-        let settled = resolve_height(cell.style.height, None, self.font_size).is_some()
+        let settled = resolve_height(cell.style.height, None, cell.font_size(self.font_size))
+            .is_some()
             || self.sized && taller;
         if own_cell
             && (positioned || settled && self.height_shares(cell).is_some())
@@ -29024,7 +29042,7 @@ fn layout_table_rows_and_sections<'a>(
         if cell.rows > 1 {
             wish.starts_span = true;
         } else if cell.style.display == Display::TableCell {
-            wish.add(cell.style.height, ctx.font_size);
+            wish.add(cell.style.height, cell.font_size(ctx.font_size));
         }
     }
     let mut percent_left = 100.0_f32;
@@ -46392,6 +46410,33 @@ mod tests {
         visible_b.overflow = Overflow::Visible;
         visible_b.scroll_content.height += 12.0;
         assert_eq!(visible_a.paint_diff(&visible_b), PaintDiff::Same);
+    }
+
+    #[test]
+    fn cells_resolve_em_padding_and_width_in_their_own_font() {
+        let doc = Document::parse_markup(
+            r#"<style>table{font-size:14px;border-spacing:3px}
+            td{padding:0} .label{font-size:12px;padding:.125em .5em .125em 0;position:relative}
+            span{position:absolute;height:18px;bottom:-3px}</style>
+            <table><tr><td style="width:28px"></td></tr>
+            <tr style="height:10px"><td id="label" class="label"><span id="text"></span></td></tr></table>
+            <table style="table-layout:fixed;width:96px"><tr>
+            <td id="fixed" class="label" style="width:2em"></td><td></td></tr></table>"#,
+        ).unwrap();
+        let sheet = Stylesheet::parse(&doc.style_text()).unwrap();
+        let tree = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 320.0,
+                height: 240.0,
+            },
+        );
+        let index = tree.box_index();
+        let rect = |id| index[&doc.find_element_by_id(id).unwrap()][0].rect;
+        assert_eq!(rect("label").width, 28.0);
+        assert_eq!(rect("text").y - rect("label").y, -5.0);
+        assert_eq!(rect("fixed").width, 30.0);
     }
 
     #[test]
