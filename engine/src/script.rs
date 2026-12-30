@@ -31719,20 +31719,25 @@ mod tests {
                 "#,
             )
             .expect("a worker from a blob should start");
-        let mut processed = 0;
-        for _ in 0..5000 {
-            processed += runtime.pump().expect("worker pump should execute");
-            if processed == 2 {
+        let status = document.borrow().find_element_by_id("status").unwrap();
+        let gone = document.borrow().find_element_by_id("gone").unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(10) {
+            runtime.pump().expect("worker pump should execute");
+            if document.borrow().element_text_content(status).as_deref() != Some("idle")
+                && document
+                    .borrow()
+                    .element_text_content(gone)
+                    .is_some_and(|s| !s.is_empty())
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let status = document.borrow().find_element_by_id("status").unwrap();
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some("function function")
         );
-        let gone = document.borrow().find_element_by_id("gone").unwrap();
         assert_eq!(
             document.borrow().element_text_content(gone).as_deref(),
             Some("[object Event]")
