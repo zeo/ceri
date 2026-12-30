@@ -10188,10 +10188,10 @@ pub(crate) fn refresh_stylesheet(
                 .flat_map(|parser| &parser.known),
         );
         let text = match known.find(|(old, _)| {
-            old.0 == source.0
+            old.3 == source.3
+                && old.0 == source.0
                 && old.1 == source.1
                 && old.2 == source.2
-                && old.3 == source.3
                 && old.4 == source.4
         }) {
             Some((_, text)) => text.clone(),
@@ -30337,6 +30337,51 @@ rustup</i></span></p>
         assert_eq!(
             document.element_text_content(out).as_deref(),
             Some("grid block block block grid center left center")
+        );
+    }
+
+    #[test]
+    fn shadow_rules_still_follow_the_hosts_light_children() {
+        let mut browser = Browser::new(bundle(
+            r#"<!doctype html>
+        <div id="a"><button>One</button></div><div id="b"><button>Two</button></div>
+        <script>
+        const buttons = [...document.querySelectorAll('button')];
+        const hosts = buttons.map(button => button.parentNode);
+        const roots = hosts.map(host => host.attachShadow({mode:'open'}));
+        for (const root of roots) {
+            root.innerHTML = '<style>i{display:block;width:40px}:host(.active) i{width:80px}i:has(.on){width:90px}::slotted(.active){padding-left:12px}</style><i><b></b></i><slot></slot>';
+        }
+        const widths = () => roots.map(root => root.querySelector('i').offsetWidth).join();
+        </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(browser.evaluate_script("widths()").unwrap(), "40,40");
+        assert_eq!(
+            browser
+                .evaluate_script("hosts[0].className=buttons[0].className='active';widths()")
+                .unwrap(),
+            "80,40"
+        );
+        assert_eq!(
+            browser
+                .evaluate_script("getComputedStyle(buttons[0]).paddingLeft")
+                .unwrap(),
+            "12px"
+        );
+        assert_eq!(
+            browser
+                .evaluate_script("hosts[1].append(buttons[0]);roots[1].querySelector('b').className='on';widths()")
+                .unwrap(),
+            "80,90"
+        );
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "hosts[0].className=roots[1].querySelector('b').className='';widths()"
+                )
+                .unwrap(),
+            "40,40"
         );
     }
 

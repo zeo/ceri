@@ -9652,6 +9652,7 @@ enum HasEffect {
 
 #[derive(Clone, Debug)]
 struct HasAnchor {
+    seed: bool,
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
@@ -9761,6 +9762,7 @@ fn collect_compound_has_anchors(
                     let mut keys = std::collections::BTreeSet::new();
                     collect_relative_keys(relative, &mut keys);
                     anchors.push(HasAnchor {
+                        seed: true,
                         tag: compound.tag.clone(),
                         id: compound.id.clone(),
                         classes: compound.classes.clone(),
@@ -9846,6 +9848,7 @@ fn collect_selector_has_anchors(
 fn has_anchors(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Vec<HasAnchor> {
     let mut anchors = Vec::new();
     for rule in rules {
+        let first = anchors.len();
         for selector in rule.selectors.iter() {
             collect_selector_has_anchors(
                 selector,
@@ -9869,6 +9872,12 @@ fn has_anchors(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Vec<Ha
                     None,
                     &mut anchors,
                 );
+            }
+        }
+        if rule.empty_scope {
+            // keep these for later invalidation without searching the page at startup
+            for anchor in &mut anchors[first..] {
+                anchor.seed = false;
             }
         }
     }
@@ -17143,18 +17152,23 @@ impl Stylesheet {
             return;
         }
         with_user_agent_sheet(|ua| {
-            let anchors: Vec<&HasAnchor> = [self, ua]
+            let anchors: Vec<_> = [self, ua]
                 .iter()
                 .filter_map(|sheet| sheet.has_anchors())
                 .flatten()
+                .enumerate()
+                .filter(|(_, a)| a.seed)
                 .collect();
+            if anchors.is_empty() {
+                return;
+            }
             let least = document.node_count() / MUCH;
             let mut waiting = Vec::from_iter(document.document_element());
             while let Some(node) = waiting.pop() {
                 let Some(element) = document.element(node) else {
                     continue;
                 };
-                for (index, anchor) in anchors.iter().enumerate() {
+                for &(index, anchor) in &anchors {
                     if anchor.matches_element(element) {
                         let answer = anchor.relative.found_from_anchor(document, node, state);
                         answers.note(node, index, answer, document.change_stamp());
@@ -43756,6 +43770,28 @@ mod tests {
         assert_eq!(style(button, &state).background, Color::opaque(0, 128, 0));
         state.unchecked.make_mut().insert(input);
         assert_eq!(style(input, &state).color, Color::BLACK);
+    }
+
+    #[test]
+    fn only_live_scopes_prime_relational_selectors() {
+        let mut document = Document::parse("<main id='list'><input id='item'></main>").unwrap();
+        let list = document.find_element_by_id("list").unwrap();
+        let item = document.find_element_by_id("item").unwrap();
+        let (sheet, dropped) = Stylesheet::parse_parts([
+            "@scope (:not(*)) { :host:has(.hidden) span { color: red } }".into(),
+            "main:has(.match) {color:blue}".into(),
+        ]);
+        assert!(dropped.is_empty());
+        let state = StyleState::default();
+        let mut answers = HasAnswers::default();
+        sheet.seed_has_answers(&mut answers, &document, &state);
+        assert_eq!(answers.known[&list].len(), 1);
+        let since = document.change_stamp();
+        document.set_attribute(item, "class", "match".into());
+        let roots = sheet
+            .has_reach_since(&document, &[item], since, &mut answers, &state)
+            .unwrap();
+        assert!(roots.contains(&list));
     }
 
     #[test]
