@@ -15,11 +15,28 @@ enum Step {
     Start(u8),
     End(u8),
     Boundary(bool, u8),
+    Save(u8, u8),
     Accept,
+}
+
+impl Step {
+    fn assertion(self, text: &[u8], i: usize) -> Option<u8> {
+        let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
+        match self {
+            Step::Start(to) if i == 0 => Some(to),
+            Step::End(to) if i == text.len() => Some(to),
+            Step::Boundary(want, to) => {
+                let left = i > 0 && word(&text[i - 1]);
+                ((left != text.get(i).is_some_and(word)) == want).then_some(to)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct NetworkRegex {
+    groups: u8,
     steps: Box<[Step]>,
     masks: Box<[u128]>,
     entry: u8,
@@ -28,6 +45,14 @@ pub struct NetworkRegex {
 
 impl NetworkRegex {
     pub fn compile(source: &str, sensitive: bool) -> Result<Self, NetworkRegexError> {
+        Self::build(source, sensitive, false)
+    }
+
+    pub fn compile_capturing(source: &str, sensitive: bool) -> Result<Self, NetworkRegexError> {
+        Self::build(source, sensitive, true)
+    }
+
+    fn build(source: &str, sensitive: bool, capturing: bool) -> Result<Self, NetworkRegexError> {
         if source.len() > 2048 {
             return Err(Size);
         }
@@ -40,11 +65,12 @@ impl NetworkRegex {
         };
         let source = normalize(source)?;
         let flags = Flags::parse(if sensitive { "u" } else { "iu" }).map_err(|_| Syntax)?;
-        let (node, _, _) = parse_pattern(&source, flags).map_err(|_| Syntax)?;
+        let (node, groups, _) = parse_pattern(&source, flags).map_err(|_| Syntax)?;
         let mut builder = Builder {
             steps: vec![Step::Accept],
             masks: Vec::new(),
             remaining: 4096,
+            capturing,
         };
         let entry = builder.compile(&node, 0)?;
         let literal = required_literal(&node);
@@ -56,6 +82,11 @@ impl NetworkRegex {
             return Err(Size);
         }
         Ok(Self {
+            groups: if capturing {
+                (groups - 1).min(9) as u8
+            } else {
+                0
+            },
             steps: builder.steps.into_boxed_slice(),
             masks: builder.masks.into_boxed_slice(),
             entry,
@@ -67,6 +98,78 @@ impl NetworkRegex {
         &self.literal
     }
 
+    pub fn capture_count(&self) -> usize {
+        self.groups as usize
+    }
+
+    pub fn capture_ranges(&self, url: &str) -> Option<[Option<std::ops::Range<usize>>; 10]> {
+        if !url.is_ascii() || url.len() >= u32::MAX as usize {
+            return None;
+        }
+        let bytes = url.as_bytes();
+        let start = |i: usize| {
+            let mut offsets = [u32::MAX; 20];
+            offsets[0] = i as u32;
+            (self.entry, offsets)
+        };
+        let mut pending = vec![start(0)];
+        let mut next = Vec::new();
+        let mut matched = None;
+        for i in 0..=bytes.len() {
+            let mut seen = 0u128;
+            // the first arrival at an instruction has priority over every later path to it
+            while let Some((pc, mut offsets)) = pending.pop() {
+                let bit = 1u128 << pc;
+                if seen & bit != 0 {
+                    continue;
+                }
+                seen |= bit;
+                match self.steps[pc as usize] {
+                    Step::Accept => {
+                        offsets[1] = i as u32;
+                        matched = Some(offsets);
+                        pending.clear();
+                        break;
+                    }
+                    Step::Byte(set, to) => {
+                        if let Some(byte) = bytes.get(i)
+                            && self.masks[set as usize] & (1u128 << byte) != 0
+                        {
+                            next.push((to, offsets));
+                        }
+                    }
+                    Step::Fork(first, second) => {
+                        pending.push((second, offsets));
+                        pending.push((first, offsets));
+                    }
+                    Step::Save(slot, to) => {
+                        offsets[slot as usize] = i as u32;
+                        pending.push((to, offsets));
+                    }
+                    step => {
+                        if let Some(to) = step.assertion(bytes, i) {
+                            pending.push((to, offsets));
+                        }
+                    }
+                }
+            }
+            if matched.is_none() && i < bytes.len() {
+                next.push(start(i + 1));
+            }
+            if next.is_empty() {
+                break;
+            }
+            next.reverse();
+            std::mem::swap(&mut pending, &mut next);
+        }
+        let offsets = matched?;
+        Some(std::array::from_fn(|i| {
+            let a = offsets[i * 2];
+            let b = offsets[i * 2 + 1];
+            (a <= b && b != u32::MAX).then_some(a as usize..b as usize)
+        }))
+    }
+
     pub fn is_match(&self, url: &str) -> bool {
         if !url.is_ascii() {
             return false;
@@ -74,7 +177,6 @@ impl NetworkRegex {
         let text = url.as_bytes();
         let start = 1u128 << self.entry;
         let anchored = matches!(self.steps[self.entry as usize], Step::Start(_));
-        let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
         // visit each instruction at most once per input position, including empty loops
         let mut pending = start;
         for i in 0..=text.len() {
@@ -95,15 +197,12 @@ impl NetworkRegex {
                         }
                     }
                     Step::Fork(a, b) => pending |= (1u128 << a) | (1u128 << b),
-                    Step::Start(to) if i == 0 => pending |= 1u128 << to,
-                    Step::End(to) if i == text.len() => pending |= 1u128 << to,
-                    Step::Boundary(want, to) => {
-                        let left = i > 0 && word(&text[i - 1]);
-                        if (left != byte.is_some_and(word)) == want {
+                    Step::Save(_, to) => pending |= 1u128 << to,
+                    step => {
+                        if let Some(to) = step.assertion(text, i) {
                             pending |= 1u128 << to;
                         }
                     }
-                    _ => {}
                 }
                 pending &= !seen;
             }
@@ -204,6 +303,7 @@ fn required_literal(node: &Node) -> Box<[u8]> {
 }
 
 struct Builder {
+    capturing: bool,
     steps: Vec<Step>,
     masks: Vec<u128>,
     remaining: usize,
@@ -261,6 +361,12 @@ impl Builder {
             Node::Start(false) => self.push(Step::Start(next)),
             Node::End(false) => self.push(Step::End(next)),
             Node::Boundary(positive, _) => self.push(Step::Boundary(*positive, next)),
+            Node::Group(child, Some(index)) if self.capturing && *index <= 9 => {
+                let slot = *index as u8 * 2;
+                let end = self.push(Step::Save(slot + 1, next))?;
+                let start = self.compile(child, end)?;
+                self.push(Step::Save(slot, start))
+            }
             Node::Group(child, _) => self.compile(child, next),
             Node::Concat(nodes) => {
                 for child in nodes.iter().rev() {
@@ -277,7 +383,19 @@ impl Builder {
                 }
                 Ok(entry)
             }
-            Node::Repeat { node, min, max, .. } => {
+            Node::Repeat {
+                node,
+                min,
+                max,
+                greedy,
+            } => {
+                let fork = |take, skip| {
+                    if *greedy {
+                        Step::Fork(take, skip)
+                    } else {
+                        Step::Fork(skip, take)
+                    }
+                };
                 if *min > 1000 || max.is_some_and(|n| n > 1000) {
                     return Err(Syntax);
                 }
@@ -285,12 +403,12 @@ impl Builder {
                 if let Some(max) = *max {
                     for _ in *min..max {
                         let take = self.compile(node, next)?;
-                        next = self.push(Step::Fork(take, next))?;
+                        next = self.push(fork(take, next))?;
                     }
                 } else {
                     let loop_to = self.push(Step::Fork(next, next))?;
                     let body = self.compile(node, loop_to)?;
-                    self.steps[loop_to as usize] = Step::Fork(body, next);
+                    self.steps[loop_to as usize] = fork(body, next);
                     if required > 0 {
                         required -= 1;
                         next = body;
@@ -311,6 +429,41 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn address_captures_keep_the_first_matching_branch_and_prefer_greedy_paths() {
+        for (expr, text, want) in [
+            (r"(a|ab)(b?)", "abc", ["ab", "a", "b"]),
+            (r"(ab|a)(b?)", "abc", ["ab", "ab", ""]),
+            (r"(ab|a)(bc?)", "zabc", ["abc", "a", "bc"]),
+            (r"(a{1,3}?)(a+)", "aaaa", ["aaaa", "a", "aaa"]),
+            (r"(a+)(a+?)", "aaaa", ["aaaa", "aaa", "a"]),
+            (
+                r"(.*?/)(\w+)\b",
+                "logs/INDEX/page",
+                ["logs/INDEX", "logs/", "INDEX"],
+            ),
+            (r"^([a-z]*)(.*)$", "Ceri-99", ["Ceri-99", "Ceri", "-99"]),
+            (
+                r"(.*\?.*)%2Cvalue(.*)",
+                "/x?y%2cvalue&k=2",
+                ["/x?y%2cvalue&k=2", "/x?y", "&k=2"],
+            ),
+            (r"(x)?(ab)+", "abab", ["abab", "-", "ab"]),
+            (r"(a*)*(b)", "aaab", ["aaab", "aaa", "b"]),
+        ] {
+            let re = NetworkRegex::compile_capturing(expr, false).unwrap();
+            assert!(re.is_match(text));
+            assert_eq!(re.capture_count(), 2);
+            let ranges = re.capture_ranges(text).unwrap();
+            let found: [&str; 3] =
+                std::array::from_fn(|i| ranges[i].clone().map(|r| &text[r]).unwrap_or("-"));
+            assert_eq!(found, want, "{expr}");
+        }
+        let re = NetworkRegex::compile_capturing("((a|aa)*)b", true).unwrap();
+        assert_eq!(re.capture_ranges(&"a".repeat(16384)), None);
+        assert!(re.capture_ranges("é").is_none());
+    }
+
     #[test]
     fn address_patterns_match_branches_counts_and_class_boundaries() {
         for (regex, address, want) in [
