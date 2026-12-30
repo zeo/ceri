@@ -513,6 +513,7 @@ impl Resource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceResponse {
     status: u16,
+    extension_target: Option<Box<AppUrl>>,
     user_agent: Option<Arc<str>>,
     mime_type: String,
     headers: BTreeMap<String, String>,
@@ -535,6 +536,7 @@ impl ResourceResponse {
         }
         Ok(Self {
             status,
+            extension_target: None,
             user_agent: None,
             mime_type,
             headers: normalize_headers(headers)?,
@@ -549,6 +551,7 @@ impl ResourceResponse {
         };
         Self {
             status: 200,
+            extension_target: None,
             user_agent: None,
             mime_type: resource.mime_type,
             headers,
@@ -557,6 +560,24 @@ impl ResourceResponse {
     }
 
     // request metadata stays separate from headers controlled by the server
+    // only the host can supply a packaged response, never a network location header
+    pub fn with_extension_target(mut self, target: AppUrl) -> Result<Self, NavigationError> {
+        if !target
+            .origin()
+            .strip_prefix("chrome-extension://")
+            .is_some_and(AppUrl::extension_id)
+            || !matches!(self.status, 200 | 404)
+        {
+            return Err(NavigationError::WrongOrigin);
+        }
+        self.extension_target = Some(Box::new(target));
+        Ok(self)
+    }
+
+    pub fn extension_target(&self) -> Option<&AppUrl> {
+        self.extension_target.as_deref()
+    }
+
     pub fn with_user_agent(mut self, agent: impl Into<Arc<str>>) -> Self {
         self.user_agent = Some(agent.into());
         self
@@ -809,6 +830,15 @@ impl ResourceRequest {
 
     pub fn sends_credentials(&self) -> bool {
         self.credentials
+    }
+
+    pub(crate) fn accepts_extension_target(&self) -> bool {
+        self.url.is_web()
+            && !self.is_top_level()
+            && !matches!(
+                self.destination,
+                ResourceDestination::Document | ResourceDestination::Frame
+            )
     }
 
     pub fn is_top_level(&self) -> bool {
@@ -1984,6 +2014,17 @@ fn load_provider_document_at(
     let Some(response) = response else {
         return Ok(None);
     };
+    if let Some(target) = response.extension_target() {
+        if served.is_some() || !request.accepts_extension_target() || response.status() != 200 {
+            return Err(NavigationError::WrongOrigin);
+        }
+        let mut loaded = LoadedResource::new(
+            target.clone(),
+            Resource::new(response.mime_type(), response.body().to_vec()),
+        );
+        loaded.crossed_origins = true;
+        return Ok(Some(loaded));
+    }
     if is_http_redirect(response.status()) {
         if redirect_depth >= MAX_NAVIGATION_REDIRECTS {
             return Err(NavigationError::NavigationLoop);
@@ -31567,6 +31608,82 @@ c</pre>
     }
 
     #[test]
+    fn only_a_host_redirect_can_serve_an_extension_file_to_a_web_subresource() {
+        struct Pack;
+        impl ResourceProvider for Pack {
+            fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                r: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let target =
+                    AppUrl::extension_script("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "asset.js")
+                        .unwrap();
+                let reply = match r.url().path() {
+                    "/" => ResourceResponse::new(
+                        200,
+                        "text/html",
+                        Default::default(),
+                        r#"<script src="/asset"></script>
+                    <script>
+                        const results=[];
+                        function check(path,options){
+                            return fetch(path,options).then(async r=>[r.type,r.status,r.redirected,r.url,(await r.text()).length].join(":"),()=>"denied");
+                        }
+                        Promise.all([
+                            check("/asset"),check("/asset",{redirect:"error"}),check("/asset",{mode:"same-origin"}),
+                            check("/asset",{redirect:"manual"}),check("/hidden"),check("/hidden",{redirect:"manual"}),
+                            check("/wire"),check("/asset",{method:"HEAD"})
+                        ]).then(list=>results.push(...list));
+                    </script>"#,
+                    )?,
+                    "/wire" => ResourceResponse::new(
+                        307,
+                        "text/plain",
+                        BTreeMap::from([("location".into(), target.to_string())]),
+                        Vec::new(),
+                    )?,
+                    "/hidden" => {
+                        ResourceResponse::new(404, "text/plain", Default::default(), Vec::new())?
+                            .with_extension_target(target)?
+                    }
+                    "/asset" => ResourceResponse::new(
+                        200,
+                        "application/javascript",
+                        Default::default(),
+                        "window.flag=1;",
+                    )?
+                    .with_extension_target(target)?,
+                    _ => return Ok(None),
+                };
+                Ok(Some(reply))
+            }
+        }
+        let mut browser = Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Pack))
+            .with_web_mode(true);
+        browser.navigate("https://site.test/").unwrap();
+        let _ = browser.advance_time(20);
+        assert_eq!(browser.evaluate_script("window.flag").as_deref(), Ok("1"));
+        assert_eq!(
+            browser.evaluate_script("results.join('|')").as_deref(),
+            Ok(concat!(
+                "basic:200:true:chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/asset.js:14|denied|denied|",
+                "opaqueredirect:0:false:https://site.test/asset:0|denied|opaqueredirect:0:false:https://site.test/hidden:0|",
+                "denied|basic:200:true:chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/asset.js:14"
+            ))
+        );
+        assert!(browser.navigate("https://site.test/asset").is_err());
+        assert!(
+            ResourceResponse::new(200, "text/plain", Default::default(), Vec::new())
+                .unwrap()
+                .with_extension_target(AppUrl::parse_web("https://site.test/").unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
     fn web_mode_navigates_redirects_and_loads_cross_origin_resources() {
         struct WebTestProvider;
         impl ResourceProvider for WebTestProvider {
@@ -32406,6 +32523,7 @@ c</pre>
                 }
                 let response = ResourceResponse {
                     status,
+                    extension_target: None,
                     user_agent: None,
                     mime_type: mime,
                     headers,

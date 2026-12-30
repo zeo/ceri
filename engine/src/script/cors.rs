@@ -725,6 +725,10 @@ impl WebFetch {
         Ok(())
     }
 
+    pub(super) fn accepts_extension_redirect(&self) -> bool {
+        self.mode != "same-origin"
+    }
+
     pub(super) fn redirect(&mut self, from: &AppUrl, to: &AppUrl) {
         if from.origin() != to.origin() && from.origin() != self.page {
             self.origin = "null".to_string();

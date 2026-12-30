@@ -2426,6 +2426,39 @@ fn resolve_runtime_response_with_redirects(
         let Some(response) = response else {
             return Ok(None);
         };
+        if let Some(target) = response.extension_target() {
+            if !request.accepts_extension_target() {
+                return Err(runtime_error("Invalid extension redirect"));
+            }
+            match redirect_mode {
+                FetchRedirectMode::Manual => {
+                    let hidden =
+                        ResourceResponse::new(307, "text/plain", Default::default(), Vec::new())
+                            .map_err(|e| runtime_error(e.to_string()))?;
+                    return Ok(Some(ResolvedRuntimeResponse {
+                        url: request.url().clone(),
+                        response: hidden,
+                        redirected,
+                    }));
+                }
+                FetchRedirectMode::Error => {
+                    return Err(runtime_error("fetch redirect was rejected"));
+                }
+                FetchRedirectMode::Follow => {}
+            }
+            if response.status() != 200
+                || web
+                    .as_ref()
+                    .is_some_and(|policy| !policy.accepts_extension_redirect())
+            {
+                return Err(runtime_error("Extension resource unavailable"));
+            }
+            return Ok(Some(ResolvedRuntimeResponse {
+                url: target.clone(),
+                response,
+                redirected: true,
+            }));
+        }
         let Some(location) = response.headers().get("location") else {
             return Ok(Some(ResolvedRuntimeResponse {
                 url: request.url().clone(),
