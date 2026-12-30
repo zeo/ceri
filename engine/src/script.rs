@@ -162,6 +162,7 @@ mod realm;
 mod receivers;
 mod referrer;
 mod reflect;
+mod refresh;
 mod regexp;
 pub(crate) mod remote;
 mod rsa;
@@ -2030,6 +2031,7 @@ pub struct ScriptRuntime {
     display: Option<Display>,
     // when the server says the page last changed
     last_modified: Option<f64>,
+    refresh_header: Option<String>,
     referrer: referrer::Referrer,
     // window.screen and its orientation
     screen_objects: Option<(ObjectHandle, ObjectHandle)>,
@@ -3158,6 +3160,8 @@ enum TaskKind {
     Scroll,
     // moves each smooth scroll on by a frame
     SmoothScroll,
+    // sends the page on to an address
+    Refresh(String),
 }
 
 struct SmoothScroll {
@@ -3653,6 +3657,7 @@ impl ScriptRuntime {
             printing: false,
             display: None,
             last_modified: None,
+            refresh_header: None,
             referrer: referrer::Referrer::default(),
             screen_objects: None,
             seen_display: Cell::new(None),
@@ -7413,6 +7418,11 @@ impl ScriptRuntime {
                 executed += 1;
                 continue;
             }
+            if let TaskKind::Refresh(reference) = task.kind {
+                self.request_location_navigation(reference, true)?;
+                executed += 1;
+                continue;
+            }
             let arguments = match task.kind {
                 TaskKind::Timeout | TaskKind::Posted(_) | TaskKind::Interval(_) => {
                     task.arguments.clone()
@@ -7424,7 +7434,7 @@ impl ScriptRuntime {
                     });
                     vec![self.idle_deadline(expires, end)]
                 }
-                TaskKind::Scroll | TaskKind::SmoothScroll => Vec::new(),
+                TaskKind::Scroll | TaskKind::SmoothScroll | TaskKind::Refresh(_) => Vec::new(),
             };
             let callback = task.callback.clone();
             let receiver = match task.handle {
@@ -20145,6 +20155,7 @@ impl ScriptRuntime {
             printing: _,
             display: _,
             last_modified: _,
+            refresh_header: _,
             referrer: _,
             screen_objects: _,
             seen_display: _,

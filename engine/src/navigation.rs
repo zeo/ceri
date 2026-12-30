@@ -1911,6 +1911,7 @@ struct DocumentResponse {
     opener_policy: Option<String>,
     last_modified: Option<String>,
     referrer_policy: Option<String>,
+    refresh: Option<String>,
     redirects: usize,
     crossed_origins: bool,
     no_store: bool,
@@ -1929,6 +1930,7 @@ impl Default for DocumentResponse {
             origin_policy: ResponsePolicy::default(),
             last_modified: None,
             referrer_policy: None,
+            refresh: None,
             redirects: 0,
             crossed_origins: false,
             no_store: false,
@@ -2145,6 +2147,7 @@ fn load_provider_document_at(
             .cloned();
         served.last_modified = response.headers().get("last-modified").cloned();
         served.referrer_policy = response.headers().get("referrer-policy").cloned();
+        served.refresh = response.headers().get("refresh").cloned();
         served.no_store = (response.headers().get("cache-control"))
             .is_some_and(|value| value.to_ascii_lowercase().contains("no-store"));
     }
@@ -4610,6 +4613,7 @@ impl Browser {
             .map_err(script_error)?;
         }
         runtime.set_last_modified(response.last_modified.as_deref());
+        runtime.set_refresh_header(response.refresh.take());
         runtime.set_referrer(
             commit.state_mut().referrer(),
             response.referrer_policy.as_deref(),

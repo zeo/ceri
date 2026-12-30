@@ -1707,6 +1707,7 @@ impl ScriptRuntime {
         if let Some(entry) = self.navigation_entry() {
             self.notify_perf_observers(&entry);
         }
+        self.schedule_refresh();
         Ok(Value::Undefined)
     }
 
