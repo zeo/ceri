@@ -9399,7 +9399,10 @@ impl CascadeIndex {
                     if common < 512 || common < rules.len() - rules.len() / 4 {
                         continue;
                     }
-                    let prior = &kept.indexes.index;
+                    let Some(indexes) = kept.indexes.get() else {
+                        continue;
+                    };
+                    let prior = &indexes.index;
                     if prior.split <= common && prior.split >= rules.len() - rules.len() / 4 {
                         split = prior.split;
                         reused = Some(prior.primary.clone());
@@ -18201,10 +18204,12 @@ impl Stylesheet {
     pub(crate) fn keep_parsed_parts_during(&self, swap: impl FnOnce()) {
         // the next page has already parsed its sheets when the old page clears the caches
         let incoming = KEPT_INDEXES.with_borrow_mut(|indexes| {
-            let at = indexes
-                .0
-                .iter()
-                .position(|saved| Rc::ptr_eq(&saved.indexes, &self.indexes))?;
+            let at = indexes.0.iter().position(|saved| {
+                saved
+                    .indexes
+                    .get()
+                    .is_some_and(|indexes| Rc::ptr_eq(&indexes, &self.indexes))
+            })?;
             indexes.0.remove(at)
         });
         let Some(incoming) = incoming else {
@@ -26074,8 +26079,31 @@ struct KeptIndexes(std::collections::VecDeque<KeptIndex>);
 
 struct KeptIndex {
     parts: Box<[std::rc::Weak<ParsedSheet>]>,
-    rules: usize,
-    indexes: Rc<StylesheetIndexes>,
+    indexes: SavedIndexes,
+}
+
+enum SavedIndexes {
+    Cached {
+        rules: usize,
+        indexes: Rc<StylesheetIndexes>,
+    },
+    Active(std::rc::Weak<StylesheetIndexes>),
+}
+
+impl SavedIndexes {
+    fn get(&self) -> Option<Rc<StylesheetIndexes>> {
+        match self {
+            Self::Cached { indexes, .. } => Some(indexes.clone()),
+            Self::Active(indexes) => indexes.upgrade(),
+        }
+    }
+
+    fn cost(&self) -> usize {
+        match self {
+            Self::Cached { rules, .. } => *rules,
+            Self::Active(_) => 0,
+        }
+    }
 }
 
 impl KeptIndexes {
@@ -26094,7 +26122,7 @@ impl KeptIndexes {
             .0
             .iter()
             .find(|saved| Self::same(&saved.parts, parts))?;
-        Some(found.indexes.clone())
+        found.indexes.get()
     }
 
     fn group(
@@ -26108,23 +26136,45 @@ impl KeptIndexes {
                 return None;
             }
             let chunk = saved.parts.chunks(width).nth(index)?;
-            Self::same(chunk, parts).then(|| saved.indexes.keys[index].cache.clone())
+            if !Self::same(chunk, parts) {
+                return None;
+            }
+            Some(saved.indexes.get()?.keys[index].cache.clone())
         })
     }
 
     fn insert(&mut self, parts: &[Rc<ParsedSheet>], rules: usize, indexes: Rc<StylesheetIndexes>) {
-        self.0
-            .retain(|kept| kept.parts.iter().all(|part| part.strong_count() > 0));
+        if parts.len() > Self::RULES {
+            return;
+        }
+        let cost = rules.max(parts.len()).max(64);
+        let large = cost > Self::RULES;
+        self.0.retain(|kept| {
+            if let SavedIndexes::Active(indexes) = &kept.indexes
+                && (large || indexes.strong_count() == 0)
+            {
+                return false;
+            }
+            kept.parts.iter().all(|part| part.strong_count() > 0)
+        });
+        // a large page can reuse its own indexes without keeping them alive after navigation
+        let indexes = if large {
+            SavedIndexes::Active(Rc::downgrade(&indexes))
+        } else {
+            SavedIndexes::Cached {
+                rules: cost,
+                indexes,
+            }
+        };
         self.0.push_back(KeptIndex {
             parts: parts.iter().map(Rc::downgrade).collect(),
-            rules: rules.max(parts.len()).max(64),
             indexes,
         });
-        let mut size = self.0.iter().map(|kept| kept.rules).sum::<usize>();
+        let mut size = self.0.iter().map(|kept| kept.indexes.cost()).sum::<usize>();
         while size > Self::RULES
             && let Some(oldest) = self.0.pop_front()
         {
-            size -= oldest.rules;
+            size -= oldest.indexes.cost();
         }
     }
 }
@@ -44292,6 +44342,56 @@ mod tests {
         let e = read(&[&changed, "p { padding: 5px }"], 7.0);
         assert!(!Rc::ptr_eq(&b.index.primary, &e.index.primary));
         read(&["p { padding: 5px }", &prefix], 3.0);
+    }
+
+    #[test]
+    fn oversized_sheets_reuse_only_live_indexes_and_leave_the_cache_intact() {
+        let small = Stylesheet::parse_parts([Cow::Borrowed("p { color: red }")]).0;
+        let base = ".other{padding:9px}".repeat(KeptIndexes::RULES);
+        let document = Document::parse_markup("<p id='a' class='card'></p>").unwrap();
+        let node = document.find_element_by_id("a").unwrap();
+        let state = StyleState::default();
+        let read = |tail: &str, expected: f32| {
+            let mut parts = vec![".card { padding: 3px }"; 34];
+            parts[0] = &base;
+            parts.push(tail);
+            let (sheet, errors) = Stylesheet::parse_parts(parts.into_iter().map(Cow::Borrowed));
+            assert!(errors.is_empty(), "{errors:?}");
+            let style = sheet.style_for_rc(document_context(&document, node, &state));
+            assert_eq!(style.padding.left.resolve(0.0, 16.0), Some(expected));
+            sheet
+        };
+        let a = read(".card { padding: 4px }", 4.0);
+        let again = read(".card { padding: 4px }", 4.0);
+        assert!(Rc::ptr_eq(&a.indexes, &again.indexes));
+        assert!(Rc::ptr_eq(
+            &small.indexes,
+            &Stylesheet::parse_parts([Cow::Borrowed("p { color: red }")])
+                .0
+                .indexes
+        ));
+        a.keep_parsed_parts_during(|| {
+            KEPT_INDEXES.with_borrow_mut(|indexes| *indexes = KeptIndexes::default())
+        });
+        let b = read("p { padding: 5px }", 3.0);
+        assert!(b.indexes.index.tail.is_some());
+        assert!(Rc::ptr_eq(
+            &a.indexes.keys[0].cache,
+            &b.indexes.keys[0].cache
+        ));
+        let c = read("#a { padding: 6px }", 6.0);
+        assert!(Rc::ptr_eq(
+            &b.indexes.index.primary,
+            &c.indexes.index.primary
+        ));
+        let owner = Rc::downgrade(&c.indexes);
+        drop(c);
+        assert!(owner.upgrade().is_none());
+        let d = read("#a { padding: 6px }", 6.0);
+        assert!(!Rc::ptr_eq(
+            &b.indexes.index.primary,
+            &d.indexes.index.primary
+        ));
     }
 
     #[test]
