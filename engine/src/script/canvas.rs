@@ -485,6 +485,24 @@ enum Paint {
 }
 
 // how what is drawn meets what is there
+impl Paint {
+    fn pixel_at(&self, point: (f32, f32), smooth: bool) -> Option<[u8; 4]> {
+        match self {
+            Paint::Color(color) => Some(premultiply([
+                color.red,
+                color.green,
+                color.blue,
+                color.alpha,
+            ])),
+            Paint::Gradient(gradient, _) => gradient
+                .borrow()
+                .color_at(point)
+                .map(|color| premultiply([color.red, color.green, color.blue, color.alpha])),
+            Paint::Pattern(pattern, _) => pattern.pixel_at(point, smooth),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Composite {
     SourceOver,
@@ -1287,14 +1305,63 @@ impl CanvasContextData {
         let pixels = Rc::make_mut(&mut layer.pixels).as_flattened_mut();
         crate::filter::apply(&filters, pixels, size, 1.0, false);
         let reach = -(crate::filter::reach(&filters).ceil());
-        let whole = (0.0, 0.0, size.0 as f32, size.1 as f32);
-        let placed = (reach, reach, size.0 as f32, size.1 as f32);
+        self.draw_layer(layer, reach, reach);
+    }
+
+    fn draw_layer(&mut self, layer: Bitmap, x: f32, y: f32) {
+        let whole = (0.0, 0.0, layer.width as f32, layer.height as f32);
+        let placed = (x, y, whole.2, whole.3);
         let transform = std::mem::replace(&mut self.state.transform, IDENTITY);
         if let Some(picture) = Picture::new(layer, whole, placed, Sampling::Nearest) {
             self.draw_unfiltered_picture(&picture);
         }
         self.state.transform = transform;
         self.snapshot = None;
+    }
+
+    fn draw_color_line(
+        &mut self,
+        glyphs: &[Coverage],
+        colors: Vec<(usize, Vec<Color>)>,
+        paint: &Paint,
+    ) {
+        let Some(back) = inverse(self.state.transform) else {
+            return;
+        };
+        let Some((left, top, width, height)) = line_bounds(glyphs) else {
+            return;
+        };
+        let mut layer = Bitmap::new(width as u32, height as u32);
+        if layer.pixels.is_empty() {
+            return;
+        }
+        let pixels = Rc::make_mut(&mut layer.pixels);
+        let gamma = text_gamma(paint);
+        let mut colors = colors.into_iter().peekable();
+        for (i, glyph) in glyphs.iter().enumerate() {
+            let color = colors.next_if(|(at, _)| *at == i).map(|(_, pixels)| pixels);
+            each_covered(glyph, |x, y, value| {
+                let point = crate::svg::map(back, (x as f32 + 0.5, y as f32 + 0.5));
+                let Some(fill) = paint.pixel_at(point, self.smoothing_enabled) else {
+                    return;
+                };
+                let source = if let Some(colors) = color.as_ref() {
+                    let at = (y - glyph.top as usize) * glyph.width + x - glyph.left as usize;
+                    let c = colors[at];
+                    scale(
+                        premultiply([c.red, c.green, c.blue, c.alpha]),
+                        u32::from(fill[3]),
+                    )
+                } else {
+                    scale(fill, u32::from(gamma[value as usize]))
+                };
+                source_over(
+                    &mut pixels[(y - top as usize) * width + x - left as usize],
+                    source,
+                );
+            });
+        }
+        self.draw_layer(layer, left as f32, top as f32);
     }
 
     fn casts_shadow(&self) -> bool {
@@ -1407,19 +1474,7 @@ impl CanvasContextData {
     // then composited as the state says
     fn lay(&mut self, coverage: Option<Coverage>, paint: &Paint) {
         let smooth = self.smoothing_enabled;
-        let pixel_at = |point| match paint {
-            Paint::Color(color) => Some(premultiply([
-                color.red,
-                color.green,
-                color.blue,
-                color.alpha,
-            ])),
-            Paint::Gradient(gradient, _) => gradient
-                .borrow()
-                .color_at(point)
-                .map(|color| premultiply([color.red, color.green, color.blue, color.alpha])),
-            Paint::Pattern(pattern, _) => pattern.pixel_at(point, smooth),
-        };
+        let pixel_at = |point| paint.pixel_at(point, smooth);
         if self.state.composite.reaches_everywhere() {
             return self.lay_everywhere(coverage, pixel_at);
         }
@@ -3028,44 +3083,66 @@ impl ScriptRuntime {
             let (canvas_width, canvas_height) = context.size();
             // the line casts one shadow, so the glyphs gather before any of them is laid
             let mut glyphs = Vec::new();
+            let mut colors = Vec::new();
+            let foreground = match state.fill_style {
+                Paint::Color(c) => Color { alpha: 255, ..c },
+                _ => Color::BLACK,
+            };
             for (index, glyph) in shaped.glyphs.iter().enumerate() {
                 let Some(face) = &glyph.face else {
                     continue;
                 };
                 let (ox, oy) = shaped.offset(index, glyph.rtl);
                 let pen = ((origin.0 + (glyph.x + ox) * a) * 4.0).round() / 4.0;
-                let Some(bitmap) = fonts.text_glyph(face, glyph.glyph, device_size, pen, 0.0)
-                else {
+                let colored = fonts.color_glyph(face, glyph.glyph, device_size, pen, foreground);
+                let (width, height, bearing, ascent, mono) = if let Some(bitmap) = &colored {
+                    (bitmap.width, bitmap.height, bitmap.left, bitmap.top, None)
+                } else if let Some(bitmap) =
+                    fonts.text_glyph(face, glyph.glyph, device_size, pen, 0.0)
+                {
+                    (
+                        bitmap.width,
+                        bitmap.height,
+                        bitmap.left,
+                        bitmap.top,
+                        Some(bitmap),
+                    )
+                } else {
                     continue;
                 };
-                // the part of the glyph's box that lands on the canvas
                 let (left, top) = (
-                    (pen.floor() as i32).saturating_add(bitmap.left),
-                    ((origin.1 - oy * a).round() as i32).saturating_add(bitmap.top),
+                    (pen.floor() as i32).saturating_add(bearing),
+                    ((origin.1 - oy * a).round() as i32).saturating_add(ascent),
                 );
-                let columns = left.max(0)
-                    ..left
-                        .saturating_add(bitmap.width as i32)
-                        .min(canvas_width as i32);
-                let rows = top.max(0)
-                    ..top
-                        .saturating_add(bitmap.height as i32)
-                        .min(canvas_height as i32);
+                let columns =
+                    left.max(0)..left.saturating_add(width as i32).min(canvas_width as i32);
+                let rows = top.max(0)..top.saturating_add(height as i32).min(canvas_height as i32);
                 if columns.is_empty() || rows.is_empty() {
                     continue;
                 }
-                let channels = if bitmap.subpixels { 3 } else { 1 };
                 let mut values = Vec::with_capacity(columns.len() * rows.len());
-                for row in rows.clone() {
-                    for column in columns.clone() {
-                        let at = ((row - top) as usize * bitmap.width + (column - left) as usize)
-                            * channels;
-                        let sum: u32 = bitmap.coverage[at..at + channels]
-                            .iter()
-                            .map(|&value| u32::from(value))
-                            .sum();
-                        values.push((sum / channels as u32) as u8);
+                if let Some(bitmap) = mono {
+                    let channels = if bitmap.subpixels { 3 } else { 1 };
+                    for row in rows.clone() {
+                        for column in columns.clone() {
+                            let at = ((row - top) as usize * width + (column - left) as usize)
+                                * channels;
+                            let sum: u32 = bitmap.coverage[at..at + channels]
+                                .iter()
+                                .map(|&value| u32::from(value))
+                                .sum();
+                            values.push((sum / channels as u32) as u8);
+                        }
                     }
+                } else if let Some(bitmap) = colored {
+                    let mut pixels = Vec::with_capacity(columns.len() * rows.len());
+                    for row in rows.clone() {
+                        let start = (row - top) as usize * width + (columns.start - left) as usize;
+                        let part = &bitmap.pixels[start..start + columns.len()];
+                        pixels.extend_from_slice(part);
+                        values.extend(part.iter().map(|c| c.alpha));
+                    }
+                    colors.push((glyphs.len(), pixels));
                 }
                 glyphs.push(Coverage {
                     left: columns.start,
@@ -3073,6 +3150,11 @@ impl ScriptRuntime {
                     width: columns.len(),
                     values,
                 });
+            }
+            if !colors.is_empty() {
+                context.draw_color_line(&glyphs, colors, &state.fill_style);
+                context.end_filter(filtered);
+                return;
             }
             if context.casts_shadow()
                 && let Some(shadow) =
@@ -4658,7 +4740,7 @@ fn text_gamma(paint: &Paint) -> &'static [u8; 256] {
     ))
 }
 
-fn line_coverage(glyphs: &[Coverage], gamma: &[u8; 256]) -> Option<Coverage> {
+fn line_bounds(glyphs: &[Coverage]) -> Option<(i32, i32, usize, usize)> {
     let left = glyphs.iter().map(|g| g.left).min()?;
     let top = glyphs.iter().map(|g| g.top).min()?;
     let width = glyphs
@@ -4669,6 +4751,11 @@ fn line_coverage(glyphs: &[Coverage], gamma: &[u8; 256]) -> Option<Coverage> {
         .iter()
         .map(|g| (g.top - top) as usize + g.values.len() / g.width)
         .max()?;
+    Some((left, top, width, height))
+}
+
+fn line_coverage(glyphs: &[Coverage], gamma: &[u8; 256]) -> Option<Coverage> {
+    let (left, top, width, height) = line_bounds(glyphs)?;
     let mut values = vec![0u8; width * height];
     for glyph in glyphs {
         let start = (glyph.top - top) as usize * width + (glyph.left - left) as usize;
@@ -5235,6 +5322,44 @@ mod tests {
         assert_eq!(
             document.text_content(status),
             "[object CanvasPattern] true 255,0,0,255 0,0,255,255 255,0,0,255 true 0,0,255,255 0,0,0,0 255,0,0,255 0,0,255,255 0,0,0,0 SyntaxError [object CanvasGradient] 253,0,2,255 130,0,125,255"
+        );
+    }
+
+    #[test]
+    fn canvas_text_keeps_palette_and_foreground_colors_together() {
+        let face = crate::font::FontFace::parse(
+            include_bytes!("../../tests/fixtures/fonts/ceri-color.ttf").to_vec(),
+        )
+        .unwrap();
+        let fonts = Rc::new(crate::font::FontSet::new(Rc::new(face), None));
+        let _active = crate::font::use_fonts(fonts, 1.0);
+        let document = Rc::new(RefCell::new(
+            crate::dom::Document::parse("<canvas width=96 height=40></canvas>").unwrap(),
+        ));
+        let mut rt = ScriptRuntime::new(document);
+        let result = rt
+            .evaluate_script(
+                r##"
+            const c=document.querySelector('canvas').getContext('2d');
+            c.font='20px sans-serif';
+            c.fillStyle='#00f';
+            c.globalCompositeOperation='copy';
+            c.translate(4,4);
+            c.fillText('\u263a\u25cf',0,20);
+            const sample=(x,y)=>[...c.getImageData(x,y,1,1).data].join();
+            const bitmapX=Math.round(4+c.measureText('\u263a').width+4);
+            const seen=[sample(6,6),sample(14,14),sample(bitmapX,20)];
+            c.globalAlpha=0.5;
+            c.beginPath();c.rect(0,0,8,24);c.clip();
+            c.fillText('\u263a',0,20);
+            seen.push(sample(6,6),sample(14,14),sample(bitmapX,20));
+            seen.join('|')
+        "##,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            "255,0,0,255|0,0,255,255|0,255,0,255|255,0,0,128|0,0,255,255|0,255,0,255"
         );
     }
 
