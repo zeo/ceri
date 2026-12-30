@@ -841,8 +841,24 @@ pub(crate) struct ResolvedEdges {
 
 #[derive(Clone, Copy)]
 enum LineStrut {
-    Pending(f32, FontStack, f32),
+    Pending(f32, FontStack, f32, FontStyle),
     Resolved(f32, f32),
+}
+
+impl LineStrut {
+    fn resolve(&mut self) -> (f32, f32) {
+        match *self {
+            Self::Resolved(above, below) => (above, below),
+            Self::Pending(height, family, size, font) => {
+                let (above, below) = line_extent(
+                    height,
+                    &crate::font::active_fonts().metrics(family, size, font),
+                );
+                *self = Self::Resolved(above, below);
+                (above, below)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1110,8 +1126,8 @@ impl InlineLine {
             })
             .map(|decoration| InlineAnchor {
                 node: decoration.node,
-                content_height: crate::font::active_fonts()
-                    .content_height(decoration.style.font_family, decoration.font_size),
+                content_height: style_metrics(&decoration.style, decoration.font_size)
+                    .content_height(),
             })
     }
 
@@ -2887,6 +2903,10 @@ struct InlineContext {
 }
 
 impl InlineContext {
+    fn metrics(&self) -> crate::font::FontMetrics {
+        crate::font::active_fonts().metrics(self.text.family, self.font_size, self.font())
+    }
+
     fn font(&self) -> FontStyle {
         inherited_font(&self.text, self.weight, self.font_size)
     }
@@ -6539,7 +6559,10 @@ impl LayoutDocument {
         let fonts = self.active_fonts();
         let offset = caret.saturating_sub(run.node_offset).min(run.source_len);
         let x = run.x + run_caret_x(run, offset, &fonts);
-        let bottom = run.y + fonts.content_height(run.font_stack, run.font_size);
+        let bottom = run.y
+            + fonts
+                .metrics(run.font_stack, run.font_size, run.font)
+                .content_height();
         let toward = |(from, to): (f32, f32), (start, end): (f32, f32)| {
             if from < start {
                 from - start
@@ -13920,7 +13943,12 @@ fn layout_element_with_clamp(
         right: 0.0,
         first_indent: used_indent(style.text_indent, content_width, font_size),
         band: line_height,
-        strut: LineStrut::Pending(line_height, style.font_family, font_size),
+        strut: LineStrut::Pending(
+            line_height,
+            style.font_family,
+            font_size,
+            font_style(style, font_size),
+        ),
         floats: Some(float_area.clone()),
         decorations: Vec::new(),
         nesting: Vec::new(),
@@ -14230,7 +14258,7 @@ fn layout_element_with_clamp(
     if !style.list_inside
         && let Some(MarkerRender::Image(_, (_, height))) = marker_render
     {
-        let baseline = line_extent(line_height, style.font_family, font_size).0;
+        let baseline = line_extent(line_height, &style_metrics(style, font_size)).0;
         line.y += (height - baseline).max(0.0);
     }
     if style.display == Display::ListItem && style.list_inside && marker_render.is_some() {
@@ -14625,7 +14653,7 @@ fn layout_element_with_clamp(
             .iter()
             .any(|child| !child.position.is_out_of_flow() && first_baseline(child).is_some())
     {
-        let (above, below) = line_extent(line_height, style.font_family, font_size);
+        let (above, below) = line_extent(line_height, &style_metrics(style, font_size));
         let height = match render {
             MarkerRender::Image(_, (_, height)) => height.max(above) + below,
             _ => line_height,
@@ -14812,19 +14840,18 @@ fn shift_content(
 
 // how much text-box-trim takes off the top of a block's first line and the bottom of its last
 fn text_box_cut(style: &Style, line_height: f32, font_size: f32) -> [f32; 2] {
-    let fonts = crate::font::active_fonts();
-    let family = style.font_family;
-    let (above, below) = line_extent(line_height, family, font_size);
+    let metrics = style_metrics(style, font_size);
+    let (above, below) = line_extent(line_height, &metrics);
     let (over, under) = style.text_box_edge.unwrap_or_default();
-    let ascent = fonts.ascent(family, font_size);
+    let ascent = metrics.ascent();
     let over = match over {
-        TextEdge::Cap => fonts.cap_height(family, font_size),
-        TextEdge::Ex => fonts.x_height(family, font_size),
+        TextEdge::Cap => metrics.cap_height(),
+        TextEdge::Ex => metrics.x_height(),
         TextEdge::Text | TextEdge::Alphabetic => ascent,
     };
     let under = match under {
         TextEdge::Alphabetic => 0.0,
-        _ => fonts.content_height(family, font_size) - ascent,
+        _ => metrics.content_height() - ascent,
     };
     let [start, end] = style.text_box_trim;
     [
@@ -15840,7 +15867,12 @@ fn layout_text_item(
         right: 0.0,
         first_indent: used_indent(context.text.text_indent, width, context.font_size),
         band: context.line_height,
-        strut: LineStrut::Pending(context.line_height, context.text.family, context.font_size),
+        strut: LineStrut::Pending(
+            context.line_height,
+            context.text.family,
+            context.font_size,
+            context.font(),
+        ),
         floats: None,
         decorations: Vec::new(),
         nesting: Vec::new(),
@@ -16223,7 +16255,11 @@ fn first_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
     if !layout.text.is_empty() {
         let fonts = crate::font::active_fonts();
         for run in &layout.text {
-            let y = run.line_y() + shift_y + fonts.ascent(run.font_stack, run.font_size);
+            let y = run.line_y()
+                + shift_y
+                + fonts
+                    .metrics(run.font_stack, run.font_size, run.font)
+                    .ascent();
             best = Some(best.map_or(y, |current| current.min(y)));
         }
     }
@@ -16256,7 +16292,11 @@ fn last_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
     if !layout.text.is_empty() {
         let fonts = crate::font::active_fonts();
         for run in &layout.text {
-            let y = run.line_y() + shift_y + fonts.ascent(run.font_stack, run.font_size);
+            let y = run.line_y()
+                + shift_y
+                + fonts
+                    .metrics(run.font_stack, run.font_size, run.font)
+                    .ascent();
             best = Some(best.map_or(y, |current| current.max(y)));
         }
     }
@@ -16273,23 +16313,20 @@ fn last_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
 }
 
 // the part of a line box a font takes above and below its baseline
-fn line_extent(line_height: f32, stack: FontStack, font_size: f32) -> (f32, f32) {
-    let above = half_leading(line_height, stack, font_size)
-        + crate::font::active_fonts().ascent(stack, font_size);
+fn line_extent(line_height: f32, metrics: &crate::font::FontMetrics) -> (f32, f32) {
+    let above = half_leading(line_height, metrics) + metrics.ascent();
     (above, line_height - above)
 }
 
-// where vertical-align puts a box of this height and baseline against its parent's text,
-// with percentages of the box's own line height
 fn vertical_shift(
     align: VerticalAlign,
     parent: &InlineContext,
     (height, baseline): (f32, f32),
     (font_size, line_height): (f32, f32),
 ) -> LineShift {
-    let fonts = crate::font::active_fonts();
-    let (family, size) = (parent.text.family, parent.font_size);
-    let ascent = fonts.ascent(family, size);
+    let metrics = parent.metrics();
+    let size = parent.font_size;
+    let ascent = metrics.ascent();
     let raise = match align {
         VerticalAlign::Top => return LineShift::Top,
         VerticalAlign::Bottom => return LineShift::Bottom,
@@ -16297,10 +16334,8 @@ fn vertical_shift(
         VerticalAlign::Sub => -(size / 5.0 + 1.0),
         VerticalAlign::Super => size / 3.0 + 1.0,
         VerticalAlign::TextTop => ascent - baseline,
-        VerticalAlign::TextBottom => {
-            height - baseline - (fonts.content_height(family, size) - ascent)
-        }
-        VerticalAlign::Middle => height / 2.0 - baseline + fonts.x_height(family, size) / 2.0,
+        VerticalAlign::TextBottom => height - baseline - (metrics.content_height() - ascent),
+        VerticalAlign::Middle => height / 2.0 - baseline + metrics.x_height() / 2.0,
         VerticalAlign::Raise(length) => length.resolve(line_height, font_size).unwrap_or(0.0),
     };
     LineShift::Raise(parent.raise + raise)
@@ -20850,7 +20885,7 @@ fn place_ruby_horizontal(
             }
         }
         let base_lh = used_line_height(style, font_size);
-        let (ascent, _) = line_extent(base_lh, style.font_family, font_size);
+        let (ascent, _) = line_extent(base_lh, &style_metrics(style, font_size));
         let base_top = content_y + ((max_h - base_lh) * 0.5).max(0.0);
         for pair in pairs {
             let mut base_runs = Vec::new();
@@ -21005,7 +21040,7 @@ fn place_ruby_horizontal(
         }
         cursor_x += pair_w;
     }
-    let (ascent, _) = line_extent(max_base, style.font_family, font_size);
+    let (ascent, _) = line_extent(max_base, &style_metrics(style, font_size));
     (
         cursor_x - content_x,
         max_over + max_base + max_under,
@@ -22791,7 +22826,12 @@ fn layout_multicol_element(
         right: 0.0,
         first_indent: used_indent(style.text_indent, col_width, font_size),
         band: line_height,
-        strut: LineStrut::Pending(line_height, style.font_family, font_size),
+        strut: LineStrut::Pending(
+            line_height,
+            style.font_family,
+            font_size,
+            font_style(style, font_size),
+        ),
         floats: None,
         decorations: Vec::new(),
         nesting: Vec::new(),
@@ -30199,7 +30239,7 @@ fn control_content_size(
 // a select with the platform's look is sized by its font alone, whatever its line-height
 fn control_line_height(node: Subject<'_>, style: &Style, font_size: f32) -> f32 {
     if node.name() == "select" && !style.appearance_none {
-        crate::font::active_fonts().content_height(style.font_family, font_size)
+        style_metrics(style, font_size).content_height()
     } else {
         used_line_height(style, font_size)
     }
@@ -30238,9 +30278,8 @@ fn control_baseline(
 
 // the baseline of a line centred in a box
 fn line_baseline(height: f32, style: &Style, font_size: f32) -> f32 {
-    let fonts = crate::font::active_fonts();
-    let text = fonts.content_height(style.font_family, font_size);
-    (height - text) / 2.0 + fonts.ascent(style.font_family, font_size)
+    let metrics = style_metrics(style, font_size);
+    (height - metrics.content_height()) / 2.0 + metrics.ascent()
 }
 
 fn file_button_width(measure: &dyn Fn(&str) -> f32, zoom: f32) -> f32 {
@@ -35061,15 +35100,8 @@ fn break_line(line: &mut InlineLine, text: &mut Vec<TextRun>, context: &InlineCo
         );
     } else {
         // the break keeps the line, so the block's strut stands beside the inline it ended in
-        let strut = match line.strut {
-            LineStrut::Resolved(above, below) => (above, below),
-            LineStrut::Pending(height, family, size) => {
-                let extent = line_extent(height, family, size);
-                line.strut = LineStrut::Resolved(extent.0, extent.1);
-                extent
-            }
-        };
-        let own = line_extent(context.line_height, context.text.family, context.font_size);
+        let strut = line.strut.resolve();
+        let own = line_extent(context.line_height, &context.metrics());
         let above = strut.0.max(own.0);
         line.note_baseline(line.y + above);
         line.y += above + strut.1.max(own.1);
@@ -35087,7 +35119,7 @@ fn break_line(line: &mut InlineLine, text: &mut Vec<TextRun>, context: &InlineCo
 // a br has a box without width where its line ends
 fn place_break(node: NodeId, style: Rc<Style>, context: &InlineContext, line: &mut InlineLine) {
     let line_height = used_line_height(&style, context.font_size);
-    let leading = half_leading(line_height, style.font_family, context.font_size);
+    let leading = half_leading(line_height, &style_metrics(&style, context.font_size));
     let mark = InlineDecoration {
         node,
         tag: "br".to_string(),
@@ -35198,7 +35230,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         .unwrap_or(parent.font_size)
         .max(0.0);
     let line_height = used_line_height(&style, font_size);
-    let (above, _) = line_extent(line_height, style.font_family, font_size);
+    let (above, _) = line_extent(line_height, &style_metrics(&style, font_size));
     let raise = match vertical_shift(
         style.vertical_align,
         &context,
@@ -35468,9 +35500,9 @@ struct TextUnit<'a> {
 
 impl TextPlacer {
     fn new(context: InlineContext, source: InlineSource) -> Self {
-        let leading = half_leading(context.line_height, context.text.family, context.font_size);
-        let baseline =
-            leading + crate::font::active_fonts().ascent(context.text.family, context.font_size);
+        let metrics = context.metrics();
+        let leading = half_leading(context.line_height, &metrics);
+        let baseline = leading + metrics.ascent();
         let mut placer = Self {
             context,
             source,
@@ -36363,12 +36395,7 @@ impl TextPlacer {
                 self.letter_spacing,
                 self.context.line_height,
                 self.leading,
-                line_extent(
-                    self.context.line_height,
-                    self.context.text.family,
-                    self.context.font_size,
-                )
-                .0,
+                self.baseline,
                 LineShift::Raise(self.context.raise),
             );
             let previous = line.text_before_edges().map(|previous| {
@@ -36934,9 +36961,8 @@ fn append_atomic(
                 atomic: None,
                 edge: None,
                 level: space_level,
-                leading: half_leading(context.line_height, context.text.family, context.font_size),
-                baseline: line_extent(context.line_height, context.text.family, context.font_size)
-                    .0,
+                leading: half_leading(context.line_height, &context.metrics()),
+                baseline: line_extent(context.line_height, &context.metrics()).0,
                 shift: LineShift::Raise(context.raise),
                 carried: (0.0, 0.0),
             })
@@ -37480,14 +37506,7 @@ fn flush_line_inner(
     };
     let mut x = content_x + line.left + offset;
     let line_start = x;
-    let (mut above, mut below) = match line.strut {
-        LineStrut::Resolved(a, b) => (a, b),
-        LineStrut::Pending(lh, family, fs) => {
-            let (a, b) = line_extent(lh, family, fs);
-            line.strut = LineStrut::Resolved(a, b);
-            (a, b)
-        }
-    };
+    let (mut above, mut below) = line.strut.resolve();
     let (mut from_top, mut from_bottom) = (0.0_f32, 0.0_f32);
     // what an element aligned to the top or bottom of the line holds is lined up by itself
     let mut held: Vec<(usize, f32, f32)> = Vec::new();
@@ -37511,7 +37530,7 @@ fn flush_line_inner(
             let style = &decoration.style;
             let height = used_line_height(style, decoration.font_size);
             let (own_above, own_below) =
-                line_extent(height, style.font_family, decoration.font_size);
+                line_extent(height, &style_metrics(style, decoration.font_size));
             let (above, below) = extents_of(&mut held, holder, (&mut above, &mut below));
             *above = above.max(own_above + decoration.raise);
             *below = below.max(own_below - decoration.raise);
@@ -37678,8 +37697,7 @@ fn flush_line_inner(
                 let decoration = &line.decorations[decoration];
                 baseline_in(decoration.held_by)
                     - decoration.raise
-                    - crate::font::active_fonts()
-                        .ascent(decoration.style.font_family, decoration.font_size)
+                    - style_metrics(&decoration.style, decoration.font_size).ascent()
             },
         );
         fragment.visual_offset = line.decorations[decoration].carried;
@@ -37744,7 +37762,7 @@ fn inline_fragment_box(
         right: if last { border.right } else { 0.0 },
         ..*border
     };
-    let content_height = crate::font::active_fonts().content_height(style.font_family, *font_size);
+    let content_height = style_metrics(style, *font_size).content_height();
     let rect = Rect {
         x: start,
         y: text_top - padding.top - border.top,
@@ -37814,7 +37832,7 @@ fn outside_marker(
             };
             let rect = Rect {
                 x,
-                y: content_y + half_leading(marker_line_height, style.font_family, font_size),
+                y: content_y + half_leading(marker_line_height, &style_metrics(style, font_size)),
                 width,
                 height: marker_line_height,
             };
@@ -37842,7 +37860,7 @@ fn outside_marker(
             marker
         }
         MarkerRender::Image(image, (width, height)) => {
-            let baseline = line_extent(line_height, style.font_family, font_size).0;
+            let baseline = line_extent(line_height, &style_metrics(style, font_size)).0;
             let x = if rtl {
                 content_x + content_width + IMAGE_MARKER_GAP
             } else {
@@ -37899,7 +37917,10 @@ fn marker_image(
         },
         _ => Natural::default(),
     };
-    let ascent = crate::font::active_fonts().ascent(font, font_size).round();
+    let ascent = crate::font::active_fonts()
+        .metrics(font, font_size, font_style(style, font_size))
+        .ascent()
+        .round();
     let side = ascent / 2.0;
     let size = match (natural.size, natural.ratio) {
         (Some((width, height)), _) => {
@@ -37933,7 +37954,7 @@ fn bullet_place(
     font_size: f32,
     line_height: f32,
 ) -> (Rect, f32, f32) {
-    let baseline = line_extent(line_height, style.font_family, font_size).0;
+    let baseline = line_extent(line_height, &style_metrics(style, font_size)).0;
     match kind {
         BulletKind::DisclosureOpen | BulletKind::DisclosureClosed => {
             // chromium draws the triangle in a square of two thirds of the font size that
@@ -37954,9 +37975,7 @@ fn bullet_place(
         }
         _ => {
             // chromium sizes and drops a bullet in whole pixels of the font's ascent
-            let ascent = crate::font::active_fonts()
-                .ascent(style.font_family, font_size)
-                .round();
+            let ascent = style_metrics(style, font_size).ascent().round();
             let third = (ascent * 2.0 / 3.0).floor();
             let size = ((third + 1.0) / 2.0).floor();
             // chromium strokes a circle along the bullet's edge, which darkens a pixel
@@ -39179,7 +39198,7 @@ pub(crate) fn used_line_height(style: &Style, font_size: f32) -> f32 {
         }
         length => (length
             .resolve(font_size, font_size)
-            .unwrap_or_else(|| normal_line_height(style.font_family, font_size))
+            .unwrap_or_else(|| style_metrics(style, font_size).line_height())
             * scale
             * 64.0)
             .round(),
@@ -39201,22 +39220,20 @@ fn editor_line_height(style: &Style, font_size: f32, line_height: f32) -> f32 {
                     .resolve(0.0, font_size)
                     .is_some_and(|height| height * scale > line_pixels)));
     if resets {
-        normal_line_height(style.font_family, font_size)
+        style_metrics(style, font_size).line_height()
     } else {
         line_height
     }
 }
 
 // line-height normal takes the primary face's ascent, descent and line gap
-pub(crate) fn normal_line_height(stack: FontStack, font_size: f32) -> f32 {
-    crate::font::active_fonts().line_height(stack, font_size)
+pub(crate) fn style_metrics(style: &Style, size: f32) -> crate::font::FontMetrics {
+    crate::font::active_fonts().metrics(style.font_family, size, font_style(style, size))
 }
 
-// the space above a glyph box that centres it in its line: half the leading floored to a
-// whole pixel, the rest going below, as blink's CalculateLeadingSpace splits it
-fn half_leading(line_height: f32, stack: FontStack, font_size: f32) -> f32 {
+fn half_leading(line_height: f32, metrics: &crate::font::FontMetrics) -> f32 {
     let scale = crate::font::device_scale();
-    let content_height = crate::font::active_fonts().content_height(stack, font_size);
+    let content_height = metrics.content_height();
     let leading_units = ((line_height - content_height) * scale * 64.0).round();
     ((leading_units / 2.0).trunc() / 64.0).floor() / scale
 }
@@ -43217,7 +43234,12 @@ mod tests {
             },
         );
         let fonts = crate::font::active_fonts();
-        let baseline = |run: &TextRun| run.y + fonts.ascent(run.font_stack, run.font_size);
+        let baseline = |run: &TextRun| {
+            run.y
+                + fonts
+                    .metrics(run.font_stack, run.font_size, run.font)
+                    .ascent()
+        };
         let runs = collect_text_runs(&result.root);
         let run = |text: &str| {
             runs.iter()
@@ -43318,7 +43340,12 @@ mod tests {
             let runs = collect_text_runs(find_box(row, "span").expect("span box"));
             assert!(runs.len() > 1, "{runs:?}");
             let fonts = crate::font::active_fonts();
-            let baseline = |run: &TextRun| run.y + fonts.ascent(run.font_stack, run.font_size);
+            let baseline = |run: &TextRun| {
+                run.y
+                    + fonts
+                        .metrics(run.font_stack, run.font_size, run.font)
+                        .ascent()
+            };
             assert!(
                 runs.iter()
                     .all(|run| (baseline(run) - baseline(&runs[0])).abs() < 0.01),
@@ -44896,6 +44923,53 @@ mod tests {
         // the curve reaches three quarters of the way to its control points
         assert_eq!(measured("p"), [17.0, 17.0, 40.0, 30.0]);
         assert_eq!(measured("g"), [17.0, 17.0, 60.0, 30.0]);
+    }
+
+    #[test]
+    fn line_boxes_use_the_metrics_of_the_selected_face() {
+        use crate::font::{FontFace, FontSet, tests::synthetic_font_with, use_fonts};
+        let regular = FontFace::parse(synthetic_font_with(vec![])).unwrap();
+        let mut hhea = vec![0; 36];
+        hhea[4..6].copy_from_slice(&950_i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-300_i16).to_be_bytes());
+        hhea[34..36].copy_from_slice(&2_u16.to_be_bytes());
+        let bold = FontFace::parse(synthetic_font_with(vec![(b"hhea", hhea)])).unwrap();
+        let _fonts = use_fonts(
+            Rc::new(FontSet::new(Rc::new(regular), Some(Rc::new(bold)))),
+            1.0,
+        );
+        let doc = Document::parse_markup(
+            "<div id=a>A</div><div id=b><span id=s>A</span></div><div id=c>A</div>",
+        )
+        .unwrap();
+        let sheet = Stylesheet::parse(
+            "div{font:100px sans-serif}#b,#c{font-weight:bold}#c{line-height:150px}",
+        )
+        .unwrap();
+        let tree = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 600.0,
+                height: 500.0,
+            },
+        );
+        let element =
+            |id: &str| find_node_box(&tree.root, doc.find_element_by_id(id).unwrap()).unwrap();
+        let measures = |id: &str| {
+            let item = element(id);
+            (
+                item.rect.height,
+                first_baseline(item).unwrap() - item.rect.y,
+            )
+        };
+        assert_eq!(measures("a"), (110.0, 85.0));
+        assert_eq!(measures("b"), (125.0, 95.0));
+        assert_eq!(
+            (element("s").rect.y, element("s").rect.height),
+            (element("b").rect.y, 125.0)
+        );
+        assert_eq!(measures("c"), (150.0, 107.0));
     }
 
     #[test]

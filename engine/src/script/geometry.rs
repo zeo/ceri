@@ -3042,7 +3042,9 @@ impl ScriptRuntime {
                 x: left,
                 y: run.y,
                 width: run.x + x_at(last) - left,
-                height: fonts.content_height(run.font_stack, run.font_size),
+                height: fonts
+                    .metrics(run.font_stack, run.font_size, run.font)
+                    .content_height(),
             };
             let rect = prose.transforms.iter().rev().fold(rect, |rect, transform| {
                 let corners = [

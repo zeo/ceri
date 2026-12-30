@@ -2226,6 +2226,62 @@ const FAMILIES_WITHOUT_AVERAGE: [&str; 34] = [
     "#PilGi",
 ];
 
+pub(crate) struct FontMetrics {
+    face: Option<Rc<FontFace>>,
+    size: f32,
+}
+
+impl FontMetrics {
+    pub(crate) fn ascent(&self) -> f32 {
+        let size = self.size;
+
+        match &self.face {
+            Some(face) => round_to_device(face.ascent(size)),
+            None => size,
+        }
+    }
+    pub(crate) fn descent(&self) -> f32 {
+        let size = self.size;
+
+        match &self.face {
+            Some(face) => face.descent(size),
+            None => size * 0.2,
+        }
+    }
+    pub(crate) fn x_height(&self) -> f32 {
+        let size = self.size;
+
+        match &self.face {
+            Some(face) => face.x_height(size),
+            None => size / 2.0,
+        }
+    }
+    pub(crate) fn cap_height(&self) -> f32 {
+        let size = self.size;
+
+        match &self.face {
+            Some(face) => face.cap_height(size),
+            None => size,
+        }
+    }
+    pub(crate) fn content_height(&self) -> f32 {
+        let size = self.size;
+
+        match &self.face {
+            Some(face) => round_to_device(face.ascent(size)) + round_to_device(face.descent(size)),
+            None => size,
+        }
+    }
+    pub(crate) fn line_height(&self) -> f32 {
+        let size = self.size;
+
+        match &self.face {
+            Some(face) => face.line_height(size),
+            None => size * 1.25,
+        }
+    }
+}
+
 impl FontSet {
     // the bitmap fallback keeps deterministic metrics when no font file is supplied
     pub fn builtin() -> Self {
@@ -2707,50 +2763,39 @@ impl FontSet {
     }
 
     // the primary face's ascent in whole device pixels, as blink rounds it for html text
+    pub(crate) fn metrics(&self, stack: FontStack, size: f32, style: FontStyle) -> FontMetrics {
+        let face = self.primary(stack, style);
+        let size = if face.is_some() {
+            drawn_size(size)
+        } else {
+            size
+        };
+        FontMetrics { face, size }
+    }
+
     pub fn ascent(&self, stack: FontStack, size: f32) -> f32 {
-        match self.primary(stack, FontStyle::NORMAL) {
-            Some(face) => round_to_device(face.ascent(drawn_size(size))),
-            None => size,
-        }
+        self.metrics(stack, size, FontStyle::NORMAL).ascent()
     }
 
     pub fn descent(&self, stack: FontStack, size: f32) -> f32 {
-        match self.primary(stack, FontStyle::NORMAL) {
-            Some(face) => face.descent(drawn_size(size)),
-            None => size * 0.2,
-        }
+        self.metrics(stack, size, FontStyle::NORMAL).descent()
     }
 
     pub fn x_height(&self, stack: FontStack, size: f32) -> f32 {
-        match self.primary(stack, FontStyle::NORMAL) {
-            Some(face) => face.x_height(drawn_size(size)),
-            None => size / 2.0,
-        }
+        self.metrics(stack, size, FontStyle::NORMAL).x_height()
     }
 
     pub fn cap_height(&self, stack: FontStack, size: f32) -> f32 {
-        match self.primary(stack, FontStyle::NORMAL) {
-            Some(face) => face.cap_height(drawn_size(size)),
-            None => size,
-        }
+        self.metrics(stack, size, FontStyle::NORMAL).cap_height()
     }
 
-    // the height of a glyph box, ascent plus descent, which half-leading centres in a line
     pub fn content_height(&self, stack: FontStack, size: f32) -> f32 {
-        match self.primary(stack, FontStyle::NORMAL) {
-            Some(face) => {
-                let size = drawn_size(size);
-                round_to_device(face.ascent(size)) + round_to_device(face.descent(size))
-            }
-            None => size,
-        }
+        self.metrics(stack, size, FontStyle::NORMAL)
+            .content_height()
     }
 
     pub fn line_height(&self, stack: FontStack, size: f32) -> f32 {
-        match self.primary(stack, FontStyle::NORMAL) {
-            Some(face) => face.line_height(drawn_size(size)),
-            None => size * 1.25,
-        }
+        self.metrics(stack, size, FontStyle::NORMAL).line_height()
     }
 
     pub fn glyph(

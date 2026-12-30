@@ -14129,7 +14129,10 @@ fn paint_control_selection(
             x: run.x + offset.0 + from,
             y: run.y + offset.1,
             width: (to - from).max(0.0),
-            height: fonts.content_height(run.font_stack, run.font_size).max(1.0),
+            height: fonts
+                .metrics(run.font_stack, run.font_size, run.font)
+                .content_height()
+                .max(1.0),
         };
         fill_rect_optional(
             canvas,
@@ -14178,7 +14181,8 @@ fn paint_control_caret(
         run.y + offset.1,
         1.0,
         crate::font::active_fonts()
-            .content_height(run.font_stack, run.font_size)
+            .metrics(run.font_stack, run.font_size, run.font)
+            .content_height()
             .max(1.0),
         caret_color,
         clip,
@@ -14207,9 +14211,10 @@ fn paint_prose_caret(
     else {
         return;
     };
-    let height = |stack, size| {
+    let height = |stack, size, font| {
         crate::font::active_fonts()
-            .content_height(stack, size)
+            .metrics(stack, size, font)
+            .content_height()
             .max(1.0)
     };
     let of_node = || {
@@ -14219,7 +14224,7 @@ fn paint_prose_caret(
             .filter(|run| run.node == Some(span.node))
     };
     let (x, y, height) = if let Some((x, run)) = text_position(of_node, span.start) {
-        (x, run.y, height(run.font_stack, run.font_size))
+        (x, run.y, height(run.font_stack, run.font_size, run.font))
     } else if let Some(line_break) =
         line_breaks(layout_box).find(|line_break| line_break.node == span.node)
     {
@@ -14230,7 +14235,11 @@ fn paint_prose_caret(
         (
             layout_box.rect.x + widths.left,
             layout_box.rect.y + widths.top,
-            height(crate::font::FontStack::default(), layout_box.font_size),
+            height(
+                crate::font::FontStack::default(),
+                layout_box.font_size,
+                crate::font::FontStyle::NORMAL,
+            ),
         )
     } else {
         return;
@@ -15907,7 +15916,11 @@ fn paint_text_shadow(
         let fonts_key = (Rc::as_ptr(&fonts) as usize, fonts.web_face_changes());
         let scale = canvas.scale;
         let baseline = layout_units(
-            (run.y + at.1 - layer_shift.1 + fonts.ascent(run.font_stack, run.font_size)) * scale,
+            (run.y + at.1 - layer_shift.1
+                + fonts
+                    .metrics(run.font_stack, run.font_size, run.font)
+                    .ascent())
+                * scale,
         );
         let pen = (run.x + at.0 - layer_shift.0) * scale;
         let floats = [
@@ -16369,7 +16382,11 @@ fn compute_skip_ink_segments(
     }
     // builtin 5x7 bitmap glyphs lack descenders and cjk bitmaps, so synthesize their ink spans
     if fonts.is_builtin() {
-        let baseline = run.y + offset.1 + fonts.ascent(run.font_stack, run.font_size);
+        let baseline = run.y
+            + offset.1
+            + fonts
+                .metrics(run.font_stack, run.font_size, run.font)
+                .ascent();
         let in_descender_band = top >= baseline - 1.0 && top <= baseline + run.font_size * 0.3;
         let in_glyph_body = top + thickness > run.y + offset.1 && top < baseline;
         if in_descender_band || (skip_ink == crate::css::SkipInk::All && in_glyph_body) {
@@ -16523,7 +16540,8 @@ fn paint_decoration_lines_colored(
     let decoration = run.decoration;
     let l4 = decoration.l4_data();
     let size = run.font_size;
-    let ascent = fonts.ascent(run.font_stack, size);
+    let metrics = fonts.metrics(run.font_stack, size, run.font);
+    let ascent = metrics.ascent();
     let baseline = run.y + offset.1 + ascent;
     let thickness = resolve_decoration_thickness(&fonts, run, &l4);
     if thickness <= 0.0 {
@@ -16546,7 +16564,7 @@ fn paint_decoration_lines_colored(
     }
     let mut lines: Vec<(f32, bool)> = Vec::new();
     if decoration.underline {
-        let descent = fonts.descent(run.font_stack, size);
+        let descent = metrics.descent();
         lines.push((resolve_underline_y(baseline, size, descent, &l4), true));
     }
     // blink sits an overline on the ascent and centers a line-through two thirds of the ascent
@@ -17153,7 +17171,11 @@ fn paint_outline_text_colored(
     let device_size = run.font_size * scale;
     let shift = canvas.shift;
     let baseline = layout_units(
-        (run.y + offset.1 - shift.1 + fonts.ascent(run.font_stack, run.font_size)) * scale,
+        (run.y + offset.1 - shift.1
+            + fonts
+                .metrics(run.font_stack, run.font_size, run.font)
+                .ascent())
+            * scale,
     );
     let pen = (run.x + offset.0 - shift.0) * scale;
     let device_clip = clip.map(|clip| Rect {

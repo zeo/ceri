@@ -1710,25 +1710,12 @@ fn append_glyph(
     }
 }
 
-fn svg_baseline_shift(
-    baseline: u8,
-    fonts: &crate::font::FontSet,
-    stack: crate::font::FontStack,
-    font_size: f32,
-) -> f32 {
+fn svg_baseline_shift(baseline: u8, metrics: &crate::font::FontMetrics, font_size: f32) -> f32 {
     match baseline {
-        // middle: half x-height down so visual midpoint aligns with y
-        1 => fonts.x_height(stack, font_size) * 0.5,
-        // central: center between ascent and descent
-        2 => {
-            let asc = fonts.ascent(stack, font_size);
-            asc * 0.35
-        }
-        // hanging
-        3 => fonts.ascent(stack, font_size) * 0.8,
-        // text-top / text-before-edge
-        4 => fonts.ascent(stack, font_size),
-        // ideographic / text-bottom / text-after-edge
+        1 => metrics.x_height() * 0.5,
+        2 => metrics.ascent() * 0.35,
+        3 => metrics.ascent() * 0.8,
+        4 => metrics.ascent(),
         5 => -(font_size * 0.2),
         _ => 0.0,
     }
@@ -1902,9 +1889,10 @@ fn text_path(
     } else {
         style.svg.extras().dominant_baseline
     };
+    let metrics = fonts.metrics(style.font_family, font_size, font);
     let y = offset("y", viewport.1)
         + offset("dy", viewport.1)
-        + svg_baseline_shift(baseline, &fonts, style.font_family, font_size);
+        + svg_baseline_shift(baseline, &metrics, font_size);
     let anchor = resolve_text_anchor(document, node, style);
     let start = match anchor {
         1 => x - run.width / 2.0,
@@ -1913,7 +1901,7 @@ fn text_path(
     };
     let mut path = Vec::new();
     append_shaped_run(&mut path, &run, font_size, font.features, (start, y), None);
-    let cell = text_cell(style.font_family, font_size, (start, y), run.width);
+    let cell = text_cell(&metrics, (start, y), run.width);
     let characters = run_characters(&text, &run, style, font_size, (start, y));
     Some((Rc::from(path), cell, characters))
 }
@@ -1972,9 +1960,9 @@ fn run_characters(
     font_size: f32,
     (x, baseline): Point,
 ) -> Vec<Character> {
-    let fonts = crate::font::active_fonts();
-    let top = baseline - fonts.ascent(style.font_family, font_size);
-    let height = fonts.content_height(style.font_family, font_size);
+    let metrics = crate::layout::style_metrics(style, font_size);
+    let top = baseline - metrics.ascent();
+    let height = metrics.content_height();
     let one_each = text.chars().count() == run.glyphs.len();
     let mut left = 0.0;
     let mut characters = Vec::with_capacity(text.len());
@@ -2127,14 +2115,12 @@ fn stroke_covers(subpaths: Vec<(Vec<Point>, bool)>, stroke: &Stroke, point: Poin
 // the box a text run reports, its advance by its font's ascent and descent, as chromium measures
 // svg text
 fn text_cell(
-    stack: crate::FontStack,
-    font_size: f32,
+    metrics: &crate::font::FontMetrics,
     (x, baseline): Point,
     width: f32,
 ) -> Rc<[Segment]> {
-    let fonts = crate::font::active_fonts();
-    let top = baseline - fonts.ascent(stack, font_size);
-    let height = fonts.content_height(stack, font_size);
+    let top = baseline - metrics.ascent();
+    let height = metrics.content_height();
     Rc::from(rounded_rect(x, top, width, height, 0.0, 0.0))
 }
 
@@ -4030,13 +4016,12 @@ fn render_text(
             };
             let hidden = span.follows.is_some() && track.is_none();
             let (span_x, span_y) = (span_x + moved.0, span_y + moved.1);
-            let base_y = span_y
-                + svg_baseline_shift(
-                    span.baseline,
-                    &fonts,
-                    span.style.font_family,
-                    span.font_size,
-                );
+            let metrics = fonts.metrics(
+                span.style.font_family,
+                span.font_size,
+                crate::layout::font_style(&span.style, span.font_size),
+            );
+            let base_y = span_y + svg_baseline_shift(span.baseline, &metrics, span.font_size);
             let mut segs = Vec::new();
             append_shaped_run(
                 &mut segs,
@@ -4077,7 +4062,7 @@ fn render_text(
             let mut cells = Vec::new();
             let mut add_cell = |x: f32, width: f32, transform: Affine| {
                 let baseline = (span_x + anchor_shift + x, base_y);
-                let cell = text_cell(span.style.font_family, span.font_size, baseline, width);
+                let cell = text_cell(&metrics, baseline, width);
                 cells.push((cell, transform));
             };
             if let Some(track) = track {

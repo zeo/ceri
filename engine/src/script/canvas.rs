@@ -2896,11 +2896,12 @@ impl ScriptRuntime {
         let spacing = spacing_before(&context.borrow().state, text, usize::MAX);
         let fonts = self.canvas_fonts();
         let _active = crate::font::use_fonts(fonts.clone(), 1.0);
-        let ascent = fonts.ascent(stack, size);
+        let metrics = fonts.metrics(stack, size, style);
+        let ascent = metrics.ascent();
         (
             fonts.measure(text, stack, size, style) + spacing,
             ascent,
-            fonts.content_height(stack, size) - ascent,
+            metrics.content_height() - ascent,
         )
     }
 

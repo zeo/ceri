@@ -4263,12 +4263,12 @@ pub(crate) fn use_zero_font(
 
 // the x-height, or the cap height, of the font the ch unit measures with
 fn font_height(font_size: f32, cap: bool) -> f32 {
-    let (stack, _, _) = ZERO_FONT.with(|current| current.get());
-    let fonts = crate::font::active_fonts();
+    let (stack, style, _) = ZERO_FONT.with(|current| current.get());
+    let metrics = crate::font::active_fonts().metrics(stack, font_size, style);
     if cap {
-        fonts.cap_height(stack, font_size)
+        metrics.cap_height()
     } else {
-        fonts.x_height(stack, font_size)
+        metrics.x_height()
     }
 }
 
@@ -15264,7 +15264,7 @@ impl Stylesheet {
             let height = style
                 .line_height
                 .resolve(font_size, font_size)
-                .unwrap_or_else(|| crate::layout::normal_line_height(style.font_family, font_size));
+                .unwrap_or_else(|| crate::layout::style_metrics(&style, font_size).line_height());
             style.line_height = Length::px(height);
         }
         // spacing in font units is measured in this element's font, and inherited in pixels
