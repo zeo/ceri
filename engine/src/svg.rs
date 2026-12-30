@@ -1668,7 +1668,10 @@ fn svg_text_content(document: &Document, node: NodeId) -> String {
         }
         text.push(character);
     }
-    text.trim_end().to_string()
+    if text.ends_with(' ') {
+        text.pop();
+    }
+    text
 }
 
 // a glyph outline in font units as path segments, quadratic curves raised to cubics
@@ -8103,6 +8106,17 @@ mod tests {
             Move(point) | Line(point) | Cubic(_, _, point) => point,
             Close => panic!("a close has no end point"),
         }
+    }
+
+    #[test]
+    fn text_keeps_non_breaking_and_typographic_spaces_at_the_edges() {
+        let doc = Document::parse(
+            "<svg><text id='t'> \t\u{a0}  \n</text><text id='n'>  a \n b\u{2003}\t </text></svg>",
+        )
+        .unwrap();
+        let label = |id| svg_text_content(&doc, doc.find_element_by_id(id).unwrap());
+        assert_eq!(label("t"), "\u{a0}");
+        assert_eq!(label("n"), "a b\u{2003}");
     }
 
     #[test]
