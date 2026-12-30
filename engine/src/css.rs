@@ -5293,71 +5293,109 @@ pub(crate) enum FlexWrap {
 
 // align-content: how the lines of a wrapping flex container share its cross size
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AlignContent {
-    Stretch,
+pub(crate) enum AlignEdge {
+    Start,
+    End,
+    SelfStart,
+    SelfEnd,
     FlexStart,
     FlexEnd,
     Center,
-    SpaceBetween,
-    SpaceAround,
-    SpaceEvenly,
-}
-
-impl AlignContent {
-    fn of(keyword: &str) -> Self {
-        match keyword {
-            "flex-start" | "start" => Self::FlexStart,
-            "flex-end" | "end" => Self::FlexEnd,
-            "center" => Self::Center,
-            "space-between" => Self::SpaceBetween,
-            "space-around" => Self::SpaceAround,
-            "space-evenly" => Self::SpaceEvenly,
-            _ => Self::Stretch,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum JustifyContent {
-    // also stretch, which only a grid's auto tracks tell from start
-    Normal,
-    FlexStart,
-    Center,
-    FlexEnd,
-    SpaceBetween,
-    SpaceAround,
-    SpaceEvenly,
-}
-
-impl JustifyContent {
-    fn of(keyword: &str) -> Self {
-        match keyword {
-            "center" => Self::Center,
-            "flex-end" | "end" | "right" => Self::FlexEnd,
-            "space-between" => Self::SpaceBetween,
-            "space-around" => Self::SpaceAround,
-            "space-evenly" => Self::SpaceEvenly,
-            "flex-start" | "start" | "left" => Self::FlexStart,
-            _ => Self::Normal,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AlignItems {
-    Normal,
-    Stretch,
-    FlexStart,
-    Center,
-    FlexEnd,
-    // first-baseline alignment
-    Baseline,
-    // the physical sides, which only justify-items and justify-self take
     Left,
     Right,
 }
 
-impl AlignItems {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverflowAlignment {
+    Default,
+    Safe,
+    Unsafe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Alignment {
+    Normal,
+    Stretch,
+    Baseline,
+    LastBaseline,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+    Position(AlignEdge, OverflowAlignment),
+}
+
+impl Alignment {
+    pub(crate) fn at(edge: AlignEdge) -> Self {
+        Self::Position(edge, OverflowAlignment::Default)
+    }
+    fn parse(value: &str) -> Option<Self> {
+        let lower = ascii_lower(value);
+        let mut words = lower.split_ascii_whitespace();
+        let first = words.next()?;
+        let (safety, pos) = match first {
+            "safe" => (OverflowAlignment::Safe, words.next()?),
+            "unsafe" => (OverflowAlignment::Unsafe, words.next()?),
+            "first" if words.next() == Some("baseline") => return Some(Self::Baseline),
+            "last" if words.next() == Some("baseline") => return Some(Self::LastBaseline),
+            word => (OverflowAlignment::Default, word),
+        };
+        use AlignEdge::*;
+        match pos {
+            "normal" => Some(Self::Normal),
+            "stretch" => Some(Self::Stretch),
+            "baseline" => Some(Self::Baseline),
+            "space-between" => Some(Self::SpaceBetween),
+            "space-around" => Some(Self::SpaceAround),
+            "space-evenly" => Some(Self::SpaceEvenly),
+            _ => Some(Self::Position(
+                match pos {
+                    "start" => Start,
+                    "end" => End,
+                    "self-start" => SelfStart,
+                    "self-end" => SelfEnd,
+                    "flex-start" | "flow-start" => FlexStart,
+                    "flex-end" | "flow-end" => FlexEnd,
+                    "center" => Center,
+                    "left" => Left,
+                    "right" => Right,
+                    _ => return None,
+                },
+                safety,
+            )),
+        }
+    }
+
+    pub(crate) fn name(self) -> String {
+        use AlignEdge::*;
+        match self {
+            Self::Normal => "normal",
+            Self::Stretch => "stretch",
+            Self::Baseline => "baseline",
+            Self::LastBaseline => "last baseline",
+            Self::SpaceBetween => "space-between",
+            Self::SpaceAround => "space-around",
+            Self::SpaceEvenly => "space-evenly",
+            Self::Position(edge, overflow) => {
+                let side = match edge {
+                    Start => "start",
+                    End => "end",
+                    SelfStart => "self-start",
+                    SelfEnd => "self-end",
+                    FlexStart => "flow-start",
+                    FlexEnd => "flow-end",
+                    Center => "center",
+                    Left => "left",
+                    Right => "right",
+                };
+                return match overflow {
+                    OverflowAlignment::Default => side.to_owned(),
+                    OverflowAlignment::Safe => format!("safe {side}"),
+                    OverflowAlignment::Unsafe => format!("unsafe {side}"),
+                };
+            }
+        }
+        .to_owned()
+    }
     pub(crate) fn normal_as_stretch(self) -> Self {
         if self == Self::Normal {
             Self::Stretch
@@ -5365,20 +5403,26 @@ impl AlignItems {
             self
         }
     }
+    pub(crate) fn stretches(self) -> bool {
+        matches!(self, Self::Normal | Self::Stretch)
+    }
 
-    // left and right as the start or end of a row, which runs from the right in rtl
     pub(crate) fn along_row(self, rtl: bool) -> Self {
+        self.on_axis(Some(rtl))
+    }
+
+    pub(crate) fn on_axis(self, start_at_right: Option<bool>) -> Self {
+        use AlignEdge::*;
         match self {
-            Self::Left if rtl => Self::FlexEnd,
-            Self::Right if !rtl => Self::FlexEnd,
-            Self::Left | Self::Right => Self::FlexStart,
+            Self::Position(edge @ (Left | Right), safety) => {
+                let end = start_at_right.is_some_and(|rtl| rtl == (edge == Left));
+                Self::Position(if end { End } else { Start }, safety)
+            }
             other => other,
         }
     }
 }
 
-// an element's css animations by name in the order it lists them, none for one that styles do
-// not draw
 pub(crate) type RunClocks = Vec<(String, Option<EffectClock>)>;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -8541,11 +8585,11 @@ pub(crate) struct Style {
     pub font_family: crate::font::FontStack,
     pub font_weight: FontWeight,
     pub flex_direction: FlexDirection,
-    pub justify_content: JustifyContent,
-    pub align_items: AlignItems,
+    pub justify_content: Alignment,
+    pub align_items: Alignment,
     // None is auto: the item follows its container's align-items
-    pub align_self: Option<AlignItems>,
-    pub align_content: AlignContent,
+    pub align_self: Option<Alignment>,
+    pub align_content: Alignment,
     pub flex_wrap: FlexWrap,
     // the gap between columns, and between flex items in a row
     pub gap: Length,
@@ -8568,8 +8612,8 @@ pub(crate) struct Style {
     pub grid_auto_flow_dense: bool,
     pub grid_column: GridPlacement,
     pub grid_row: GridPlacement,
-    pub justify_items: AlignItems,
-    pub justify_self: Option<AlignItems>,
+    pub justify_items: Alignment,
+    pub justify_self: Option<Alignment>,
     // only translation is expressed today, which the visual offset model already carries
     pub translate: (Length, Length),
     pub border_radius: CornerLengths,
@@ -9028,10 +9072,10 @@ impl Style {
             font_family: parent_text.family,
             font_weight: parent_weight,
             flex_direction: FlexDirection::Row,
-            justify_content: JustifyContent::Normal,
-            align_items: AlignItems::Normal,
+            justify_content: Alignment::Normal,
+            align_items: Alignment::Normal,
             align_self: None,
-            align_content: AlignContent::Stretch,
+            align_content: Alignment::Normal,
             flex_wrap: FlexWrap::NoWrap,
             gap: Length::Auto,
             row_gap: Length::Auto,
@@ -9051,7 +9095,7 @@ impl Style {
             grid_auto_flow_dense: false,
             grid_column: GridPlacement::AUTO,
             grid_row: GridPlacement::AUTO,
-            justify_items: AlignItems::Normal,
+            justify_items: Alignment::Normal,
             justify_self: None,
             translate: (Length::px(0.0), Length::px(0.0)),
             border_radius: SQUARE_CORNERS,
@@ -28092,12 +28136,23 @@ fn rewrite_anchor_expr(
     out
 }
 
-fn flip_align(align: Option<AlignItems>) -> Option<AlignItems> {
-    align.map(|value| match value {
-        AlignItems::FlexStart => AlignItems::FlexEnd,
-        AlignItems::FlexEnd => AlignItems::FlexStart,
-        AlignItems::Left => AlignItems::Right,
-        AlignItems::Right => AlignItems::Left,
+fn flip_align(align: Option<Alignment>) -> Option<Alignment> {
+    use AlignEdge::*;
+    align.map(|a| match a {
+        Alignment::Position(edge, safety) => Alignment::Position(
+            match edge {
+                FlexStart => FlexEnd,
+                FlexEnd => FlexStart,
+                Start => End,
+                End => Start,
+                SelfStart => SelfEnd,
+                SelfEnd => SelfStart,
+                Left => Right,
+                Right => Left,
+                Center => Center,
+            },
+            safety,
+        ),
         other => other,
     })
 }
@@ -29379,6 +29434,10 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "flex-wrap" => style.flex_wrap = from.flex_wrap,
         "justify-content" => style.justify_content = from.justify_content,
         "align-items" => style.align_items = from.align_items,
+        "justify-items" => style.justify_items = from.justify_items,
+        "align-self" => style.align_self = from.align_self,
+        "justify-self" => style.justify_self = from.justify_self,
+        "align-content" => style.align_content = from.align_content,
         "transform" => {
             style.transform = from.transform;
             style.translate = from.translate;
@@ -30607,39 +30666,39 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         "object-fit" => (2, "contain cover fill none scale-down"),
         "align-content" => (
             2,
-            "baseline center end first flex-end flex-start last normal safe space-around space-between space-evenly start stretch unsafe",
+            "baseline center end first flex-end flex-start flow-end flow-start last normal safe space-around space-between space-evenly start stretch unsafe",
         ),
         "align-items" => (
             2,
-            "baseline center end first flex-end flex-start last normal safe self-end self-start start stretch unsafe",
+            "baseline center end first flex-end flex-start flow-end flow-start last normal safe self-end self-start start stretch unsafe",
         ),
         "align-self" => (
             2,
-            "anchor-center auto baseline center end first flex-end flex-start last normal safe self-end self-start start stretch unsafe",
+            "anchor-center auto baseline center end first flex-end flex-start flow-end flow-start last normal safe self-end self-start start stretch unsafe",
         ),
         "justify-content" => (
             2,
-            "center end flex-end flex-start left normal right safe space-around space-between space-evenly start stretch unsafe",
+            "center end flex-end flex-start flow-end flow-start left normal right safe space-around space-between space-evenly start stretch unsafe",
         ),
         "justify-items" => (
             2,
-            "baseline center end first flex-end flex-start last left legacy normal right safe self-end self-start start stretch unsafe",
+            "baseline center end first flex-end flex-start flow-end flow-start last left legacy normal right safe self-end self-start start stretch unsafe",
         ),
         "justify-self" => (
             2,
-            "anchor-center auto baseline center end first flex-end flex-start last left normal right safe self-end self-start start stretch unsafe",
+            "anchor-center auto baseline center end first flex-end flex-start flow-end flow-start last left normal right safe self-end self-start start stretch unsafe",
         ),
         "place-content" => (
             4,
-            "baseline center end first flex-end flex-start last left normal right safe space-around space-between space-evenly start stretch unsafe",
+            "baseline center end first flex-end flex-start flow-end flow-start last left normal right safe space-around space-between space-evenly start stretch unsafe",
         ),
         "place-items" => (
             4,
-            "baseline center end first flex-end flex-start last left legacy normal right safe self-end self-start start stretch unsafe",
+            "baseline center end first flex-end flex-start flow-end flow-start last left legacy normal right safe self-end self-start start stretch unsafe",
         ),
         "place-self" => (
             4,
-            "anchor-center auto baseline center end first flex-end flex-start last left normal right safe self-end self-start start stretch unsafe",
+            "anchor-center auto baseline center end first flex-end flex-start flow-end flow-start last left normal right safe self-end self-start start stretch unsafe",
         ),
         _ => return None,
     })
@@ -32969,15 +33028,15 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "justify-content" => {
-            style.justify_content = JustifyContent::of(&last_keyword(value));
+            style.justify_content = Alignment::parse(value).unwrap_or(Alignment::Normal);
         }
-        "align-items" => style.align_items = parse_align(value).unwrap_or(AlignItems::Normal),
+        "align-items" => style.align_items = Alignment::parse(value).unwrap_or(Alignment::Normal),
         "align-self" => {
             if value.trim().eq_ignore_ascii_case("anchor-center") {
                 style.align_self = None;
                 mutate_anchor_style(style, |data| data.align_self_anchor_center = true);
             } else {
-                style.align_self = parse_align(value);
+                style.align_self = Alignment::parse(value);
                 if style
                     .anchor
                     .is_some_and(|h| h.data().align_self_anchor_center)
@@ -32987,17 +33046,12 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "align-content" => {
-            style.align_content = AlignContent::of(&last_keyword(value));
+            style.align_content = Alignment::parse(value).unwrap_or(Alignment::Normal);
         }
         "place-content" => {
-            let value = ascii_lower(value);
-            let mut words = value
-                .split_ascii_whitespace()
-                .filter(|word| !matches!(*word, "safe" | "unsafe" | "first" | "last"));
-            if let Some(align) = words.next() {
-                style.align_content = AlignContent::of(align);
-                style.justify_content = JustifyContent::of(words.next().unwrap_or(align));
-            }
+            let (align, justify) = alignment_pair(value, true);
+            style.align_content = Alignment::parse(align).unwrap_or(Alignment::Normal);
+            style.justify_content = Alignment::parse(justify).unwrap_or(Alignment::Normal);
         }
         "gap" => {
             let mut parts = split_words(value).into_iter().filter_map(parse_gap_length);
@@ -33080,14 +33134,14 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "justify-items" => {
-            style.justify_items = parse_justify(value).unwrap_or(AlignItems::Normal);
+            style.justify_items = Alignment::parse(value).unwrap_or(Alignment::Normal);
         }
         "justify-self" => {
             if value.trim().eq_ignore_ascii_case("anchor-center") {
                 style.justify_self = None;
                 mutate_anchor_style(style, |data| data.justify_self_anchor_center = true);
             } else {
-                style.justify_self = parse_justify(value);
+                style.justify_self = Alignment::parse(value);
                 if style
                     .anchor
                     .is_some_and(|h| h.data().justify_self_anchor_center)
@@ -33097,31 +33151,29 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "place-items" => {
-            let mut words = value.split_ascii_whitespace();
-            if let Some(first) = words.next() {
-                let align = parse_align(first).unwrap_or(AlignItems::Normal);
-                style.align_items = align;
-                style.justify_items = words.next().and_then(parse_justify).unwrap_or(align);
-            }
+            let (first, second) = alignment_pair(value, false);
+            style.align_items = Alignment::parse(first).unwrap_or(Alignment::Normal);
+            style.justify_items = Alignment::parse(second).unwrap_or(Alignment::Normal);
         }
         "place-self" => {
-            let mut words = value.split_ascii_whitespace();
-            if let Some(first) = words.next() {
-                let second = words.next().unwrap_or(first);
-                let align_ac = first.eq_ignore_ascii_case("anchor-center");
-                let justify_ac = second.eq_ignore_ascii_case("anchor-center");
-                style.align_self = if align_ac { None } else { parse_align(first) };
-                style.justify_self = if justify_ac {
-                    None
-                } else {
-                    parse_justify(second)
-                };
-                if align_ac || justify_ac || style.anchor.is_some() {
-                    mutate_anchor_style(style, |data| {
-                        data.align_self_anchor_center = align_ac;
-                        data.justify_self_anchor_center = justify_ac;
-                    });
-                }
+            let (first, second) = alignment_pair(value, false);
+            let align_ac = first.eq_ignore_ascii_case("anchor-center");
+            let justify_ac = second.eq_ignore_ascii_case("anchor-center");
+            style.align_self = if align_ac {
+                None
+            } else {
+                Alignment::parse(first)
+            };
+            style.justify_self = if justify_ac {
+                None
+            } else {
+                Alignment::parse(second)
+            };
+            if align_ac || justify_ac || style.anchor.is_some() {
+                mutate_anchor_style(style, |data| {
+                    data.align_self_anchor_center = align_ac;
+                    data.justify_self_anchor_center = justify_ac;
+                });
             }
         }
         "flex-grow" => style.flex_grow = parse_number(value).unwrap_or(style.flex_grow).max(0.0),
@@ -34599,8 +34651,8 @@ fn initial_animatable_value(property: &str) -> Option<&'static str> {
         "visibility" | "content-visibility" | "overflow" => "visible",
         "position" => "static",
         "flex-direction" => "row",
-        "justify-content" => "flex-start",
-        "align-items" => "stretch",
+        "justify-content" | "align-content" | "align-items" | "justify-items" => "normal",
+        "justify-self" => "auto",
         "align-self" | "pointer-events" | "user-select" | "cursor" | "isolation"
         | "offset-rotate" | "offset-anchor" | "overflow-anchor" => "auto",
         "text-align" => "start",
@@ -35005,9 +35057,15 @@ fn declared_longhands(property: &str, value: &str) -> Option<Vec<(&'static str, 
                     .collect(),
             )
         }
-        "place-items" => pair("align-items", "justify-items"),
-        "place-content" => pair("align-content", "justify-content"),
-        "place-self" => pair("align-self", "justify-self"),
+        "place-items" | "place-content" | "place-self" => {
+            let (first, second) = alignment_pair(value, property == "place-content");
+            let (a, b) = match property {
+                "place-items" => ("align-items", "justify-items"),
+                "place-content" => ("align-content", "justify-content"),
+                _ => ("align-self", "justify-self"),
+            };
+            Some(vec![(a, first.to_string()), (b, second.to_string())])
+        }
         "overscroll-behavior" => pair("overscroll-behavior-x", "overscroll-behavior-y"),
         "list-style" => {
             let mut kind = None;
@@ -38978,34 +39036,34 @@ fn parse_flex_wrap(value: &str) -> Option<FlexWrap> {
 }
 
 // the last word of an alignment value, which drops prefixes such as `safe` and `unsafe`
-fn last_keyword(value: &str) -> String {
-    value
-        .split_ascii_whitespace()
-        .last()
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-}
-
-// auto defers to the container while normal can preserve a preferred ratio
-fn parse_align(value: &str) -> Option<AlignItems> {
-    Some(match last_keyword(value).as_str() {
-        "flex-start" | "start" | "self-start" => AlignItems::FlexStart,
-        "center" => AlignItems::Center,
-        "flex-end" | "end" | "self-end" => AlignItems::FlexEnd,
-        "baseline" => AlignItems::Baseline,
-        "normal" => AlignItems::Normal,
-        "stretch" => AlignItems::Stretch,
-        _ => return None,
-    })
-}
-
-// justify-items and justify-self, which also take the physical sides
-fn parse_justify(value: &str) -> Option<AlignItems> {
-    match last_keyword(value).as_str() {
-        "left" => Some(AlignItems::Left),
-        "right" => Some(AlignItems::Right),
-        _ => parse_align(value),
+fn alignment_pair(value: &str, content: bool) -> (&str, &str) {
+    let value = value.trim();
+    let mut parts = value.split_ascii_whitespace();
+    let first = parts.next().unwrap_or_default();
+    let mut end = first.len();
+    if matches!(
+        ascii_lower(first).as_ref(),
+        "safe" | "unsafe" | "first" | "last" | "legacy"
+    ) && let Some(next) = parts.next()
+    {
+        let rest = value[end..].trim_start();
+        end = value.len() - rest.len() + next.len();
     }
+    let second = value[end..].trim_start();
+    let first = &value[..end];
+    let other = if !second.is_empty() {
+        second
+    } else if content
+        && first
+            .split_ascii_whitespace()
+            .last()
+            .is_some_and(|s| s.eq_ignore_ascii_case("baseline"))
+    {
+        "start"
+    } else {
+        first
+    };
+    (first, other)
 }
 
 fn parse_flex_basis(value: &str) -> Option<Length> {
@@ -43582,10 +43640,28 @@ mod tests {
         );
         assert_eq!(style.display, Display::Flex);
         assert_eq!(style.flex_direction, FlexDirection::Column);
-        assert_eq!(style.justify_content, JustifyContent::Center);
-        assert_eq!(style.align_items, AlignItems::FlexEnd);
+        assert_eq!(style.justify_content, Alignment::at(AlignEdge::Center));
+        assert_eq!(style.align_items, Alignment::at(AlignEdge::FlexEnd));
+        assert_eq!(style.align_items.name(), "flow-end");
+        assert!(supports_declaration("justify-content", "safe flow-start"));
         assert_eq!(style.gap, Length::px(12.0));
         assert_eq!(style.flex_grow, 2.0);
+    }
+
+    #[test]
+    fn place_shorthands_keep_each_position_with_its_overflow_keyword() {
+        for (value, first, second) in [
+            ("safe center unsafe end", "safe center", "unsafe end"),
+            ("flow-end safe start", "flow-end", "safe start"),
+            ("safe center", "safe center", "safe center"),
+            ("last baseline", "last baseline", "start"),
+        ] {
+            let parts = declared_longhands("place-content", value).unwrap();
+            assert_eq!(parts[0].1, first);
+            assert_eq!(parts[1].1, second);
+            assert_eq!(Alignment::parse(first).unwrap().name(), first);
+            assert_eq!(Alignment::parse(second).unwrap().name(), second);
+        }
     }
 
     #[test]

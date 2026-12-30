@@ -4,9 +4,9 @@ use crate::bidi::{
 };
 use crate::border::{BorderSide, BorderStyle, CornerLengths};
 use crate::css::{
-    AlignContent, AlignItems, AnimatableProperty, Color, Display, Edges, FontWeight, Hyphens,
-    InheritedText, JustifyContent, Length, Overflow, Position, PseudoElement, Shared, SharedText,
-    Style, StyleContext, StyleState, Stylesheet, TextAlign, TextEdge, TextWrapStyle,
+    AlignEdge, Alignment, AnimatableProperty, Color, Display, Edges, FontWeight, Hyphens,
+    InheritedText, Length, Overflow, OverflowAlignment, Position, PseudoElement, Shared,
+    SharedText, Style, StyleContext, StyleState, Stylesheet, TextAlign, TextEdge, TextWrapStyle,
     TransitionState, UnicodeBidi, inherited_text,
 };
 use crate::css::{
@@ -3024,7 +3024,7 @@ struct GridItem<'a> {
 }
 
 impl GridItem<'_> {
-    fn offset(&self, axis: usize, alignment: AlignItems, free: f32) -> f32 {
+    fn offset(&self, axis: usize, alignment: Alignment, free: f32) -> f32 {
         let m = self.style.margin;
         let margins = if axis == 0 {
             [m.left, m.right]
@@ -3039,7 +3039,7 @@ impl GridItem<'_> {
         align_offset(alignment, room, 0.0)
     }
 
-    fn justify(&self, parent: &Style) -> AlignItems {
+    fn justify(&self, parent: &Style) -> Alignment {
         let edges = self.style.margin;
         let (start, end) = if parent.rtl {
             (edges.right, edges.left)
@@ -3054,7 +3054,7 @@ impl GridItem<'_> {
         })
     }
 
-    fn align(&self, parent: &Style) -> AlignItems {
+    fn align(&self, parent: &Style) -> Alignment {
         auto_margin_alignment(self.style.margin.top, self.style.margin.bottom)
             .unwrap_or(self.style.align_self.unwrap_or(parent.align_items))
     }
@@ -4512,7 +4512,7 @@ fn align_axis_pos(
 }
 
 fn align_from_self(
-    explicit: Option<AlignItems>,
+    explicit: Option<Alignment>,
     anchor_center: bool,
     margin_start_auto: bool,
     margin_end_auto: bool,
@@ -4523,10 +4523,14 @@ fn align_from_self(
     }
     if let Some(value) = explicit {
         return match value {
-            AlignItems::FlexStart | AlignItems::Baseline | AlignItems::Left => AreaAlign::Start,
-            AlignItems::FlexEnd | AlignItems::Right => AreaAlign::End,
-            AlignItems::Center => AreaAlign::Center,
-            AlignItems::Stretch | AlignItems::Normal => default,
+            Alignment::Position(AlignEdge::Center, _) => AreaAlign::Center,
+            Alignment::Position(
+                AlignEdge::End | AlignEdge::SelfEnd | AlignEdge::FlexEnd | AlignEdge::Right,
+                _,
+            )
+            | Alignment::LastBaseline => AreaAlign::End,
+            Alignment::Position(..) | Alignment::Baseline => AreaAlign::Start,
+            _ => default,
         };
     }
     match (margin_start_auto, margin_end_auto) {
@@ -4619,14 +4623,14 @@ fn layout_anchor_candidate(
 
     let layout_cb = if area_align.is_some() {
         cand_style.inset = Edges::auto();
-        if cand_style.justify_self == Some(AlignItems::Stretch)
+        if cand_style.justify_self == Some(Alignment::Stretch)
             && cand_style.width == Length::Auto
             && cand_style.content_size[0] == ContentSize::None
         {
             cand_style.inset.left = Length::px(0.0);
             cand_style.inset.right = Length::px(0.0);
         }
-        if cand_style.align_self == Some(AlignItems::Stretch)
+        if cand_style.align_self == Some(Alignment::Stretch)
             && cand_style.height == Length::Auto
             && cand_style.content_size[1] == ContentSize::None
         {
@@ -9123,9 +9127,9 @@ fn resolve_insets(edges: Edges, containing: ContainingBlock, font_size: f32) -> 
     }
 }
 
-fn own_alignment(style: &Style, axis: usize) -> AlignItems {
+fn own_alignment(style: &Style, axis: usize) -> Alignment {
     [style.justify_self, style.align_self][axis]
-        .unwrap_or(AlignItems::Normal)
+        .unwrap_or(Alignment::Normal)
         .normal_as_stretch()
 }
 
@@ -9134,7 +9138,7 @@ fn own_alignment(style: &Style, axis: usize) -> AlignItems {
 fn fills_insets(style: &Style, axis: usize) -> bool {
     style.content_size[axis] == ContentSize::None
         && style.natural.is_none()
-        && own_alignment(style, axis) == AlignItems::Stretch
+        && own_alignment(style, axis) == Alignment::Stretch
 }
 
 fn position_layout_box(
@@ -15708,7 +15712,7 @@ impl FlexItem<'_> {
         })
     }
 
-    fn align(&self, container: AlignItems) -> AlignItems {
+    fn align(&self, container: Alignment) -> Alignment {
         self.style
             .align_self
             .unwrap_or(container)
@@ -16306,7 +16310,7 @@ fn widest_piece(
 
 // distribute in logical order even when walking a reversed line
 fn flex_offsets(
-    justify: JustifyContent,
+    justify: Alignment,
     free: f32,
     count: usize,
     reverse: bool,
@@ -16314,12 +16318,10 @@ fn flex_offsets(
     let grid = crate::font::device_scale() * 64.0;
     let step = |slots: usize| ((free.max(0.0) * grid).round() / slots.max(1) as f32).trunc() / grid;
     let (start, slots) = match justify {
-        JustifyContent::Center => (layout_half(free), 0),
-        JustifyContent::SpaceBetween if free > 0.0 && count > 1 => (0.0, count - 1),
-        JustifyContent::SpaceAround => (step(2 * count), count),
-        JustifyContent::SpaceEvenly => (step(count + 1), count + 1),
-        JustifyContent::FlexEnd => (if reverse { 0.0 } else { free }, 0),
-        _ => (if reverse { free } else { 0.0 }, 0),
+        Alignment::SpaceBetween if free > 0.0 && count > 1 => (0.0, count - 1),
+        Alignment::SpaceAround => (step(2 * count), count),
+        Alignment::SpaceEvenly => (step(count + 1), count + 1),
+        _ => (alignment_start(justify, free, reverse), 0),
     };
     let shares = (slots > 0 && free > 0.0 && count > 1).then(|| space_shares(free, slots));
     move |index| {
@@ -16329,20 +16331,39 @@ fn flex_offsets(
     }
 }
 
-fn align_offset(align: AlignItems, available: f32, item: f32) -> f32 {
+fn alignment_start(align: Alignment, free: f32, reverse: bool) -> f32 {
+    use AlignEdge::*;
     match align {
-        AlignItems::Center => layout_half(available - item),
-        AlignItems::FlexEnd | AlignItems::Right => available - item,
-        AlignItems::FlexStart
-        | AlignItems::Normal
-        | AlignItems::Stretch
-        | AlignItems::Baseline
-        | AlignItems::Left => 0.0,
+        Alignment::Position(_, OverflowAlignment::Safe) if free < 0.0 => 0.0,
+        Alignment::Position(Center, _) => layout_half(free),
+        Alignment::Position(End | Right | SelfEnd, _) | Alignment::LastBaseline => free,
+        Alignment::Position(Start | Left | SelfStart, _) | Alignment::Baseline => 0.0,
+        Alignment::Position(FlexEnd, _) => {
+            if reverse {
+                0.0
+            } else {
+                free
+            }
+        }
+        _ => {
+            if reverse {
+                free
+            } else {
+                0.0
+            }
+        }
     }
 }
 
-// an item its own min-height already made as tall as its stretched height is laid out again all
-// the same, since only a stretched height is one that percentages inside it resolve against
+fn align_offset(align: Alignment, available: f32, item: f32) -> f32 {
+    alignment_start(align, available - item, false)
+}
+
+fn flex_cross_offset(align: Alignment, free: f32, reverse: bool) -> f32 {
+    let start = alignment_start(align, free, reverse);
+    if reverse { free - start } else { start }
+}
+
 fn has_least_height(style: &Style) -> bool {
     !matches!(style.min_height, Length::Auto) && style.min_height != Length::px(0.0)
 }
@@ -16980,7 +17001,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     // stretches only once its column has a width
     let fills_container = |item: &FlexItem<'_>| {
         !wrap
-            && item.align(style.align_items) == AlignItems::Stretch
+            && item.align(style.align_items) == Alignment::Stretch
             && item.style.stretches(usize::from(row))
             && !item.auto_margins[2]
             && !item.auto_margins[3]
@@ -17113,7 +17134,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 }
             } else if !vertical
                 && item.style.writing_mode.is_vertical()
-                && item.align(style.align_items) != AlignItems::Stretch
+                && item.align(style.align_items) != Alignment::Stretch
             {
                 None
             } else {
@@ -17411,7 +17432,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             && item.style.width == Length::Auto
             && !(!vertical
                 && item.style.writing_mode.is_vertical()
-                && item.align(style.align_items) != AlignItems::Stretch)
+                && item.align(style.align_items) != Alignment::Stretch)
             && cross
                 == Some(
                     (available_cross.unwrap_or(content_width)
@@ -17446,7 +17467,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 && !vertical
                 && !item.auto_margins[2]
                 && !item.auto_margins[3]
-                && item.align(style.align_items) == AlignItems::Baseline
+                && item.align(style.align_items) == Alignment::Baseline
                 && let Some(layout) = item.layout.as_ref()
             {
                 let ascent = item.margin.top + baseline_offset(layout);
@@ -17495,20 +17516,22 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let align = if lines.len() > 1 || wrap {
         style.align_content
     } else {
-        AlignContent::FlexStart
+        Alignment::at(AlignEdge::FlexStart)
     };
-    if align == AlignContent::Stretch && free_cross > 0.0 {
+    if align.stretches() && free_cross > 0.0 {
         let mut extra = share_space(free_cross, lines.len(), wrap_reverse);
         for size in line_cross.iter_mut() {
             *size += extra();
         }
     }
-    let line_offset = flex_offsets(
-        justify_for_content(align),
-        free_cross,
-        lines.len(),
-        wrap_reverse,
-    );
+    let main_alignment = style.justify_content.on_axis(if logical_row {
+        Some(style.rtl)
+    } else if vertical {
+        Some(style.writing_mode == crate::css::WritingMode::VerticalRl)
+    } else {
+        None
+    });
+    let line_offset = flex_offsets(align, free_cross, lines.len(), wrap_reverse);
     let mut cross_start = 0.0;
     let mut children = Vec::with_capacity(items.len());
     let mut first_line_baseline: Option<f32> = None;
@@ -17517,7 +17540,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         let cross_cursor = cross_start + line_offset(line_index);
         // stretched items take the line's cross size
         for item in &mut items[line.clone()] {
-            let stretch = item.align(style.align_items) == AlignItems::Stretch
+            let stretch = item.align(style.align_items) == Alignment::Stretch
                 && item.style.stretches(usize::from(row))
                 && !item.auto_margins[2]
                 && !item.auto_margins[3];
@@ -17557,7 +17580,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             shares
         });
         let item_offset = flex_offsets(
-            style.justify_content,
+            main_alignment,
             free,
             line.len(),
             style.flex_direction.is_reverse(),
@@ -17569,7 +17592,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             for item in &items[line.clone()] {
                 if !item.auto_margins[2]
                     && !item.auto_margins[3]
-                    && item.align(style.align_items) == AlignItems::Baseline
+                    && item.align(style.align_items) == Alignment::Baseline
                     && let Some(layout) = item.layout.as_ref()
                 {
                     line_baseline = line_baseline.max(item.margin.top + baseline_offset(layout));
@@ -17631,15 +17654,15 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 (true, false) => (cross_size - outer_cross).max(0.0),
                 (false, true) => 0.0,
                 (false, false)
-                    if row
-                        && !vertical
-                        && item.align(style.align_items) == AlignItems::Baseline =>
+                    if row && !vertical && item.align(style.align_items) == Alignment::Baseline =>
                 {
                     line_baseline - cross_start_margin - baseline_offset(&child)
                 }
-                (false, false) => {
-                    align_offset(item.align(style.align_items), cross_size, outer_cross)
-                }
+                (false, false) => flex_cross_offset(
+                    item.align(style.align_items),
+                    cross_size - outer_cross,
+                    wrap_reverse,
+                ),
             };
             let main_position = cursor + item_offset(index) + start_auto + main_start_margin;
             // a reversed axis runs from the main end
@@ -17890,19 +17913,14 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         let child_style = stylesheet.style_for_rc(subject.style_context(child_parent, style_state));
         let shift = layout.child_shift;
         let child = &mut layout.children[before];
-        let main_offset = |free: f32| match style.justify_content {
-            JustifyContent::Center | JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => {
-                free / 2.0
-            }
-            JustifyContent::FlexEnd => free,
-            JustifyContent::Normal | JustifyContent::FlexStart | JustifyContent::SpaceBetween => {
-                0.0
-            }
-        };
-        let cross_offset = |free: f32| match child_style.align_self.unwrap_or(style.align_items) {
-            AlignItems::Center => free / 2.0,
-            AlignItems::FlexEnd => free,
-            _ => 0.0,
+        let main_offset =
+            |free: f32| flex_offsets(main_alignment, free, 1, style.flex_direction.is_reverse())(0);
+        let cross_offset = |free: f32| {
+            flex_cross_offset(
+                child_style.align_self.unwrap_or(style.align_items),
+                free,
+                wrap_reverse,
+            )
         };
         let free_x = content_box.width - child.rect.width - child.margin.left - child.margin.right;
         let free_y =
@@ -18260,11 +18278,11 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let justify = |item: &GridItem<'_>| item.justify(style).normal_as_stretch();
     let align = |item: &GridItem<'_>| {
         let raw = item.align(style);
-        if raw == AlignItems::Normal
+        if raw == Alignment::Normal
             && item.style.aspect_ratio.is_some()
-            && (!item.stretches(0) || justify(item) == AlignItems::Stretch)
+            && (!item.stretches(0) || justify(item) == Alignment::Stretch)
         {
-            AlignItems::FlexStart
+            Alignment::at(AlignEdge::FlexStart)
         } else {
             raw.normal_as_stretch()
         }
@@ -18315,7 +18333,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 available: Some(content_width),
                 gap: column_gap,
                 font_size,
-                stretch: style.justify_content == JustifyContent::Normal,
+                stretch: style.justify_content.stretches(),
             },
             &column_items,
             &mut |index, need| {
@@ -18367,7 +18385,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 available: Some(content_width),
                 gap: column_gap,
                 font_size,
-                stretch: style.justify_content == JustifyContent::Normal,
+                stretch: style.justify_content.stretches(),
             },
             &spans,
             &mut |contrib_index, need| match &contributors[contrib_index] {
@@ -18406,7 +18424,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         &column_collapsed,
         column_gap,
         content_width,
-        style.justify_content,
+        style.justify_content.along_row(style.rtl),
     );
 
     // leading fixed-length rows settle at known offsets before content-sized tracks run, so
@@ -18414,7 +18432,9 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let mut fixed_row_y = vec![None; row_tracks.len()];
     if matches!(
         style.align_content,
-        AlignContent::Stretch | AlignContent::FlexStart
+        Alignment::Normal
+            | Alignment::Stretch
+            | Alignment::Position(AlignEdge::Start | AlignEdge::FlexStart, _)
     ) {
         let mut cursor = 0.0_f32;
         let mut first_open = true;
@@ -18562,7 +18582,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         let width = match (&item.source, justify(item)) {
             _ if item.style.aspect_ratio.is_some()
                 && item.stretches(0)
-                && item.justify(style) == AlignItems::Stretch =>
+                && item.justify(style) == Alignment::Stretch =>
             {
                 let edges =
                     item.padding.left + item.padding.right + item.border.left + item.border.right;
@@ -18574,11 +18594,11 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             {
                 None
             }
-            (FlexSource::Element(_) | FlexSource::Generated(..), AlignItems::Stretch) => {
+            (FlexSource::Element(_) | FlexSource::Generated(..), Alignment::Stretch) => {
                 stretched_width(item, cell_width)
             }
             _ if item.style.width != Length::Auto => None,
-            (FlexSource::Text(_), AlignItems::Stretch) => Some(cell_width),
+            (FlexSource::Text(_), Alignment::Stretch) => Some(cell_width),
             (_, _) => {
                 let extras = item.margin.left
                     + item.margin.right
@@ -18678,7 +18698,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 available,
                 gap: row_gap,
                 font_size,
-                stretch: style.align_content == AlignContent::Stretch,
+                stretch: style.align_content.stretches(),
             },
             &row_items,
             &mut |index, need| match &row_contributors {
@@ -18752,7 +18772,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         &row_collapsed,
         row_gap,
         content_height,
-        justify_for_content(style.align_content),
+        style.align_content,
     );
     let make_row_slice = |area: (usize, usize)| -> SubgridAxisSlice {
         let (start, span) = area;
@@ -18809,7 +18829,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 continue;
             };
             let item_align = align(item);
-            if item_align == AlignItems::Stretch && item.stretches(1) {
+            if item_align == Alignment::Stretch && item.stretches(1) {
                 let inner =
                     item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
                 let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
@@ -18827,7 +18847,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             }
             let free_y = cell_height - child.rect.height - item.margin.top - item.margin.bottom;
             let desired_x = content_x + cell_x + item.margin.left;
-            let desired_y = if item_align == AlignItems::Baseline {
+            let desired_y = if item_align == Alignment::Baseline {
                 content_y + cell_y + row_baselines[item.area[1].0] - baseline_offset(&child)
             } else {
                 content_y + cell_y + item.margin.top + item.offset(1, item_align, free_y)
@@ -18851,7 +18871,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         let ratio = item.style.aspect_ratio.is_some()
             && item.stretches(0)
             && item.stretches(1)
-            && item.justify(style) != AlignItems::Stretch;
+            && item.justify(style) != Alignment::Stretch;
         if ratio {
             let across =
                 item.padding.left + item.padding.right + item.border.left + item.border.right;
@@ -18865,7 +18885,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             } else {
                 0.0
             };
-            let height = if item_align == AlignItems::Stretch {
+            let height = if item_align == Alignment::Stretch {
                 cell_height - item.margin.top - item.margin.bottom - down
             } else {
                 child.rect.height - down
@@ -18875,7 +18895,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 .max(minimum.unwrap_or(0.0) - extra)
                 .max(0.0);
             let width = item.style.ratio_width(height, inner);
-            let force = (item.align(style) == AlignItems::Stretch).then_some(height);
+            let force = (item.align(style) == Alignment::Stretch).then_some(height);
             if width.is_some_and(|w| (w + across - child.rect.width).abs() > 0.001)
                 || force.is_some_and(|h| (h + down - child.rect.height).abs() > 0.001)
             {
@@ -18883,7 +18903,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 child =
                     lay_out(item, origin, cell_width, Some(cell_height), force).unwrap_or(child);
             }
-        } else if item_align == AlignItems::Stretch && item.stretches(1) {
+        } else if item_align == Alignment::Stretch && item.stretches(1) {
             let inner =
                 item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
             let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
@@ -18918,7 +18938,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         } else {
             content_x + cell_x + item.margin.left + justify_offset
         };
-        let desired_y = if item_align == AlignItems::Baseline {
+        let desired_y = if item_align == Alignment::Baseline {
             content_y + cell_y + row_baselines[item.area[1].0] - baseline_offset(&child)
         } else {
             content_y + cell_y + item.margin.top + item.offset(1, item_align, free_y)
@@ -24190,7 +24210,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             available: content_height,
             gap: column_gap,
             font_size,
-            stretch: style.justify_content == JustifyContent::Normal,
+            stretch: style.justify_content.stretches(),
         },
         &col_items,
         &mut |index, _| {
@@ -24212,7 +24232,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     available: Some(bounded),
                     gap: column_gap,
                     font_size,
-                    stretch: style.justify_content == JustifyContent::Normal,
+                    stretch: style.justify_content.stretches(),
                 },
                 &col_items,
                 &mut |index, _| {
@@ -24231,7 +24251,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         &column_collapsed,
         column_gap,
         final_content_height,
-        style.justify_content,
+        style.justify_content.on_axis(None),
     );
     let span_size = |offsets: &[f32], sizes: &[f32], (start, span): (usize, usize)| {
         let end = start + span - 1;
@@ -24251,7 +24271,9 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 .normal_as_stretch()
             {
                 // the inline axis runs down the page, where the physical sides mean its start
-                AlignItems::Left | AlignItems::Right => AlignItems::FlexStart,
+                Alignment::Position(AlignEdge::Left | AlignEdge::Right, _) => {
+                    Alignment::at(AlignEdge::Start)
+                }
                 justify => justify,
             },
         )
@@ -24273,7 +24295,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     for item in &mut items {
         let cell_height = span_size(&column_offsets, &column_sizes, item.area[0]);
         let item_justify = justify(item);
-        let override_h = if item_justify == AlignItems::Stretch && item.stretches(1) {
+        let override_h = if item_justify == Alignment::Stretch && item.stretches(1) {
             let inner =
                 item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
             Some((cell_height - item.margin.top - item.margin.bottom - inner).max(0.0))
@@ -24291,7 +24313,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             available: explicit_width,
             gap: row_gap,
             font_size,
-            stretch: style.align_content == AlignContent::Stretch,
+            stretch: style.align_content.stretches(),
         },
         &row_items,
         &mut |index, _| {
@@ -24314,7 +24336,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     available: Some(bounded),
                     gap: row_gap,
                     font_size,
-                    stretch: style.align_content == AlignContent::Stretch,
+                    stretch: style.align_content.stretches(),
                 },
                 &row_items,
                 &mut |index, _| {
@@ -24334,7 +24356,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         &row_collapsed,
         row_gap,
         final_content_width,
-        justify_for_content(style.align_content),
+        style.align_content,
     );
     let mut children = Vec::with_capacity(items.len());
     for item in &mut items {
@@ -24355,11 +24377,11 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         };
         let item_align = align(item);
         let item_justify = justify(item);
-        if item_align == AlignItems::Stretch && item.stretches(0) {
+        if item_align == Alignment::Stretch && item.stretches(0) {
             let inner =
                 item.padding.left + item.padding.right + item.border.left + item.border.right;
             let target_w = (cell_width - item.margin.left - item.margin.right - inner).max(0.0);
-            let target_h = if item_justify == AlignItems::Stretch && item.stretches(1) {
+            let target_h = if item_justify == Alignment::Stretch && item.stretches(1) {
                 let inner_h =
                     item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
                 Some((cell_height - item.margin.top - item.margin.bottom - inner_h).max(0.0))
@@ -25399,7 +25421,7 @@ fn compute_grid_row_baselines(
     subgrids: &[Option<Box<PreparedSubgrid<'_>>>],
     row_count: usize,
     row_gap: f32,
-    align_items: AlignItems,
+    align_items: Alignment,
 ) -> Vec<f32> {
     let mut baselines = vec![0.0_f32; row_count];
     let mut any = false;
@@ -25421,7 +25443,7 @@ fn compute_grid_row_baselines(
         }
         let item_align = auto_margin_alignment(item.style.margin.top, item.style.margin.bottom)
             .unwrap_or(item.style.align_self.unwrap_or(align_items));
-        if item_align == AlignItems::Baseline
+        if item_align == Alignment::Baseline
             && let Some(child) = item.layout.as_ref()
             && let Some(slot) = baselines.get_mut(item.area[1].0)
         {
@@ -25474,7 +25496,7 @@ fn collect_subgrid_row_baselines(
                     .unwrap_or(sub.style.align_items)
                     .normal_as_stretch(),
             );
-        if item_align == AlignItems::Baseline
+        if item_align == Alignment::Baseline
             && let Some(child) = item.layout.as_ref()
         {
             let local_r = item.area[1].0;
@@ -25491,7 +25513,7 @@ fn collect_subgrid_row_baselines(
 
 fn grid_item_row_with_shim(
     item: &GridItem<'_>,
-    align_items: AlignItems,
+    align_items: Alignment,
     font_size: f32,
     row_baselines: &[f32],
     need: Contributions,
@@ -25502,7 +25524,7 @@ fn grid_item_row_with_shim(
     }
     let item_align = auto_margin_alignment(item.style.margin.top, item.style.margin.bottom)
         .unwrap_or(item.style.align_self.unwrap_or(align_items));
-    if item_align == AlignItems::Baseline
+    if item_align == Alignment::Baseline
         && let Some(child) = item.layout.as_ref()
     {
         let shared = row_baselines.get(item.area[1].0).copied().unwrap_or(0.0);
@@ -25518,7 +25540,7 @@ fn subgrid_leaf_baseline_shim(
     roots: &[Option<Box<PreparedSubgrid<'_>>>],
     path: &[usize],
     root_gap: f32,
-    owner_align: AlignItems,
+    owner_align: Alignment,
     leaf: &GridItem<'_>,
     shared_baseline: f32,
 ) -> f32 {
@@ -25527,7 +25549,7 @@ fn subgrid_leaf_baseline_shim(
     }
     let item_align = auto_margin_alignment(leaf.style.margin.top, leaf.style.margin.bottom)
         .unwrap_or(leaf.style.align_self.unwrap_or(owner_align));
-    if item_align != AlignItems::Baseline {
+    if item_align != Alignment::Baseline {
         return 0.0;
     }
     let Some(child) = leaf.layout.as_ref() else {
@@ -25635,7 +25657,7 @@ fn resolve_subgrid_own_columns(
             available: Some(content_width),
             gap: sub.gaps[0],
             font_size: sub.font_size,
-            stretch: sub.style.justify_content == JustifyContent::Normal,
+            stretch: sub.style.justify_content.stretches(),
         },
         &spans,
         &mut |contrib_index, need| match &contributors[contrib_index] {
@@ -25673,7 +25695,7 @@ fn resolve_subgrid_own_columns(
         &col_collapsed,
         sub.gaps[0],
         content_width,
-        sub.style.justify_content,
+        sub.style.justify_content.along_row(sub.style.rtl),
     );
     sub.own_col_edges = offsets
         .iter()
@@ -25754,11 +25776,11 @@ fn prepare_subgrid_for_rows(
                     .normal_as_stretch(),
             );
         let width = match (&item.source, justify) {
-            (FlexSource::Element(_) | FlexSource::Generated(..), AlignItems::Stretch) => {
+            (FlexSource::Element(_) | FlexSource::Generated(..), Alignment::Stretch) => {
                 stretched_width(item, cell_width)
             }
             _ if item.style.width != Length::Auto => None,
-            (FlexSource::Text(_), AlignItems::Stretch) => Some(cell_width),
+            (FlexSource::Text(_), Alignment::Stretch) => Some(cell_width),
             _ => {
                 let mut cache = (None, None);
                 let [_, min_w, max_w] = grid_item_width_contribution(
@@ -25932,11 +25954,11 @@ fn finalize_subgrid(
                         .normal_as_stretch(),
                 );
             let width = match (&item.source, justify) {
-                (FlexSource::Element(_) | FlexSource::Generated(..), AlignItems::Stretch) => {
+                (FlexSource::Element(_) | FlexSource::Generated(..), Alignment::Stretch) => {
                     stretched_width(item, cell_width)
                 }
                 _ if item.style.width != Length::Auto => None,
-                (FlexSource::Text(_), AlignItems::Stretch) => Some(cell_width),
+                (FlexSource::Text(_), Alignment::Stretch) => Some(cell_width),
                 _ => {
                     let mut cache = (None, None);
                     let [_, min_w, max_w] = grid_item_width_contribution(
@@ -26061,7 +26083,7 @@ fn finalize_subgrid(
                 available: own_height,
                 gap: sub.gaps[1],
                 font_size: sub.font_size,
-                stretch: sub.style.align_content == AlignContent::Stretch,
+                stretch: sub.style.align_content.stretches(),
             },
             &spans,
             &mut |contrib_index, need| match &contributors[contrib_index] {
@@ -26103,7 +26125,7 @@ fn finalize_subgrid(
             &row_collapsed,
             sub.gaps[1],
             content_height,
-            justify_for_content(sub.style.align_content),
+            sub.style.align_content,
         );
         let edges = row_offsets
             .iter()
@@ -26178,7 +26200,7 @@ fn finalize_subgrid(
                         .unwrap_or(sub.style.align_items)
                         .normal_as_stretch(),
                 );
-            if item_align == AlignItems::Stretch && item.stretches(1) {
+            if item_align == Alignment::Stretch && item.stretches(1) {
                 let inner =
                     item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
                 let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
@@ -26196,7 +26218,7 @@ fn finalize_subgrid(
             }
             let free_y = cell_height - child.rect.height - item.margin.top - item.margin.bottom;
             let desired_x = cell_x + item.margin.left;
-            let desired_y = if item_align == AlignItems::Baseline {
+            let desired_y = if item_align == Alignment::Baseline {
                 cell_y + row_baselines[area_row.0] - baseline_offset(&child)
             } else {
                 cell_y + item.margin.top + item.offset(1, item_align, free_y)
@@ -26268,7 +26290,7 @@ fn finalize_subgrid(
                 }),
             }
         };
-        if item_align == AlignItems::Stretch && item.stretches(1) {
+        if item_align == Alignment::Stretch && item.stretches(1) {
             let inner =
                 item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
             let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
@@ -26288,7 +26310,7 @@ fn finalize_subgrid(
         let free_x = cell_width - child.rect.width - item.margin.left - item.margin.right;
         let free_y = cell_height - child.rect.height - item.margin.top - item.margin.bottom;
         let desired_x = cell_x + item.margin.left + item.offset(0, item_justify, free_x);
-        let desired_y = if item_align == AlignItems::Baseline {
+        let desired_y = if item_align == Alignment::Baseline {
             cell_y + row_baselines[area_row.0] - baseline_offset(&child)
         } else {
             cell_y + item.margin.top + item.offset(1, item_align, free_y)
@@ -32732,7 +32754,7 @@ fn grid_track_offsets(
     collapsed: &[bool],
     gap: f32,
     available: f32,
-    distribution: JustifyContent,
+    distribution: Alignment,
 ) -> Vec<f32> {
     let visible = collapsed.iter().filter(|collapsed| !**collapsed).count();
     let free = available - grid_tracks_total(sizes, collapsed, gap);
@@ -32740,17 +32762,16 @@ fn grid_track_offsets(
     let share =
         |count: usize| ((free.max(0.0) * units).round() / count.max(1) as f32).trunc() / units;
     let (mut position, between) = match distribution {
-        JustifyContent::SpaceBetween if visible > 1 => (0.0, share(visible - 1)),
-        JustifyContent::SpaceAround => {
+        Alignment::SpaceBetween if visible > 1 => (0.0, share(visible - 1)),
+        Alignment::SpaceAround => {
             let step = share(visible);
             (layout_half(step), step)
         }
-        JustifyContent::SpaceEvenly => {
+        Alignment::SpaceEvenly => {
             let step = share(visible + 1);
             (step, step)
         }
-        JustifyContent::Center if visible > 0 => (layout_half(free), 0.0),
-        JustifyContent::FlexEnd if visible > 0 => (free, 0.0),
+        _ if visible > 0 => (alignment_start(distribution, free, false), 0.0),
         _ => (0.0, 0.0),
     };
     let mut offsets = Vec::with_capacity(sizes.len());
@@ -32768,23 +32789,11 @@ fn grid_track_offsets(
     offsets
 }
 
-fn justify_for_content(align: AlignContent) -> JustifyContent {
-    match align {
-        AlignContent::Stretch | AlignContent::FlexStart => JustifyContent::FlexStart,
-        AlignContent::FlexEnd => JustifyContent::FlexEnd,
-        AlignContent::Center => JustifyContent::Center,
-        AlignContent::SpaceBetween => JustifyContent::SpaceBetween,
-        AlignContent::SpaceAround => JustifyContent::SpaceAround,
-        AlignContent::SpaceEvenly => JustifyContent::SpaceEvenly,
-    }
-}
-
-// auto margins on an axis take the free space, which aligns the item
-fn auto_margin_alignment(start: Length, end: Length) -> Option<AlignItems> {
+fn auto_margin_alignment(start: Length, end: Length) -> Option<Alignment> {
     match (start == Length::Auto, end == Length::Auto) {
-        (true, true) => Some(AlignItems::Center),
-        (true, false) => Some(AlignItems::FlexEnd),
-        (false, true) => Some(AlignItems::FlexStart),
+        (true, true) => Some(Alignment::at(AlignEdge::Center)),
+        (true, false) => Some(Alignment::at(AlignEdge::FlexEnd)),
+        (false, true) => Some(Alignment::at(AlignEdge::FlexStart)),
         (false, false) => None,
     }
 }
@@ -44149,6 +44158,32 @@ mod tests {
         assert_eq!((row[1].1, row[3].0), (54.0, 106.0));
         let column = render("column");
         assert_eq!((column[1].0, column[2].1), (106.0, 45.0));
+    }
+
+    #[test]
+    fn reversed_flex_axes_keep_logical_alignment_and_safe_overflow() {
+        let render = |rules: &str| {
+            let page = laid_out_page(&format!(
+                "<style>body{{margin:0}}main{{display:flex;flex-flow:row-reverse wrap-reverse;width:100px;height:60px;{rules}}}i{{flex:none;width:40px;height:40px}}</style><main><i></i><i></i></main>"
+            ));
+            places_of(&page.root, "i")
+        };
+        assert_eq!(render("place-content:start")[0], (40.0, 0.0));
+        assert_eq!(render("place-content:flex-start")[0], (60.0, 20.0));
+        assert_eq!(render("place-content:flow-start")[0], (60.0, 20.0));
+        assert_eq!(render("place-content:end")[0], (60.0, 20.0));
+        assert_eq!(
+            render("place-content:safe center;width:30px")[0],
+            (0.0, 40.0)
+        );
+        assert_eq!(
+            render("place-content:start;direction:rtl;justify-content:left")[0],
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            render("flex-flow:row nowrap;height:20px;align-items:safe center")[0],
+            (0.0, 0.0)
+        );
     }
 
     #[test]

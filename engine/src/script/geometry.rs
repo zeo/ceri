@@ -7,8 +7,8 @@ use super::realm::Native;
 use super::reflect::{ProxyData, key_value, proxy_of};
 use super::*;
 use crate::css::{
-    AlignItems, FlexDirection, FontWeight, JustifyContent, Position, Style, StyleState, Stylesheet,
-    TextAlign, TextTransform,
+    Alignment, FlexDirection, FontWeight, Position, Style, StyleState, Stylesheet, TextAlign,
+    TextTransform,
 };
 use crate::font::FontSet;
 use crate::layout::{
@@ -411,8 +411,6 @@ const PLAIN: &[(&str, &str)] = &[
     ("flex-wrap", "nowrap"),
     ("flex-shrink", "1"),
     ("flex-basis", "auto"),
-    ("align-self", "auto"),
-    ("align-content", "normal"),
     ("order", "0"),
     ("-webkit-line-clamp", "none"),
     ("-webkit-box-orient", "horizontal"),
@@ -459,8 +457,6 @@ const PLAIN: &[(&str, &str)] = &[
     ("grid-auto-flow", "row"),
     ("grid-auto-columns", "auto"),
     ("grid-auto-rows", "auto"),
-    ("justify-items", "normal"),
-    ("justify-self", "auto"),
     ("translate", "none"),
     ("scale", "none"),
     ("rotate", "none"),
@@ -1704,7 +1700,11 @@ const COMPUTED: &[&str] = &[
     "flex-direction",
     "flex-grow",
     "justify-content",
+    "align-content",
     "align-items",
+    "align-self",
+    "justify-items",
+    "justify-self",
     "row-gap",
     "column-gap",
     "text-align",
@@ -4134,11 +4134,8 @@ impl ScriptRuntime {
         let inherited_initial = INHERITED
             .iter()
             .find_map(|&(name, initial)| (name == property).then_some(initial));
-        let needs_own = !is_computed
-            || matches!(
-                property,
-                "justify-content" | "align-items" | "transform-origin" | "perspective-origin"
-            );
+        let needs_own =
+            !is_computed || matches!(property, "transform-origin" | "perspective-origin");
         let worked_out = self.with_computed_styles(Some(node), |stylesheet, document, state| {
             document.element(node)?;
             let declared = |target: NodeId| {
@@ -5828,28 +5825,29 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         }
         .to_string(),
         "flex-grow" => css_number(f64::from(style.flex_grow)),
-        "justify-content" => match style.justify_content {
-            JustifyContent::Normal => "normal".to_string(),
-            JustifyContent::FlexStart => own
-                .get("justify-content")
-                .cloned()
-                .unwrap_or_else(|| "normal".to_string()),
-            JustifyContent::Center => "center".to_string(),
-            JustifyContent::FlexEnd => "flex-end".to_string(),
-            JustifyContent::SpaceBetween => "space-between".to_string(),
-            JustifyContent::SpaceAround => "space-around".to_string(),
-            JustifyContent::SpaceEvenly => "space-evenly".to_string(),
-        },
-        "align-items" => match style.align_items {
-            AlignItems::Normal => "normal".to_string(),
-            AlignItems::Stretch => "stretch".to_string(),
-            AlignItems::FlexStart => "flex-start".to_string(),
-            AlignItems::Center => "center".to_string(),
-            AlignItems::FlexEnd => "flex-end".to_string(),
-            AlignItems::Baseline => "baseline".to_string(),
-            AlignItems::Left => "left".to_string(),
-            AlignItems::Right => "right".to_string(),
-        },
+        "justify-content" => style.justify_content.name(),
+        "align-content" => style.align_content.name(),
+        "align-items" => style.align_items.name(),
+        "justify-items" => style.justify_items.name(),
+        "align-self" | "justify-self" => {
+            let align = if property == "align-self" {
+                style.align_self
+            } else {
+                style.justify_self
+            };
+            if style.anchor.is_some_and(|handle| {
+                let anchor = handle.data();
+                if property == "align-self" {
+                    anchor.align_self_anchor_center
+                } else {
+                    anchor.justify_self_anchor_center
+                }
+            }) {
+                "anchor-center".to_string()
+            } else {
+                align.map_or_else(|| "auto".to_string(), Alignment::name)
+            }
+        }
         "row-gap" => style
             .row_gap
             .resolve(0.0, font_size)
@@ -6695,6 +6693,33 @@ mod tests {
         // thousand allocations
         let grown = crate::script::heap::allocs_since_gc(runtime.heap_id).saturating_sub(charged);
         assert!(grown < 40_000, "{grown}");
+    }
+
+    #[test]
+    fn computed_alignment_uses_flow_names_and_keeps_overflow_modifiers() {
+        let document=Rc::new(RefCell::new(Document::parse(r#"<div id="a" style="place-content: safe flex-start;place-self:end safe flex-end;place-items:flow-end start"></div>"#).unwrap()));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(Stylesheet::parse("").unwrap()),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().sheets_version(),
+            unparsed_sheets: None,
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::default()),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
+        })));
+        let result=runtime.evaluate_script(r#"
+            const el=document.getElementById('a'), cs=getComputedStyle(el);
+            const before=[cs.placeContent,cs.placeSelf,cs.placeItems];
+            void cs.length;
+            before.concat(cs.alignContent,cs.justifyContent,cs.alignSelf,cs.justifySelf,cs.alignItems,cs.justifyItems).join('|')
+        "#).unwrap();
+        assert_eq!(
+            result,
+            "safe flow-start|end safe flow-end|flow-end start|safe flow-start|safe flow-start|end|safe flow-end|flow-end|start"
+        );
     }
 
     #[test]
