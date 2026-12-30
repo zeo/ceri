@@ -958,6 +958,15 @@
 
     runtime.onInstalled = event(installed);
     runtime.onStartup = event(startup);
+    const updateAvailable = new Set();
+    const suspending = new Set();
+    const resumed = new Set();
+    runtime.onUpdateAvailable = event(updateAvailable);
+    runtime.onSuspend = event(suspending);
+    runtime.onSuspendCanceled = event(resumed);
+    listen("updateAvailable", event => fire(updateAvailable, event.payload));
+    listen("suspend", () => fire(suspending));
+    listen("suspendCanceled", () => fire(resumed));
 
     chrome.commands = {
         onCommand: event(commands),

@@ -319,6 +319,36 @@ fn message(worker: &mut ExtensionWorker, id: u64, message: &str) {
 }
 
 #[test]
+fn worker_lifecycle_reports_versions_and_canceled_suspends() {
+    let (mut worker, host) = classic(
+        r#"
+        const log = [];
+        const record = info => log.push(info.version);
+        browser.runtime.onUpdateAvailable.addListener(record);
+        chrome.runtime.onSuspend.addListener(() => {
+            log.push("sleep");
+            chrome.runtime.onUpdateAvailable.removeListener(record);
+        });
+        chrome.runtime.onSuspendCanceled.addListener(() => log.push("wake"));
+        chrome.runtime.onMessage.addListener((_,sender,respond) => respond(log));
+    "#,
+    );
+    worker
+        .dispatch("updateAvailable", r#"{"version":"3.1"}"#)
+        .unwrap();
+    worker.dispatch("suspend", "null").unwrap();
+    worker.dispatch("suspendCanceled", "null").unwrap();
+    worker
+        .dispatch("updateAvailable", r#"{"version":"4"}"#)
+        .unwrap();
+    message(&mut worker, 1, "state");
+    assert_eq!(
+        host.responses.take(),
+        [json!({"id":1,"value":["3.1","sleep","wake"]})]
+    );
+}
+
+#[test]
 fn extension_windows_report_focus_and_bounds_and_support_populated_reads() {
     let (mut worker, host) = classic(
         r#"
