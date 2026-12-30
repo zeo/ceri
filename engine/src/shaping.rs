@@ -14,6 +14,7 @@ pub(crate) struct ShapedGlyph {
     pub(crate) glyph: u16,
     pub(crate) advance: f32,
     pub(crate) offset: f32,
+    pub(crate) rtl_offset: f32,
     pub(crate) y_offset: f32,
     // index of the first character this glyph stands for
     pub(crate) cluster: usize,
@@ -883,7 +884,6 @@ struct ShapingPlan {
     gsub: Option<usize>,
     gsub_lookups: Vec<CachedGsubLookup>,
     indic: Option<IndicPlan>,
-    gpos_has_placement: bool,
     legacy_kern: Option<usize>,
     gpos_lookups: Vec<CachedGposLookup>,
 }
@@ -901,19 +901,6 @@ fn head_bytes<const N: usize>(data: &[u8], offset: usize) -> [u8; N] {
         out[..len].copy_from_slice(&slice[..len]);
     }
     out
-}
-
-fn gpos_subtable_has_placement(data: &[u8], kind: u16, subtable: usize) -> bool {
-    match kind {
-        4..=6 => true,
-        1 => u16_at(data, subtable + 4).is_some_and(|vf| vf & 0x0003 != 0),
-        2 => {
-            let vf1 = u16_at(data, subtable + 4).unwrap_or(0);
-            let vf2 = u16_at(data, subtable + 6).unwrap_or(0);
-            (vf1 & 0x0003 != 0) || (vf2 & 0x0003 != 0)
-        }
-        _ => false,
-    }
 }
 
 fn compile_gsub_lookups(
@@ -1132,7 +1119,6 @@ fn build_shaping_plan(
     };
 
     let mut gpos_has_kern_lookups = false;
-    let mut gpos_has_placement = false;
     let mut gpos_lookups = Vec::new();
     if let Some(gpos_table) = gpos {
         let lookups = feature_lookups(data, (gpos_table, gpos_swaps), scripts, &gpos_features);
@@ -1154,9 +1140,6 @@ fn build_shaping_plan(
                 let filter = gpos_subtable_coverage_filter(data, kind, offset);
                 if filter.is_empty() {
                     continue;
-                }
-                if gpos_subtable_has_placement(data, kind, offset) {
-                    gpos_has_placement = true;
                 }
                 lookup_filter = lookup_filter.union(filter);
                 subtables.push(CachedSubtable { offset, filter });
@@ -1197,7 +1180,6 @@ fn build_shaping_plan(
         gsub,
         gsub_lookups,
         indic,
-        gpos_has_placement,
         legacy_kern,
         gpos_lookups,
     });
@@ -1231,159 +1213,6 @@ struct GlyphPos {
     y_place: f32,
     // (target_index, dx_anchor, dy_anchor) where target_index < self_index
     attach: Option<(usize, f32, f32)>,
-}
-
-struct GlyphOffsetEntry {
-    data_ptr: usize,
-    data_len: usize,
-    sfnt_head: [u8; 64],
-    overrides: Vec<Feature>,
-    glyphs: Vec<u16>,
-    // (x_offset_ltr, x_offset_rtl, y_offset) in font units
-    offsets: Rc<[(f32, f32, f32)]>,
-}
-
-const MAX_GLYPH_OFFSET_ENTRIES: usize = 512;
-
-thread_local! {
-    static ANY_GLYPH_OFFSETS: Cell<bool> = const { Cell::new(false) };
-    static GLYPH_OFFSETS: RefCell<Vec<GlyphOffsetEntry>> = const { RefCell::new(Vec::new()) };
-}
-
-#[inline]
-pub(crate) fn has_any_glyph_offsets() -> bool {
-    ANY_GLYPH_OFFSETS.with(Cell::get)
-}
-
-fn cache_glyph_offsets(data: &[u8], overrides: &[Feature], shaped: &[ShapedGlyph], rtl_x: &[f32]) {
-    ANY_GLYPH_OFFSETS.with(|flag| flag.set(true));
-    let data_ptr = data.as_ptr() as usize;
-    let data_len = data.len();
-    let sfnt_head = head_bytes::<64>(data, 0);
-    let glyphs: Vec<u16> = shaped.iter().map(|g| g.glyph).collect();
-    let offsets: Rc<[(f32, f32, f32)]> = shaped
-        .iter()
-        .zip(rtl_x.iter())
-        .map(|(g, &rx)| (g.offset, rx, g.y_offset))
-        .collect();
-    GLYPH_OFFSETS.with(|table| {
-        let mut table = table.borrow_mut();
-        if let Some(existing) = table.iter_mut().find(|e| {
-            e.data_ptr == data_ptr
-                && e.data_len == data_len
-                && e.sfnt_head == sfnt_head
-                && e.glyphs == glyphs
-                && e.overrides.as_slice() == overrides
-        }) {
-            existing.offsets = offsets;
-            return;
-        }
-        if table.len() >= MAX_GLYPH_OFFSET_ENTRIES {
-            table.remove(0);
-        }
-        table.push(GlyphOffsetEntry {
-            data_ptr,
-            data_len,
-            sfnt_head,
-            overrides: overrides.to_vec(),
-            glyphs,
-            offsets,
-        });
-    });
-}
-
-// returns per-glyph (x_offset, y_offset) in font units for an already-shaped face segment
-pub(crate) fn lookup_glyph_offsets(
-    face: &FontFace,
-    glyph_ids: &[u16],
-    advances: &[f32],
-    overrides: &[Feature],
-    rtl: bool,
-) -> Option<Vec<(f32, f32)>> {
-    if !has_any_glyph_offsets() || glyph_ids.is_empty() {
-        return None;
-    }
-    let data = face.data();
-    let data_ptr = data.as_ptr() as usize;
-    let data_len = data.len();
-    let sfnt_head = head_bytes::<64>(data, 0);
-    if let Some(cached) = GLYPH_OFFSETS.with(|table| {
-        table.borrow().iter().find_map(|e| {
-            (e.data_ptr == data_ptr
-                && e.data_len == data_len
-                && e.sfnt_head == sfnt_head
-                && e.glyphs.as_slice() == glyph_ids
-                && e.overrides.as_slice() == overrides)
-                .then(|| Rc::clone(&e.offsets))
-        })
-    }) {
-        return Some(
-            cached
-                .iter()
-                .map(|&(lx, rx, y)| (if rtl { rx } else { lx }, y))
-                .collect(),
-        );
-    }
-    // fallback if evicted from cache: recompute gpos placement over the already-shaped glyphs
-    let primary_script = if rtl {
-        ScriptHint::Arabic
-    } else {
-        ScriptHint::Latin
-    };
-    let mut plan = build_shaping_plan(face, primary_script, overrides);
-    if !plan.gpos_has_placement && !rtl {
-        let dev = build_shaping_plan(face, ScriptHint::Devanagari, overrides);
-        if dev.gpos_has_placement {
-            plan = dev;
-        }
-    }
-    if !plan.gpos_has_placement {
-        return None;
-    }
-    let shaper = Shaper::new(face);
-    let meta: Vec<Glyph> = glyph_ids
-        .iter()
-        .enumerate()
-        .map(|(cluster, &id)| Glyph {
-            id,
-            cluster,
-            form: Form::None,
-            lig_id: 0,
-            lig_comp: 0,
-            lig_components: 0,
-            indic_cat: IndicCat::Other,
-            indic_pos: IndicPos::Start,
-            indic_mask: 0,
-        })
-        .collect();
-    let mut shaped: Vec<ShapedGlyph> = glyph_ids
-        .iter()
-        .zip(advances.iter())
-        .enumerate()
-        .map(|(cluster, (&glyph, &advance))| ShapedGlyph {
-            glyph,
-            advance,
-            offset: 0.0,
-            y_offset: 0.0,
-            cluster,
-        })
-        .collect();
-    let rtl_x = shaper.apply_gpos(&mut shaped, &meta, &plan, None);
-    let any = shaped
-        .iter()
-        .zip(rtl_x.iter())
-        .any(|(g, &rx)| g.offset != 0.0 || rx != 0.0 || g.y_offset != 0.0);
-    if !any {
-        return None;
-    }
-    cache_glyph_offsets(data, overrides, &shaped, &rtl_x);
-    Some(
-        shaped
-            .iter()
-            .zip(rtl_x.iter())
-            .map(|(g, &rx)| (if rtl { rx } else { g.offset }, g.y_offset))
-            .collect(),
-    )
 }
 
 pub(crate) struct Shaper<'a> {
@@ -1554,20 +1383,13 @@ impl<'a> Shaper<'a> {
                     glyph: glyph.id,
                     advance,
                     offset: 0.0,
+                    rtl_offset: 0.0,
                     y_offset: 0.0,
                     cluster: glyph.cluster,
                 }
             })
             .collect::<Vec<_>>();
-        let rtl_x = self.apply_gpos(&mut shaped, &glyphs, &plan, run_set);
-        if plan.gpos_has_placement
-            && shaped
-                .iter()
-                .zip(rtl_x.iter())
-                .any(|(g, &rx)| g.offset != 0.0 || rx != 0.0 || g.y_offset != 0.0)
-        {
-            cache_glyph_offsets(self.data, overrides, &shaped, &rtl_x);
-        }
+        self.apply_gpos(&mut shaped, &glyphs, &plan, run_set);
         shaped
     }
 
@@ -2758,14 +2580,14 @@ impl<'a> Shaper<'a> {
     }
 
     // applies gpos lookups (single, pair, mark-to-base, mark-to-ligature, mark-to-mark) and
-    // falls back to legacy kern when gpos has no kern feature lookups; returns rtl x offsets
+    // falls back to legacy kern when gpos has no kern feature lookups
     fn apply_gpos(
         &self,
         glyphs: &mut [ShapedGlyph],
         meta: &[Glyph],
         plan: &ShapingPlan,
         precomputed_set: Option<RunGlyphSet>,
-    ) -> Vec<f32> {
+    ) {
         let data = self.data;
         let len = glyphs.len();
         if plan.gpos_lookups.is_empty() {
@@ -2775,7 +2597,7 @@ impl<'a> Shaper<'a> {
                         legacy_kern(data, kern, glyphs[index].glyph, glyphs[index + 1].glyph);
                 }
             }
-            return Vec::new();
+            return;
         }
         let gdef = &plan.gdef;
         let run_set =
@@ -3003,7 +2825,7 @@ impl<'a> Shaper<'a> {
         }
 
         if !any_attached && !any_placed {
-            return Vec::new();
+            return;
         }
 
         // resolve direct placements and mark attachment chains in logical order
@@ -3013,7 +2835,6 @@ impl<'a> Shaper<'a> {
             pen_x.push(cursor);
             cursor += g.advance;
         }
-        let mut rtl_x = vec![0.0_f32; len];
         for i in 0..len {
             let p = pos[i];
             if let Some((target, dx, dy)) = p.attach {
@@ -3022,15 +2843,14 @@ impl<'a> Shaper<'a> {
                 let between_rtl =
                     (pen_x[i] + glyphs[i].advance) - (pen_x[target] + glyphs[target].advance);
                 glyphs[i].offset = glyphs[target].offset + dx - between_ltr + p.x_place;
-                rtl_x[i] = rtl_x[target] + dx + between_rtl + p.x_place;
+                glyphs[i].rtl_offset = glyphs[target].rtl_offset + dx + between_rtl + p.x_place;
                 glyphs[i].y_offset = glyphs[target].y_offset + dy + p.y_place;
             } else {
                 glyphs[i].offset = p.x_place;
-                rtl_x[i] = p.x_place;
+                glyphs[i].rtl_offset = p.x_place;
                 glyphs[i].y_offset = p.y_place;
             }
         }
-        rtl_x
     }
 }
 
@@ -3394,6 +3214,10 @@ fn legacy_kern(data: &[u8], table: usize, first: u16, second: u16) -> f32 {
         None
     };
     lookup().unwrap_or(0.0)
+}
+
+pub(crate) fn joins_letters(ch: char) -> bool {
+    !ch.is_ascii() && matches!(joining_type(ch), Some(b'D' | b'R' | b'L'))
 }
 
 fn joining_type(character: char) -> Option<u8> {
@@ -3987,11 +3811,14 @@ mod tests {
         assert_eq!((shaped[1].offset, shaped[1].y_offset), (-400.0, 200.0));
         // mark 3 stacked onto mark 2: mark2(-400, 200) + (100-50, 250-0) = (-350, +450)
         assert_eq!((shaped[2].offset, shaped[2].y_offset), (-350.0, 450.0));
+        assert_eq!((shaped[1].rtl_offset, shaped[2].rtl_offset), (200.0, 250.0));
 
         // turning off mark disables marktobase while keeping mark2 relative to mark1
         let no_mark = shaper.shape(&['a', '\u{0301}', '\u{0304}'], &[(*b"mark", 0)]);
         assert_eq!((no_mark[1].offset, no_mark[1].y_offset), (0.0, 0.0));
         assert_eq!((no_mark[2].offset, no_mark[2].y_offset), (50.0, 250.0));
+        assert_eq!((no_mark[1].rtl_offset, no_mark[2].rtl_offset), (0.0, 50.0));
+        assert_eq!((shaped[1].offset, shaped[1].rtl_offset), (-400.0, 200.0));
 
         // gpos tnum singlepos adjusts advance and x_place when enabled
         let normal_one = shaper.shape(&['1'], &[]);
@@ -4432,40 +4259,5 @@ mod tests {
             .map(|g| g.glyph)
             .collect();
         assert_eq!(gids, vec![1, 4]);
-    }
-
-    #[test]
-    fn glyph_offset_cache_rejects_recycled_pointer_with_different_sfnt_head() {
-        let mut buf = vec![0x11_u8; 128];
-        let shaped = [ShapedGlyph {
-            glyph: 7,
-            advance: 500.0,
-            offset: 25.0,
-            y_offset: 120.0,
-            cluster: 0,
-        }];
-        cache_glyph_offsets(&buf, &[], &shaped, &[25.0]);
-        let ptr = buf.as_ptr() as usize;
-        let len = buf.len();
-        let has_hit = |data: &[u8]| {
-            let head = head_bytes::<64>(data, 0);
-            GLYPH_OFFSETS.with(|table| {
-                table.borrow().iter().any(|e| {
-                    e.data_ptr == ptr
-                        && e.data_len == len
-                        && e.sfnt_head == head
-                        && e.glyphs.as_slice() == [7]
-                        && e.overrides.is_empty()
-                })
-            })
-        };
-        assert!(has_hit(&buf));
-
-        // mutate sfnt header in place at the exact same pointer and length
-        buf[0] = 0x22;
-        assert!(
-            !has_hit(&buf),
-            "recycled buffer with different sfnt header must miss cache"
-        );
     }
 }

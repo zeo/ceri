@@ -7261,202 +7261,37 @@ pub(crate) fn run_clusters(run: &TextRun, fonts: &crate::font::FontSet) -> Vec<R
             visual_right: run.width,
         }];
     }
-    let grapheme_ends = grapheme_boundaries(&run.text);
-    if fonts.is_builtin() {
-        let mut logical: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(grapheme_ends.len());
-        let unit_adv = crate::font::builtin_advance(run.font_size) + run.letter_spacing;
-        let mut byte_start = 0;
-        let mut u16_pos = 0;
-        let mut x = 0.0_f32;
-        for byte_end in grapheme_ends {
-            let slice = &run.text[byte_start..byte_end];
-            let mut n_chars = 0usize;
-            let mut u16_len = 0usize;
-            for ch in slice.chars() {
-                n_chars += 1;
-                u16_len += ch.len_utf16();
-            }
-            let adv = n_chars as f32 * unit_adv;
-            logical.push((u16_pos, u16_pos + u16_len, x, x + adv));
-            x += adv;
-            u16_pos += u16_len;
-            byte_start = byte_end;
-        }
-        let total = x;
-        return logical
-            .into_iter()
-            .map(|(u0, u1, l0, l1)| {
-                let (visual_left, visual_right) = if run.rtl {
-                    ((total - l1).max(0.0), (total - l0).max(0.0))
-                } else {
-                    (l0, l1)
-                };
-                RunCluster {
-                    utf16_start: u0,
-                    utf16_end: u1,
-                    visual_left,
-                    visual_right,
-                }
-            })
-            .collect();
-    }
-
     let shaped_text: std::borrow::Cow<'_, str> = if run.rtl {
         std::borrow::Cow::Owned(run.text.chars().map(mirrored).collect())
     } else {
         std::borrow::Cow::Borrowed(run.text.as_str())
     };
-    let characters: Vec<char> = shaped_text.chars().collect();
-    let mut char_utf16 = Vec::with_capacity(characters.len() + 1);
-    let mut u16_acc = 0usize;
-    for &ch in &characters {
-        char_utf16.push(u16_acc);
-        u16_acc += ch.len_utf16();
-    }
-    char_utf16.push(u16_acc);
-
-    // map each char index to its grapheme cluster id so combining marks without gsub stay atomic
-    let mut char_grapheme = vec![0usize; characters.len()];
-    {
-        let mut ci = 0usize;
-        let mut byte_pos = 0usize;
-        for (gid, &byte_end) in grapheme_ends.iter().enumerate() {
-            let count = run.text[byte_pos..byte_end].chars().count();
-            for _ in 0..count {
-                if ci < char_grapheme.len() {
-                    char_grapheme[ci] = gid;
-                    ci += 1;
-                }
-            }
-            byte_pos = byte_end;
-        }
-    }
-
-    let features = run.font.features.overrides(run.letter_spacing == 0.0);
-    let mut faces: Vec<Option<crate::font::ChosenFace>> = Vec::with_capacity(characters.len());
-    for (index, &ch) in characters.iter().enumerate() {
-        let face =
-            if (crate::color_glyph::is_variation_selector(ch) || ch == '\u{200D}') && index > 0 {
-                faces[index - 1].clone()
-            } else {
-                fonts.face_for(ch, run.font_stack, run.font)
-            };
-        faces.push(face);
-    }
-
-    let mut raw_glyphs: Vec<(usize, f32, f32)> = Vec::with_capacity(characters.len());
-    let mut x = 0.0_f32;
-    let mut seg_start = 0;
-    while seg_start < characters.len() {
-        let chosen = faces[seg_start].clone();
-        let mut seg_end = seg_start + 1;
-        while seg_end < characters.len() {
-            let same = match (&chosen, &faces[seg_end]) {
-                (Some(l), Some(r)) => {
-                    Rc::ptr_eq(&l.face, &r.face)
-                        && l.synthetic_bold == r.synthetic_bold
-                        && l.synthetic_italic == r.synthetic_italic
-                }
-                (None, None) => true,
-                _ => false,
-            };
-            if !same {
-                break;
-            }
-            seg_end += 1;
-        }
-        let mut visible = Vec::with_capacity(seg_end - seg_start);
-        let mut visible_to_char = Vec::with_capacity(seg_end - seg_start);
-        for (offset, &ch) in characters[seg_start..seg_end].iter().enumerate() {
-            if !crate::color_glyph::is_variation_selector(ch) {
-                visible.push(ch);
-                visible_to_char.push(seg_start + offset);
-            }
-        }
-        match chosen {
-            Some(chosen) => {
-                let scale = run.font_size / chosen.face.units_per_em();
-                for shaped in crate::shaping::Shaper::new(&chosen.face).shape(&visible, &features) {
-                    let ci = visible_to_char
-                        .get(shaped.cluster)
-                        .copied()
-                        .unwrap_or(seg_start);
-                    let adv = shaped.advance * scale + run.letter_spacing;
-                    raw_glyphs.push((ci, x, x + adv));
-                    x += adv;
-                }
-            }
-            None => {
-                let adv = crate::font::builtin_advance(run.font_size) + run.letter_spacing;
-                for &ci in &visible_to_char {
-                    raw_glyphs.push((ci, x, x + adv));
-                    x += adv;
-                }
-            }
-        }
-        seg_start = seg_end;
-    }
-    let total = x;
-    if raw_glyphs.is_empty() {
-        return vec![RunCluster {
-            utf16_start: 0,
-            utf16_end: u16_acc,
-            visual_left: 0.0,
-            visual_right: 0.0,
-        }];
-    }
-
-    // merge glyphs sharing the same opentype cluster index, then coalesce inside grapheme clusters
-    raw_glyphs.sort_by_key(|&(ci, _, _)| ci);
-    let mut by_cluster: Vec<(usize, usize, f32, f32)> = Vec::new();
-    for (ci, g0, g1) in raw_glyphs {
-        if let Some(last) = by_cluster.last_mut()
-            && last.0 == ci
-        {
-            last.2 = last.2.min(g0);
-            last.3 = last.3.max(g1);
-        } else {
-            by_cluster.push((ci, ci + 1, g0, g1));
-        }
-    }
-    for i in 0..by_cluster.len() {
-        let next_ci = by_cluster
-            .get(i + 1)
-            .map_or(characters.len(), |&(next, _, _, _)| next);
-        by_cluster[i].1 = next_ci.max(by_cluster[i].0 + 1);
-    }
-    if let Some(first) = by_cluster.first_mut() {
-        first.0 = 0;
-    }
-
-    let mut merged: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(by_cluster.len());
-    for (c0, c1, l0, l1) in by_cluster {
-        if let Some(prev) = merged.last_mut()
-            && prev.1 > 0
-            && c0 < char_grapheme.len()
-            && char_grapheme[prev.1 - 1] == char_grapheme[c0]
-        {
-            prev.1 = c1;
-            prev.2 = prev.2.min(l0);
-            prev.3 = prev.3.max(l1);
-        } else {
-            merged.push((c0, c1, l0, l1));
-        }
-    }
-
-    merged
+    let shaped = fonts.shape(
+        &shaped_text,
+        run.font_stack,
+        run.font_size,
+        run.font,
+        run.letter_spacing == 0.0,
+    );
+    let total = shaped.width + run.letter_spacing * shaped.glyphs.len() as f32;
+    let mut at = 0;
+    shaped
+        .clusters(&shaped_text, run.letter_spacing)
         .into_iter()
-        .map(|(c0, c1, l0, l1)| {
-            let u0 = char_utf16[c0.min(characters.len())];
-            let u1 = char_utf16[c1.min(characters.len())];
+        .map(|cluster| {
+            let utf16_start = at;
+            at += shaped_text[cluster.bytes].encode_utf16().count();
             let (visual_left, visual_right) = if run.rtl {
-                ((total - l1).max(0.0), (total - l0).max(0.0))
+                (
+                    (total - cluster.right).max(0.0),
+                    (total - cluster.left).max(0.0),
+                )
             } else {
-                (l0, l1)
+                (cluster.left, cluster.right)
             };
             RunCluster {
-                utf16_start: u0,
-                utf16_end: u1,
+                utf16_start,
+                utf16_end: at,
                 visual_left,
                 visual_right,
             }

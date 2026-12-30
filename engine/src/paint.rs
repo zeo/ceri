@@ -17153,13 +17153,6 @@ fn paint_outline_text_colored(
         run.font,
         run.letter_spacing == 0.0,
     );
-    let gpos_offsets = crate::font::glyph_offsets(
-        &shaped.glyphs,
-        device_size,
-        run.font.features,
-        run.letter_spacing == 0.0,
-        run.rtl,
-    );
     let spacing = run.letter_spacing * scale;
     let total = shaped.width + spacing * shaped.glyphs.len() as f32;
     let gamma = text_gamma_table(color);
@@ -17178,7 +17171,7 @@ fn paint_outline_text_colored(
         let Some(face) = &glyph.face else {
             continue;
         };
-        let (gx_off, gy_off) = gpos_offsets.as_ref().map_or((0.0, 0.0), |offs| offs[index]);
+        let (gx_off, gy_off) = shaped.offset(index, run.rtl);
         let offset = glyph.x + spacing * index as f32;
         // right-to-left glyphs are laid from the run's right edge leftward
         let x = if run.rtl {

@@ -24127,6 +24127,40 @@ b</code></pre>
     }
 
     #[test]
+    fn svg_measurements_follow_graphemes_within_each_span() {
+        let found = logged(
+            r#"<svg width="300" height="100">
+            <text id="line" x="10" y="24">A<tspan id="part">e&#x301;&#x1f603;</tspan>B</text>
+            <text id="rtl" x="10" y="64">&#x5e9;&#x5dc;&#x5d5;&#x5dd;</text>
+            </svg>"#,
+            r#"
+            const byId=id=>document.getElementById(id);
+            const span=byId('part'),line=byId('line'),rtl=byId('rtl');
+            console.log(line.getNumberOfChars(),span.getNumberOfChars(),rtl.getNumberOfChars());
+            for(const i of [0,2]){
+                const n=span.getSubStringLength(i,1);
+                console.log(n>0,span.getSubStringLength(i+1,1)===n,span.getSubStringLength(i,2)===n,
+                  span.getStartPositionOfChar(i).x===span.getStartPositionOfChar(i+1).x);
+            }
+            console.log(rtl.getStartPositionOfChar(0).x>rtl.getEndPositionOfChar(0).x,
+              rtl.getStartPositionOfChar(0).x>rtl.getStartPositionOfChar(3).x);
+            span.textContent='x';
+            console.log(span.getNumberOfChars(),line.getNumberOfChars(),rtl.getNumberOfChars());
+            "#,
+        );
+        assert_eq!(
+            found,
+            [
+                "6 4 4",
+                "true true true true",
+                "true true true true",
+                "true true",
+                "1 3 4"
+            ]
+        );
+    }
+
+    #[test]
     fn parts_of_an_svg_text_and_empty_elements_have_boxes_of_their_own() {
         let found = logged(
             r##"<style>*{margin:0}svg{font:20px monospace}</style>

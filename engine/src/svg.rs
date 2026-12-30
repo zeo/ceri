@@ -1740,44 +1740,28 @@ fn span_width(width: f32, scale: f32) -> f32 {
 
 fn spaced_run(text: &str, style: &Style, font_size: f32) -> Rc<crate::font::ShapedRun> {
     let spacing = |length: Length| length.resolve(font_size, font_size).unwrap_or(0.0);
-    let (letters, words) = (spacing(style.letter_spacing), spacing(style.word_spacing));
-    let run = crate::font::active_fonts().shape(
+    crate::font::active_fonts().shape_line(
         text,
         style.font_family,
         font_size,
         crate::layout::font_style(style, font_size),
-        letters == 0.0,
-    );
-    if letters == 0.0 && words == 0.0 {
-        return run;
-    }
-    let mut glyphs = run.glyphs.clone();
-    let one_each = text.chars().count() == glyphs.len();
-    let mut characters = text.chars();
-    let mut added = 0.0;
-    for glyph in &mut glyphs {
-        let space = one_each && matches!(characters.next(), Some(' ' | '\u{a0}'));
-        let room = letters + if space { words } else { 0.0 };
-        glyph.x += added;
-        glyph.advance += room;
-        added += room;
-    }
-    Rc::new(crate::font::ShapedRun {
-        glyphs,
-        width: run.width + added,
-    })
+        crate::font::LineOptions {
+            rtl: style.rtl,
+            letter_spacing: spacing(style.letter_spacing),
+            word_spacing: spacing(style.word_spacing),
+            split_words: false,
+        },
+    )
 }
 
 fn append_shaped_run(
     path: &mut Vec<Segment>,
     run: &crate::font::ShapedRun,
     font_size: f32,
-    features: crate::font::FontFeatures,
     origin: Point,
     track: Option<&Track>,
     scale: f32,
 ) -> Option<Extent> {
-    let offsets = crate::font::glyph_offsets(&run.glyphs, font_size, features, true, false);
     let mut ink = None;
     let fonts = crate::font::active_fonts();
     let size = crate::font::pixel_size(font_size * scale);
@@ -1792,7 +1776,7 @@ fn append_shaped_run(
         let Some(chosen) = &glyph.face else {
             continue;
         };
-        let (ox, oy) = offsets.as_ref().map_or((0.0, 0.0), |o| o[index]);
+        let (ox, oy) = run.offset(index, glyph.rtl);
         let left = origin.0 + glyph.x + ox;
         let base_y = origin.1 - oy;
         if track.is_none()
@@ -1821,6 +1805,11 @@ fn append_shaped_run(
 }
 
 fn resolve_text_anchor(document: &Document, node: NodeId, style: &Style) -> u8 {
+    let anchor = text_anchor(document, node, style);
+    if style.rtl { 2 - anchor } else { anchor }
+}
+
+fn text_anchor(document: &Document, node: NodeId, style: &Style) -> u8 {
     if style.svg.extras != 0 {
         let a = style.svg.extras().text_anchor;
         if a != 0 {
@@ -1889,15 +1878,7 @@ fn text_path(
         _ => x,
     };
     let mut path = Vec::new();
-    let ink = append_shaped_run(
-        &mut path,
-        &run,
-        font_size,
-        font.features,
-        (start, y),
-        None,
-        scale,
-    );
+    let ink = append_shaped_run(&mut path, &run, font_size, (start, y), None, scale);
     let cell = text_cell(&metrics, (start, y), width, ink);
     let characters = run_characters(&text, &run, style, font_size, (start, y), scale);
     Some((Rc::from(path), cell, characters))
@@ -1911,6 +1892,7 @@ pub(crate) struct Character {
     pub(crate) top: f32,
     pub(crate) advance: f32,
     overlap: f32,
+    rtl: bool,
     pub(crate) height: f32,
     // moves it from the straight line it is measured on to the path its text follows
     pub(crate) turn: Affine,
@@ -1930,7 +1912,12 @@ impl Character {
     }
 
     pub(crate) fn point(&self, along: f32) -> Point {
-        map(self.turn, (self.x + along, self.baseline))
+        let at = if self.rtl {
+            self.advance - along
+        } else {
+            along
+        };
+        map(self.turn, (self.x + at, self.baseline))
     }
 
     pub(crate) fn contains(&self, point: Point) -> bool {
@@ -1974,33 +1961,52 @@ fn run_characters(
     let metrics = crate::layout::style_metrics(style, font_size);
     let top = baseline - metrics.ascent();
     let height = metrics.content_height();
-    let one_each = text.chars().count() == run.glyphs.len();
-    let mut left = 0.0;
     let mut characters = Vec::with_capacity(text.len());
-    for (index, (start, character)) in text.char_indices().enumerate() {
-        // a ligature or a mark leaves fewer or more glyphs than characters
-        let (at, right) = if one_each {
-            let glyph = &run.glyphs[index];
-            (glyph.x, glyph.x + glyph.advance)
-        } else {
-            let before = &text[..start + character.len_utf8()];
-            (left, spaced_run(before, style, font_size).width)
+    let floor = |value: f32| (value * (scale * 64.0)).floor() / (scale * 64.0);
+    for cluster in run.clusters(text, 0.0) {
+        let s = &text[cluster.bytes];
+        let rtl = cluster.rtl;
+        let mut emit = |piece: &str, at: f32, right: f32| {
+            let start = floor(at);
+            let edge = span_width(right, scale);
+            let advance = edge - start;
+            let overlap = if rtl {
+                edge - floor(right)
+            } else {
+                span_width(at, scale) - start
+            };
+            for unit in 0..piece.encode_utf16().count() {
+                characters.push(Character {
+                    x: x + start,
+                    baseline,
+                    top,
+                    advance,
+                    overlap: if unit == 0 { overlap } else { advance },
+                    height,
+                    rtl,
+                    turn: IDENTITY,
+                });
+            }
         };
-        left = right;
-        let start = (at * (scale * 64.0)).floor() / (scale * 64.0);
-        let edge = span_width(right, scale);
-        let overlap = span_width(at, scale) - start;
-        for unit in 0..character.len_utf16() {
-            let second = unit == 1;
-            characters.push(Character {
-                x: x + if second { edge } else { start },
-                baseline,
-                top,
-                advance: if second { 0.0 } else { edge - start },
-                overlap: if second { 0.0 } else { overlap },
-                height,
-                turn: IDENTITY,
-            });
+        if s.len() == 1 || s.chars().nth(1).is_none() {
+            emit(s, cluster.left, cluster.right);
+            continue;
+        }
+        // a ligature shares its advance among graphemes, one grapheme can span several utf-16 units
+        let ends = crate::linebreak::grapheme_boundaries(s);
+        let count = ends.len();
+        let boundary = |i: usize| {
+            if i == count {
+                cluster.right
+            } else {
+                cluster.left + (cluster.right - cluster.left) * i as f32 / count as f32
+            }
+        };
+        let mut start = 0;
+        for (i, end) in ends.into_iter().enumerate() {
+            let slot = if rtl { count - i - 1 } else { i };
+            emit(&s[start..end], boundary(slot), boundary(slot + 1));
+            start = end;
         }
     }
     characters
@@ -2602,8 +2608,8 @@ pub(crate) struct Scene {
     // each shape's outline in its own user space, with that space's matrix; a use owns what
     // it copies
     outlines: Vec<(NodeId, Rc<[Segment]>, Affine)>,
-    // each character of the texts, by the text node or element holding it
-    characters: Vec<(NodeId, Character)>,
+    characters: Vec<Character>,
+    text_ranges: HashMap<NodeId, std::ops::Range<usize>>,
     // embedded foreignObject layout subtrees for dom box geometry queries
     foreign_objects: Vec<ForeignObjectItem>,
     // what takes the pointer, in the order it paints
@@ -2650,13 +2656,10 @@ impl Scene {
             })
     }
 
-    // the characters of a text element or a part of one, in order
-    pub(crate) fn characters(&self, document: &Document, node: NodeId) -> Vec<Character> {
-        self.characters
-            .iter()
-            .filter(|(owner, _)| document.is_inclusive_ancestor(node, *owner))
-            .map(|(_, character)| character.clone())
-            .collect()
+    pub(crate) fn characters(&self, node: NodeId) -> &[Character] {
+        self.text_ranges
+            .get(&node)
+            .map_or(&[], |range| &self.characters[range.clone()])
     }
 
     // the matrix from an element's user space to the border box corner, worked out from the
@@ -3062,6 +3065,21 @@ pub(crate) fn build_with_foreign(
         foreign_objects = walk.foreign_objects;
         hits = walk.hits;
     }
+    let mut text_ranges = HashMap::<NodeId, std::ops::Range<usize>>::default();
+    let mut first = 0;
+    for group in characters.chunk_by(|a, b| a.0 == b.0) {
+        let end = first + group.len();
+        let mut parent = Some(group[0].0);
+        while let Some(node) = parent {
+            text_ranges.entry(node).or_insert(first..end).end = end;
+            if node == root || document.element(node).is_some_and(|el| el.name == "text") {
+                break;
+            }
+            parent = document.parent(node);
+        }
+        first = end;
+    }
+    let characters = characters.into_iter().map(|(_, ch)| ch).collect();
     Scene {
         viewport,
         items,
@@ -3069,6 +3087,7 @@ pub(crate) fn build_with_foreign(
         frames,
         outlines,
         characters,
+        text_ranges,
         foreign_objects,
         hits,
         spill,
@@ -3995,11 +4014,10 @@ fn render_text(
         for span in chunk {
             cx += span.dx;
             cy += span.dy;
-            let font = crate::layout::font_style(&span.style, span.font_size);
             let run = spaced_run(&span.text, &span.style, span.font_size);
             let span_x = cx;
             cx += span_width(run.width, scale);
-            shaped_runs.push((span, run, font.features, span_x, cy));
+            shaped_runs.push((span, run, span_x, cy));
         }
         let chunk_width = (cx - start_x).max(0.0);
         let anchor_shift = match chunk[0].anchor {
@@ -4013,7 +4031,7 @@ fn render_text(
         // last letter drawn when there is no path
         let mut moved = (0.0, 0.0);
         let mut left: Option<Point> = None;
-        for (span, run, features, span_x, span_y) in shaped_runs {
+        for (span, run, span_x, span_y) in shaped_runs {
             let track = match span.follows.as_deref() {
                 Some(Following(track)) => {
                     let end = track
@@ -4043,7 +4061,6 @@ fn render_text(
                 &mut segs,
                 &run,
                 span.font_size,
-                features,
                 (span_x + anchor_shift, base_y),
                 track,
                 scale,

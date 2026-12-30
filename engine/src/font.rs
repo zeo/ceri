@@ -1361,65 +1361,161 @@ const MAX_SHAPED_RUNS: usize = 16_384;
 // from the run's start and its advance, in pixels
 #[derive(Clone)]
 pub(crate) struct RunGlyph {
+    pub(crate) cluster: u32,
+    pub(crate) rtl: bool,
     pub(crate) face: Option<ChosenFace>,
     pub(crate) glyph: u16,
     pub(crate) x: f32,
     pub(crate) advance: f32,
 }
 
+#[derive(Default)]
 pub(crate) struct ShapedRun {
+    offsets: Vec<[f32; 3]>,
     pub(crate) glyphs: Vec<RunGlyph>,
     pub(crate) width: f32,
 }
 
-pub(crate) fn glyph_offsets(
-    glyphs: &[RunGlyph],
-    device_size: f32,
-    features: FontFeatures,
-    ligatures: bool,
-    rtl: bool,
-) -> Option<Vec<(f32, f32)>> {
-    if glyphs.is_empty() || !crate::shaping::has_any_glyph_offsets() {
-        return None;
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LineOptions {
+    pub(crate) rtl: bool,
+    pub(crate) letter_spacing: f32,
+    pub(crate) word_spacing: f32,
+    pub(crate) split_words: bool,
+}
+
+pub(crate) struct Cluster {
+    pub(crate) bytes: std::ops::Range<usize>,
+    pub(crate) left: f32,
+    pub(crate) right: f32,
+    pub(crate) rtl: bool,
+}
+
+impl ShapedRun {
+    pub(crate) fn offset(&self, index: usize, rtl: bool) -> (f32, f32) {
+        self.offsets
+            .get(index)
+            .map_or((0.0, 0.0), |pos| (pos[usize::from(rtl)], pos[2]))
     }
-    let overrides = features.overrides(ligatures);
-    let mut out = vec![(0.0_f32, 0.0_f32); glyphs.len()];
-    let mut any = false;
-    let mut start = 0;
-    while start < glyphs.len() {
-        let Some(chosen) = &glyphs[start].face else {
-            start += 1;
-            continue;
-        };
-        let mut end = start + 1;
-        while end < glyphs.len()
-            && glyphs[end]
-                .face
-                .as_ref()
-                .is_some_and(|next| Rc::ptr_eq(&chosen.face, &next.face))
-        {
-            end += 1;
+
+    fn extend(&mut self, part: &Self, first: usize) {
+        let start = self.glyphs.len();
+        if !part.offsets.is_empty() {
+            self.offsets.resize(start, [0.0; 3]);
+            self.offsets.extend_from_slice(&part.offsets);
         }
-        let scale = device_size / chosen.face.units_per_em();
-        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-        let ids: Vec<u16> = glyphs[start..end].iter().map(|g| g.glyph).collect();
-        let advs: Vec<f32> = glyphs[start..end]
-            .iter()
-            .map(|g| g.advance * inv_scale)
-            .collect();
-        if let Some(seg) =
-            crate::shaping::lookup_glyph_offsets(&chosen.face, &ids, &advs, &overrides, rtl)
+        self.glyphs
+            .extend(part.glyphs.iter().cloned().map(|mut glyph| {
+                glyph.x += self.width;
+                glyph.cluster += first as u32;
+                glyph
+            }));
+        self.width += part.width;
+    }
+
+    fn add_spacing(
+        &mut self,
+        first: usize,
+        base: usize,
+        text: &str,
+        options: LineOptions,
+        split: bool,
+    ) {
+        let glyphs = &mut self.glyphs[first..];
+        let mut before = Vec::with_capacity(text.len() + 1);
+        let mut start = 0;
+        let mut added = 0.0;
+        for end in crate::linebreak::grapheme_boundaries(text) {
+            let piece = &text[start..end];
+            before.extend(piece.chars().map(|_| added));
+            let ch = piece.chars().next().unwrap();
+            if !matches!(ch, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}')
+                && !crate::shaping::joins_letters(ch)
+            {
+                added += options.letter_spacing;
+            }
+            if ch == '\u{a0}' || (!split && ch == ' ') {
+                added += options.word_spacing;
+            }
+            start = end;
+        }
+        before.push(added);
+        for i in 0..glyphs.len() {
+            let extra = |g: &RunGlyph| before[g.cluster as usize - base];
+            let left = extra(&glyphs[i]);
+            let right = glyphs.get(i + 1).map_or(added, extra);
+            glyphs[i].x += left;
+            glyphs[i].advance += right - left;
+        }
+        self.width += added;
+    }
+
+    pub(crate) fn clusters(&self, text: &str, spacing: f32) -> Vec<Cluster> {
+        if text.is_ascii()
+            && self.glyphs.len() == text.len()
+            && self
+                .glyphs
+                .iter()
+                .enumerate()
+                .all(|(i, g)| g.cluster as usize == i)
         {
-            for (dst, (ox, oy)) in out[start..end].iter_mut().zip(seg) {
-                if ox != 0.0 || oy != 0.0 {
-                    *dst = (ox * scale, oy * scale);
-                    any = true;
-                }
+            return self
+                .glyphs
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let left = g.x + i as f32 * spacing;
+                    Cluster {
+                        bytes: i..i + 1,
+                        left,
+                        right: left + g.advance + spacing,
+                        rtl: g.rtl,
+                    }
+                })
+                .collect();
+        }
+        let ends = crate::linebreak::grapheme_boundaries(text);
+        let mut ids = Vec::with_capacity(text.len());
+        let mut pos = 0;
+        for (i, &end) in ends.iter().enumerate() {
+            ids.extend(text[pos..end].chars().map(|_| i));
+            pos = end;
+        }
+        let mut spans = vec![None; ends.len()];
+        for (i, glyph) in self.glyphs.iter().enumerate() {
+            let Some(&group) = ids.get(glyph.cluster as usize) else {
+                continue;
+            };
+            let start = glyph.x + i as f32 * spacing;
+            let end = start + glyph.advance + spacing;
+            let (left, right, _) = spans[group].get_or_insert((start, end, glyph.rtl));
+            *left = left.min(start);
+            *right = right.max(end);
+        }
+        let mut clusters = Vec::<Cluster>::with_capacity(ends.len());
+        for (end, span) in ends.into_iter().zip(spans) {
+            if let Some((left, right, rtl)) = span {
+                let start = clusters.last().map_or(0, |group| group.bytes.end);
+                clusters.push(Cluster {
+                    bytes: start..end,
+                    left,
+                    right,
+                    rtl,
+                });
+            } else if let Some(group) = clusters.last_mut() {
+                group.bytes.end = end;
             }
         }
-        start = end;
+        if clusters.is_empty() && !text.is_empty() {
+            clusters.push(Cluster {
+                bytes: 0..text.len(),
+                left: 0.0,
+                right: 0.0,
+                rtl: false,
+            });
+        }
+        clusters
     }
-    any.then_some(out)
 }
 
 type ShapeKey = (String, FontStack, u32, FontStyle, bool);
@@ -2636,6 +2732,105 @@ impl FontSet {
 
     // the glyphs a run of text draws as, with ligatures when allowed and kerning, positioned in
     // logical order from the run's start
+    pub(crate) fn shape_line(
+        &self,
+        text: &str,
+        stack: FontStack,
+        size: f32,
+        style: FontStyle,
+        options: LineOptions,
+    ) -> Rc<ShapedRun> {
+        let shape =
+            |part: &str| self.shape(part, stack, size, style, options.letter_spacing == 0.0);
+        let bidi = crate::dom::text_has_bidi_trigger(text);
+        let split = options.split_words && !bidi && text.contains(' ');
+        let spaced = options.letter_spacing != 0.0 || options.word_spacing != 0.0;
+        if !bidi && !split && !spaced {
+            return shape(text);
+        }
+
+        let mut line = ShapedRun::default();
+        if bidi {
+            let (_, levels) = crate::bidi::resolve_levels(text, Some(u8::from(options.rtl)));
+            let mut pieces = Vec::new();
+            let mut runs = Vec::new();
+            let mut start = 0;
+            let mut bytes = 0;
+            while start < levels.len() {
+                let level = levels[start];
+                let rtl = level % 2 == 1;
+                let mut end = start + 1;
+                while end < levels.len() && levels[end] == level {
+                    end += 1;
+                }
+                let count = end - start;
+                let byte_end = text[bytes..]
+                    .char_indices()
+                    .nth(count)
+                    .map_or(text.len(), |(i, _)| bytes + i);
+                let part = &text[bytes..byte_end];
+                let mirrored;
+                let logical = if rtl {
+                    mirrored = part.chars().map(crate::bidi::mirrored).collect::<String>();
+                    &mirrored
+                } else {
+                    part
+                };
+                let run = shape(logical);
+                let first = line.glyphs.len();
+                let previous = line.width;
+                line.extend(&run, start);
+                if spaced {
+                    line.add_spacing(first, start, part, options, false);
+                }
+                runs.push(level);
+                pieces.push((first..line.glyphs.len(), previous, line.width - previous));
+                bytes = byte_end;
+                start = end;
+            }
+            let mut x = 0.0;
+            for i in crate::bidi::visual_order(&runs) {
+                let (range, left, width) = &pieces[i];
+                let rtl = runs[i] % 2 == 1;
+                for g in &mut line.glyphs[range.clone()] {
+                    g.rtl = rtl;
+                    let local = g.x - left;
+                    g.x = x + if rtl {
+                        width - local - g.advance
+                    } else {
+                        local
+                    };
+                }
+                x += width;
+            }
+        } else {
+            if split {
+                let space = shape(" ");
+                let mut start = 0;
+                let mut first = 0;
+                for (end, _) in text.match_indices(' ') {
+                    if end > start {
+                        let part = &text[start..end];
+                        line.extend(&shape(part), first);
+                        first += part.chars().count();
+                    }
+                    line.extend(&space, first);
+                    first += 1;
+                    start = end + 1;
+                }
+                if start < text.len() {
+                    line.extend(&shape(&text[start..]), first);
+                }
+            } else {
+                line.extend(&shape(text), 0);
+            }
+            if spaced {
+                line.add_spacing(0, 0, text, options, split);
+            }
+        }
+        Rc::new(line)
+    }
+
     pub(crate) fn shape(
         &self,
         text: &str,
@@ -2691,6 +2886,7 @@ impl FontSet {
             faces.push(face);
         }
         let mut glyphs = Vec::with_capacity(characters.len());
+        let mut offsets = Vec::new();
         let mut x = 0.0;
         let mut start = 0;
         while start < characters.len() {
@@ -2718,23 +2914,28 @@ impl FontSet {
                     let scale = size / chosen.face.units_per_em();
                     // variation selectors only choose the face and take no room
                     let run_chars = &characters[start..end];
+                    let mut origins = Vec::new();
                     let filtered;
                     let visible = if run_chars
                         .iter()
-                        .any(|&character| crate::color_glyph::is_variation_selector(character))
+                        .copied()
+                        .any(crate::color_glyph::is_variation_selector)
                     {
                         filtered = run_chars
                             .iter()
-                            .copied()
-                            .filter(|&character| {
-                                !crate::color_glyph::is_variation_selector(character)
+                            .enumerate()
+                            .filter_map(|(i, &ch)| {
+                                if crate::color_glyph::is_variation_selector(ch) {
+                                    return None;
+                                }
+                                origins.push(i);
+                                Some(ch)
                             })
                             .collect::<Vec<_>>();
                         filtered.as_slice()
                     } else {
                         run_chars
                     };
-                    // what an @font-face rule asks for gives way to all the text asks for
                     let combined;
                     let set = if chosen.face.features == FontFeatureSettings::default()
                         && features.is_empty()
@@ -2748,7 +2949,25 @@ impl FontSet {
                     };
                     for shaped in crate::shaping::Shaper::new(&chosen.face).shape(visible, set) {
                         let advance = shaped.advance * scale;
+                        if shaped.offset != 0.0
+                            || shaped.rtl_offset != 0.0
+                            || shaped.y_offset != 0.0
+                        {
+                            offsets.resize(glyphs.len(), [0.0; 3]);
+                            offsets.push([
+                                shaped.offset * scale,
+                                shaped.rtl_offset * scale,
+                                shaped.y_offset * scale,
+                            ]);
+                        }
                         glyphs.push(RunGlyph {
+                            cluster: (start
+                                + origins
+                                    .get(shaped.cluster)
+                                    .copied()
+                                    .unwrap_or(shaped.cluster))
+                                as u32,
+                            rtl: false,
                             face: Some(chosen.clone()),
                             glyph: shaped.glyph,
                             x,
@@ -2758,11 +2977,13 @@ impl FontSet {
                     }
                 }
                 None => {
-                    let visible = characters[start..end].iter().filter(|&&character| {
-                        !crate::color_glyph::is_variation_selector(character)
-                    });
-                    for _ in visible {
+                    for (offset, &ch) in characters[start..end].iter().enumerate() {
+                        if crate::color_glyph::is_variation_selector(ch) {
+                            continue;
+                        }
                         glyphs.push(RunGlyph {
+                            cluster: (start + offset) as u32,
+                            rtl: false,
                             face: None,
                             glyph: 0,
                             x,
@@ -2774,7 +2995,11 @@ impl FontSet {
             }
             start = end;
         }
-        let run = Rc::new(ShapedRun { glyphs, width: x });
+        let run = Rc::new(ShapedRun {
+            glyphs,
+            width: x,
+            offsets,
+        });
         let answers = self.answers();
         let mut shaped = answers.shaped.borrow_mut();
         if shaped.len() >= MAX_SHAPED_RUNS {

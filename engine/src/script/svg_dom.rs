@@ -640,7 +640,9 @@ impl ScriptRuntime {
         match held {
             Some(text) if valid(value.kind, &text) => text,
             None if value.attr == "textLength" => {
-                let run = svg::Character::length(&self.svg_characters(owner.id));
+                let run = self.svg_scene(owner.id).map_or(0.0, |(_, scene)| {
+                    svg::Character::length(scene.characters(owner.id))
+                });
                 run.to_string()
             }
             _ => value.default.to_string(),
@@ -1363,14 +1365,6 @@ impl ScriptRuntime {
         svg::invert(outer).map_or(own, |outer| svg::multiply(outer, own))
     }
 
-    fn svg_characters(&self, node: NodeId) -> Vec<svg::Character> {
-        let Some((_, scene)) = self.svg_scene(node) else {
-            return Vec::new();
-        };
-        scene.characters(&self.document.borrow(), node)
-    }
-
-    // the outline of a shape in its own user space
     fn svg_outline(&self, node: NodeId) -> Option<Rc<[svg::Segment]>> {
         let viewport = self.svg_viewport(node);
         self.with_style(node, |_, font_size| {
@@ -1462,13 +1456,14 @@ impl ScriptRuntime {
         node: NodeId,
         arguments: &[Value],
     ) -> Result<Value, ScriptError> {
-        let characters = self.svg_characters(node);
+        let scene = self.svg_scene(node);
+        let characters = scene.as_ref().map_or(&[][..], |(_, s)| s.characters(node));
         let advance =
             |run: &[svg::Character]| Value::Number(f64::from(svg::Character::length(run)));
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
         match name {
             "getNumberOfChars" => return Ok(Value::Number(characters.len() as f64)),
-            "getComputedTextLength" => return Ok(advance(&characters)),
+            "getComputedTextLength" => return Ok(advance(characters)),
             "getCharNumAtPosition" => {
                 let (x, y) = self.svg_point(&first)?;
                 let hit = characters.iter().rposition(|c| c.contains((x, y)));
