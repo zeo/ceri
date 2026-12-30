@@ -423,6 +423,35 @@ fn delta_set_index(data: &[u8], at: usize, item: u32) -> Option<(u32, u32)> {
 }
 
 // the change a gpos device table's VariationIndex makes, through GDEF's item variation store
+pub(crate) fn metric_delta(data: &[u8], tag: &[u8; 4], coordinates: &[f32]) -> Option<f32> {
+    if read_u16(data, 0)? != 1 {
+        return None;
+    }
+    let size = usize::from(read_u16(data, 6)?);
+    let count = usize::from(read_u16(data, 8)?);
+    let store = usize::from(read_u16(data, 10)?);
+    if size < 8 || store == 0 || read_u16(data, store)? != 1 {
+        return None;
+    }
+    let records = data.get(12..12 + size * count)?;
+    let mut lo = 0;
+    let mut hi = count;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let at = mid * size;
+        match records[at..at + 4].cmp(tag) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => {
+                let outer = usize::from(read_u16(records, at + 4)?);
+                let inner = usize::from(read_u16(records, at + 6)?);
+                return item_delta(data, store, outer, inner, coordinates);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn layout_delta(
     data: &[u8],
     gdef: usize,

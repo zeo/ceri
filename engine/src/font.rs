@@ -286,6 +286,16 @@ impl FontFace {
                 .position(|axis| &axis.tag == tag)
                 .map(|index| values[index])
         };
+        let coordinates = key
+            .iter()
+            .map(|&coordinate| f32::from(coordinate) / 16384.0)
+            .collect::<Vec<_>>();
+        let metric = |tag, default| {
+            let delta = self.tables.get(b"MVAR").and_then(|&(start, end)| {
+                crate::variation::metric_delta(&self.data[start..end], tag, &coordinates)
+            });
+            default + delta.unwrap_or_default().round()
+        };
         let base: &Self = self;
         let instance = Rc::new(Self {
             cache_id: next_face_id(),
@@ -298,10 +308,9 @@ impl FontFace {
                 || value(b"slnt").is_some_and(|slnt| slnt < 0.0),
             tables: base.tables.clone(),
             variations: base.variations.clone(),
-            coordinates: key
-                .iter()
-                .map(|&coordinate| f32::from(coordinate) / 16384.0)
-                .collect(),
+            x_height: metric(b"xhgt", base.x_height),
+            cap_height: metric(b"cpht", base.cap_height),
+            coordinates,
             #[cfg(windows)]
             axis_values: variations
                 .axes
@@ -2375,7 +2384,7 @@ type ColorGlyphCache = HashMap<(GlyphKey, [u8; 4]), Option<Rc<ColorGlyph>>>;
 pub(crate) struct FontAnswers {
     // the faces a stack's families supply, in order
     stacks: RefCell<HashMap<(FontStack, FontStyle), FaceList>>,
-    primaries: RefCell<HashMap<(FontStack, FontStyle), Option<PrimaryFace>>>,
+    primaries: RefCell<HashMap<(FontStack, FontStyle), Option<ChosenFace>>>,
     fallbacks: RefCell<FallbackCache>,
     shaped: RefCell<HashMap<ShapeKey, Rc<ShapedRun>>>,
 }
@@ -3527,7 +3536,6 @@ impl FontSet {
             return Some(ChosenFace::new(&face, style, FaceRange::default()));
         }
         self.primary_entry(stack, style, faces)
-            .map(|(face, used_for)| ChosenFace::new(&face, style, used_for))
     }
 
     pub(crate) fn face_for(
@@ -3554,11 +3562,11 @@ impl FontSet {
             .borrow()
             .get(&(stack, style))
         {
-            return cached.as_ref().map(|(face, _)| face.clone());
+            return cached.as_ref().map(|chosen| chosen.face.clone());
         }
         let faces = self.stack_faces(stack, style);
         self.primary_entry(stack, style, &faces)
-            .map(|(face, _)| face)
+            .map(|chosen| chosen.face)
     }
 
     fn primary_entry(
@@ -3566,7 +3574,7 @@ impl FontSet {
         stack: FontStack,
         style: FontStyle,
         faces: &[StackFace],
-    ) -> Option<PrimaryFace> {
+    ) -> Option<ChosenFace> {
         if let Some(cached) = self
             .answers
             .borrow()
@@ -3576,7 +3584,9 @@ impl FontSet {
         {
             return cached.clone();
         }
-        let entry = self.primary_from(faces);
+        let entry = self
+            .primary_from(faces)
+            .map(|(face, used_for)| ChosenFace::new(&face, style, used_for));
         self.answers()
             .primaries
             .borrow_mut()
@@ -4383,6 +4393,16 @@ pub(crate) mod tests {
             }
             table.extend_from_slice(&store);
             extra.push((b"HVAR", table));
+            let mut metrics = Vec::new();
+            for value in [1_u16, 0, 0, 8, 2, 28] {
+                metrics.extend_from_slice(&value.to_be_bytes());
+            }
+            for tag in [b"cpht", b"xhgt"] {
+                metrics.extend_from_slice(tag);
+                metrics.extend_from_slice(&1_u32.to_be_bytes());
+            }
+            metrics.extend_from_slice(&store);
+            extra.push((b"MVAR", metrics));
             let mut gdef = Vec::new();
             for value in [1_u16, 3, 0, 0, 0, 0, 0] {
                 gdef.extend_from_slice(&value.to_be_bytes());
@@ -4453,6 +4473,19 @@ pub(crate) mod tests {
             weights: Some((low, high)),
             stretch: None,
             italic: false,
+        }
+    }
+
+    #[test]
+    fn variable_metrics_follow_the_primary_instance_and_the_declared_range() {
+        let fonts = FontSet::builtin();
+        let face = Rc::new(FontFace::parse(synthetic_variable_font(true)).unwrap());
+        fonts.add_web_face("Ranged", weights(400, 650), Vec::new(), face.clone());
+        let stack = intern_font_stack("Ranged");
+        for (requested, delta) in [(400, 0.0), (550, 15.0), (900, 25.0), (400, 0.0)] {
+            let metrics = fonts.metrics(stack, 1000.0, weight(requested));
+            assert_eq!(metrics.x_height(), face.x_height(1000.0) + delta);
+            assert_eq!(metrics.cap_height(), face.cap_height(1000.0) + delta);
         }
     }
 
