@@ -30566,20 +30566,30 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         };
         style.ratio_width(content.max(0.0), (inner, down))
     };
-    let aspect_ratio_width = from_height(style.height);
+    let constrained = |width: f32| {
+        let most = from_height(style.max_height).unwrap_or(f32::INFINITY);
+        let least = from_height(style.min_height).unwrap_or(0.0);
+        width.min(most).max(least)
+    };
+    let aspect_ratio_width = from_height(style.height).map(constrained);
     let contain_width = style.size_containment()[0];
     if (contain_width || node.replaced(&style))
         && let Some(width) = aspect_ratio_width
     {
         return extras + bounded(width);
     }
-    let constrained = |width: f32| {
-        let most = from_height(style.max_height).unwrap_or(f32::INFINITY);
-        let least = from_height(style.min_height).unwrap_or(0.0);
-        width.min(most).max(least)
-    };
     if contain_width {
         return extras + beside_bar(constrained(contained_size(&style, 0, font_size)));
+    }
+    // a ratio alone gives no natural width to break a cyclic percentage
+    if !definite
+        && !minimum
+        && style.width.has_percent()
+        && style.natural.is_none()
+        && style.aspect_ratio.is_some()
+        && node.replaced(&style)
+    {
+        return extras + bounded(constrained(300.0 * style.zoom));
     }
     if let (Some(width), _) = control_content_size(node, &style, font_size, style_state) {
         if style.natural.is_none() {
@@ -47974,6 +47984,69 @@ mod tests {
             open_paren.y,
             link_runs[0].y
         );
+    }
+
+    #[test]
+    fn ratio_widths_follow_height_limits_before_track_and_flex_sizing() {
+        let sheet = Stylesheet::parse(
+            "div{width:400px;grid-template-columns:auto auto;justify-content:center;align-items:start}
+             i{width:24px;height:12px}"
+        ).unwrap();
+        for display in ["flex", "grid"] {
+            for (sizing, w, h) in [
+                ("height:80px;max-height:36px", 54.0, 36.0),
+                ("height:36px;min-height:80px", 120.0, 80.0),
+                ("height:80px;max-height:36px;width:50px", 50.0, 36.0),
+                ("height:36px;min-height:80px;max-width:90px", 90.0, 80.0),
+            ] {
+                let doc=Document::parse_markup(&format!(
+                    "<div style='display:{display}'><svg id='logo' style='{sizing}' viewBox='0 0 3 2'></svg><i id='label'></i></div>"
+                )).unwrap();
+                let tree = layout(
+                    &doc,
+                    &sheet,
+                    Size {
+                        width: 500.0,
+                        height: 300.0,
+                    },
+                );
+                let index = tree.box_index();
+                let rect = |id| index[&doc.find_element_by_id(id).unwrap()][0].rect;
+                let logo = rect("logo");
+                assert_eq!((logo.width, logo.height), (w, h), "{display} {sizing}");
+                assert_eq!(rect("label").x - logo.x, w, "{display} {sizing}");
+            }
+        }
+    }
+
+    #[test]
+    fn percent_svg_with_only_a_viewbox_can_size_an_auto_grid_track() {
+        let sheet = Stylesheet::parse("div{display:grid;justify-content:center}").unwrap();
+        for (room, sizing, width) in [
+            (120, "width:100%", 120.0),
+            (400, "width:50%", 150.0),
+            (400, "width:100%;max-height:36px", 54.0),
+            (400, "width:100%;max-width:70px", 70.0),
+            (400, "width:auto", 0.0),
+        ] {
+            let doc=Document::parse_markup(&format!(
+                "<div style='width:{room}px'><svg id='logo' style='{sizing}' viewBox='0 0 3 2'><rect width='3' height='2'/></svg></div>"
+            )).unwrap();
+            let tree = layout(
+                &doc,
+                &sheet,
+                Size {
+                    width: 500.0,
+                    height: 300.0,
+                },
+            );
+            let logo = tree.box_index()[&doc.find_element_by_id("logo").unwrap()][0].rect;
+            assert_eq!(logo.width, width, "{room} {sizing}");
+            assert!(
+                (logo.height - width * 2.0 / 3.0).abs() < 0.01,
+                "{room} {sizing}"
+            );
+        }
     }
 
     #[test]
