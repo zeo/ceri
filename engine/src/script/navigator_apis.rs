@@ -37,6 +37,7 @@ pub(super) enum NavFunction {
     HasBeenActive,
     IsActive,
     SendBeacon,
+    KeySystemAccess,
     JavaEnabled,
     Connection(&'static str),
     MediaError(&'static str),
@@ -587,6 +588,30 @@ fn permission_state(
 }
 
 impl ScriptRuntime {
+    // protected media has no key system to play with here, which is what players look for
+    // before they show a message of their own
+    fn refuse_key_system(&mut self, arguments: &[Value]) -> Result<Value, ScriptError> {
+        const FAILED: &str = "Failed to execute 'requestMediaKeySystemAccess' on 'Navigator'";
+        let [system, configurations, ..] = arguments else {
+            return Err(self.type_error(format!(
+                "{FAILED}: 2 arguments required, but only {} present.",
+                arguments.len()
+            )));
+        };
+        let system = self.coerce_string(system.clone())?;
+        let configurations = self.iterate_to_vec(configurations.clone())?;
+        if system.is_empty() {
+            return Err(self.type_error("The keySystem parameter is empty."));
+        }
+        if configurations.is_empty() {
+            return Err(self.type_error("The supportedConfigurations parameter is empty."));
+        }
+        Ok(dom_exception(
+            "NotSupportedError",
+            "Unsupported keySystem or supportedConfigurations.",
+        ))
+    }
+
     fn get_user_media(&mut self, constraints: &Value) -> Result<PromiseHandle, ScriptError> {
         const FAILED: &str = "Failed to execute 'getUserMedia' on 'MediaDevices': ";
         let [audio, video] = if matches!(constraints, Value::Undefined | Value::Null) {
@@ -1103,6 +1128,13 @@ impl ScriptRuntime {
                     self.clock.saturating_sub(at) <= ACTIVATION_MILLISECONDS
                 })))
             }
+            NavFunction::KeySystemAccess => {
+                let refusal = match self.refuse_key_system(&arguments) {
+                    Ok(refusal) => refusal,
+                    Err(error) => self.take_thrown(error),
+                };
+                Ok(Value::Promise(self.rejected_promise_value(refusal)))
+            }
             NavFunction::SendBeacon => {
                 let fetch = self.get_global("fetch")?;
                 let mut init = vec![
@@ -1170,6 +1202,32 @@ impl ScriptRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_media_is_refused_the_way_players_look_for() {
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(Document::new())));
+        runtime
+            .execute(
+                r#"
+                const ask = (...given) => navigator.requestMediaKeySystemAccess(...given)
+                    .then(() => "granted", (error) => error.name + ": " + error.message);
+                (async () => {
+                    for (const given of [["com.widevine.alpha", [{}]], ["", [{}]], ["a", []], ["a"]])
+                        console.log(await ask(...given));
+                })();
+                "#,
+            )
+            .expect("the script should run");
+        assert_eq!(
+            runtime.logs(),
+            [
+                "NotSupportedError: Unsupported keySystem or supportedConfigurations.",
+                "TypeError: The keySystem parameter is empty.",
+                "TypeError: The supportedConfigurations parameter is empty.",
+                "TypeError: Failed to execute 'requestMediaKeySystemAccess' on 'Navigator': 2 arguments required, but only 1 present.",
+            ]
+        );
+    }
 
     #[cfg(feature = "webgpu")]
     #[test]

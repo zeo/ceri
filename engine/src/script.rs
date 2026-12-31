@@ -3434,6 +3434,7 @@ const SECURE_NAVIGATOR_MEMBERS: &[&str] = &[
     "gpu",
     "locks",
     "mediaDevices",
+    "requestMediaKeySystemAccess",
     "serviceWorker",
     "storage",
     "wakeLock",
@@ -7991,6 +7992,11 @@ impl ScriptRuntime {
                 ))),
                 "getGamepads",
                 0,
+            ),
+            "requestMediaKeySystemAccess" => self.native_function(
+                Native::Nav(Rc::new(navigator_apis::NavFunction::KeySystemAccess)),
+                "requestMediaKeySystemAccess",
+                2,
             ),
             "sendBeacon" => self.native_function(
                 Native::Nav(Rc::new(navigator_apis::NavFunction::SendBeacon)),

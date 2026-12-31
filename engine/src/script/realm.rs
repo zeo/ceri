@@ -806,7 +806,12 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
     ),
     (
         "Navigator",
-        &[("getGamepads", 0), ("javaEnabled", 0), ("sendBeacon", 1)],
+        &[
+            ("getGamepads", 0),
+            ("javaEnabled", 0),
+            ("requestMediaKeySystemAccess", 2),
+            ("sendBeacon", 1),
+        ],
     ),
     ("DOMTokenList", &[("toString", 0)]),
 ];
