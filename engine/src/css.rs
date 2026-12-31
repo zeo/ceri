@@ -12,14 +12,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
 
+mod names_above;
 #[cfg(test)]
 mod random_pages;
 mod rematch;
+mod restyled;
 mod siblings;
 mod succession;
-use rematch::Subject;
+use names_above::{AskedAbove, NamesAbove, names_above};
+use rematch::{Rematched, Subject};
+use restyled::Dropped;
+pub(crate) use restyled::{Extent, Restyled, Restyles};
 use siblings::SiblingWrites;
-pub(crate) use succession::{Succession, rule_runs};
+use succession::Succession;
+pub(crate) use succession::rule_runs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Display {
@@ -3390,6 +3396,7 @@ fn revalidated_by_writes(document: &Document, written: &crate::dom::Written) -> 
 struct Matching {
     document: u64,
     selector_version: u64,
+    inline_style_version: u64,
     rules_version: u64,
     beside_sheets_version: u64,
     hovered_part: Option<(NodeId, PseudoElement)>,
@@ -3488,6 +3495,7 @@ impl Matching {
             } else {
                 document.version()
             },
+            inline_style_version: document.inline_style_version(),
             rules_version: document.rules_version(),
             beside_sheets_version: document.beside_sheets_version(),
             hovered_part: state.hovered_part,
@@ -3570,6 +3578,7 @@ struct Cascades {
     has_answers: HasAnswers,
     // how many are held before those of removed elements are looked for
     roomy: usize,
+    log: restyled::RestyleLog,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3600,24 +3609,6 @@ struct HasAnswer {
     found: Option<NodeId>,
     // the document's change stamp when it was asked
     asked: u64,
-}
-
-impl ShadowCascades {
-    fn forget(&mut self, document: &Document, seen_pseudos: &[PseudoElement], roots: &[NodeId]) {
-        let mut visited = crate::hashing::HashSet::default();
-        for &root in roots {
-            document.walk_subtree(root, |node| {
-                if !visited.insert(node) {
-                    return false;
-                }
-                self.entries.remove(&(node, 0));
-                for pseudo in seen_pseudos {
-                    self.entries.remove(&(node, pseudo.packed_key()));
-                }
-                true
-            });
-        }
-    }
 }
 
 impl HasAnswers {
@@ -3762,21 +3753,6 @@ fn share_cascade(
     store_shared_cascade(shared, hash, cascade)
 }
 
-#[derive(Clone, Copy, Default)]
-struct AncestorBloomSlot {
-    stamp: u32,
-    generation: u32,
-    bloom: u128,
-}
-
-struct AncestorBlooms {
-    document: u64,
-    selector_version: u64,
-    stamp: u32,
-    slots: Vec<AncestorBloomSlot>,
-    scratch: Vec<(NodeId, NodeId)>,
-}
-
 thread_local! {
     // renewed whenever a style memo begins or ends, as the document and state may differ after
     static STYLE_PASS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -3786,114 +3762,6 @@ thread_local! {
     static CONTENT_MEMO: RefCell<Option<ContentMemo>> = const { RefCell::new(None) };
     static CUSTOM_PROPERTY_PASSES: RefCell<Vec<CustomPropertyPass>> = const { RefCell::new(Vec::new()) };
     static MATCHED_SCRATCH: RefCell<Vec<MatchedRuleKey>> = const { RefCell::new(Vec::new()) };
-    static ANCESTOR_BLOOMS: RefCell<AncestorBlooms> = const {
-        RefCell::new(AncestorBlooms {
-            document: 0,
-            selector_version: 0,
-            stamp: 1,
-            slots: Vec::new(),
-            scratch: Vec::new(),
-        })
-    };
-}
-
-fn ancestor_bloom(document: &Document, node: NodeId) -> u128 {
-    let identity = document.identity();
-    let version = document.selector_version();
-    ANCESTOR_BLOOMS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.document != identity || cache.selector_version != version {
-            cache.document = identity;
-            cache.selector_version = version;
-            cache.stamp = cache.stamp.wrapping_add(1);
-            if cache.stamp == 0 {
-                cache.slots.clear();
-                cache.stamp = 1;
-            }
-        }
-        let stamp = cache.stamp;
-        let idx = node.index();
-        let generation = node.generation();
-        if let Some(slot) = cache.slots.get(idx)
-            && slot.stamp == stamp
-            && slot.generation == generation
-        {
-            return slot.bloom;
-        }
-        let Some(first_parent) = document.parent_element(node) else {
-            if cache.slots.len() <= idx {
-                cache.slots.resize(idx + 1, AncestorBloomSlot::default());
-            }
-            cache.slots[idx] = AncestorBloomSlot {
-                stamp,
-                generation,
-                bloom: 0,
-            };
-            return 0;
-        };
-        let fp_idx = first_parent.index();
-        if let Some(slot) = cache.slots.get(fp_idx)
-            && slot.stamp == stamp
-            && slot.generation == first_parent.generation()
-        {
-            let mut bloom = slot.bloom;
-            if let Some(element) = document.element(first_parent) {
-                bloom |= element.self_ancestor_bloom();
-            }
-            if cache.slots.len() <= idx {
-                cache.slots.resize(idx + 1, AncestorBloomSlot::default());
-            }
-            cache.slots[idx] = AncestorBloomSlot {
-                stamp,
-                generation,
-                bloom,
-            };
-            return bloom;
-        }
-        let mut chain = std::mem::take(&mut cache.scratch);
-        chain.clear();
-        chain.push((node, first_parent));
-        let mut current = first_parent;
-        let mut base = 0_u128;
-        let mut max_idx = idx.max(fp_idx);
-        while let Some(parent) = document.parent_element(current) {
-            chain.push((current, parent));
-            max_idx = max_idx.max(current.index());
-            let p_idx = parent.index();
-            if let Some(slot) = cache.slots.get(p_idx)
-                && slot.stamp == stamp
-                && slot.generation == parent.generation()
-            {
-                base = slot.bloom;
-                break;
-            }
-            current = parent;
-        }
-        if cache.slots.len() <= max_idx {
-            cache
-                .slots
-                .resize(max_idx + 1, AncestorBloomSlot::default());
-        }
-        let mut bloom = base;
-        for &(child, parent) in chain.iter().rev() {
-            if let Some(element) = document.element(parent) {
-                bloom |= element.self_ancestor_bloom();
-            }
-            cache.slots[child.index()] = AncestorBloomSlot {
-                stamp,
-                generation: child.generation(),
-                bloom,
-            };
-        }
-        cache.slots[idx] = AncestorBloomSlot {
-            stamp,
-            generation,
-            bloom,
-        };
-        chain.clear();
-        cache.scratch = chain;
-        bloom
-    })
 }
 
 type ContextStamp = (u64, u64, u64, u8, Option<NodeId>, u32, u32, ColorScheme);
@@ -3918,14 +3786,7 @@ pub(crate) fn forget_custom_property_passes() {
         passes.clear();
         passes.shrink_to_fit();
     });
-    ANCESTOR_BLOOMS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        cache.slots.clear();
-        cache.slots.shrink_to_fit();
-        cache.scratch.clear();
-        cache.scratch.shrink_to_fit();
-        cache.stamp = 1;
-    });
+    names_above::forget();
     INHERITED_CUSTOM_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         cache.slots.clear();
@@ -3973,12 +3834,6 @@ enum ReachedCustomProperties {
     Everything,
 }
 
-// the elements a resized container may restyle, where one resized, and the marks then and now
-type MovedState<'a> = (
-    Option<&'a crate::hashing::HashSet<NodeId>>,
-    (&'a Marks, &'a Marks),
-);
-
 struct ReachedNodes {
     // with everything below each of them, shadow trees too
     dirty: crate::hashing::HashSet<NodeId>,
@@ -3992,25 +3847,22 @@ impl ReachedNodes {
     }
 }
 
-// the sheet, document and version a custom property pass read, with the state it read, and
-// what it found
+// a pass over the custom properties of a document, by what it read
 struct CustomPropertyPass {
-    sheet: u64,
+    lineage: u64,
     document: u64,
-    rules_version: u64,
-    beside_sheets_version: u64,
-    version: (u64, u64),
-    since: u64,
-    // without the marks, which stand beside it
-    state: StyleState,
-    marks: Marks,
+    // the last check of the styles it was made after
+    checked: u64,
+    // what else it read of the document, where a sheet asks for a style() query, and of its shape
+    version: Option<u64>,
+    structure: u64,
+    // the state, where the value of a registered property is computed from it or a style() query
+    // is asked
+    state: Option<StyleState>,
     properties: Shared<HashMap<NodeId, CustomMap>>,
     root: Option<NodeId>,
     // the elements that asked a container query on the way to their own properties
     sized_by_containers: Rc<crate::hashing::HashSet<NodeId>>,
-    // what each :has() answered when a write last reached it, so a write that leaves the
-    // answer alone does not send the pass back to the root
-    has_answers: HasAnswers,
 }
 
 impl CustomPropertyPass {
@@ -4029,16 +3881,6 @@ impl CustomPropertyPass {
             root: None,
             ..state.clone()
         })
-    }
-
-    // whether nothing differs but the sizes of containers and the marks, whose reach is worked
-    // out
-    fn is_near(&self, key: &StyleState) -> bool {
-        self.state
-            == StyleState {
-                container_sizes: self.state.container_sizes.clone(),
-                ..key.clone()
-            }
     }
 }
 
@@ -9205,8 +9047,6 @@ struct RuleFeatures {
     writing: Vec<usize>,
     containers: Vec<usize>,
     starting: Vec<usize>,
-    custom_props_read_unversioned: bool,
-    custom_props_reach: SelectorReach,
     has_container_queries: bool,
     has_container_units: bool,
     has_style_container_queries: bool,
@@ -9225,7 +9065,7 @@ struct RuleFeatures {
 }
 
 impl RuleFeatures {
-    fn new(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Self {
+    fn new(rules: &[Rule]) -> Self {
         let mut found = Self {
             motion: motion_rules(rules),
             ..Self::default()
@@ -9303,10 +9143,6 @@ impl RuleFeatures {
             }
             if custom {
                 found.custom.push(index);
-                for selector in all_rule_selectors(std::slice::from_ref(rule), scope_chains) {
-                    found.custom_props_read_unversioned |= selector.reads_unversioned();
-                    found.custom_props_reach = found.custom_props_reach.max(selector.reach());
-                }
             }
             if writing {
                 found.writing.push(index);
@@ -9334,9 +9170,6 @@ struct SelectorKeys {
     features: RuleFeatures,
     classes: std::cell::OnceCell<ClassKeys>,
     uses: std::cell::OnceCell<HashMap<String, KeyUse>>,
-    // the compounds that carry :hover, or none where one sits inside another pseudo-class
-    // and what it restyles is not worked out
-    hovers: Option<Vec<HoverUse>>,
     // per-:has() anchor invalidation specs for ancestor and sibling pruning
     has_anchors: Vec<HasAnchor>,
     // what an attribute change must touch for a sibling selector to see it, as the document
@@ -9352,8 +9185,7 @@ struct SelectorKeys {
 impl SelectorKeys {
     fn new(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Self {
         let mut keys = Self {
-            features: RuleFeatures::new(rules, scope_chains),
-            hovers: hover_uses(rules, scope_chains),
+            features: RuleFeatures::new(rules),
             has_anchors: has_anchors(rules, scope_chains),
             ..Self::default()
         };
@@ -9588,6 +9420,7 @@ pub struct Stylesheet {
     registered_properties: BTreeMap<String, PropertyRegistration>,
     // a number no differently parsed sheet has
     identity: u64,
+    lineage: Cell<u64>,
     // each media query list the rules are under, once, so a kept cascade can stand while
     // none of their answers changes, whatever size the viewport takes
     media: Vec<Rc<crate::media::MediaQueryList>>,
@@ -9611,10 +9444,6 @@ pub struct Stylesheet {
     // whether a selector reads :defined, which a custom element's upgrade changes
     // which marks its selectors ask for, by MARK_KEYS
     reads_marks: [bool; MARK_KEYS.len()],
-    // whether any rule declaring a custom property reads text nodes or the style attribute
-    custom_props_read_unversioned: bool,
-    // how far a write can move which elements the rules declaring custom properties match
-    custom_props_reach: SelectorReach,
     reach: SelectorReach,
     cascades: RefCell<Cascades>,
     // the pseudo-elements some rule styles, so the rest are not cascaded for nothing
@@ -9625,31 +9454,6 @@ pub struct Stylesheet {
     position_tries: Vec<PositionTryRule>,
     page_rules: Vec<PageRule>,
     counter_styles: Vec<CounterStyleRule>,
-}
-
-// a compound that carries :hover: the tag, id and classes an element needs to match it, and
-// whether it is its selector's subject
-#[derive(Clone, Debug)]
-struct HoverUse {
-    tag: Option<String>,
-    id: Option<String>,
-    classes: Vec<String>,
-    subject: bool,
-    styles: Subject,
-}
-
-impl HoverUse {
-    fn fits(&self, element: &Element) -> bool {
-        self.tag.as_deref().is_none_or(|tag| tag == element.name)
-            && self
-                .id
-                .as_deref()
-                .is_none_or(|id| element.id_attr() == Some(id))
-            && self
-                .classes
-                .iter()
-                .all(|class| element.has_class_token_plain(class))
-    }
 }
 
 fn rule_scope_slice<'a>(
@@ -9682,57 +9486,6 @@ fn scope_selectors<'a>(
         .iter()
         .flat_map(|rule| rule_scope_slice(rule, scope_chains));
     scopes.flat_map(|scope| scope.start.iter().chain(&scope.end).flatten())
-}
-
-fn hover_uses(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option<Vec<HoverUse>> {
-    let mut uses = Vec::new();
-    for rule in rules {
-        for selector in rule.selectors.iter() {
-            for (index, part) in selector.parts.iter().enumerate() {
-                let compound = &part.compound;
-                for class in &compound.pseudo_classes {
-                    if matches!(class, PseudoClass::Hover) {
-                        uses.push(HoverUse {
-                            tag: compound.tag.clone(),
-                            id: compound.id.clone(),
-                            classes: compound.classes.clone(),
-                            subject: index + 1 == selector.parts.len(),
-                            styles: Subject::of(&selector.parts, index),
-                        });
-                    } else if class.inner().any(Selector::mentions_hover) {
-                        return None;
-                    }
-                }
-            }
-        }
-        // a :hover on a scope root or limit affects every descendant of that element
-        for scope in rule_scope_slice(rule, scope_chains) {
-            for selector in scope
-                .start
-                .iter()
-                .flatten()
-                .chain(scope.end.iter().flatten())
-            {
-                for part in &selector.parts {
-                    let compound = &part.compound;
-                    for class in &compound.pseudo_classes {
-                        if matches!(class, PseudoClass::Hover) {
-                            uses.push(HoverUse {
-                                tag: compound.tag.clone(),
-                                id: compound.id.clone(),
-                                classes: compound.classes.clone(),
-                                subject: false,
-                                styles: Subject::Any,
-                            });
-                        } else if class.inner().any(Selector::mentions_hover) {
-                            return None;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Some(uses)
 }
 
 fn media_lists(rules: &[Rule]) -> Vec<Rc<crate::media::MediaQueryList>> {
@@ -10171,19 +9924,6 @@ impl Fit {
             && self.class_parts.iter().all(|part| holds(element, part))
     }
 
-    // what an element it fits adds to the ancestor filter of those below it
-    fn ancestor_bloom(&self) -> u128 {
-        let classes = self
-            .classes
-            .iter()
-            .map(|class| crate::dom::class_bloom_mask(class));
-        let tag = (self.tag.iter()).map(|tag| crate::dom::tag_bloom_mask(tag));
-        let id = (self.id.iter()).map(|id| crate::dom::id_bloom_mask(id));
-        let low = classes.fold(0, |bloom, mask| bloom | mask);
-        let high = tag.chain(id).fold(0, |bloom, mask| bloom | mask);
-        u128::from(low) | u128::from(high) << 64
-    }
-
     // what fits both; where they name different tags or ids nothing does, and this one alone is
     // asked for
     fn join(&mut self, other: &Self) {
@@ -10361,7 +10101,20 @@ fn motion_rules(rules: &[Rule]) -> Vec<usize> {
         .collect()
 }
 
-fn root_element(document: &Document) -> Option<NodeId> {
+// whether script animates the element or its style attribute may
+fn moves_by_itself(
+    document: &Document,
+    node: NodeId,
+    element: &Element,
+    state: &StyleState,
+) -> bool {
+    let inline = element
+        .attr("style")
+        .filter(|inline| inline.contains("transition") || inline.contains("animation"));
+    state.script_animations.contains_key(&node) || inline.is_some() && !document.style_blocked(node)
+}
+
+pub(crate) fn root_element(document: &Document) -> Option<NodeId> {
     let top = document
         .element_children(document.root())
         .collect::<Vec<_>>();
@@ -10445,7 +10198,7 @@ struct SelectorEntry {
     // low 28 bits hold the selector index inside the rule; top 4 bits hold required state flags
     selector_and_flags: u32,
     subject_class_bloom: u64,
-    ancestor_bloom: u128,
+    asked_above: AskedAbove,
 }
 
 impl SelectorEntry {
@@ -10461,7 +10214,7 @@ impl SelectorEntry {
             rule: rule as u32,
             selector_and_flags: (selector_index as u32 & SELECTOR_INDEX_MASK) | flags,
             subject_class_bloom: subject.class_bloom,
-            ancestor_bloom: selector.ancestor_bloom,
+            asked_above: selector.asked_above,
         }
     }
 
@@ -10479,11 +10232,11 @@ impl SelectorEntry {
     fn passes_prefilter(
         self,
         elem_class_bloom: u64,
-        node_ancestor_bloom: u128,
+        ancestors: &NamesAbove,
         active_flags: u8,
     ) -> bool {
         (elem_class_bloom & self.subject_class_bloom) == self.subject_class_bloom
-            && (node_ancestor_bloom & self.ancestor_bloom) == self.ancestor_bloom
+            && self.asked_above.may_be_in(ancestors)
             && (self.state_flags() & !active_flags) == 0
     }
 }
@@ -12357,10 +12110,12 @@ impl Stylesheet {
                 *read |= mark;
             }
         }
+        let identity = next_identity();
         Self {
             parts: RefCell::default(),
             before: RefCell::default(),
-            identity: next_identity(),
+            identity,
+            lineage: identity.into(),
             media: media_lists(&rules),
             reads_unversioned,
             unversioned_descendants: (reads_unversioned
@@ -12371,11 +12126,6 @@ impl Stylesheet {
                 .max()
                 .unwrap_or_default(),
             reads_marks,
-            custom_props_read_unversioned: features().any(|f| f.custom_props_read_unversioned),
-            custom_props_reach: features()
-                .map(|f| f.custom_props_reach)
-                .max()
-                .unwrap_or_default(),
             reach: parts().map(|keys| keys.reach).max().unwrap_or_default(),
             cascades: RefCell::default(),
             rules,
@@ -12477,6 +12227,7 @@ impl Stylesheet {
             .insert(registration.name.clone(), registration);
         self.has_registered_properties = true;
         self.identity = next_identity();
+        self.lineage.set(self.identity);
         Ok(())
     }
 
@@ -13225,297 +12976,148 @@ impl Stylesheet {
     }
 
     // a pass over the whole document, which script asks for on every computed style and box
-    // size it reads, so the last two are kept by the sheet, the document version and the state
-    // they read; layout and transition sampling read different states
+    // size it reads, so the last few are kept and brought up to date where the styles say so
     pub(crate) fn populate_custom_properties(&self, document: &Document, state: &mut StyleState) {
-        // only a declaring element or one in or around a shadow tree adds to a pass, so the
-        // last one stands until a write reaches such an element
-        let versioned = !self.has_style_container_queries;
-        let document_key = self.custom_property_key(document);
-        let doc_id = document.identity();
-        let rules_version = document.rules_version();
-        let state_key = CustomPropertyPass::key(state);
-        let marks = self.known_marks(document, state);
-        let known = CUSTOM_PROPERTY_PASSES.with(|passes| {
-            passes
-                .borrow()
-                .iter()
-                .find(|pass| {
-                    pass.sheet == self.identity
-                        && pass.document == doc_id
-                        && pass.rules_version == rules_version
-                        && pass.version == document_key
-                        && pass.state == state_key
-                        && pass.marks == marks
-                })
-                .map(|pass| (pass.properties.clone(), pass.root))
+        let queried = self.has_style_container_queries;
+        let registered = self.has_registered_properties || document.has_registered_properties();
+        let read = (queried || registered).then(|| CustomPropertyPass::key(state));
+        // a style() query reads what this works out, so no style can be kept meanwhile
+        let _styles = (!queried).then(memoize_styles);
+        state.root = root_element(document);
+        let checked = match queried {
+            true => 0,
+            false => self.check_styles(document, state),
+        };
+        let version = queried.then(|| document.version());
+        let structure = document.structural_stamp();
+        let last = CUSTOM_PROPERTY_PASSES.with(|passes| {
+            let mut passes = passes.borrow_mut();
+            let of_this = |pass: &CustomPropertyPass| {
+                pass.lineage == self.lineage()
+                    && pass.document == document.identity()
+                    && pass.version == version
+                    && pass.state == read
+            };
+            let at = passes.iter().position(of_this)?;
+            Some(passes.remove(at))
         });
-        if let Some((properties, root)) = known {
-            state.custom_properties = properties;
-            state.root = root;
-            return;
-        }
-        let beside_sheets_version = document.beside_sheets_version();
-        let mut has_answers = None;
-        // when only selector_version moved, reuse the last pass if nothing written or reached
-        // could add, remove, or change any element's custom properties
-        if versioned {
-            let candidate = CUSTOM_PROPERTY_PASSES.with(|passes| {
-                let passes = passes.borrow();
-                let stands = |pass: &CustomPropertyPass| match pass.sheet == self.identity {
-                    true => pass.rules_version == rules_version,
-                    false => {
-                        pass.beside_sheets_version == beside_sheets_version
-                            && self.succeeded(pass.sheet).is_some()
-                    }
-                };
-                let find = |fits: &dyn Fn(&CustomPropertyPass) -> bool| {
-                    passes.iter().position(|pass| {
-                        pass.document == doc_id && pass.since != 0 && stands(pass) && fits(pass)
-                    })
-                };
-                let index = find(&|pass| pass.state == state_key && pass.marks == marks)
-                    .or_else(|| find(&|pass| pass.is_near(&state_key)))?;
-                let pass = &passes[index];
-                let handed = self.succeeded(pass.sheet);
-                Some((
-                    index,
-                    pass.since,
-                    pass.properties.clone(),
-                    pass.root,
-                    handed,
-                ))
-            });
-            if let Some((index, since, properties, root, handed)) = candidate {
-                let (mut answers, last, mut sized) = CUSTOM_PROPERTY_PASSES.with(|passes| {
-                    let pass = &mut passes.borrow_mut()[index];
-                    (
-                        std::mem::take(&mut pass.has_answers),
-                        (pass.state.container_sizes.clone(), pass.marks.clone()),
-                        pass.sized_by_containers.clone(),
-                    )
-                });
-                let resized = last.0 != state_key.container_sizes;
-                let moved = (
-                    if resized { Some(&*sized) } else { None },
-                    (&last.1, &marks),
-                );
-                let reached = self.custom_properties_reached_since(
-                    document,
-                    state,
-                    since,
-                    handed.as_deref(),
-                    moved,
-                    root,
-                    &properties,
-                    &mut answers,
-                );
-                if handed.is_some() {
-                    // they go by the places of the last sheet's selectors
-                    answers.clear();
-                    self.seed_has_answers(&mut answers, document, state);
-                }
-                // answers taken now hold for the document as it is, which is what the pass
-                // stands for from here whether it is kept or worked out again
-                has_answers = Some(answers);
-                let kept = match reached {
-                    ReachedCustomProperties::Nothing => Some(properties),
-                    ReachedCustomProperties::Within(reached) => {
-                        crate::profile::count("style: custom properties worked out where written");
-                        state.root = root;
-                        sized = Rc::new(self.populate_custom_properties_within(
-                            document,
-                            state,
-                            &properties,
-                            &sized,
-                            &reached,
-                        ));
-                        // the same maps keep what is known by them
-                        Some(match state.custom_properties == properties {
-                            true => properties,
-                            false => state.custom_properties.clone(),
-                        })
-                    }
-                    ReachedCustomProperties::Everything => None,
-                };
-                if let Some(properties) = kept {
-                    let stamp = document.change_stamp();
-                    CUSTOM_PROPERTY_PASSES.with(|passes| {
-                        if let Some(pass) = passes.borrow_mut().get_mut(index) {
-                            pass.sheet = self.identity;
-                            pass.rules_version = rules_version;
-                            pass.version = document_key;
-                            pass.since = stamp;
-                            pass.state = state_key.clone();
-                            pass.marks = marks.clone();
-                            pass.properties = properties.clone();
-                            pass.sized_by_containers = sized.clone();
-                            pass.has_answers = has_answers.take().unwrap_or_default();
-                        }
-                    });
-                    if cfg!(feature = "recheck") {
-                        let mut fresh = state.clone();
-                        self.populate_custom_properties_afresh(document, &mut fresh);
-                        assert_eq!(
-                            properties, fresh.custom_properties,
-                            "incremental custom property reuse went stale"
-                        );
-                        assert_eq!(
-                            root, fresh.root,
-                            "incremental root element reuse went stale"
-                        );
-                    }
-                    state.custom_properties = properties;
-                    state.root = root;
-                    return;
-                }
+        let last = last.and_then(|pass| {
+            if pass.checked == checked && pass.structure == structure {
+                return Some(pass);
             }
+            let found = self.restyled_since(pass.checked);
+            // a registered length is computed from the size of the font
+            let differs = |restyled: &restyled::Restyled| {
+                restyled.custom || registered && restyled.extent == Extent::Contents
+            };
+            let elements = found.elements.iter().filter(|restyled| differs(restyled));
+            let elements = elements.map(|restyled| restyled.node);
+            let declares = |&node: &NodeId| {
+                pass.properties.contains_key(&node)
+                    || is_shadow_participant(document, node)
+                    || document.element(node).is_some_and(|element| {
+                        self.may_declare_custom_property(document, node, element, state)
+                    })
+            };
+            let unknown = found.unknown.iter().copied().filter(declares);
+            let roots = elements.chain(unknown).chain(found.whole.iter().copied());
+            let roots = roots.filter(|&node| document.is_connected(node)).collect();
+            // a registered property need not be inherited, which gives the children of one that
+            // declares it a map of their own
+            let reached = match found.everything || registered && !found.whole.is_empty() {
+                true => ReachedCustomProperties::Everything,
+                false => self.custom_properties_reached(document, state, roots, &pass),
+            };
+            let (properties, sized) = match reached {
+                ReachedCustomProperties::Nothing => (pass.properties, pass.sized_by_containers),
+                ReachedCustomProperties::Within(reached) => {
+                    crate::profile::count("style: custom properties worked out where written");
+                    let sized = &pass.sized_by_containers;
+                    let sized = self.populate_custom_properties_within(
+                        document,
+                        state,
+                        &pass.properties,
+                        sized,
+                        &reached,
+                    );
+                    // the same maps keep what is known by them
+                    let properties = match state.custom_properties == pass.properties {
+                        true => pass.properties,
+                        false => state.custom_properties.clone(),
+                    };
+                    (properties, Rc::new(sized))
+                }
+                ReachedCustomProperties::Everything => return None,
+            };
+            Some(CustomPropertyPass {
+                checked,
+                structure,
+                properties,
+                sized_by_containers: sized,
+                ..pass
+            })
+        });
+        let pass = last.unwrap_or_else(|| {
+            crate::profile::count("style: custom properties worked out again");
+            let sized = self.populate_custom_properties_afresh(document, state);
+            CustomPropertyPass {
+                lineage: self.lineage(),
+                document: document.identity(),
+                checked,
+                version,
+                structure,
+                state: read,
+                properties: state.custom_properties.clone(),
+                root: state.root,
+                sized_by_containers: Rc::new(sized),
+            }
+        });
+        state.custom_properties = pass.properties.clone();
+        state.root = pass.root;
+        if cfg!(feature = "recheck") && !queried {
+            let mut fresh = state.clone();
+            self.populate_custom_properties_afresh(document, &mut fresh);
+            assert_eq!(
+                state.custom_properties, fresh.custom_properties,
+                "incremental custom property reuse went stale"
+            );
+            assert_eq!(
+                state.root, fresh.root,
+                "incremental root element reuse went stale"
+            );
         }
-        crate::profile::count("style: custom properties worked out again");
-        let stamp = document.change_stamp();
-        let sized = self.populate_custom_properties_afresh(document, state);
-        let mut has_answers = has_answers.unwrap_or_default();
-        self.seed_has_answers(&mut has_answers, document, state);
         CUSTOM_PROPERTY_PASSES.with(|passes| {
             let mut passes = passes.borrow_mut();
-            passes.insert(
-                0,
-                CustomPropertyPass {
-                    sheet: self.identity,
-                    document: doc_id,
-                    rules_version,
-                    beside_sheets_version,
-                    version: document_key,
-                    since: stamp,
-                    state: state_key,
-                    marks,
-                    properties: state.custom_properties.clone(),
-                    root: state.root,
-                    sized_by_containers: Rc::new(sized),
-                    has_answers,
-                },
-            );
-            // two for each document, as motion and layout read different states of one
+            let document = pass.document;
+            passes.insert(0, pass);
+            // two for each document, where motion and layout read different states of one
             let mut of_this = 0;
             passes.retain(|pass| {
-                of_this += usize::from(pass.document == doc_id);
-                pass.document != doc_id || of_this <= 2
+                of_this += usize::from(pass.document == document);
+                pass.document != document || of_this <= 2
             });
             passes.truncate(8);
         });
     }
 
-    // what a kept pass is found again by: a shadow tree is written without the selector
-    // version hearing of it and so is the font size a registered length reads, so beside
-    // either any write asks what it reached
-    fn custom_property_key(&self, document: &Document) -> (u64, u64) {
-        let any_write = !self.custom_props_follow_versions() || self.has_style_container_queries;
-        let registered = self.has_registered_properties || document.has_registered_properties();
-        if any_write {
-            (document.version(), 0)
-        } else if document.has_shadow_roots() || registered {
-            (document.version(), document.custom_style_version())
-        } else {
-            (document.selector_version(), document.custom_style_version())
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn custom_properties_reached_since(
+    // where the custom properties of a pass may differ now that these elements were restyled
+    fn custom_properties_reached(
         &self,
         document: &Document,
         state: &mut StyleState,
-        since: u64,
-        handed: Option<&Succession>,
-        (resized, (marks, now_marks)): MovedState<'_>,
-        cached_root: Option<NodeId>,
-        cached: &HashMap<NodeId, CustomMap>,
-        answers: &mut HasAnswers,
+        roots: Vec<NodeId>,
+        pass: &CustomPropertyPass,
     ) -> ReachedCustomProperties {
-        let sheet = handed.map_or(self, Succession::before);
-        let written = document.written_since(since);
-        let mut roots = resized
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|&node| document.is_connected(node))
-            .collect::<Vec<_>>();
-        if let Some(handed) = handed {
-            let saved_root = std::mem::replace(&mut state.root, cached_root);
-            let restyled = handed.custom_properties_restyled(document, state);
-            state.root = saved_root;
-            let Some(restyled) = restyled else {
-                return ReachedCustomProperties::Everything;
-            };
-            roots.extend(restyled);
-        }
-        if marks != now_marks {
-            let saved_root = std::mem::replace(&mut state.root, cached_root);
-            let marked = sheet.restyled_by_marks(document, marks, now_marks, answers, state);
-            state.root = saved_root;
-            let Some(marked) = marked else {
-                return ReachedCustomProperties::Everything;
-            };
-            roots.extend(
-                marked
-                    .into_iter()
-                    .filter(|&node| document.is_connected(node)),
-            );
-        }
-        if written.is_empty() && roots.is_empty() {
-            let connected = cached.keys().all(|&node| document.is_connected(node))
-                && cached_root.is_none_or(|root| document.is_connected(root));
+        let (cached_root, cached) = (pass.root, &pass.properties);
+        if roots.is_empty() {
+            let connected =
+                cached.keys().all(|&node| document.is_connected(node)) && cached_root == state.root;
             return match connected {
                 true => ReachedCustomProperties::Nothing,
                 false => ReachedCustomProperties::Everything,
             };
         }
-        // only the rules that declare a custom property decide where one is declared
-        let reach = sheet
-            .custom_props_reach
-            .max(with_user_agent_sheet(|ua| ua.custom_props_reach));
-        // text and the style attribute are written with no selector version moving, so where
-        // such a rule reads them a written text node stands for its parent
-        let mut subjects = Vec::new();
-        if !sheet.custom_props_follow_versions() {
-            subjects = sheet.unversioned_subjects(document, &written.nodes, since);
-            roots.extend(&subjects);
-        }
-        let elements = written
-            .all()
-            .filter(|&node| document.is_element(node))
-            .collect::<Vec<_>>();
-        if reach == SelectorReach::Anywhere && !elements.is_empty() {
-            answers.forget_removed(document);
-            let saved_root = state.root;
-            state.root = cached_root;
-            let has_roots = sheet.has_reach_internal(
-                document,
-                &elements,
-                Some(since),
-                Some((&mut *answers, &*state)),
-            );
-            state.root = saved_root;
-            let Some(has_roots) = has_roots else {
-                return ReachedCustomProperties::Everything;
-            };
-            roots.extend(has_roots);
-        }
-        // after :has(), whose answers have to follow every write
-        let Some(siblings) = sheet.restyled_by_selectors(document, &subjects, &written, since)
-        else {
-            return ReachedCustomProperties::Everything;
-        };
-        roots.extend(siblings);
-        roots.extend(written.nodes);
         let shadows = document.has_shadow_roots();
-        if shadows {
-            let written = document.written_since(since);
-            let Some(reached) = sheet.restyled_by_shadow_sheets(document, &written, since) else {
-                return ReachedCustomProperties::Everything;
-            };
-            roots.extend(reached);
-        }
         let mut dirty = crate::hashing::HashSet::default();
         let mut stack = Vec::new();
         let doc_root = document.root();
@@ -13608,12 +13210,12 @@ impl Stylesheet {
             return false;
         }
         let elem_bloom = element.class_bloom();
-        let ancestors = ancestor_bloom(document, node);
+        let ancestors = names_above(document, node);
         let active_flags = active_state_flags(state);
         self.indexes
             .custom_prop_index
             .any_candidate(element, None, is_root, |entry| {
-                if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
+                if !entry.passes_prefilter(elem_bloom, &ancestors, active_flags) {
                     return false;
                 }
                 let rule = &self.rules[entry.rule as usize];
@@ -13650,47 +13252,24 @@ impl Stylesheet {
         if let Some(animated) = self.animated_custom_property_value(document, node, name, state) {
             return Some(animated);
         }
-        let has_regs = self.has_registered_properties || document.has_registered_properties();
-        let document_key = self.custom_property_key(document);
-        let doc_id = document.identity();
-        let rules_version = document.rules_version();
-        let state_key = CustomPropertyPass::key(state);
-        let marks = self.known_marks(document, state);
-        let cached = CUSTOM_PROPERTY_PASSES.with(|passes| {
-            passes
-                .borrow()
-                .iter()
-                .find(|pass| {
-                    pass.sheet == self.identity
-                        && pass.document == doc_id
-                        && pass.rules_version == rules_version
-                        && pass.version == document_key
-                        && pass.state == state_key
-                        && pass.marks == marks
-                })
-                .map(|pass| pass.properties.clone())
-        });
-        if let Some(properties) = cached {
-            let mut current = Some(node);
-            while let Some(id) = current {
-                if let Some(map) = properties.get(&id) {
-                    let raw = map.get(name)?;
-                    return resolve_custom_value(raw, CustomPropsRef::Props(map))
-                        .map(std::borrow::Cow::into_owned);
-                }
-                current = document.event_parent(id);
-            }
-            return self
-                .registered_property(document, name)
-                .and_then(|reg| reg.initial_value.clone());
-        }
-        if has_regs || self.has_variable_rollback {
+        let of_this = |pass: &CustomPropertyPass| {
+            pass.lineage == self.lineage() && pass.document == document.identity()
+        };
+        if self.has_registered_properties
+            || document.has_registered_properties()
+            || self.has_variable_rollback
+            || CUSTOM_PROPERTY_PASSES.with(|passes| passes.borrow().iter().any(of_this))
+        {
             let mut probe_state = state.clone();
             self.populate_custom_properties(document, &mut probe_state);
-            let map = inherited_custom_properties(&probe_state, document, node)?;
-            let raw = map.get(name)?;
-            return resolve_custom_value(raw, CustomPropsRef::Props(map))
-                .map(std::borrow::Cow::into_owned);
+            let map = inherited_custom_properties(&probe_state, document, node);
+            return match map.and_then(|map| Some((map, map.get(name)?))) {
+                Some((map, raw)) => resolve_custom_value(raw, CustomPropsRef::Props(map))
+                    .map(std::borrow::Cow::into_owned),
+                None => self
+                    .registered_property(document, name)
+                    .and_then(|registered| registered.initial_value.clone()),
+            };
         }
         let mut chain = std::iter::once(node)
             .chain(document.event_ancestors(node))
@@ -14325,7 +13904,7 @@ impl Stylesheet {
             }
             // run cheap bloom and state prefilter once before touching content memo
             let elem_bloom = element.class_bloom();
-            let ancestors = ancestor_bloom(document, node);
+            let ancestors = names_above(document, node);
             let active_flags = active_state_flags(state);
             check = [
                 before_has
@@ -14333,14 +13912,14 @@ impl Stylesheet {
                         element,
                         Some(PseudoElement::Before),
                         is_root,
-                        |entry| entry.passes_prefilter(elem_bloom, ancestors, active_flags),
+                        |entry| entry.passes_prefilter(elem_bloom, &ancestors, active_flags),
                     ),
                 after_has
                     && self.indexes.generated_content_index.any_candidate(
                         element,
                         Some(PseudoElement::After),
                         is_root,
-                        |entry| entry.passes_prefilter(elem_bloom, ancestors, active_flags),
+                        |entry| entry.passes_prefilter(elem_bloom, &ancestors, active_flags),
                     ),
             ];
             if !check[0] && !check[1] {
@@ -14395,14 +13974,14 @@ impl Stylesheet {
             let element = context.document.element(context.node)?;
             let is_root = is_root_element(context.document, context.node, context.state);
             let elem_bloom = element.class_bloom();
-            let ancestors = ancestor_bloom(context.document, context.node);
+            let ancestors = names_above(context.document, context.node);
             let active_flags = active_state_flags(context.state);
             let may_generate = self.indexes.generated_content_index.any_candidate(
                 element,
                 context.pseudo,
                 is_root,
                 |entry| {
-                    if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
+                    if !entry.passes_prefilter(elem_bloom, &ancestors, active_flags) {
                         return false;
                     }
                     let rule = &self.rules[entry.rule as usize];
@@ -14506,7 +14085,7 @@ impl Stylesheet {
         }
         let is_root = is_root_element(document, node, state);
         let elem_bloom = element.class_bloom();
-        let ancestors = ancestor_bloom(document, node);
+        let ancestors = names_above(document, node);
         let active_flags = active_state_flags(state);
         [PseudoElement::Before, PseudoElement::After]
             .into_iter()
@@ -14515,7 +14094,7 @@ impl Stylesheet {
                     element,
                     Some(pseudo),
                     is_root,
-                    |entry| entry.passes_prefilter(elem_bloom, ancestors, active_flags),
+                    |entry| entry.passes_prefilter(elem_bloom, &ancestors, active_flags),
                 )
             })
     }
@@ -15896,12 +15475,12 @@ impl Stylesheet {
             return None;
         }
         let elem_bloom = element.class_bloom();
-        let ancestors = ancestor_bloom(document, node);
+        let ancestors = names_above(document, node);
         let active_flags = active_state_flags(state);
         let mut matched: Vec<MatchedRuleKey> = Vec::new();
         if let Some(buckets) = starting_index.buckets(None) {
             buckets.for_each_candidate(element, is_root, |entry| {
-                if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
+                if !entry.passes_prefilter(elem_bloom, &ancestors, active_flags) {
                     return;
                 }
                 let rule = &self.rules[entry.rule as usize];
@@ -16082,10 +15661,10 @@ impl Stylesheet {
                 if !has_inline_wm && let Some(buckets) = writing_buckets {
                     let is_root = is_root_element(document, ancestor, state);
                     let elem_bloom = element.class_bloom();
-                    let ancestors = ancestor_bloom(document, ancestor);
+                    let ancestors = names_above(document, ancestor);
                     buckets.for_each_candidate(element, is_root, |entry| {
                         if matched_rule
-                            || !entry.passes_prefilter(elem_bloom, ancestors, active_flags)
+                            || !entry.passes_prefilter(elem_bloom, &ancestors, active_flags)
                         {
                             return;
                         }
@@ -16341,7 +15920,7 @@ impl Stylesheet {
         let mut matched = Vec::new();
         self.collect_matched_rules(
             target,
-            ancestor_bloom(target.document, target.node),
+            &names_above(target.document, target.node),
             true,
             &mut matched,
         );
@@ -16351,7 +15930,7 @@ impl Stylesheet {
     fn collect_matched_rules(
         &self,
         target: CascadeTarget<'_>,
-        ancestors: u128,
+        ancestors: &NamesAbove,
         author: bool,
         matched: &mut Vec<MatchedRuleKey>,
     ) {
@@ -16610,132 +16189,6 @@ impl Stylesheet {
         lists.map(|list| list.matches(state)).collect()
     }
 
-    // what writes since the stamp restyle through the sheets of the shadow trees, each with
-    // everything below it, or none where that is not worked out
-    pub(crate) fn restyled_by_shadow_sheets(
-        &self,
-        document: &Document,
-        written: &crate::dom::Written,
-        since: u64,
-    ) -> Option<Vec<NodeId>> {
-        let mut roots = Vec::new();
-        if !document.has_shadow_roots() || written.is_empty() {
-            return Some(roots);
-        }
-        if (self.shadow_sheets.borrow().values()).any(|sheet| {
-            sheet.asks_around_host == Around::Anything || sheet.has_style_container_queries
-        }) {
-            return None;
-        }
-        let mut trees: HashMap<NodeId, crate::dom::Written> = HashMap::default();
-        for (nodes, part) in [
-            (&written.nodes, 0),
-            (&written.relisted, 1),
-            (&written.attributed, 2),
-        ] {
-            for &node in nodes {
-                let root = document.tree_root(node);
-                if document.shadow_host(root).is_some() {
-                    let tree = trees.entry(root).or_default();
-                    match part {
-                        0 => tree.nodes.push(node),
-                        1 => tree.relisted.push(node),
-                        _ => tree.attributed.push(node),
-                    }
-                }
-            }
-        }
-        let mut changes: HashMap<NodeId, Vec<SelectorChange<'_>>> = HashMap::default();
-        for change in document.selector_changes_since(since)? {
-            let root = document.tree_root(change.0);
-            changes.entry(root).or_default().push(change);
-        }
-        for (root, written) in trees {
-            let Some((host, _)) = document.shadow_host(root) else {
-                continue;
-            };
-            if self.shadow_sheet_moved_since(document, root, since) {
-                roots.push(host);
-                continue;
-            }
-            let Some(sheet) = self.shadow_sheet(document, root) else {
-                roots.extend(written.nodes);
-                continue;
-            };
-            let changes = changes.get(&root).map_or(&[][..], Vec::as_slice);
-            match sheet.restyled_in_tree(document, &written, changes, since) {
-                Some(reached) => roots.extend(reached),
-                None => roots.push(host),
-            }
-            if !sheet.slotted_selectors.is_empty() {
-                roots.extend(shown_in_slots(document, host));
-            }
-        }
-        // the hosts beside a child that came or went, whose sheets may ask for their places
-        for host in (written.relisted.iter()).flat_map(|&parent| document.element_children(parent))
-        {
-            let sheet = document
-                .shadow_root(host)
-                .and_then(|root| self.shadow_sheet(document, root));
-            if sheet.is_some_and(|sheet| sheet.asks_around_host >= Around::Place) {
-                roots.push(host);
-            }
-        }
-        // a tree's sheet also styles its host and what its slots show, by their own attributes
-        let reads = |root: NodeId, slotted: bool, keys: &[String]| {
-            self.shadow_sheet(document, root).is_some_and(|sheet| {
-                (!slotted || !sheet.slotted_selectors.is_empty())
-                    && keys.iter().any(|key| sheet.key_uses(key).next().is_some())
-            })
-        };
-        for &(node, keys) in changes.values().flatten() {
-            let mut slots =
-                std::iter::successors(document.assigned_slot(node), |&s| document.assigned_slot(s));
-            if (document.shadow_root(node)).is_some_and(|root| reads(root, false, keys))
-                || slots.any(|slot| reads(document.tree_root(slot), true, keys))
-            {
-                roots.push(node);
-            }
-        }
-        Some(roots)
-    }
-
-    // the same through this sheet, for writes in the one tree it styles
-    fn restyled_in_tree(
-        &self,
-        document: &Document,
-        written: &crate::dom::Written,
-        changes: &[SelectorChange<'_>],
-        since: u64,
-    ) -> Option<Vec<NodeId>> {
-        let subjects = self.unversioned_subjects(document, &written.nodes, since);
-        let siblings = SiblingWrites {
-            changes: changes.iter().copied(),
-            subjects: &subjects,
-            relisted: &written.relisted,
-            since,
-        };
-        let mut roots = self.restyled_siblings_of(document, siblings);
-        self.restyled_by_validity(document, written, &mut roots);
-        let attributed: crate::hashing::HashSet<NodeId> =
-            written.attributed.iter().copied().collect();
-        let mut changed = ChangedKeys::default();
-        for &(node, keys) in changes {
-            if attributed.contains(&node) {
-                changed.entry(node).or_default().extend(keys);
-            }
-        }
-        self.restyled_by_keys(document, changed, &mut roots);
-        if self.selector_reach() == SelectorReach::Anywhere {
-            let reached = subjects.iter().copied().chain(written.all());
-            let reached = reached.collect::<Vec<_>>();
-            roots.extend(self.has_reach_internal(document, &reached, Some(since), None)?);
-        }
-        roots.extend(subjects);
-        roots.extend(&written.nodes);
-        Some(roots)
-    }
-
     // the parsed sheet of a shadow root's own text
     fn shadow_sheet_by_text(&self, document: &Document, root: NodeId) -> Option<Rc<Stylesheet>> {
         let fallback;
@@ -16777,7 +16230,9 @@ impl Stylesheet {
             .descendants(root)
             .filter(|&node| {
                 document.element(node).is_some_and(|element| {
-                    self.may_animate_element(document, node, element, state)
+                    // the page's own rules reach in by the parts that are exposed
+                    moves_by_itself(document, node, element, state)
+                        || element.attr("part").is_some()
                         || sheet.as_ref().is_some_and(|sheet| {
                             sheet.may_animate_element(document, node, element, state)
                         })
@@ -16791,8 +16246,9 @@ impl Stylesheet {
         found
     }
 
-    // whether the sheets of shadow trees may move an element, as the walk above finds them
-    pub(crate) fn may_animate_in_shadow(
+    // whether a rule or script may move an element, by the sheet of the tree it is in and those of
+    // the trees it hosts or is slotted in, as the walk above finds them
+    pub(crate) fn may_move(
         &self,
         document: &Document,
         node: NodeId,
@@ -16800,7 +16256,7 @@ impl Stylesheet {
         state: &StyleState,
     ) -> bool {
         if !document.has_shadow_roots() {
-            return false;
+            return self.may_animate_element(document, node, element, state);
         }
         let moving = |root: NodeId| {
             self.shadow_sheet(document, root)
@@ -16810,11 +16266,18 @@ impl Stylesheet {
         let mut hosted = around
             .into_iter()
             .filter_map(|host| document.shadow_root(host?));
-        hosted.any(|root| moving(root).is_some())
-            || Some(document.tree_root(node))
-                .filter(|&root| document.shadow_host(root).is_some())
-                .and_then(moving)
-                .is_some_and(|sheet| sheet.may_animate_element(document, node, element, state))
+        let root = document.tree_root(node);
+        let itself = match document.shadow_host(root) {
+            None => self.may_animate_element(document, node, element, state),
+            Some(_) => {
+                moves_by_itself(document, node, element, state)
+                    || element.attr("part").is_some()
+                    || moving(root).is_some_and(|sheet| {
+                        sheet.may_animate_element(document, node, element, state)
+                    })
+            }
+        };
+        itself || hosted.any(|root| moving(root).is_some())
     }
 
     // every element asks this of each of its ancestors, so a style pass keeps the answers
@@ -16847,10 +16310,6 @@ impl Stylesheet {
         })
     }
 
-    pub(crate) fn has_motion_rules(&self) -> bool {
-        self.indexes.has_motion
-    }
-
     // a cheap check before a full cascade: only rules that declare motion, or inline style
     pub(crate) fn may_animate_element(
         &self,
@@ -16859,14 +16318,7 @@ impl Stylesheet {
         element: &Element,
         state: &StyleState,
     ) -> bool {
-        if !state.script_animations.is_empty() && state.script_animations.contains_key(&node) {
-            return true;
-        }
-        if element
-            .attr("style")
-            .is_some_and(|inline| inline.contains("transition") || inline.contains("animation"))
-            && !document.style_blocked(node)
-        {
+        if moves_by_itself(document, node, element, state) {
             return true;
         }
         let is_root = is_root_element(document, node, state);
@@ -16879,12 +16331,12 @@ impl Stylesheet {
         }
         crate::profile::count("style: motion rules matched against an element");
         let elem_bloom = element.class_bloom();
-        let ancestors = ancestor_bloom(document, node);
+        let ancestors = names_above(document, node);
         let active_flags = active_state_flags(state);
         self.indexes
             .motion_index
             .any_candidate(element, None, is_root, |entry| {
-                if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
+                if !entry.passes_prefilter(elem_bloom, &ancestors, active_flags) {
                     return false;
                 }
                 let rule = &self.rules[entry.rule as usize];
@@ -17178,64 +16630,6 @@ impl Stylesheet {
         &self.font_faces
     }
 
-    pub(crate) fn identity(&self) -> u64 {
-        self.identity
-    }
-
-    // the elements a move of the pointer from over one element to over another can restyle,
-    // each standing for its whole subtree, or none where that is not worked out. only the
-    // elements on one of the two ancestor chains and not the other change whether they are
-    // hovered, and a rule follows that only through a :hover compound one of them fits; what
-    // the rule then styles is that element, or lies beside or below it
-    pub(crate) fn hover_reach(
-        &self,
-        document: &Document,
-        left: &[NodeId],
-        entered: &[NodeId],
-    ) -> Option<Vec<NodeId>> {
-        let changed = left
-            .iter()
-            .filter(|node| !entered.contains(node))
-            .chain(entered.iter().filter(|node| !left.contains(node)));
-        let mut roots = Vec::new();
-        with_user_agent_sheet(|ua| {
-            for &node in changed {
-                let Some(element) = document.element(node) else {
-                    continue;
-                };
-                if checkable_input(element) {
-                    roots.push(node);
-                }
-                for sheet in [self, ua] {
-                    for hover in sheet.hovers()? {
-                        let fits = hover.fits(element);
-                        let root = match document.parent(node) {
-                            Some(parent) if !hover.subject => parent,
-                            _ => node,
-                        };
-                        if fits && !roots.contains(&root) {
-                            roots.push(root);
-                        }
-                    }
-                }
-            }
-            Some(roots)
-        })
-    }
-
-    // which marks selectors ask for, by MARK_KEYS
-    fn hovers(&self) -> Option<impl Iterator<Item = &HoverUse>> {
-        let groups = &self.indexes.keys;
-        if groups.is_empty() || groups.iter().any(|group| group.cache.hovers.is_none()) {
-            return None;
-        }
-        Some(
-            groups
-                .iter()
-                .flat_map(|group| group.cache.hovers.iter().flatten()),
-        )
-    }
-
     fn has_anchors(&self) -> Option<impl Iterator<Item = &HasAnchor>> {
         self.indexes.keys.first()?;
         Some(
@@ -17312,59 +16706,52 @@ impl Stylesheet {
         self.reach.max(with_user_agent_sheet(|ua| ua.reach))
     }
 
-    // drops the kept cascades a write since the stamp can give other rules, and returns what it
-    // dropped them for, or none for them all
+    // drops the kept cascades that writes since the last check can give other rules
     fn drop_reached_cascades(
         &self,
         cascades: &mut Cascades,
+        dropped: &mut Dropped,
         document: &Document,
         state: &StyleState,
-        since: u64,
-    ) -> Option<Vec<NodeId>> {
+    ) {
         crate::profile::count("kept: cascades dropped where written");
+        let since = cascades.since;
         let written = document.written_since(since);
         if written.is_empty() {
-            return Some(Vec::new());
+            return;
         }
         let answers = &mut cascades.has_answers;
         answers.forget_removed(document);
-        let Some(rematched) = self.rematched_since(document, &written, since, answers, state)
-        else {
-            cascades.entries.clear();
-            cascades.has_answers.clear();
-            return None;
-        };
-        cascades.drop_rematched(&rematched, document);
-        Some(rematched.all())
+        match self.rematched_since(document, &written, since, answers, state) {
+            Some(rematched) => cascades.drop_rematched(rematched, document, dropped),
+            None => dropped.everything(cascades),
+        }
     }
 
     // the same for those in and around shadow trees, by what the trees' own sheets read
     fn drop_reached_shadow_cascades(
         &self,
         cascades: &mut Cascades,
+        dropped: &mut Dropped,
         document: &Document,
         state: &StyleState,
     ) {
         let since = cascades.since;
-        let Cascades {
-            shadows,
-            seen_pseudos,
-            ..
-        } = cascades;
+        let shadows = &mut cascades.shadows;
         let versions = (document.version(), document.selector_version());
         let last = (shadows.version, shadows.selector_version);
         (shadows.version, shadows.selector_version) = versions;
         let media = self.shadow_media(state);
         if std::mem::replace(&mut shadows.media, media) != shadows.media {
-            shadows.entries.clear();
+            dropped.cascades.extend(shadows.entries.drain());
         }
         if shadows.entries.is_empty() || last == versions {
             return;
         }
         let written = document.written_since(since);
-        match self.restyled_by_shadow_sheets(document, &written, since) {
-            Some(roots) => shadows.forget(document, seen_pseudos, &roots),
-            None => shadows.entries.clear(),
+        match self.rematched_by_shadow_sheets(document, &written, since) {
+            Some(rematched) => cascades.drop_rematched(rematched, document, dropped),
+            None => dropped.everything(cascades),
         }
     }
 
@@ -17411,40 +16798,6 @@ impl Stylesheet {
         });
     }
 
-    // where written elements reach through :has(), pruning by relative combinator and changed keys
-    pub(crate) fn has_reach_since(
-        &self,
-        document: &Document,
-        written: &[NodeId],
-        since: u64,
-        answers: &mut HasAnswers,
-        state: &StyleState,
-    ) -> Option<Vec<NodeId>> {
-        answers.forget_removed(document);
-        self.has_reach_internal(document, written, Some(since), Some((answers, state)))
-    }
-
-    fn has_reach_internal(
-        &self,
-        document: &Document,
-        written: &[NodeId],
-        since: Option<u64>,
-        answers: Option<(&mut HasAnswers, &StyleState)>,
-    ) -> Option<Vec<NodeId>> {
-        with_user_agent_sheet(|ua| {
-            let mut roots = Vec::new();
-            let mut known = crate::hashing::HashSet::default();
-            self.each_has_reached(ua, document, written, since, answers, |node, anchor| {
-                anchor.effect.reached(document, node, |node| {
-                    if known.insert(node) {
-                        roots.push(node);
-                    }
-                });
-            })?;
-            Some(roots)
-        })
-    }
-
     // calls back with each element a :has() may answer otherwise, and that :has(); says none
     // where that is not worked out
     #[cfg_attr(debug_assertions, inline(never))]
@@ -17452,11 +16805,15 @@ impl Stylesheet {
         &'a self,
         ua: &'a Self,
         document: &Document,
-        written: &[NodeId],
-        since: Option<u64>,
+        asked: rematch::Asked<'_>,
         mut answers: Option<(&mut HasAnswers, &StyleState)>,
         mut push_effect: impl FnMut(NodeId, &'a HasAnchor),
     ) -> Option<()> {
+        let rematch::Asked {
+            written,
+            since,
+            about,
+        } = asked;
         {
             let anchors: Vec<_> = self.has_anchors()?.chain(ua.has_anchors()?).collect();
             if anchors.is_empty() || written.is_empty() {
@@ -17553,12 +16910,13 @@ impl Stylesheet {
                 // an inline style or text write cannot change selector keys where no structural
                 // edit occurred
                 let untouched = |anchor: &HasAnchor| {
-                    key_filter_valid
-                        && !anchor.unnoted
-                        && match node_keys {
-                            Some(keys) => !anchor.keys.overlap(keys),
-                            None => is_el,
-                        }
+                    about.is_some_and(|keys| !anchor.keys.overlap(keys))
+                        || key_filter_valid
+                            && !anchor.unnoted
+                            && match node_keys {
+                                Some(keys) => !anchor.keys.overlap(keys),
+                                None => is_el,
+                            }
                 };
                 let mut above = if attr_only {
                     document.parent(node)
@@ -17844,253 +17202,8 @@ impl Stylesheet {
         })
     }
 
-    // what writes since the stamp restyle through selectors besides :has() and beside the written
-    // nodes: the siblings of an element with a noted change, those of the subjects, whose text
-    // or style attribute was written, the children of the relisted, and what hangs on the
-    // changed keys of the attributed; none where the changes are no longer known
-    pub(crate) fn restyled_by_selectors(
-        &self,
-        document: &Document,
-        subjects: &[NodeId],
-        written: &crate::dom::Written,
-        since: u64,
-    ) -> Option<Vec<NodeId>> {
-        let (mut roots, box_only) =
-            self.selector_restyle_roots(document, subjects, written, since)?;
-        roots.extend(box_only);
-        Some(roots)
-    }
-
-    pub(crate) fn selector_restyle_roots(
-        &self,
-        document: &Document,
-        subjects: &[NodeId],
-        written: &crate::dom::Written,
-        since: u64,
-    ) -> Option<(Vec<NodeId>, Vec<NodeId>)> {
-        let mut roots = self.restyled_siblings(document, subjects, &written.relisted, since)?;
-        let mut box_only = Vec::new();
-        self.restyled_by_validity(document, written, &mut roots);
-        if written.attributed.is_empty() {
-            return Some((roots, box_only));
-        }
-        let attributed: crate::hashing::HashSet<NodeId> =
-            written.attributed.iter().copied().collect();
-        let mut changed = ChangedKeys::default();
-        for (node, keys) in document.selector_changes_since(since)? {
-            if attributed.contains(&node) {
-                changed.entry(node).or_default().extend(keys);
-            }
-        }
-        self.key_restyle_roots(document, changed, &mut roots, &mut box_only);
-        Some((roots, box_only))
-    }
-
-    fn restyled_by_validity(
-        &self,
-        document: &Document,
-        written: &crate::dom::Written,
-        roots: &mut Vec<NodeId>,
-    ) {
-        if self.reads_marks()[2] {
-            let key = [VALID_KEY.to_string()];
-            let valid = revalidated_by_writes(document, written);
-            let changes = valid.iter().map(|&node| (node, &key[..]));
-            roots.extend(self.restyled_siblings_of_marked(document, changes));
-            let changed = valid.into_iter().map(|node| (node, vec![&key[0]]));
-            self.restyled_by_keys(document, changed.collect(), roots);
-        }
-    }
-
-    // what custom elements being set up and controls being ticked restyles, or none where that
-    // is not worked out
-    pub(crate) fn restyled_by_marks(
-        &self,
-        document: &Document,
-        last: &Marks,
-        next: &Marks,
-        answers: &mut HasAnswers,
-        state: &StyleState,
-    ) -> Option<Vec<NodeId>> {
-        let (mut roots, painted) =
-            self.restyled_by_marks_with_paint(document, last, next, answers, state)?;
-        roots.extend(painted);
-        Some(roots)
-    }
-
-    // the elements only painted otherwise apart from those that may look otherwise throughout
-    pub(crate) fn restyled_by_marks_with_paint(
-        &self,
-        document: &Document,
-        last: &Marks,
-        next: &Marks,
-        answers: &mut HasAnswers,
-        state: &StyleState,
-    ) -> Option<(Vec<NodeId>, Vec<NodeId>)> {
-        let marked = next.moved(last, document);
-        let asked = self.reads_marks();
-        let mut keyed = Vec::new();
-        let mut hosts = Vec::new();
-        for (kind, (key, mut nodes)) in MARK_KEYS.into_iter().zip(marked).enumerate() {
-            nodes.retain(|&node| document.is_element(node));
-            if nodes.is_empty() || !asked[kind] {
-                continue;
-            }
-            // a shadow tree's sheets are not among those the uses are read from, and they ask
-            // of the elements in it, of its host and of what is slotted in it
-            if (self.shadow_sheets.borrow().values()).any(|sheet| sheet.reads_marks[kind]) {
-                for &node in &nodes {
-                    let tree = document.tree_root(node);
-                    let holder = document.shadow_host(tree).map(|(host, _)| host);
-                    let around = [Some(node), document.parent(node), holder];
-                    hosts.extend(
-                        around
-                            .into_iter()
-                            .flatten()
-                            .filter(|&node| document.hosts_shadow(node)),
-                    );
-                }
-            }
-            keyed.push(([key.to_string()], nodes));
-        }
-        let changes = || {
-            keyed
-                .iter()
-                .flat_map(|(key, nodes)| nodes.iter().map(move |&node| (node, key)))
-        };
-        let siblings = changes().map(|(node, key)| (node, &key[..]));
-        let mut roots = self.restyled_siblings_of_marked(document, siblings);
-        roots.extend(hosts);
-        let mut changed = ChangedKeys::default();
-        for (node, key) in changes() {
-            changed.entry(node).or_default().push(&key[0]);
-        }
-        let mut painted = Vec::new();
-        self.key_restyle_roots(document, changed, &mut roots, &mut painted);
-        let asked_by_has = with_user_agent_sheet(|ua| {
-            [self, ua].iter().any(|sheet| {
-                sheet.has_anchors().is_none_or(|mut anchors| {
-                    let keys = Changed::of(keyed.iter().flat_map(|(key, _)| key));
-                    anchors.any(|anchor| anchor.keys.overlap(&keys))
-                })
-            })
-        });
-        if asked_by_has {
-            let nodes = changes().map(|(node, _)| node).collect::<Vec<_>>();
-            answers.forget_removed(document);
-            roots.extend(self.has_reach_internal(
-                document,
-                &nodes,
-                None,
-                Some((answers, state)),
-            )?);
-        }
-        Some((roots, painted))
-    }
-
-    fn restyled_by_keys(
-        &self,
-        document: &Document,
-        changed: ChangedKeys<'_>,
-        roots: &mut Vec<NodeId>,
-    ) {
-        let mut box_only = Vec::new();
-        self.key_restyle_roots(document, changed, roots, &mut box_only);
-        roots.extend(box_only);
-    }
-
-    fn key_restyle_roots(
-        &self,
-        document: &Document,
-        changed: HashMap<NodeId, Vec<&String>>,
-        roots: &mut Vec<NodeId>,
-        box_only: &mut Vec<NodeId>,
-    ) {
-        with_user_agent_sheet(|ua| {
-            for (&node, keys) in &changed {
-                let Some(element) = document.element(node) else {
-                    continue;
-                };
-                let uses: Vec<&KeyUse> = [self, ua]
-                    .iter()
-                    .flat_map(|sheet| keys.iter().flat_map(|key| sheet.key_uses(key)))
-                    .collect();
-                let asks = |asker: &Asker| asker.asks(document, node, &changed);
-                let own = uses
-                    .iter()
-                    .any(|used| used.whole || used.own.iter().any(asks));
-                let inline = element.attr("style");
-                if own || inline.is_some_and(|value| contains_ascii_ci(value, b"attr(")) {
-                    roots.push(node);
-                    continue;
-                }
-                if uses.iter().any(|used| used.sized.iter().any(asks)) {
-                    // children already check the space their parent offers them on each layout
-                    if keys
-                        .iter()
-                        .all(|key| key.as_str() == "[class]" || key.starts_with("class:"))
-                        && uses
-                            .iter()
-                            .all(|used| used.below.is_empty() && !used.painted.iter().any(asks))
-                        && !sizes_inherited()
-                        && !document.has_shadow_roots()
-                        && !self.has_attr_functions
-                        && !self.reads_container_sizes()
-                        && !self.has_motion_rules()
-                        && self.reach.max(ua.reach) == SelectorReach::Subtree
-                    {
-                        box_only.push(node);
-                    } else {
-                        roots.push(node);
-                    }
-                    continue;
-                }
-                // what is in an element painted anew keeps its look unless it inherits it
-                let takes_on = |node: NodeId| {
-                    let inline = document.element(node).and_then(|it| it.attr("style"));
-                    inline.is_some_and(|value| contains_ascii_ci(value, b"inherit"))
-                };
-                let inherits_paint = [self, ua].iter().any(|sheet| sheet.inherits_paint());
-                if uses.iter().any(|used| used.painted.iter().any(asks)) {
-                    if inherits_paint
-                        || document.hosts_shadow(node)
-                        || document.children(node).iter().copied().any(takes_on)
-                    {
-                        roots.push(node);
-                        continue;
-                    }
-                    box_only.push(node);
-                }
-                let below: crate::hashing::HashSet<&Fit> = uses
-                    .iter()
-                    .flat_map(|used| &used.below)
-                    .filter(|(_, askers)| askers.iter().any(asks))
-                    .map(|(fit, _)| fit)
-                    .collect();
-                if below.is_empty() {
-                    continue;
-                }
-                let paints = !inherits_paint && uses.iter().all(|used| !used.beyond_paint);
-                document.walk_subtree(node, |inner| {
-                    let Some(element) = document.element(inner).filter(|_| inner != node) else {
-                        return true;
-                    };
-                    let changed = changed.get(&inner);
-                    let reached = below.iter().any(|fit| fit.could_fit(element, changed));
-                    if paints && !(reached && document.hosts_shadow(inner)) && !takes_on(inner) {
-                        if reached {
-                            box_only.push(inner);
-                        }
-                        return true;
-                    }
-                    if reached || paints {
-                        roots.push(inner);
-                        return false;
-                    }
-                    true
-                });
-            }
-        });
+    pub(crate) fn inherits_paint_anywhere(&self) -> bool {
+        self.inherits_paint() || with_user_agent_sheet(Self::inherits_paint)
     }
 
     fn inherits_paint(&self) -> bool {
@@ -18161,62 +17274,6 @@ impl Stylesheet {
         uses
     }
 
-    fn restyled_siblings(
-        &self,
-        document: &Document,
-        subjects: &[NodeId],
-        relisted: &[NodeId],
-        since: u64,
-    ) -> Option<Vec<NodeId>> {
-        if self.sibling_uses().next().is_none()
-            && with_user_agent_sheet(|ua| ua.sibling_uses().next().is_none())
-        {
-            return Some(Vec::new());
-        }
-        let changes = document.selector_changes_since(since)?;
-        Some(self.restyled_siblings_of(
-            document,
-            SiblingWrites {
-                changes,
-                subjects,
-                relisted,
-                since,
-            },
-        ))
-    }
-
-    fn restyled_siblings_of<'a>(
-        &self,
-        document: &Document,
-        written: SiblingWrites<'_, impl Iterator<Item = (NodeId, &'a [String])>>,
-    ) -> Vec<NodeId> {
-        with_user_agent_sheet(|ua| {
-            let mut found = Vec::new();
-            self.each_restyled_sibling(ua, document, written, |node, _| {
-                found.push(node);
-                std::ops::ControlFlow::Break(())
-            });
-            found
-        })
-    }
-
-    // the same for what was done to controls and custom elements
-    fn restyled_siblings_of_marked<'a>(
-        &self,
-        document: &Document,
-        changes: impl Iterator<Item = (NodeId, &'a [String])>,
-    ) -> Vec<NodeId> {
-        self.restyled_siblings_of(
-            document,
-            SiblingWrites {
-                changes,
-                subjects: &[],
-                relisted: &[],
-                since: 0,
-            },
-        )
-    }
-
     // whether everything its selectors read moves the document's selector version, with the
     // user agent's sheet beside it
     pub(crate) fn follows_versions(&self) -> bool {
@@ -18243,11 +17300,6 @@ impl Stylesheet {
     // whether a write to one of those restyles what lies below it
     pub(crate) fn unversioned_descendants(&self) -> bool {
         self.unversioned_descendants || with_user_agent_sheet(|ua| ua.unversioned_descendants)
-    }
-
-    fn custom_props_follow_versions(&self) -> bool {
-        !self.custom_props_read_unversioned
-            && with_user_agent_sheet(|ua| !ua.custom_props_read_unversioned)
     }
 
     pub(crate) fn has_container_queries(&self) -> bool {
@@ -18421,6 +17473,7 @@ impl Stylesheet {
     fn drop_cascades_of_moved_state(
         &self,
         cascades: &mut Cascades,
+        dropped: &mut Dropped,
         next: &Matching,
         document: &Document,
         state: &StyleState,
@@ -18432,15 +17485,18 @@ impl Stylesheet {
             let answers = &mut cascades.has_answers;
             let (last, now) = (&kept.marks, &next.marks);
             if let Some(rematched) = self.rematched_by_marks(document, last, now, answers, state) {
-                cascades.drop_rematched(&rematched, document);
-                cascades.shadows.entries.clear();
+                cascades.drop_rematched(rematched, document, dropped);
                 kept.marks = next.marks.clone();
             }
         }
         if kept.container_sizes != next.container_sizes {
             for key in std::mem::take(&mut cascades.sized_by_containers) {
-                cascades.entries.remove(&key);
-                cascades.shadows.entries.remove(&key);
+                let sized = [
+                    cascades.entries.remove(&key),
+                    cascades.shadows.entries.remove(&key),
+                ];
+                let sized = sized.into_iter().flatten().map(|kept| (key, kept));
+                dropped.cascades.extend(sized);
             }
             kept.container_sizes = next.container_sizes.clone();
         }
@@ -18493,16 +17549,14 @@ impl Stylesheet {
         }
         let pseudo_key = pseudo_cache_key(pseudo);
         let key = (node, pseudo_key);
+        self.check_styles(document, state);
         let cached = {
             let mut cascades = self.cascades.borrow_mut();
-            let pass = STYLE_PASS.with(std::cell::Cell::get);
-            if cascades.pass != pass {
-                self.check_cascades(&mut cascades, document, state, pass);
-            }
             if in_shadows && cascades.shadows.version != document.version() {
                 // written within the pass that checked them
                 cascades.shadows.version = document.version();
                 cascades.shadows.entries.clear();
+                cascades.log.note(Restyles::everything());
             }
             let entries = match in_shadows {
                 true => &cascades.shadows.entries,
@@ -18521,6 +17575,18 @@ impl Stylesheet {
             }
             return resolve(values);
         }
+        resolve(self.keep_cascade(document, node, pseudo, state))
+    }
+
+    // works a cascade out for the kept ones
+    fn keep_cascade(
+        &self,
+        document: &Document,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        state: &StyleState,
+    ) -> Rc<Cascade> {
+        let key = (node, pseudo_cache_key(pseudo));
         let asked = container_queries_asked();
         let values = self.cascade_shared(document, node, pseudo, state);
         let mut cascades = self.cascades.borrow_mut();
@@ -18528,75 +17594,66 @@ impl Stylesheet {
             cascades.sized_by_containers.insert(key);
         }
         if let Some(pseudo) = pseudo
-            && !(cascades.seen_pseudos.iter()).any(|seen| seen.packed_key() == pseudo_key)
+            && !(cascades.seen_pseudos.iter()).any(|seen| seen.packed_key() == key.1)
         {
             cascades.seen_pseudos.push(pseudo);
         }
-        let entries = match in_shadows {
+        let entries = match is_shadow_participant(document, node) {
             true => &mut cascades.shadows.entries,
             false => &mut cascades.entries,
         };
+        let inline = (document.element(node))
+            .and_then(|element| element.attr("style"))
+            .filter(|_| pseudo.is_none() && !document.style_blocked(node));
         entries.insert(key, (inline.map(str::to_string), values.clone()));
-        drop(cascades);
-        resolve(values)
+        values
     }
 
-    // brings the kept cascades up to date with what selectors read now, once in a style pass
+    // brings the kept cascades up to date with what selectors read now
     fn check_cascades(
         &self,
         cascades: &mut Cascades,
+        dropped: &mut Dropped,
         document: &Document,
         state: &StyleState,
         pass: u64,
     ) {
         let matching = Matching::of(document, state, self);
-        if cascades.matching.is_none() && self.carry_over(cascades, document, state, pass) {
+        if cascades.matching.is_none() && self.carry_over(cascades, dropped, document, state, pass)
+        {
             cascades.matching = Some(matching.clone());
         }
-        self.drop_cascades_of_moved_state(cascades, &matching, document, state);
+        self.drop_cascades_of_moved_state(cascades, dropped, &matching, document, state);
         let written_only = cascades.matching.as_ref().is_some_and(|kept| {
             *kept
                 == Matching {
                     selector_version: kept.selector_version,
+                    inline_style_version: kept.inline_style_version,
                     ..matching.clone()
                 }
         });
-        if written_only && cascades.matching.as_ref() != Some(&matching) {
-            // writes to the tree restyle what they reach, not the whole document
-            let since = cascades.since;
-            let reached = self.drop_reached_cascades(cascades, document, state, since);
-            let shadows = &mut cascades.shadows;
-            match reached {
-                Some(roots) => shadows.forget(document, &cascades.seen_pseudos, &roots),
-                None => shadows.entries.clear(),
-            }
-            cascades.matching = Some(matching);
-        } else if cascades.matching.as_ref() != Some(&matching) {
+        if !written_only {
             crate::profile::count("kept: all cascades dropped");
             if let Some(kept) = &cascades.matching {
                 kept.count_differences(&matching);
             }
-            cascades.entries.clear();
-            cascades.shadows.entries.clear();
-            cascades.sized_by_containers.clear();
-            cascades.seen_pseudos.clear();
-            cascades.has_answers.clear();
-            cascades.matching = Some(matching);
+            dropped.everything(cascades);
+        } else if cascades.matching.as_ref() != Some(&matching) {
+            // writes to the tree restyle what they reach, not the whole document
+            self.drop_reached_cascades(cascades, dropped, document, state);
         }
+        cascades.matching = Some(matching);
         let hovered = state.hovered_chain(document);
         if cascades.hovered != hovered {
-            cascades.has_answers.clear();
-            cascades.shadows.entries.clear();
-            match self.rematched_by_hover(document, &cascades.hovered, &hovered) {
-                Some(rematched) => cascades.drop_rematched(&rematched, document),
-                None => {
-                    cascades.entries.clear();
-                    cascades.seen_pseudos.clear();
-                }
+            let last = std::mem::take(&mut cascades.hovered);
+            let answers = &mut cascades.has_answers;
+            match self.rematched_by_hover(document, &last, &hovered, answers, state) {
+                Some(rematched) => cascades.drop_rematched(rematched, document, dropped),
+                None => dropped.everything(cascades),
             }
         }
         self.seed_has_answers(&mut cascades.has_answers, document, state);
-        self.drop_reached_shadow_cascades(cascades, document, state);
+        self.drop_reached_shadow_cascades(cascades, dropped, document, state);
         cascades.hovered = hovered;
         cascades.pass = pass;
         cascades.since = document.change_stamp();
@@ -18673,15 +17730,15 @@ impl Stylesheet {
         let hints = if shadow { Vec::new() } else { target.hints() };
         if !shadow && hints.is_empty() {
             return with_user_agent_sheet(|ua| {
-                let ancestors = ancestor_bloom(document, node);
+                let ancestors = names_above(document, node);
                 let mut matched = MATCHED_SCRATCH.with(|buf| {
                     let mut buf = buf.borrow_mut();
                     let mut vec = std::mem::take(&mut *buf);
                     vec.clear();
                     vec
                 });
-                ua.collect_matched_rules(target, ancestors, false, &mut matched);
-                self.collect_matched_rules(target, ancestors, true, &mut matched);
+                ua.collect_matched_rules(target, &ancestors, false, &mut matched);
+                self.collect_matched_rules(target, &ancestors, true, &mut matched);
                 if inline.is_some() && self.needs_rollback(ua, &matched, inline) {
                     let values = self.layered_declarations(ua, &matched, Vec::new(), inline, None);
                     MATCHED_SCRATCH.with(|buf| *buf.borrow_mut() = matched);
@@ -19116,10 +18173,10 @@ impl Stylesheet {
         let inline = element
             .attr("style")
             .filter(|_| pseudo.is_none() && !document.style_blocked(node));
-        let ancestors = ancestor_bloom(document, node);
+        let ancestors = names_above(document, node);
         let mut matched = Vec::new();
-        ua.collect_matched_rules(target, ancestors, false, &mut matched);
-        self.collect_matched_rules(target, ancestors, true, &mut matched);
+        ua.collect_matched_rules(target, &ancestors, false, &mut matched);
+        self.collect_matched_rules(target, &ancestors, true, &mut matched);
         read(self.matched_declarations(ua, &matched, hints, inline, variables))
     }
 }
@@ -20472,7 +19529,7 @@ impl Declaration {
 #[derive(Clone, Debug)]
 pub(crate) struct Selector {
     parts: Vec<SelectorPart>,
-    ancestor_bloom: u128,
+    asked_above: AskedAbove,
     specificity: Specificity,
 }
 
@@ -21204,7 +20261,7 @@ impl Selector {
                 "combinator cannot follow a pseudo-element: {source}"
             ));
         }
-        let ancestor_bloom = compute_ancestor_bloom(&parts);
+        let asked_above = AskedAbove::of_parts(&parts);
         let specificity = parts
             .iter()
             .fold(Specificity(0, 0, 0), |specificity, part| {
@@ -21217,7 +20274,7 @@ impl Selector {
             });
         Ok(Self {
             parts,
-            ancestor_bloom,
+            asked_above,
             specificity,
         })
     }
@@ -21346,8 +20403,8 @@ impl Selector {
         pseudo: Option<PseudoElement>,
         state: &StyleState,
     ) -> bool {
-        if self.ancestor_bloom != 0
-            && (ancestor_bloom(document, node) & self.ancestor_bloom) != self.ancestor_bloom
+        if self.asked_above != AskedAbove::default()
+            && !self.asked_above.may_be_in(&names_above(document, node))
         {
             return false;
         }
@@ -21548,34 +20605,6 @@ impl Selector {
     }
 }
 
-fn compute_ancestor_bloom(parts: &[SelectorPart]) -> u128 {
-    let mut bloom = 0_u128;
-    let mut index = parts.len().saturating_sub(1);
-    while index > 0 {
-        match parts[index].combinator {
-            Some(Combinator::Child | Combinator::Descendant) => {
-                let compound = &parts[index - 1].compound;
-                // :host jumps across a shadow boundary that document.parent_element does not cross
-                if compound.mentions_host() {
-                    break;
-                }
-                bloom |= u128::from(compound.class_bloom);
-                let mut tag_and_id = 0_u64;
-                if let Some(tag) = compound.tag.as_deref() {
-                    tag_and_id |= crate::dom::tag_bloom_mask(tag);
-                }
-                if let Some(id) = compound.id.as_deref() {
-                    tag_and_id |= crate::dom::id_bloom_mask(id);
-                }
-                bloom |= u128::from(tag_and_id) << 64;
-                index -= 1;
-            }
-            _ => break,
-        }
-    }
-    bloom
-}
-
 // the keys a compound's matching reads from attributes; a pseudo-class that is not structural
 // may read any of them
 // the lowercased names of the attributes a value reads through attr()
@@ -21606,6 +20635,7 @@ const ACTIVE_KEY: &str = ":active";
 const TARGET_KEY: &str = ":target";
 // stands for what no write to an element changes, as where the focus is
 const STATE_KEY: &str = ":state";
+const HOVER_KEY: &str = ":hover";
 
 // what selectors ask of the marks: whether a custom element was set up, whether a control is
 // ticked, whether it or what holds it is valid, as a required one is once ticked, what its value
@@ -21978,14 +21008,6 @@ impl Selector {
             }
         }
     }
-
-    fn mentions_hover(&self) -> bool {
-        self.parts.iter().any(|part| {
-            part.compound.pseudo_classes.iter().any(|class| {
-                matches!(class, PseudoClass::Hover) || class.inner().any(Selector::mentions_hover)
-            })
-        })
-    }
 }
 
 impl CompoundSelector {
@@ -22141,12 +21163,10 @@ impl PseudoClass {
             Self::Focus | Self::FocusVisible | Self::FocusWithin | Self::Active | Self::Target => {
                 &[]
             }
-            Self::Hover
-            | Self::PopoverOpen
-            | Self::Modal
-            | Self::Fullscreen
-            | Self::Visited
-            | Self::State(_) => &[STATE_KEY],
+            Self::Hover => &[HOVER_KEY],
+            Self::PopoverOpen | Self::Modal | Self::Fullscreen | Self::Visited | Self::State(_) => {
+                &[STATE_KEY]
+            }
             _ => &["*"],
         }
     }
@@ -23002,6 +22022,10 @@ fn element_validity_matches(
         return want_valid != any_invalid;
     }
     control_constraint_valid(element, document, node, state) == Some(want_valid)
+}
+
+pub(crate) fn is_checkable(document: &Document, node: NodeId) -> bool {
+    document.element(node).is_some_and(checkable_input)
 }
 
 fn checkable_input(element: &Element) -> bool {
@@ -44174,10 +43198,11 @@ mod tests {
         assert_eq!(answers.known[&list].len(), 1);
         let since = document.change_stamp();
         document.set_attribute(item, "class", "match".into());
-        let roots = sheet
-            .has_reach_since(&document, &[item], since, &mut answers, &state)
+        let written = document.written_since(since);
+        let rematched = sheet
+            .rematched_since(&document, &written, since, &mut answers, &state)
             .unwrap();
-        assert!(roots.contains(&list));
+        assert!(rematched.alone.contains(&list));
     }
 
     #[test]
@@ -44197,24 +43222,26 @@ mod tests {
         state.disabled.make_mut().extend([a, b, c]);
         let next = sheet.known_marks(&document, &state);
         crate::profile::enable(true);
-        let (roots, _) = sheet
-            .restyled_by_marks_with_paint(&document, &last, &next, &mut answers, &state)
+        let rematched = sheet
+            .rematched_by_marks(&document, &last, &next, &mut answers, &state)
             .unwrap();
         let searches = crate::profile::phases()
             .into_iter()
             .find(|phase| phase.0 == "style: full :has() search")
             .map_or(0, |phase| phase.3);
         crate::profile::enable(false);
-        assert!(roots.contains(&list));
-        assert_eq!(searches, 2);
+        assert!(rematched.alone.contains(&list));
+        // the one about classes is not asked
+        assert_eq!(searches, 1);
 
         let since = document.change_stamp();
         document.set_attribute(a, "class", "hit".to_string());
         document.set_attribute(c, "class", "hit ready".to_string());
-        let roots = sheet
-            .has_reach_since(&document, &[a, c], since, &mut answers, &state)
+        let written = document.written_since(since);
+        let rematched = sheet
+            .rematched_since(&document, &written, since, &mut answers, &state)
             .unwrap();
-        assert!(roots.contains(&list));
+        assert!(rematched.alone.contains(&list));
     }
 
     #[test]
@@ -44431,7 +43458,7 @@ mod tests {
             assert!(sheet.has_logical_properties);
             assert!(sheet.indexes.container_name_index.is_some());
             let joined = Stylesheet::parse(&parts.join("\n")).unwrap();
-            assert_eq!(sheet.custom_props_reach, joined.custom_props_reach);
+
             assert_eq!(sheet.styled_pseudo_elements, joined.styled_pseudo_elements);
         }
         let simpler = read(&[names, scoped]);
@@ -44494,14 +43521,12 @@ mod tests {
             assert!(changed.reads_class("class:fresh"));
             assert!(!changed.reads_class("class:last"));
             assert!(changed.has_custom_properties);
-            assert_eq!(changed.hovers().unwrap().count(), 1);
-            let joined = Stylesheet::parse(&parts.join("\n")).unwrap();
-            assert_eq!(changed.custom_props_reach, joined.custom_props_reach);
+            assert_eq!(changed.key_uses(HOVER_KEY).count(), 1);
             parts[at] = "p { margin: 0 }";
             let removed = parse(&parts);
             assert!(!removed.has_custom_properties);
             assert!(!removed.reads_class("class:middle"));
-            assert_eq!(removed.hovers().unwrap().count(), 0);
+            assert_eq!(removed.key_uses(HOVER_KEY).count(), 0);
         }
     }
 
@@ -44627,10 +43652,10 @@ mod tests {
             &combined.indexes.keys[1].cache
         ));
         let nested = parse(stable, inner);
-        assert!(nested.hovers().is_none());
+        assert_eq!(nested.key_uses(HOVER_KEY).count(), 2);
         assert!(!nested.unversioned_descendants);
         let repeated = parse(stable, stable);
-        assert_eq!(repeated.hovers().unwrap().count(), 2);
+        assert_eq!(repeated.key_uses(HOVER_KEY).count(), 2);
         assert_eq!(repeated.has_anchors().unwrap().count(), 2);
         assert_eq!(
             repeated.sibling_uses().count(),
@@ -45212,7 +44237,7 @@ mod tests {
             false
         ));
         assert!(sheet.slotted_selectors.is_empty());
-        assert!(sheet.has_motion_rules());
+        assert!(sheet.indexes.has_motion);
         assert_eq!(sheet.keyframes.len(), 1);
         let matches = index.index.rule_candidates(&Element::new("p"), None, false);
         assert_eq!(matches.len(), 1);
@@ -46154,7 +45179,7 @@ mod tests {
             rule: 0,
             selector_and_flags: 0,
             subject_class_bloom: 0,
-            ancestor_bloom: 0,
+            asked_above: AskedAbove::default(),
         };
         for attr in [
             "viewbox",

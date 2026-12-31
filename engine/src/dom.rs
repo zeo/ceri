@@ -98,16 +98,6 @@ pub(crate) fn class_bloom_mask(class: &str) -> u64 {
 }
 
 #[inline]
-pub(crate) fn tag_bloom_mask(tag: &str) -> u64 {
-    bloom_bits(0xbf58_476d_1ce4_e5b9, tag)
-}
-
-#[inline]
-pub(crate) fn id_bloom_mask(id: &str) -> u64 {
-    bloom_bits(0x94d0_49bb_1331_11eb, id)
-}
-
-#[inline]
 pub(crate) const fn attr_bloom_mask(name: &str) -> u64 {
     let bytes = name.as_bytes();
     let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ 0xd6e8_feb8_6659_fd93;
@@ -2413,6 +2403,15 @@ impl Document {
             }
         }
         replaced
+    }
+
+    // the elements with an attribute written since that tells nothing of what is in them but
+    // through their styles
+    pub(crate) fn written_alone_since(&self, stamp: u64) -> Vec<NodeId> {
+        let Replaced { own, relisted, .. } = self.replaced_since(stamp);
+        let relisted: crate::hashing::HashSet<NodeId> = relisted.into_iter().collect();
+        let alone = own.into_iter().filter(|node| !relisted.contains(node));
+        alone.collect()
     }
 
     // the stamp of the last write to the node or to one it lies in, its shadow hosts included,
@@ -5231,13 +5230,6 @@ impl Element {
     #[inline]
     pub(crate) fn attr_bloom(&self) -> u64 {
         self.attrs.attr_bloom
-    }
-
-    #[inline]
-    pub(crate) fn self_ancestor_bloom(&self) -> u128 {
-        let tag_and_id =
-            tag_bloom_mask(&self.name) | self.attrs.id_value().map_or(0, id_bloom_mask);
-        u128::from(self.attrs.class_bloom) | (u128::from(tag_and_id) << 64)
     }
 
     #[inline]

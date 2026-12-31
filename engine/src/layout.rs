@@ -11643,9 +11643,7 @@ type KeptMap<Key, Inputs, Answer> = HashMap<Key, Vec<Kept<Inputs, Answer>>>;
 struct KeptUnder {
     stylesheet: u64,
     document: u64,
-    // a change to the sheets, unlike one to an element, leaves no node written
-    rules_version: u64,
-    beside_sheets_version: u64,
+
     fonts: (*const crate::font::FontSet, u64),
     scale: u32,
     // without the clock, which only motion reads, the custom properties, which follow from
@@ -11840,8 +11838,8 @@ struct KeptAnswers {
     script_animations: Shared<BTreeMap<NodeId, Vec<crate::keyframes::Effect>>>,
     scroll_offsets: Shared<BTreeMap<NodeId, (f32, f32)>>,
     marks: crate::css::Marks,
-    // what each :has() answered for an element when a write last reached it
-    has_answers: crate::css::HasAnswers,
+    // the last check of the styles
+    checked: u64,
     passes: u64,
     // the number of the pass in progress and the document's change stamp at its start
     pass: Option<(u64, u64)>,
@@ -11878,6 +11876,14 @@ struct MovedBox {
 }
 
 impl KeptAnswers {
+    fn is_empty(&self) -> bool {
+        self.boxes.is_empty()
+            && self.widths.is_empty()
+            && self.table_rows.is_empty()
+            && self.table_auto_rows.is_empty()
+            && self.counters.walked.is_empty()
+    }
+
     fn clear(&mut self) {
         self.boxes.clear();
         self.widths.clear();
@@ -11885,7 +11891,6 @@ impl KeptAnswers {
         self.table_auto_rows.clear();
         self.counters = KeptCounters::default();
         self.moved.clear();
-        self.has_answers.clear();
     }
 
     // an element drawn by reference, as through svg's <use>, can change anywhere
@@ -11921,9 +11926,6 @@ impl KeptAnswers {
 struct Writes {
     // the change stamp the record goes back to
     base: u64,
-    // the document's selector and custom style versions, and the stamp they were first seen at
-    versions: (u64, u64),
-    restyled: u64,
     nodes: crate::hashing::HashMap<NodeId, NodeWrites>,
 }
 
@@ -11933,30 +11935,24 @@ struct NodeWrites {
     within: u64,
     // the same for a write to the node itself that its children may depend on
     own: u64,
-    // what `own` was before the last write
-    before: u64,
 }
 
 impl Writes {
     const MOST_NODES: usize = 16_384;
 
-    fn note(&mut self, document: &Document, written: &crate::dom::Written) {
+    // those written alone changed nothing that their children depend on
+    fn note(&mut self, document: &Document, written: &crate::dom::Written, alone: &[NodeId]) {
         let stamp = document.change_stamp();
-        let versions = (document.selector_version(), document.custom_style_version());
-        if self.versions != versions {
-            self.versions = versions;
-            self.restyled = stamp;
-        }
         if self.nodes.len() + written.all().count() > Self::MOST_NODES {
             self.forget(document);
             return;
         }
-        let own = written.nodes.iter().map(|&node| (node, true));
+        let alone: crate::hashing::HashSet<NodeId> = alone.iter().copied().collect();
+        let own = (written.nodes.iter()).map(|&node| (node, !alone.contains(&node)));
         let within = written.relisted.iter().chain(&written.attributed);
         for (node, own) in own.chain(within.map(|&node| (node, false))) {
             let writes = self.nodes.entry(node).or_default();
             if own {
-                writes.before = writes.own;
                 writes.own = stamp;
             }
             writes.within = stamp;
@@ -11972,14 +11968,13 @@ impl Writes {
     fn forget(&mut self, document: &Document) {
         self.nodes.clear();
         self.base = document.change_stamp();
-        self.versions = (document.selector_version(), document.custom_style_version());
     }
 
     // whether an answer for the node from the stamp still stands: nothing in its subtree was
     // written since, nor any ancestor but for its own size
     fn spare(&self, document: &Document, node: NodeId, stamp: u64) -> bool {
         document.unwritten_since(node, stamp)
-            || stamp >= self.base.max(self.restyled)
+            || stamp >= self.base
                 && !crate::css::sizes_inherited()
                 && self
                     .nodes
@@ -11990,57 +11985,6 @@ impl Writes {
                     .all(|above| (self.nodes.get(&above)).is_none_or(|writes| writes.own <= stamp))
                 && document.unslotted_since(node, stamp)
     }
-}
-
-// whether two styles are the same but for the box's own size, edges and offsets, which reach
-// its children only through the room they are laid out in
-fn same_but_for_size(style: &Style, other: &Style) -> bool {
-    let sized = Style {
-        width: other.width,
-        height: other.height,
-        min_width: other.min_width,
-        min_height: other.min_height,
-        max_width: other.max_width,
-        max_height: other.max_height,
-        margin: other.margin,
-        padding: other.padding,
-        inset: other.inset,
-        ..*style
-    };
-    sized == *other
-}
-
-// clears a written element whose style came out as before but for its size
-fn settle_write(node: NodeId, style: &Style) {
-    KEPT.with(|kept| {
-        let KeptAnswers {
-            boxes,
-            writes,
-            pass: Some((pass, stamp)),
-            ..
-        } = &mut *kept.borrow_mut()
-        else {
-            return;
-        };
-        let Some(written) = writes
-            .nodes
-            .get_mut(&node)
-            .filter(|writes| writes.own == *stamp && writes.before < *stamp)
-        else {
-            return;
-        };
-        let mut earlier = boxes
-            .get(&(node, None))
-            .into_iter()
-            .flatten()
-            .filter(|kept| kept.pass != *pass && kept.stamp >= written.before.max(writes.base))
-            .peekable();
-        if earlier.peek().is_some()
-            && earlier.all(|kept| same_but_for_size(&kept.answer.style, style))
-        {
-            written.own = written.before;
-        }
-    });
 }
 
 thread_local! {
@@ -12191,10 +12135,8 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
         let hovered_chain = state.hovered_chain(document);
         let fonts = crate::font::active_fonts();
         let under = lasting.then(|| KeptUnder {
-            stylesheet: stylesheet.identity(),
+            stylesheet: stylesheet.lineage(),
             document: document.identity(),
-            rules_version: document.rules_version(),
-            beside_sheets_version: document.beside_sheets_version(),
             fonts: (Rc::as_ptr(&fonts), fonts.web_face_changes()),
             scale: crate::font::device_scale().to_bits(),
             state: StyleState {
@@ -12212,103 +12154,75 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                 ..crate::css::Marks::default().put(state.clone())
             },
         });
-        let succession = match (&mut kept.under, &under) {
-            (Some((last, _)), Some(now)) if last.stylesheet == now.stylesheet => {
-                stylesheet.forget_before();
-                None
-            }
-            (Some((last, _)), Some(now))
-                if last.beside_sheets_version == now.beside_sheets_version =>
-            {
-                let succession = stylesheet.succeeded(last.stylesheet);
-                succession
-                    .and_then(|sheets| Some((sheets.restyled(document, state)?, sheets)))
-                    .inspect(|_| {
-                        last.stylesheet = now.stylesheet;
-                        last.rules_version = now.rules_version;
-                    })
-            }
-            _ => None,
-        };
-        // what a change reaches is told by the sheet the answers were worked out under
-        let sheet = (succession.as_ref()).map_or(stylesheet, |(_, sheets)| sheets.before());
-        if under.is_none() || kept.under.as_ref().map(|(under, _)| under) != under.as_ref() {
+        let checked = stylesheet.check_styles(document, state);
+        let now = crate::css::Marks::of(document, state);
+        let found = stylesheet.restyled_since(kept.checked);
+        // what an attribute of these changes below them, their styles tell
+        let mut alone = document.written_alone_since(kept.since);
+        if under.is_none()
+            || found.everything
+            || kept.under.as_ref().map(|(under, _)| under) != under.as_ref()
+        {
             crate::profile::count("kept: all answers dropped");
             kept.clear();
             kept.under = under.map(|under| (under, fonts));
         } else {
-            // a pointer move restyles a few subtrees, and with them the chain above each, as
-            // does an element that starts or stops moving, a query container that resized and an
-            // image that loaded
-            let hovered = if kept.hovered == hovered_chain {
-                Some(Vec::new())
-            } else {
-                kept.has_answers.clear();
-                // a shadow tree's own sheets are not among those the reach is read from
-                let hosts = [&kept.hovered, &hovered_chain]
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&node| document.hosts_shadow(node));
-                sheet
-                    .hover_reach(document, &kept.hovered, &hovered_chain)
-                    .map(|roots| roots.into_iter().chain(hosts).collect())
-            };
-            let (marks, now) = (kept.marks.clone(), crate::css::Marks::of(document, state));
-            let answers = &mut kept.has_answers;
-            let marked = if marks == now {
-                Some((Vec::new(), Vec::new()))
-            } else {
-                sheet
-                    .restyled_by_marks_with_paint(document, &marks, &now, answers, state)
-                    .map(|(mut roots, mut painted)| {
-                        // a ticked or written control is drawn otherwise whatever the sheets
-                        // say, as is one with the focus, but for what it holds
-                        roots.extend(now.redrawn(&marks, document));
-                        painted.extend(now.refocused(&marks));
-                        (roots, painted)
-                    })
-            };
-            match hovered.zip(marked) {
-                Some((mut roots, (marked, painted))) => {
-                    roots.extend(marked);
-                    roots.extend(succession.iter().flat_map(|(restyled, _)| restyled));
-                    // slots tie a shadow tree to what its host holds
-                    let (apart, tied): (Vec<NodeId>, Vec<NodeId>) = (painted.into_iter())
-                        .filter(|&node| document.contains(node))
-                        .partition(|&node| {
-                            !document.hosts_shadow(node) && document.outermost_host(node).is_none()
-                        });
-                    roots.extend(tied);
-                    let moved = changed_keys(&kept.transitions, &state.transitions)
-                        .map(|(node, _)| node)
-                        .chain(changed_keys(
-                            &kept.animation_clocks,
-                            &state.animation_clocks,
-                        ))
-                        .chain(changed_keys(&kept.container_sizes, &state.container_sizes))
-                        .chain(changed_keys(&kept.text_selections, &state.text_selections))
-                        .chain(changed_keys(&kept.image_sizes, &state.image_sizes))
-                        .chain(changed_keys(&kept.pictures, &state.pictures))
-                        .chain(changed_keys(
-                            &kept.script_animations,
-                            &state.script_animations,
-                        ));
-                    roots.extend(moved.filter(|&node| document.contains(node)));
-                    if !roots.is_empty() || !apart.is_empty() {
-                        let mut stale = crate::hashing::HashSet::default();
-                        add_restyled(document, roots, &mut stale);
-                        for node in apart {
-                            stale.insert(node);
-                            stale.extend(document.composed_ancestors(node));
-                        }
-                        kept.forget_nodes(&stale);
-                        kept.forget_referring();
-                    }
+            let mut roots = found.whole;
+            let mut apart = Vec::new();
+            for restyled in found.elements {
+                match stands_below(document, stylesheet, &restyled) {
+                    true => apart.push(restyled.node),
+                    false => roots.push(restyled.node),
                 }
-                None => {
-                    kept.clear();
+            }
+
+            // a control is drawn otherwise for what was done to it whatever the sheets say, as is
+            // one with the focus, but for what it holds, and one under the pointer
+            let mut painted: Vec<NodeId> = now.refocused(&kept.marks).into_iter().collect();
+            roots.extend(now.redrawn(&kept.marks, document));
+            let gone = kept
+                .hovered
+                .iter()
+                .filter(|node| !hovered_chain.contains(node));
+            let come = hovered_chain
+                .iter()
+                .filter(|node| !kept.hovered.contains(node));
+            let checkable = |&&node: &&NodeId| crate::css::is_checkable(document, node);
+            roots.extend(gone.chain(come).filter(checkable));
+            // slots tie a shadow tree to what its host holds
+            painted.retain(|&node| document.contains(node));
+            let (own, tied): (Vec<NodeId>, Vec<NodeId>) = painted.into_iter().partition(|&node| {
+                !document.hosts_shadow(node) && document.outermost_host(node).is_none()
+            });
+            apart.extend(own);
+            roots.extend(tied);
+            let moved = changed_keys(&kept.transitions, &state.transitions)
+                .map(|(node, _)| node)
+                .chain(changed_keys(
+                    &kept.animation_clocks,
+                    &state.animation_clocks,
+                ))
+                .chain(changed_keys(&kept.container_sizes, &state.container_sizes))
+                .chain(changed_keys(&kept.text_selections, &state.text_selections))
+                .chain(changed_keys(&kept.image_sizes, &state.image_sizes))
+                .chain(changed_keys(&kept.pictures, &state.pictures))
+                .chain(changed_keys(
+                    &kept.script_animations,
+                    &state.script_animations,
+                ));
+            roots.extend(moved);
+            roots.retain(|&node| document.contains(node));
+            alone.retain(|node| !roots.contains(node));
+            if !roots.is_empty() || !apart.is_empty() {
+                let mut stale = crate::hashing::HashSet::default();
+                add_restyled(document, roots, &mut stale);
+                for node in apart {
+                    stale.insert(node);
+                    stale.extend(document.composed_ancestors(node));
+                    stale.extend(document.event_ancestors(node));
                 }
+                kept.forget_nodes(&stale);
+                kept.forget_referring();
             }
         }
         // a scroller's box holds its content where it is scrolled to, and the page's own is no
@@ -12329,15 +12243,14 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
             kept.forget_boxes(&scrolled);
             kept.forget_referring();
         }
-        if kept.under.is_some() {
-            drop_reached_answers(&mut kept, document, sheet, state);
-        }
-        if succession.is_some() {
-            // these go by the places of the last sheet's selectors
-            kept.has_answers.clear();
-        }
-        if kept.under.is_some() {
-            stylesheet.seed_has_answers(&mut kept.has_answers, document, state);
+        if kept.is_empty() {
+            kept.writes.forget(document);
+        } else {
+            let written = document.written_since(kept.since);
+            kept.writes.note(document, &written, &alone);
+            if !written.is_empty() {
+                kept.forget_referring();
+            }
         }
         kept.hovered = hovered_chain;
         kept.transitions = state.transitions.clone();
@@ -12348,7 +12261,8 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
         kept.pictures = state.pictures.clone();
         kept.script_animations = state.script_animations.clone();
         kept.scroll_offsets = state.scroll_offsets.clone();
-        kept.marks = crate::css::Marks::of(document, state);
+        kept.marks = now;
+        kept.checked = checked;
         kept.passes += 1;
         let stamp = document.change_stamp();
         kept.since = stamp;
@@ -12357,78 +12271,26 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
     })
 }
 
-// a kept answer stands while its node's subtree and its ancestors are unwritten, which covers
-// what a written element restyles through descendant and child selectors. sibling selectors
-// reach some of the written element's siblings too, :has() can reach anything, and an element drawn
-// by reference, as through svg's <use>, can be written anywhere
-fn drop_reached_answers(
-    kept: &mut KeptAnswers,
+// whether what lies below an element stands though that was restyled: what is in it checks the
+// space it is offered on each layout, and takes on how it is painted only where it says so
+fn stands_below(
     document: &Document,
     stylesheet: &Stylesheet,
-    state: &StyleState,
-) {
-    use crate::css::SelectorReach;
-    if kept.boxes.is_empty()
-        && kept.widths.is_empty()
-        && kept.table_rows.is_empty()
-        && kept.table_auto_rows.is_empty()
-        && kept.counters.walked.is_empty()
+    restyled: &crate::css::Restyled,
+) -> bool {
+    if restyled.extent == crate::css::Extent::Contents
+        || document.has_shadow_roots() && document.outermost_host(restyled.node).is_some()
     {
-        kept.has_answers.clear();
-        kept.writes.forget(document);
-        return;
+        return false;
     }
-    let written = document.written_since(kept.since);
-    kept.writes.note(document, &written);
-    if written.is_empty() {
-        return;
-    }
-    kept.forget_referring();
-    // text and the style attribute are written with no change noted for a selector to ask after
-    let subjects = stylesheet.unversioned_subjects(document, &written.nodes, kept.since);
-    let siblings = stylesheet.selector_restyle_roots(document, &subjects, &written, kept.since);
-    let Some((mut roots, box_only)) = siblings else {
-        kept.clear();
-        return;
+    let takes_on = |&node: &NodeId| {
+        let inline = document.element(node).and_then(|it| it.attr("style"));
+        inline.is_some_and(|value| value.to_ascii_lowercase().contains("inherit"))
     };
-    let Some(shadowed) = stylesheet.restyled_by_shadow_sheets(document, &written, kept.since)
-    else {
-        kept.clear();
-        return;
-    };
-    roots.extend(shadowed);
-    let restyles = !subjects.is_empty() || written.all().any(|node| document.is_element(node));
-    let mut box_only = box_only;
-    if restyles && stylesheet.selector_reach() == SelectorReach::Anywhere {
-        let written: Vec<NodeId> = subjects.iter().copied().chain(written.all()).collect();
-        let since = kept.since;
-        let answers = &mut kept.has_answers;
-        let reached = stylesheet.has_reach_since(document, &written, since, answers, state);
-        let Some(reached) = reached else {
-            crate::profile::count("kept: all answers reached");
-            kept.clear();
-            return;
-        };
-        if !reached.is_empty() {
-            roots.append(&mut box_only);
-            roots.extend(reached);
-        }
-    }
-    if stylesheet.unversioned_descendants() {
-        roots.extend(subjects);
-    }
-    if roots.is_empty() && box_only.is_empty() {
-        return;
-    }
-    // one deep in the subtree of an element whose attribute changed has unwritten ones above it
-    let mut stale = crate::hashing::HashSet::default();
-    add_restyled(document, roots, &mut stale);
-    for node in box_only {
-        stale.insert(node);
-        stale.extend(document.composed_ancestors(node));
-        stale.extend(document.event_ancestors(node));
-    }
-    kept.forget_nodes(&stale);
+    let sized = restyled.extent == crate::css::Extent::Size;
+    !(sized && (crate::css::sizes_inherited() || stylesheet.reads_container_sizes()))
+        && !stylesheet.inherits_paint_anywhere()
+        && !document.children(restyled.node).iter().any(takes_on)
 }
 
 // adds the boxes the new styles of elements show in: those of their subtrees and of what holds
@@ -12815,9 +12677,6 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
         input.context.style_state,
         style,
     );
-    if input.node.generated.is_none() {
-        settle_write(node, &style);
-    }
     let relative = style.position == Position::Relative;
     let reads_height = [style.height, style.min_height, style.max_height]
         .into_iter()
@@ -22007,9 +21866,6 @@ impl<'a> CounterWalk<'a> {
         let (document, stylesheet) = (self.document, self.stylesheet);
         let style = stylesheet
             .style_for_rc(Subject::new(document, node).style_context(parent, self.style_state));
-        if self.stamp.is_some() {
-            settle_write(node, &style);
-        }
         if style.display == Display::None {
             self.note(node, None, None);
             return;

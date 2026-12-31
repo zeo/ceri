@@ -10,8 +10,7 @@ use super::*;
 pub(super) struct Styled {
     fit: Fit,
     within: Vec<Fit>,
-    // what the ancestor filter of the element has to hold for that
-    bloom: u128,
+    asked: AskedAbove,
 }
 
 impl Styled {
@@ -26,7 +25,7 @@ impl Styled {
             fit: (parts.last())
                 .map(|last| Fit::of(&last.compound))
                 .unwrap_or_default(),
-            bloom: (within.iter()).fold(0, |bloom, fit| bloom | fit.ancestor_bloom()),
+            asked: AskedAbove::of_fits(&within),
             within,
         }
     }
@@ -44,8 +43,9 @@ impl Styled {
             above.any(|element| fit.fits(element))
         };
         self.fit.could_fit(element, changed)
-            && (self.bloom == 0 || ancestor_bloom(document, node) & self.bloom == self.bloom)
-            && self.within.iter().all(is_in)
+            && (self.within.is_empty()
+                || self.asked.may_be_in(&names_above(document, node))
+                    && self.within.iter().all(is_in))
     }
 }
 
@@ -232,39 +232,80 @@ impl<'a> Fits<'a> {
     }
 }
 
-impl Rematched {
-    pub(super) fn all(&self) -> Vec<NodeId> {
-        self.alone.iter().chain(&self.whole).copied().collect()
-    }
-}
-
 impl Cascades {
-    pub(super) fn drop_rematched(&mut self, rematched: &Rematched, document: &Document) {
+    pub(super) fn drop_rematched(
+        &mut self,
+        rematched: Rematched,
+        document: &Document,
+        dropped: &mut Dropped,
+    ) {
         const FEW: usize = 4096;
-        let mut forget = |node: NodeId| {
-            self.entries.remove(&(node, 0));
-            for pseudo in &self.seen_pseudos {
-                self.entries.remove(&(node, pseudo.packed_key()));
+        let (entries, shadows) = (&mut self.entries, &mut self.shadows.entries);
+        let seen_pseudos = &self.seen_pseudos;
+        let mut take = |node: NodeId, taken: &mut dyn FnMut((NodeId, u32), KeptCascade)| {
+            let pseudos = seen_pseudos.iter().map(|pseudo| pseudo.packed_key());
+            for key in std::iter::once(pseudo_cache_key(None)).chain(pseudos) {
+                let key = (node, key);
+                let kept = entries.remove(&key).or_else(|| shadows.remove(&key));
+                if let Some(kept) = kept {
+                    taken(key, kept);
+                }
             }
         };
+        let cascades = &mut dropped.cascades;
+        let boxes = [PseudoElement::Before, PseudoElement::After].map(PseudoElement::packed_key);
         for &node in &rematched.alone {
-            forget(node);
+            let (mut known, mut generated) = (false, false);
+            take(node, &mut |key, kept| {
+                match key.1 == pseudo_cache_key(None) {
+                    true => known = true,
+                    false => generated |= boxes.contains(&key.1),
+                }
+                cascades.push((key, kept));
+            });
+            if !known {
+                dropped.found.unknown.push(node);
+            } else if !generated {
+                dropped.plain.push(node);
+            }
+            // what a selector asks of a host can style the parts its tree exposes
+            if let Some(root) = document.shadow_root(node) {
+                document.walk_subtree(root, |inner| {
+                    take(inner, &mut |key, kept| cascades.push((key, kept)));
+                    true
+                });
+            }
         }
+        let before = &mut dropped.found.before;
         let mut visited = crate::hashing::HashSet::default();
         for &root in &rematched.whole {
             document.walk_subtree(root, |node| {
                 let new = visited.insert(node);
                 if new {
-                    forget(node);
+                    take(node, &mut |(node, pseudo), (_, cascade)| {
+                        if pseudo == pseudo_cache_key(None) {
+                            before.insert(node, cascade);
+                        }
+                    });
                 }
                 new
             });
         }
+        dropped.found.whole.extend(rematched.whole);
         if self.entries.len() > self.roomy.max(FEW) {
             (self.entries).retain(|&(node, _), _| document.is_connected(node));
             self.roomy = self.entries.len() * 2;
         }
     }
+}
+
+// the writes that the answers of :has() are asked for again
+#[derive(Clone, Copy)]
+pub(super) struct Asked<'a> {
+    pub(super) written: &'a [NodeId],
+    pub(super) since: Option<u64>,
+    // only those that read one of these keys
+    pub(super) about: Option<&'a Changed>,
 }
 
 impl Stylesheet {
@@ -314,8 +355,13 @@ impl Stylesheet {
             }
             if self.selector_reach() == SelectorReach::Anywhere {
                 subjects.extend(written.all());
+                let asked = Asked {
+                    written: &subjects,
+                    since: Some(since),
+                    about: None,
+                };
                 let answers = Some((answers, state));
-                self.rematch_by_has(ua, document, &subjects, Some(since), answers, &mut gathered)?;
+                self.rematch_by_has(ua, document, asked, answers, &mut gathered)?;
             }
             Some(gathered.finish(document, &changed))
         })
@@ -332,31 +378,8 @@ impl Stylesheet {
     ) -> Option<Rematched> {
         let asked = self.reads_marks();
         let moved = MARK_KEYS.into_iter().zip(next.moved(last, document));
-        let keyed = moved
-            .zip(asked)
-            .filter(|(_, asked)| *asked)
-            .map(|((key, nodes), _)| {
-                let elements = nodes.into_iter().filter(|&node| document.is_element(node));
-                ([key.to_string()], elements.collect::<BTreeSet<_>>())
-            })
-            .filter(|(_, nodes)| !nodes.is_empty())
-            .collect::<Vec<_>>();
-        with_user_agent_sheet(|ua| {
-            let mut gathered = Gathered::default();
-            for (key, nodes) in &keyed {
-                self.rematch_marked(ua, document, nodes, key, &mut gathered);
-            }
-            let keys = Changed::of(keyed.iter().flat_map(|(key, _)| key));
-            let asks = |anchor: &HasAnchor| anchor.keys.overlap(&keys);
-            if self.has_anchors()?.chain(ua.has_anchors()?).any(asks) {
-                answers.forget_removed(document);
-                let nodes = keyed.iter().flat_map(|(_, nodes)| nodes).copied();
-                let nodes = nodes.collect::<Vec<_>>();
-                let answers = Some((answers, state));
-                self.rematch_by_has(ua, document, &nodes, None, answers, &mut gathered)?;
-            }
-            Some(gathered.finish(document, &ChangedKeys::default()))
-        })
+        let moved = moved.zip(asked).filter(|(_, asked)| *asked);
+        self.rematched_by_state(document, moved.map(|(moved, _)| moved), answers, state)
     }
 
     // the same for the pointer going from over one chain of elements to over another
@@ -365,23 +388,207 @@ impl Stylesheet {
         document: &Document,
         left: &[NodeId],
         entered: &[NodeId],
+        answers: &mut HasAnswers,
+        state: &StyleState,
     ) -> Option<Rematched> {
         let gone = left.iter().filter(|node| !entered.contains(node));
         let come = entered.iter().filter(|node| !left.contains(node));
+        let moved = [(HOVER_KEY, gone.chain(come).copied().collect())];
+        self.rematched_by_state(document, moved.into_iter(), answers, state)
+    }
+
+    fn rematched_by_state(
+        &self,
+        document: &Document,
+        moved: impl Iterator<Item = (&'static str, Vec<NodeId>)>,
+        answers: &mut HasAnswers,
+        state: &StyleState,
+    ) -> Option<Rematched> {
+        let keyed = moved
+            .map(|(key, nodes)| {
+                let elements = nodes.into_iter().filter(|&node| document.is_element(node));
+                ([key.to_string()], elements.collect::<BTreeSet<_>>())
+            })
+            .filter(|(_, nodes)| !nodes.is_empty())
+            .collect::<Vec<_>>();
+        if keyed.is_empty() {
+            return Some(Rematched::default());
+        }
+        let keys = Changed::of(keyed.iter().flat_map(|(key, _)| key));
+        let nodes = keyed.iter().flat_map(|(_, nodes)| nodes).copied();
+        let nodes = nodes.collect::<Vec<_>>();
         with_user_agent_sheet(|ua| {
             let mut gathered = Gathered::default();
-            for &node in gone.chain(come) {
-                let Some(element) = document.element(node) else {
-                    continue;
-                };
-                for sheet in [self, ua] {
-                    for hover in sheet.hovers()?.filter(|hover| hover.fits(element)) {
-                        gathered.add(node, &hover.styles);
-                    }
+            for (key, nodes) in &keyed {
+                self.rematch_marked(ua, document, nodes, key, &mut gathered);
+            }
+            // the sheets of shadow trees ask of the elements in the tree, of its host and of what
+            // is slotted in it
+            if (self.shadow_sheets.borrow().values()).any(|sheet| sheet.asks_for(&keyed, &keys)) {
+                for &node in &nodes {
+                    let around = [Some(node), document.parent(node)];
+                    let holders = document
+                        .composed_ancestors(node)
+                        .chain(around.into_iter().flatten());
+                    let hosts = holders.filter(|&node| document.hosts_shadow(node));
+                    gathered.whole.extend(hosts);
                 }
+            }
+            let asks = |anchor: &HasAnchor| anchor.keys.overlap(&keys);
+            if self.has_anchors()?.chain(ua.has_anchors()?).any(asks) {
+                answers.forget_removed(document);
+                let asked = Asked {
+                    written: &nodes,
+                    since: None,
+                    about: Some(&keys),
+                };
+                let answers = Some((answers, state));
+                self.rematch_by_has(ua, document, asked, answers, &mut gathered)?;
             }
             Some(gathered.finish(document, &ChangedKeys::default()))
         })
+    }
+
+    fn asks_for(&self, keyed: &[([String; 1], BTreeSet<NodeId>)], keys: &Changed) -> bool {
+        let used = |(key, _): &([String; 1], _)| self.key_uses(&key[0]).next().is_some();
+        keyed.iter().any(used)
+            || self.sibling_uses().any(|used| used.keys.overlap(keys))
+            || (self.has_anchors().into_iter().flatten()).any(|anchor| anchor.keys.overlap(keys))
+    }
+
+    // what writes since the stamp in shadow trees and around them can have given other rules, by
+    // the trees' own sheets
+    pub(super) fn rematched_by_shadow_sheets(
+        &self,
+        document: &Document,
+        written: &crate::dom::Written,
+        since: u64,
+    ) -> Option<Rematched> {
+        let mut found = Rematched::default();
+        if !document.has_shadow_roots() || written.is_empty() {
+            return Some(found);
+        }
+        if (self.shadow_sheets.borrow().values()).any(|sheet| {
+            sheet.asks_around_host == Around::Anything || sheet.has_style_container_queries
+        }) {
+            return None;
+        }
+        let mut trees: HashMap<NodeId, crate::dom::Written> = HashMap::default();
+        for (nodes, part) in [
+            (&written.nodes, 0),
+            (&written.relisted, 1),
+            (&written.attributed, 2),
+        ] {
+            for &node in nodes {
+                let root = document.tree_root(node);
+                if document.shadow_host(root).is_some() {
+                    let tree = trees.entry(root).or_default();
+                    match part {
+                        0 => tree.nodes.push(node),
+                        1 => tree.relisted.push(node),
+                        _ => tree.attributed.push(node),
+                    }
+                }
+            }
+        }
+        let mut changes: HashMap<NodeId, Vec<SelectorChange<'_>>> = HashMap::default();
+        for change in document.selector_changes_since(since)? {
+            let root = document.tree_root(change.0);
+            changes.entry(root).or_default().push(change);
+        }
+        for (root, written) in trees {
+            let Some((host, _)) = document.shadow_host(root) else {
+                continue;
+            };
+            if self.shadow_sheet_moved_since(document, root, since) {
+                found.whole.push(host);
+                continue;
+            }
+            let Some(sheet) = self.shadow_sheet(document, root) else {
+                found.whole.extend(written.nodes);
+                continue;
+            };
+            let changes = changes.get(&root).map_or(&[][..], Vec::as_slice);
+            match sheet.rematched_in_tree(document, &written, changes, since) {
+                Some(reached) => {
+                    found.alone.extend(reached.alone);
+                    found.whole.extend(reached.whole);
+                }
+                None => found.whole.push(host),
+            }
+            if !sheet.slotted_selectors.is_empty() {
+                found.whole.extend(shown_in_slots(document, host));
+            }
+        }
+        // the hosts beside a child that came or went, whose sheets may ask for their places
+        for host in (written.relisted.iter()).flat_map(|&parent| document.element_children(parent))
+        {
+            let sheet = document
+                .shadow_root(host)
+                .and_then(|root| self.shadow_sheet(document, root));
+            if sheet.is_some_and(|sheet| sheet.asks_around_host >= Around::Place) {
+                found.whole.push(host);
+            }
+        }
+        // a tree's sheet also styles its host and what its slots show, by their own attributes
+        let reads = |root: NodeId, slotted: bool, keys: &[String]| {
+            self.shadow_sheet(document, root).is_some_and(|sheet| {
+                (!slotted || !sheet.slotted_selectors.is_empty())
+                    && keys.iter().any(|key| sheet.key_uses(key).next().is_some())
+            })
+        };
+        for &(node, keys) in changes.values().flatten() {
+            let mut slots =
+                std::iter::successors(document.assigned_slot(node), |&s| document.assigned_slot(s));
+            if (document.shadow_root(node)).is_some_and(|root| reads(root, false, keys))
+                || slots.any(|slot| reads(document.tree_root(slot), true, keys))
+            {
+                found.whole.push(node);
+            }
+        }
+        Some(found)
+    }
+
+    // the same through this sheet, for writes in the one tree it styles
+    fn rematched_in_tree(
+        &self,
+        document: &Document,
+        written: &crate::dom::Written,
+        changes: &[SelectorChange<'_>],
+        since: u64,
+    ) -> Option<Rematched> {
+        let none = Self::default();
+        let mut subjects = self.unversioned_subjects(document, &written.nodes, since);
+        let mut changed = ChangedKeys::default();
+        for &(node, keys) in changes {
+            changed.entry(node).or_default().extend(keys);
+        }
+        let mut gathered = Gathered::default();
+        gathered.whole.extend(&written.nodes);
+        gathered.whole.extend(&subjects);
+        let beside = SiblingWrites {
+            changes: changes.iter().copied(),
+            subjects: &subjects,
+            relisted: &written.relisted,
+            since,
+        };
+        self.rematch_siblings(&none, document, beside, &mut gathered);
+        self.rematch_by_keys(&none, document, &changed, &mut gathered);
+        if self.reads_marks[2] {
+            let valid = revalidated_by_writes(document, written);
+            let key = [VALID_KEY.to_string()];
+            self.rematch_marked(&none, document, &valid, &key, &mut gathered);
+        }
+        if self.reach == SelectorReach::Anywhere {
+            subjects.extend(written.all());
+            let asked = Asked {
+                written: &subjects,
+                since: Some(since),
+                about: None,
+            };
+            self.rematch_by_has(&none, document, asked, None, &mut gathered)?;
+        }
+        Some(gathered.finish(document, &changed))
     }
 
     fn rematch_marked<'a>(
@@ -455,30 +662,24 @@ impl Stylesheet {
         &'a self,
         ua: &'a Self,
         document: &Document,
-        written: &[NodeId],
-        since: Option<u64>,
+        asked: Asked<'_>,
         answers: Option<(&mut HasAnswers, &StyleState)>,
         gathered: &mut Gathered<'a>,
     ) -> Option<()> {
-        self.each_has_reached(
-            ua,
-            document,
-            written,
-            since,
-            answers,
-            |node, anchor| match anchor.effect {
+        self.each_has_reached(ua, document, asked, answers, |node, anchor| {
+            match anchor.effect {
                 HasEffect::ParentSubtree => anchor.effect.reached(document, node, |node| {
                     gathered.add(node, &Subject::Any);
                 }),
                 _ => gathered.add(node, &anchor.subject),
-            },
-        )
+            }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::css::random_pages::{Dice, STYLES, on_a_fresh_page, page};
+    use crate::css::random_pages::{BOXES, Dice, STYLES, on_a_fresh_page, page};
     use crate::layout::Size;
     use crate::navigation::Browser;
 
@@ -650,16 +851,30 @@ mod tests {
             let mut live = page(&page_of(&body));
             live.evaluate_script(SETUP).unwrap();
             let mut done = Vec::new();
-            for _ in 0..14 {
+            for _ in 0..40 {
                 done.push(write(&mut dice));
                 live.evaluate_script(done.last().unwrap()).unwrap();
-                if dice.below(3) == 0 {
-                    continue;
+                // writes can follow each other with nothing, styles or boxes read in between
+                match dice.below(5) {
+                    0 | 1 => continue,
+                    2 => {
+                        live.evaluate_script("getComputedStyle(all()[0]).color")
+                            .unwrap();
+                        continue;
+                    }
+                    3 => {
+                        live.evaluate_script("all()[0].offsetWidth").unwrap();
+                        continue;
+                    }
+                    _ => {}
                 }
                 let (x, y) = (dice.below(200) as f32, dice.below(200) as f32);
                 let look = move |page: &mut Browser| {
                     page.dispatch_at(viewport, x, y, "pointermove").unwrap();
-                    page.evaluate_script(STYLES).unwrap()
+                    let looks = [BOXES, STYLES];
+                    looks
+                        .map(|look| page.evaluate_script(look).unwrap())
+                        .join("\n")
                 };
                 let known = live
                     .evaluate_script(

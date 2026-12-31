@@ -49,6 +49,12 @@ pub(super) const STYLES: &str = "(() => {
     return seen.join('\\n');
 })()";
 
+pub(super) const BOXES: &str =
+    "Array.from(document.querySelectorAll('body, main, main *'), node => {
+    const { x, y, width, height } = node.getBoundingClientRect();
+    return [node.id || node.localName, x, y, width, height].join(' ');
+}).join('\\n')";
+
 // looks at a new page, on a thread that keeps nothing of the others
 pub(super) fn on_a_fresh_page<Seen: Send + 'static>(
     html: String,

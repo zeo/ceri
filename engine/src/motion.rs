@@ -3,8 +3,8 @@
 // they call for wait for the next frame
 
 use crate::css::{
-    AnimatableProperty, Animation, CascadeIdentity, Marks, RunClocks, SelectorReach, Shared,
-    StyleContext, StyleState, Stylesheet, Timing, Transition, TransitionState,
+    AnimatableProperty, Animation, CascadeIdentity, RunClocks, Shared, StyleContext, StyleState,
+    Stylesheet, Timing, Transition, TransitionState,
 };
 use crate::dom::{Document, NodeId};
 use crate::hashing::{HashMap, HashSet};
@@ -15,9 +15,17 @@ use std::rc::Rc;
 
 type Moved = (NodeId, AnimatableProperty);
 
-// what a look read: the document identity, its rules versions, the sum of its selector and inline
-// style versions, the sheet, the state without the clock and the marks, and those
-type Read = (u64, (u64, u64), u64, SheetIdentity, StyleState, Marks);
+// what a look read
+#[derive(PartialEq)]
+struct Read {
+    document: u64,
+    // the sheet and those it took over from, and the last check of what they style
+    sheets: u64,
+    checked: u64,
+    // the document's structure stamp
+    structure: u64,
+    scripted: Shared<BTreeMap<NodeId, Vec<crate::keyframes::Effect>>>,
+}
 
 #[derive(Default)]
 pub(crate) struct Motion {
@@ -32,13 +40,10 @@ pub(crate) struct Motion {
     begun: u64,
     // script moved, stopped or changed one since the last frame
     steered: bool,
-    // what the last look read
+    // what the last look read and the sheet it looked by
     read: Option<Read>,
-    // the document's change and structure stamps at the last look
-    since: u64,
-    // what each :has() answered for an element when a write last reached it
-    has_answers: crate::css::HasAnswers,
-    structure: u64,
+    sheet: Option<SheetIdentity>,
+
     // each element that can move as the last look read it, with the custom properties it read,
     // so one that neither changed is not read again
     nodes: HashMap<NodeId, MotionNode>,
@@ -380,100 +385,59 @@ impl Motion {
             return moving;
         }
         let clock = state.clock;
-        state.clock = 0;
-        let read = (
-            document.identity(),
-            (document.rules_version(), document.beside_sheets_version()),
-            // both only grow, so their sum moves when either does
-            document.selector_version() + document.inline_style_version(),
-            SheetIdentity::of(stylesheet),
-            Marks::default().put(StyleState {
-                text_selections: Default::default(),
-                ..state.clone()
-            }),
-            stylesheet.known_marks(document, &state),
-        );
-        state.clock = clock;
+        state.root = state.root.or_else(|| crate::css::root_element(document));
+        // the cascades are read through the ones kept from layout to layout
+        let _styles = crate::css::memoize_styles();
+        let read = Read {
+            document: document.identity(),
+            sheets: stylesheet.lineage(),
+            checked: stylesheet.check_styles(document, &state),
+            structure: document.structural_stamp(),
+            scripted: state.script_animations.clone(),
+        };
         // the declared values can only differ when something they read did
         if self.read.as_ref() == Some(&read) {
             return self.advance(clock);
         }
+        let restructured = self.read.as_ref().map(|last| last.structure) != Some(read.structure);
         let earlier = self.read.replace(read);
-        let since = std::mem::replace(&mut self.since, document.change_stamp());
-        // what a change reaches is told by the sheet the motion was worked out under
-        let succession = (earlier.as_ref())
-            .filter(|read| read.3.sheet().identity() != stylesheet.identity())
-            .and_then(|read| stylesheet.succeeded(read.3.sheet().identity()));
-        let restyled = (succession.as_ref())
-            .filter(|sheets| !sheets.changes_keyframes())
-            .and_then(|sheets| sheets.restyled(document, &state));
-        let frames_changed = succession.is_some() && restyled.is_none();
-        let incremental = since != 0
-            && earlier.as_ref().zip(self.read.as_ref()).is_some_and(
-                |((document, rules, _, sheet, state, _), now)| {
-                    let sheets = match restyled.is_some() {
-                        true => rules.1 == now.1.1,
-                        false => *rules == now.1 && *sheet == now.3,
-                    };
-                    *document == now.0 && sheets && *state == now.4
-                },
-            );
-        let dirty = incremental
-            .then(|| {
-                if self.nodes.is_empty()
-                    && !stylesheet.has_motion_rules()
-                    && !document.has_shadow_roots()
-                    && state.script_animations.is_empty()
-                    && self.structure == document.structural_stamp()
-                {
-                    // only a direct style write can introduce motion in this tree
-                    self.has_answers.clear();
-                    return Some(document.written_since(since).nodes);
-                }
-                let marks = (earlier.as_ref().map(|read| &read.5))
-                    .zip(self.read.as_ref().map(|read| &read.5));
-                let last = succession.as_ref().map(|sheets| sheets.before());
-                dirty_elements(
-                    document,
-                    last.unwrap_or(stylesheet),
-                    &state,
-                    since,
-                    marks,
-                    &mut self.has_answers,
-                    restyled.unwrap_or_default(),
-                )
-            })
-            .flatten();
-        if dirty.is_none() || succession.is_some() {
-            // these go by the places of one sheet's selectors
-            self.has_answers.clear();
-        }
-
-        // the cascades are read through the ones kept from layout to layout
-        let _styles = crate::css::memoize_styles();
+        let last_sheet = self.sheet.replace(SheetIdentity::of(stylesheet));
+        let same_document =
+            (earlier.as_ref()).is_some_and(|last| last.document == document.identity());
+        let found = (earlier.as_ref())
+            .filter(|last| same_document && last.sheets == stylesheet.lineage())
+            .map(|last| stylesheet.restyled_since(last.checked));
+        let frames_changed = found.as_ref().is_some_and(|found| found.keyframes);
+        let dirty = match (&found, &earlier) {
+            (Some(found), Some(last)) if !found.everything && !found.keyframes => {
+                Some(self.dirty_elements(document, found, &last.scripted, &state))
+            }
+            _ => None,
+        };
         let may_move = |node: &NodeId| {
-            document.element(*node).is_some_and(|element| {
-                stylesheet.may_animate_element(document, *node, element, &state)
-                    || stylesheet.may_animate_in_shadow(document, *node, element, &state)
-            })
+            let element = document.element(*node);
+            element.is_some_and(|element| stylesheet.may_move(document, *node, element, &state))
         };
         let (mut candidates, still) = match &dirty {
             Some(dirty) => dirty.iter().copied().partition(may_move),
             None => (collect_candidates(stylesheet, &state, document), Vec::new()),
         };
-        // an element that could not move until now was last styled by the cascade kept for it,
-        // which the first one worked out below replaces
-        let same_document = (earlier.as_ref()).is_some_and(|read| read.0 == document.identity());
-        let last_sheet = earlier.as_ref().map_or(stylesheet, |read| read.3.sheet());
+        // an element that could not move until now moves from what it was last styled with
+        let styled_before = |node: NodeId| match (&found, &last_sheet) {
+            (Some(found), _) => {
+                (found.before.get(&node).cloned()).or_else(|| stylesheet.kept_cascade(node))
+            }
+            (None, Some(last)) => last.sheet().kept_cascade(node),
+            (None, None) => None,
+        };
         let kept: HashMap<NodeId, Rc<crate::css::Cascade>> = candidates
             .iter()
             .filter(|node| same_document && !self.nodes.contains_key(*node))
-            .filter_map(|&node| Some((node, last_sheet.kept_cascade(node)?)))
+            .filter_map(|&node| Some((node, styled_before(node)?)))
             .collect();
         // custom properties cost a pass over the document, so only a page with elements that
         // can move pays for it
         if !candidates.is_empty() || (dirty.is_some() && !self.nodes.is_empty()) {
-            stylesheet.seed_has_answers(&mut self.has_answers, document, &state);
             stylesheet.populate_custom_properties(document, &mut state);
         }
         let last_custom = std::mem::replace(&mut self.custom, state.custom_properties.clone());
@@ -511,7 +475,7 @@ impl Motion {
             comparison: Comparison::default(),
             changed: false,
         };
-        let structure = std::mem::replace(&mut self.structure, document.structural_stamp());
+
         let mut gone: Vec<NodeId> = if incremental {
             still
                 .into_iter()
@@ -522,7 +486,7 @@ impl Motion {
             let nodes = self.nodes.keys().copied();
             nodes.filter(|node| !found.contains(node)).collect()
         };
-        if incremental && structure != self.structure {
+        if incremental && restructured {
             let nodes = self.nodes.keys().copied();
             gone.extend(nodes.filter(|&node| !document.is_connected(node)));
         }
@@ -552,6 +516,54 @@ impl Motion {
         }
         changed |= self.advance(clock);
         self.share_clocks() || changed
+    }
+
+    // the elements to look at again after what checks of the styles found: those restyled, those
+    // put in place, and those that move and take a colour or being shown from one above
+    fn dirty_elements(
+        &self,
+        document: &Document,
+        found: &crate::css::Restyles,
+        scripted: &BTreeMap<NodeId, Vec<crate::keyframes::Effect>>,
+        state: &StyleState,
+    ) -> Vec<NodeId> {
+        let restyled = found.elements.iter().map(|found| found.node);
+        let mut dirty: HashSet<NodeId> = restyled.chain(found.unknown.iter().copied()).collect();
+        for &root in &found.whole {
+            document.walk_subtree(root, |node| {
+                dirty.insert(node);
+                true
+            });
+        }
+        let above: HashSet<NodeId> = (found.elements.iter())
+            .filter(|found| found.passes_on)
+            .map(|found| found.node)
+            .collect();
+        if !above.is_empty() {
+            let under = |&&node: &&NodeId| {
+                document
+                    .composed_ancestors(node)
+                    .any(|node| above.contains(&node))
+            };
+            dirty.extend(self.nodes.keys().filter(under));
+        }
+        let now = &*state.script_animations;
+        let scripted_apart = |one: &BTreeMap<NodeId, _>, other: &BTreeMap<NodeId, _>| {
+            let differs = |(node, effects): &(&NodeId, &Vec<crate::keyframes::Effect>)| {
+                other.get(*node) != Some(*effects)
+            };
+            one.iter()
+                .filter(differs)
+                .map(|(&node, _)| node)
+                .collect::<Vec<_>>()
+        };
+        dirty.extend(scripted_apart(scripted, now));
+        dirty.extend(scripted_apart(now, scripted));
+        dirty.retain(|&node| document.is_element(node) && document.is_connected(node));
+        // those that look alike mostly stand together, and are compared once
+        let mut dirty: Vec<NodeId> = dirty.into_iter().collect();
+        dirty.sort_unstable();
+        dirty
     }
 
     fn settle_element(
@@ -1111,59 +1123,3 @@ fn under_changed(
 
 // connected elements whose motion rules or cascade could have changed since `since`, or none
 // when selector reach requires a full document walk
-fn dirty_elements(
-    document: &Document,
-    stylesheet: &Stylesheet,
-    state: &StyleState,
-    since: u64,
-    marks: Option<(&Marks, &Marks)>,
-    has_answers: &mut crate::css::HasAnswers,
-    restyled: Vec<NodeId>,
-) -> Option<Vec<NodeId>> {
-    let written = document.written_since(since);
-    let marked = match marks {
-        Some((last, now)) if last != now => {
-            stylesheet.restyled_by_marks(document, last, now, has_answers, state)?
-        }
-        _ => Vec::new(),
-    };
-    if written.is_empty() && marked.is_empty() && restyled.is_empty() {
-        return Some(Vec::new());
-    }
-    let subjects = stylesheet.unversioned_subjects(document, &written.nodes, since);
-    let mut roots = stylesheet.restyled_by_selectors(document, &subjects, &written, since)?;
-    let elements: Vec<NodeId> = written
-        .all()
-        .filter(|&node| document.is_element(node))
-        .chain(subjects.iter().copied())
-        .collect();
-    if stylesheet.selector_reach() == SelectorReach::Anywhere {
-        roots.extend(stylesheet.has_reach_since(document, &elements, since, has_answers, state)?);
-    }
-    roots.extend(stylesheet.restyled_by_shadow_sheets(document, &written, since)?);
-    roots.extend(subjects);
-    roots.extend(marked);
-    roots.extend(restyled);
-    roots.extend(written.nodes);
-    let mut dirty = HashSet::default();
-    let mut elements = Vec::new();
-    let mut stack = Vec::new();
-    for root in roots {
-        if !dirty.insert(root) {
-            continue;
-        }
-        stack.push(root);
-        while let Some(node) = stack.pop() {
-            if document.element(node).is_some() {
-                elements.push(node);
-            }
-            let inside = document.shadow_root(node);
-            for child in document.children(node).iter().rev().copied().chain(inside) {
-                if dirty.insert(child) {
-                    stack.push(child);
-                }
-            }
-        }
-    }
-    Some(elements)
-}

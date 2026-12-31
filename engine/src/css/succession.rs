@@ -86,7 +86,7 @@ fn apart(before: &[Rc<ParsedSheet>], now: &[Rc<ParsedSheet>]) -> Vec<Rc<ParsedSh
 
 // what a sheet took the place of, and what came or went between the two
 #[derive(Debug)]
-pub(crate) struct Succession {
+pub(super) struct Succession {
     before: Rc<Stylesheet>,
     changed: Changed,
 }
@@ -97,16 +97,13 @@ struct Changed {
     rules: Vec<Rule>,
     scope_chains: Vec<Box<[Rc<ScopeBlock>]>>,
     index: RuleIndex,
-    // those that declare a custom property, and whether there is one
-    custom: Option<RuleIndex>,
-    // ::part() and ::slotted() style elements by what stands around them
-    across_trees: bool,
-    names_containers: bool,
-    // keyframes came or went, or what else a style can call by a name
     keyframes: bool,
-    called_by_name: bool,
-    // counters run on through the elements after the one that moves them
-    counters: bool,
+    // these can make elements look different that they do not name: by what stands around them,
+    // by the size or name of a container, by a name they call or by a counter that runs on
+    reaches_others: bool,
+    // these can set elements in motion or give them custom properties, which is followed for ones
+    // that nothing else is kept for
+    concerns_all: bool,
     // the shadow roots with another list of linked and scripted sheets
     trees: Vec<NodeId>,
 }
@@ -132,17 +129,23 @@ impl Changed {
             joined.append(text, 0);
         }
         let rules = joined.rules;
-        let declaring = |found: &dyn Fn(&str) -> bool| {
-            let declared = rules.iter().enumerate().filter(|(_, rule)| {
-                (rule.declarations.iter()).any(|declaration| found(&declaration.property))
-            });
-            declared.map(|(index, _)| index).collect::<Vec<_>>()
-        };
-        let custom = declaring(&|name| name.starts_with("--"));
-        let containers =
-            declaring(&|name| matches!(name, "container" | "container-name" | "container-type"));
-        let counters = declaring(&|name| {
-            matches!(name, "counter-reset" | "counter-increment" | "counter-set")
+        let mut declared = rules.iter().flat_map(|rule| rule.declarations.iter());
+        let runs_on = declared.any(|declaration| {
+            matches!(
+                declaration.property.as_str(),
+                "container"
+                    | "container-name"
+                    | "container-type"
+                    | "counter-reset"
+                    | "counter-increment"
+                    | "counter-set"
+            )
+        });
+        let mut declared = rules.iter().flat_map(|rule| rule.declarations.iter());
+        let concerns_all = declared.any(|declaration| {
+            ["--", "transition", "animation"]
+                .iter()
+                .any(|kind| declaration.property.starts_with(kind))
         });
         let (slotted, parts) = collect_shadow_selectors(&rules);
         let (old, new) = (before.tree_styles.as_ref(), now.tree_styles.as_ref());
@@ -151,13 +154,13 @@ impl Changed {
         let trees = roots.filter(|root| sheets(old, root) != sheets(new, root));
         Some(Self {
             index: RuleIndex::build(&rules, 0..rules.len()),
-            custom: (!custom.is_empty()).then(|| RuleIndex::build_subset(&rules, &custom)),
-            across_trees: !slotted.is_empty() || !parts.is_empty(),
-            names_containers: !containers.is_empty(),
-            counters: !counters.is_empty(),
             trees: trees.copied().collect(),
             keyframes: !joined.keyframes.is_empty(),
-            called_by_name: !joined.position_tries.is_empty()
+            concerns_all,
+            reaches_others: runs_on
+                || !slotted.is_empty()
+                || !parts.is_empty()
+                || !joined.position_tries.is_empty()
                 || !joined.counter_styles.is_empty()
                 || !joined.registered_properties.is_empty(),
             scope_chains: joined.scope_chains,
@@ -167,7 +170,7 @@ impl Changed {
 
     // whether a selector among these matches the element, whatever the conditions around its
     // rule say
-    fn names(&self, index: &RuleIndex, target: CascadeTarget<'_>) -> bool {
+    fn names(&self, target: CascadeTarget<'_>) -> bool {
         let CascadeTarget {
             element,
             document,
@@ -179,9 +182,9 @@ impl Changed {
         let is_root = is_root_element(document, node, state);
         let bloom = element.class_bloom();
         let flags = active_state_flags(state);
-        let ancestors = ancestor_bloom(document, node);
-        index.any_candidate(element, pseudo, is_root, |entry| {
-            if !entry.passes_prefilter(bloom, ancestors, flags) {
+        let ancestors = names_above(document, node);
+        self.index.any_candidate(element, pseudo, is_root, |entry| {
+            if !entry.passes_prefilter(bloom, &ancestors, flags) {
                 return false;
             }
             let rule = &self.rules[entry.rule as usize];
@@ -192,102 +195,6 @@ impl Changed {
             let scopes = &self.scope_chains[rule.scopes as usize - 1];
             match_scoped_rule(scopes, selector, document, node, pseudo, state).is_some()
         })
-    }
-
-    // the elements of the page these name, themselves or by a pseudo-element
-    fn named(&self, index: &RuleIndex, document: &Document, state: &StyleState) -> Vec<NodeId> {
-        let pseudos = [
-            None,
-            Some(PseudoElement::Before),
-            Some(PseudoElement::After),
-        ];
-        let others = index.by_pseudo.keys().map(|&pseudo| Some(pseudo));
-        let backdrop = index
-            .backdrop
-            .is_some()
-            .then_some(Some(PseudoElement::Backdrop));
-        let asked = pseudos
-            .into_iter()
-            .chain(others)
-            .chain(backdrop)
-            .collect::<Vec<_>>();
-        let elements = document.connected_elements();
-        elements
-            .filter(|&(node, element)| {
-                asked.iter().any(|&pseudo| {
-                    self.names(
-                        index,
-                        CascadeTarget {
-                            element,
-                            document,
-                            node,
-                            pseudo,
-                            state,
-                            host_only: false,
-                        },
-                    )
-                })
-            })
-            .map(|(node, _)| node)
-            .collect()
-    }
-}
-
-impl Succession {
-    // what a write reaches is told by the sheet that styled the page until now
-    pub(crate) fn before(&self) -> &Stylesheet {
-        &self.before
-    }
-
-    // the elements whose styles the new sheet may make differ, or none where that can be any
-    pub(crate) fn restyled(&self, document: &Document, state: &StyleState) -> Option<Vec<NodeId>> {
-        let Changed {
-            index,
-            across_trees,
-            names_containers,
-            called_by_name,
-            counters,
-            ..
-        } = &self.changed;
-        if *across_trees || *names_containers || *called_by_name || *counters {
-            return None;
-        }
-        let mut restyled = self.changed.named(index, document, state);
-        if self.changed.keyframes {
-            restyled.extend(state.animation_clocks.keys());
-        }
-        restyled.extend(self.trees_and_hosts(document));
-        Some(restyled)
-    }
-
-    pub(crate) fn changes_keyframes(&self) -> bool {
-        self.changed.keyframes
-    }
-
-    // the same for their custom properties
-    pub(super) fn custom_properties_restyled(
-        &self,
-        document: &Document,
-        state: &StyleState,
-    ) -> Option<Vec<NodeId>> {
-        let changed = &self.changed;
-        if changed.names_containers || changed.called_by_name {
-            return None;
-        }
-        let mut restyled = self.trees_and_hosts(document);
-        if let Some(custom) = &changed.custom {
-            if changed.across_trees {
-                return None;
-            }
-            restyled.extend(changed.named(custom, document, state));
-        }
-        Some(restyled)
-    }
-
-    fn trees_and_hosts(&self, document: &Document) -> Vec<NodeId> {
-        let trees = self.changed.trees.iter().copied();
-        let hosted = |root| Some([root, document.shadow_host(root)?.0]);
-        trees.filter_map(hosted).flatten().collect()
     }
 }
 
@@ -312,24 +219,19 @@ impl Stylesheet {
         let earlier = before.before.take().filter(|_| unused);
         let before = earlier.map_or_else(|| before.clone(), |earlier| earlier.before.clone());
         let changed = Changed::between(&before, self);
+        if changed.is_some() {
+            self.lineage.set(before.lineage.get());
+        }
         *self.before.borrow_mut() = changed.map(|changed| Rc::new(Succession { before, changed }));
     }
 
-    // what changed since the sheet something was worked out under, where that is known
-    pub(crate) fn succeeded(&self, sheet: u64) -> Option<Rc<Succession>> {
-        let succession = self.before.borrow();
-        succession
-            .as_ref()
-            .filter(|last| last.before.identity == sheet)
-            .cloned()
+    // a number that a sheet has in common with those it took over from, as what was worked out
+    // under one stands under the next but for what the checks found
+    pub(crate) fn lineage(&self) -> u64 {
+        self.lineage.get()
     }
 
-    // nothing is kept under the sheet before this one any more
-    pub(crate) fn forget_before(&self) {
-        self.before.take();
-    }
-
-    // nor under this one, so the next takes nothing over
+    // nothing is kept under this sheet any more, so the next takes nothing over
     pub(super) fn forget_succession(&self) {
         self.before.take();
         self.parts.take();
@@ -338,15 +240,16 @@ impl Stylesheet {
     pub(super) fn carry_over(
         &self,
         cascades: &mut Cascades,
+        dropped: &mut Dropped,
         document: &Document,
         state: &StyleState,
         pass: u64,
     ) -> bool {
-        let Some(succession) = self.before.borrow().clone() else {
+        let Some(succession) = self.before.take() else {
             return false;
         };
         let Succession { before, changed } = &*succession;
-        // what it kept stays with it, for a transition to start from
+        // what it kept stays with it while a page is drawn from it still
         let mut kept = before.cascades.borrow().clone();
         let Some(matching) = &mut kept.matching else {
             return false;
@@ -355,41 +258,65 @@ impl Stylesheet {
             // it moved for sheets, which are compared here text by text
             matching.rules_version = document.rules_version();
         }
-        before.check_cascades(&mut kept, document, state, pass);
-        let mut pseudos = vec![(0, None)];
+        before.check_cascades(&mut kept, dropped, document, state, pass);
+        let mut pseudos = vec![(pseudo_cache_key(None), None)];
         pseudos.extend(kept.seen_pseudos.iter().map(|&p| (p.packed_key(), Some(p))));
-        let named = |node: NodeId, key: u32| {
+        let named = |&(node, key): &(NodeId, u32)| {
             let Some(element) = document.element(node) else {
                 return true;
             };
             let Some(&(_, pseudo)) = pseudos.iter().find(|(known, _)| *known == key) else {
                 return true;
             };
-            let target = CascadeTarget {
+            changed.names(CascadeTarget {
                 element,
                 document,
                 node,
                 pseudo,
                 state,
                 host_only: false,
-            };
-            changed.names(&changed.index, target)
+            })
         };
-        kept.entries.retain(|&(node, key), _| !named(node, key));
-        if changed.trees.is_empty() && !changed.across_trees {
-            // a page's own rules reach into a tree only by the parts it exposes
-            let outside = |node| document.shadow_host(document.tree_root(node)).is_none();
-            let shadows = &mut kept.shadows.entries;
-            shadows.retain(|&(node, key), _| !outside(node) || !named(node, key));
-        } else {
-            kept.shadows = ShadowCascades::default();
+        // a page's own rules reach into a tree only by the parts it exposes
+        let outside = |node| document.shadow_host(document.tree_root(node)).is_none();
+        let own = kept.entries.keys().filter(|key| named(key));
+        let around = kept.shadows.entries.keys();
+        let around = around.filter(|key| outside(key.0) && named(key));
+        for key in own.chain(around).copied().collect::<Vec<_>>() {
+            let entry = kept.entries.remove(&key);
+            let entry = entry.or_else(|| kept.shadows.entries.remove(&key));
+            dropped.cascades.extend(entry.map(|entry| (key, entry)));
         }
-        if changed.names_containers {
+        dropped.found.keyframes |= changed.keyframes;
+        if changed.concerns_all {
+            let taken = dropped.cascades.iter().map(|(key, _)| *key);
+            let taken: crate::hashing::HashSet<_> = taken.collect();
+            let elements = document.connected_elements().map(|(node, _)| node);
+            let unknown = elements.filter(|&node| {
+                let key = (node, pseudo_cache_key(None));
+                !kept.entries.contains_key(&key)
+                    && !kept.shadows.entries.contains_key(&key)
+                    && !taken.contains(&key)
+                    && named(&key)
+            });
+            dropped.found.unknown.extend(unknown);
+        }
+        if changed.reaches_others {
+            dropped.found.everything = true;
             for key in std::mem::take(&mut kept.sized_by_containers) {
-                kept.entries.remove(&key);
-                kept.shadows.entries.remove(&key);
+                let sized = kept.entries.remove(&key);
+                dropped.cascades.extend(sized.map(|entry| (key, entry)));
             }
+            dropped.cascades.extend(kept.shadows.entries.drain());
         }
+        let trees = changed.trees.iter().copied();
+        let hosted = |root| Some([root, document.shadow_host(root)?.0]);
+        let whole = trees.filter_map(hosted).flatten().collect();
+        let restyled = Rematched {
+            alone: Vec::new(),
+            whole,
+        };
+        kept.drop_rematched(restyled, document, dropped);
         // sheets of shadow trees are kept by their text
         for (text, sheet) in before.shadow_sheets.borrow().iter() {
             let mut known = self.shadow_sheets.borrow_mut();
@@ -406,7 +333,7 @@ impl Stylesheet {
 
 #[cfg(test)]
 mod tests {
-    use crate::css::random_pages::{Dice, STYLES, on_a_fresh_page, page};
+    use crate::css::random_pages::{BOXES, Dice, STYLES, on_a_fresh_page, page};
 
     fn counted(work: impl FnOnce()) -> impl Fn(&str) -> u64 {
         crate::profile::enable(true);
@@ -635,11 +562,6 @@ mod tests {
             }
         }
     }
-
-    const BOXES: &str = "Array.from(document.querySelectorAll('body, main, main *'), node => {
-        const { x, y, width, height } = node.getBoundingClientRect();
-        return [node.id || node.localName, x, y, width, height].join(' ');
-    }).join('\\n')";
 
     #[test]
     fn pages_whose_sheets_come_and_go_look_like_ones_that_had_them_all_along() {
