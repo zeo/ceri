@@ -6057,7 +6057,10 @@ unsafe fn try_fast_leaf_dom(
             return false;
         }
         let args_slice = std::slice::from_raw_parts(stack_ptr.add(arg_start), count_usize);
-        let Some(value) = (*ctx.rt).call_dom_leaf_hot(member, this_ref, args_slice) else {
+        (*ctx.rt).leaf_call = true;
+        let answer = (*ctx.rt).call_dom_leaf_hot(member, this_ref, args_slice);
+        (*ctx.rt).leaf_call = false;
+        let Some(value) = answer else {
             return false;
         };
         for i in 0..count_usize {

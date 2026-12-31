@@ -2109,6 +2109,8 @@ pub struct ScriptRuntime {
     // how an iteration the vm starts names its value when it is not iterable
     iterable_callsite: Option<operations::Callsite>,
     nested_runs: usize,
+    // compiled code is in a call that runs no script, and has not put away what it holds
+    leaf_call: bool,
     // the heap's allocation counts as each run under way began, outermost first
     young_floors: Vec<[u64; 3]>,
     // where the native stack stood when the outermost run began
@@ -3707,6 +3709,7 @@ impl ScriptRuntime {
             pending_exception: None,
             iterable_callsite: None,
             nested_runs: 0,
+            leaf_call: false,
             young_floors: Vec::new(),
             stack_base: 0,
             private_names: 0,
@@ -20209,6 +20212,7 @@ impl ScriptRuntime {
             pending_exception: _,
             iterable_callsite: _,
             nested_runs: _,
+            leaf_call: _,
             young_floors: _,
             stack_base: _,
             private_names: _,

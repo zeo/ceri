@@ -2241,6 +2241,9 @@ impl ScriptRuntime {
     }
 
     fn enter_nested_run(&mut self, entry_bytes: usize) {
+        if std::mem::take(&mut self.leaf_call) {
+            panic!("a call that runs no script ran one");
+        }
         if self.nested_runs == 0 {
             self.entry_realm = self.active_realm;
             if self.extension_page {

@@ -30301,6 +30301,80 @@ rustup</i></span></p>
         );
     }
 
+    // compiled code keeps what it holds to itself while it calls into the document, so a call
+    // that runs a listener on the way must not be taken for one that runs nothing
+    #[test]
+    fn compiled_code_keeps_its_values_as_frames_it_adds_run_listeners() {
+        let mut browser = Browser::new(bundle("<div id=box></div><iframe id=kept></iframe>"));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser
+            .evaluate_script(
+                "let loads = 0;
+                const noise = (n) => n ? [n, { n }, `${n}`, ...noise(n - 1)] : [];
+                const loaded = (event) => { loads += noise(9).length && event.type.length; };
+                const add = (n, how) => {
+                    const [first, second, third] = [{ n }, [n, n + 1], `text ${n}`];
+                    const frame = document.createElement('iframe');
+                    frame.addEventListener('load', loaded);
+                    const added = how ? box.insertBefore(frame, box.firstChild)
+                        : box.appendChild(frame);
+                    const sum = first.n + second[0] + second[1] + third.length;
+                    box.removeChild(frame);
+                    return added === frame && sum === 3 * n + 1 + `text ${n}`.length;
+                };
+                const point = (n) => {
+                    const [first, second] = [{ n }, [n]];
+                    kept.setAttribute('srcdoc', `<p>${n}</p>`);
+                    return first.n === n && second[0] === n;
+                };
+                kept.addEventListener('load', loaded);
+                const plain = (n) => {
+                    const child = document.createElement('p');
+                    box.appendChild(child); child.setAttribute('class', `c${n}`);
+                    box.removeChild(child); return n;
+                };
+                for (let n = 0; n < 4000; n++) plain(n);
+                let kept_all = 0;",
+            )
+            .unwrap();
+        for _ in 0..30 {
+            browser
+                .evaluate_script(
+                    "for (let n = 0; n < 40; n++)
+                        kept_all += add(n, n % 2) + add(n, 0) + point(n);",
+                )
+                .unwrap();
+            browser.advance_time(16).unwrap();
+        }
+        let seen = browser
+            .evaluate_script("[kept_all, loads >= 4 * 30 * 80].join()")
+            .unwrap();
+        assert_eq!(seen, "3600,true");
+    }
+
+    #[test]
+    fn compiled_code_runs_the_scripts_it_adds_to_a_frame() {
+        let mut browser = Browser::new(bundle("<iframe id=frame srcdoc='<body>'></iframe>"));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_time(16).unwrap();
+        browser
+            .evaluate_script(
+                "const add = (into, text) => {
+                    const child = into.ownerDocument.createElement(text ? 'script' : 'i');
+                    if (text) child.textContent = text;
+                    into.appendChild(child);
+                };
+                const inside = frame.contentDocument.body;
+                for (let n = 0; n < 4000; n++) add(inside);
+                frame.contentWindow.ran = 0;
+                for (let n = 0; n < 5; n++) add(inside, 'ran++');",
+            )
+            .unwrap();
+        browser.advance_time(16).unwrap();
+        let ran = browser.evaluate_script("frame.contentWindow.ran").unwrap();
+        assert_eq!(ran, "5");
+    }
+
     #[test]
     fn a_measured_layout_stands_while_what_is_written_moves_no_box() {
         let mut browser = Browser::new(bundle(

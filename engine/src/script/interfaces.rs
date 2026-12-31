@@ -2792,7 +2792,8 @@ impl ScriptRuntime {
     }
 
     // infallible, non-reentrant leaf path for hot DOM calls used directly by JIT leaf_call_dom;
-    // returns None without mutating state whenever validation or JS reentrancy may be needed
+    // returns None without mutating state whenever validation or JS reentrancy may be needed, as
+    // the compiled caller has not put away what it holds and a script run here would write over it
     pub(super) fn call_dom_leaf_hot(
         &mut self,
         member: DomMember,
@@ -2807,6 +2808,13 @@ impl ScriptRuntime {
             if arguments.iter().take(2).any(|value| {
                 matches!(value, Value::Symbol(_)) || !super::operations::is_primitive(value)
             }) {
+                return None;
+            }
+            if member.access == Access::Call
+                && member.name() != "getAttribute"
+                && let Some(Value::String(name)) = arguments.first()
+                && acts_as_it_changes(name)
+            {
                 return None;
             }
             return self.call_dom_hot(member, this, arguments).ok().flatten();
@@ -2871,10 +2879,19 @@ impl ScriptRuntime {
                         return None;
                     }
                     let old_parent = doc.parent(child.id);
-                    let connected = doc.is_connected(parent.id);
+                    let holds_media = |el: &Element| matches!(el.name.as_str(), "audio" | "video");
+                    if doc.element(parent.id).is_some_and(holds_media) {
+                        return None;
+                    }
+                    let live = doc.is_connected(parent.id)
+                        || self.is_content_script
+                        || self.frame_of_node(parent.id).is_some();
+                    let acts = |el: &Element| {
+                        live && matches!(el.name.as_str(), "script" | "link" | "iframe" | "frame")
+                    };
                     let mut found_select = false;
                     if let Some(el) = doc.element(child.id) {
-                        if connected && matches!(el.name.as_str(), "script" | "link") {
+                        if acts(el) {
                             return None;
                         }
                         if el.name == "select" {
@@ -2882,11 +2899,11 @@ impl ScriptRuntime {
                         }
                     }
                     let kids = doc.children(child.id);
-                    if !kids.is_empty() && (connected || (old_parent.is_none() && !found_select)) {
+                    if !kids.is_empty() && (live || (old_parent.is_none() && !found_select)) {
                         let mut stack = Vec::from(kids);
                         while let Some(cand) = stack.pop() {
                             if let Some(el) = doc.element(cand) {
-                                if connected && matches!(el.name.as_str(), "script" | "link") {
+                                if acts(el) {
                                     return None;
                                 }
                                 if el.name == "select" {
@@ -2909,9 +2926,6 @@ impl ScriptRuntime {
                     .borrow_mut()
                     .insert_before(parent.id, child.id, reference)
                     .ok()?;
-                if self.document.borrow().has_iframes {
-                    self.prepare_frame_trees(&inserted);
-                }
                 match old_parent {
                     Some(old_parent) => self.refresh_select_state_after_move(old_parent, child.id),
                     None if has_select || parent_in_select => {
@@ -5277,4 +5291,18 @@ pub(crate) fn content_editable_state(value: Option<&str>) -> Option<&'static str
         "plaintext-only" => Some("plaintext-only"),
         _ => None,
     }
+}
+// whether an attribute loads, opens or runs something when it is written
+fn acts_as_it_changes(name: &str) -> bool {
+    let named = |known: &[&str]| known.iter().any(|known| name.eq_ignore_ascii_case(known));
+    let handles = |start: &str| start.eq_ignore_ascii_case("on");
+    let acts = match name.len() {
+        3 => named(&["src", "rel"]),
+        4 => named(&["href", "data", "open"]),
+        6 => named(&["srcdoc", "srcset"]),
+        7 => named(&["preload"]),
+        8 => named(&["autoplay"]),
+        _ => false,
+    };
+    acts || name.get(..2).is_some_and(handles)
 }
