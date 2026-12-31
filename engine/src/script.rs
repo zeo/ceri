@@ -23176,6 +23176,12 @@ mod tests {
                     read("localStorage").get() === localStorage,
                     read("console").get, read("document").value,
                 ].join("|");
+                // a page that puts the same getter back gets what the window has, and no loop
+                for (const name of ["innerHeight", "closed", "navigator", "crypto", "history", "localStorage"]) {
+                    const before = window[name];
+                    Object.defineProperty(window, name, read(name));
+                    if (window[name] !== before) throw new Error(name);
+                }
                 "#,
             )
             .expect("script should run");
@@ -23184,6 +23190,29 @@ mod tests {
             document.borrow().element_text_content(out).as_deref(),
             Some("function|false||true|true|function|||true|321|321|1|true|true|true|true|true||")
         );
+    }
+
+    #[test]
+    fn native_functions_that_only_call_each_other_run_out_of_stack_with_an_error() {
+        // on a thread as large as the one a page gets
+        std::thread::Builder::new()
+            .stack_size(crate::host::ENGINE_STACK)
+            .spawn(|| {
+                let mut runtime = ScriptRuntime::new(document("<p></p>"));
+                let found = runtime.evaluate_script(
+                    r#"(() => {
+                        const loop = {};
+                        const get = Reflect.get.bind(null, loop, "again");
+                        Object.defineProperty(loop, "again", { get });
+                        try { return loop.again } catch (error) { return error.name + ": " + error.message }
+                    })()"#,
+                );
+                let expected = "RangeError: Maximum call stack size exceeded";
+                assert_eq!(found.as_deref(), Ok(expected));
+            })
+            .expect("a thread")
+            .join()
+            .expect("no overflow");
     }
 
     #[test]

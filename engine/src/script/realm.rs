@@ -4282,6 +4282,22 @@ impl ScriptRuntime {
         }
     }
 
+    // what the window answers with by itself, even where a page put a property of its own over it,
+    // which may well be the getter that asks
+    fn own_window_value(&self, name: &str) -> Result<Value, ScriptError> {
+        let (local, session) = &self.storage_handles;
+        Ok(match name {
+            "document" => Value::Document,
+            "navigator" => Value::Navigator,
+            "crypto" => Value::Crypto,
+            "location" => Value::Location(self.location.clone()),
+            "history" => Value::History(self.history.clone()),
+            "localStorage" => Value::Storage(local.clone()),
+            "sessionStorage" => Value::Storage(session.clone()),
+            _ => return self.member_window(name),
+        })
+    }
+
     pub(super) fn own_property_of(
         &mut self,
         value: &Value,
@@ -5393,7 +5409,7 @@ impl ScriptRuntime {
                 Value::NodeList(nodes) => Ok(Value::Number(self.list_nodes(&nodes).len() as f64)),
                 _ => Err(self.type_error("Illegal invocation")),
             },
-            Native::WindowGetter(name) => self.get_property(&Value::Window, name),
+            Native::WindowGetter(name) => self.own_window_value(name),
             Native::NavigatorGetter(name) => match this {
                 Value::Navigator => Ok(self.member_navigator(name).unwrap_or(Value::Undefined)),
                 _ => Err(self.type_error("Illegal invocation")),

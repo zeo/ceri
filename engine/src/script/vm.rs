@@ -1442,6 +1442,10 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
         _new_target: Option<Value>,
     ) -> Result<Prepared, ScriptError> {
+        // native functions can call each other without a frame of script between them
+        if crate::stack::below(8) == Some(true) {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
         let callee = callee.resolve();
         if let Value::Object(object) = &callee {
             enum CallKind {
