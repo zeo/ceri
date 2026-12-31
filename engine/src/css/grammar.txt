@@ -1,0 +1,198 @@
+<line-width>: <length+> | thin | medium | thick
+<line-style>: none | hidden | dotted | dashed | solid | double | groove | ridge | inset | outset
+<line>: <line-width> || [ <line-style> | -ceri-field | -ceri-line | -ceri-button ] || <color>
+<box>: border-box | padding-box | content-box
+<bg-clip>: <box> | text | border-area
+<bg-size>: [ <lp+> | auto ]{1,2} | cover | contain
+<repeat>: repeat-x | repeat-y | [ repeat | space | round | no-repeat ]{1,2}
+<attachment>: scroll | fixed | local
+<side-x>: left | center | right
+<side-y>: top | center | bottom
+<position-x>: center | [ left | right ] <lp>? | <lp>
+<position-y>: center | [ top | bottom ] <lp>? | <lp>
+<position>: <side-x> | <side-y> | <lp> | [ <side-x> && <side-y> ] | [ <side-x> | <lp> ] [ <side-y> | <lp> ] | [ [ left | right ] <lp> ] && [ [ top | bottom ] <lp> ]
+<bg-position>: <position> | [ center | [ left | right ] <lp>? ] && [ center | [ top | bottom ] <lp>? ]
+<bg-image>: none | <image>
+<bg-layer>: <bg-image> || <bg-position> [ / <bg-size> ]? || <repeat> || <attachment> || <box> || <bg-clip>
+<bg-last-layer>: <color> || <bg-image> || <bg-position> [ / <bg-size> ]? || <repeat> || <attachment> || <box> || <bg-clip>
+<mask-box>: <box> | fill-box | stroke-box | view-box
+<mask-layer>: <bg-image> || <bg-position> [ / <bg-size> ]? || <repeat> || <mask-box> || [ <mask-box> | no-clip ] || [ add | subtract | intersect | exclude ] || [ alpha | luminance | match-source ]
+<radius>: <lp+>
+<easing>: linear | ease | ease-in | ease-out | ease-in-out | step-start | step-end | steps( <integer1> [ , [ jump-start | jump-end | jump-none | jump-both | start | end ] ]? ) | cubic-bezier( <unit-number> , <number> , <unit-number> , <number> ) | linear( [ <number> && <percentage>{0,2} ]# )
+<animation-name>: none | <ident> | <string>
+<animation>: [ auto | <time+> ] || <easing> || <time> || [ infinite | <number+> ] || [ normal | reverse | alternate | alternate-reverse ] || [ none | forwards | backwards | both ] || [ running | paused ] || <animation-name>
+<transition-property>: none | <ident>
+<transition>: [ none | <ident> ] || <time+> || <easing> || <time> || [ normal | allow-discrete ]
+<shadow>: <color>? && [ <length>{2} <length+>? <length>? ] && inset?
+<paint>: none | <color> | context-fill | context-stroke | <url> [ none | <color> ]?
+<grid-line>: auto | [ span && [ <integer1> || <line-name> ] ] | [ <line-number> && <line-name>? ] | <line-name>
+<flex-basis>: auto | content | min-content | max-content | fit-content | stretch | <lp+>
+<opacity>: <number> | <percentage>
+<counter>: counter( <ident> [ , <counter-style> ]? ) | counters( <ident> , <string> [ , <counter-style> ]? )
+<counter-style>: <ident> | symbols( [ cyclic | numeric | alphabetic | symbolic | fixed ]? [ <string> | <image> ]+ )
+<quote>: open-quote | close-quote | no-open-quote | no-close-quote
+<text-line>: none | [ underline || overline || line-through || blink ] | spelling-error | grammar-error
+<thickness>: auto | from-font | <lp>
+<text-style>: solid | double | dotted | dashed | wavy
+<emphasis>: none | [ [ filled | open ] || [ dot | circle | double-circle | triangle | sesame ] ] | <string>
+<overflow-position>: safe | unsafe
+<baseline>: [ first | last ]? baseline
+<align-self>: <align-items> | <overflow-position>? anchor-center
+<justify-self>: <justify-items> | <overflow-position>? anchor-center
+<distribution>: space-between | space-around | space-evenly | stretch
+<content-place>: center | start | end | flex-start | flex-end | flow-start | flow-end
+<self-place>: center | start | end | flex-start | flex-end | self-start | self-end
+<align-content>: normal | first? baseline | <distribution> | <overflow-position>? <content-place>
+<justify-content>: normal | <distribution> | <overflow-position>? [ <content-place> | left | right ]
+<align-items>: normal | stretch | <baseline> | <overflow-position>? <self-place>
+<justify-items>: normal | stretch | <baseline> | <overflow-position>? [ <self-place> | left | right ]
+<legacy>: legacy | legacy && [ left | right | center ]
+<font-size>: <lp+> | xx-small | x-small | small | medium | large | x-large | xx-large | xxx-large | larger | smaller | math
+<font-weight>: normal | bold | bolder | lighter | <weight>
+<font-style>: normal | italic | oblique <angle>?
+<font-stretch>: normal | ultra-condensed | extra-condensed | condensed | semi-condensed | semi-expanded | expanded | extra-expanded | ultra-expanded
+<line-height>: normal | <number+> | <lp+>
+<family>: <string> | <ident>+
+<track>: auto | min-content | max-content | <lp+> | <flex+> | minmax( [ auto | min-content | max-content | <lp+> ] , [ auto | min-content | max-content | <lp+> | <flex+> ] ) | fit-content( <lp+> )
+<coordinate>: <lp> | <number>
+<coordinate+>: <lp+> | <number+>
+<border-slice>: [ <number+> | <percentage+> ]{1,4} && fill?
+<border-reach>: [ <lp+> | <number+> | auto ]{1,4}
+<border-outset>: [ <length+> | <number+> ]{1,4}
+<border-repeat>: [ stretch | repeat | round | space ]{1,2}
+<container-type>: normal | [ [ size | inline-size ] || scroll-state ]
+<size>: <lp+> | <anchor-size> | min-content | max-content | fit-content | stretch | -webkit-fill-available | -webkit-min-content | -webkit-max-content | -webkit-fit-content
+<offset>: auto | <lp> | <anchor>
+<margin>: auto | <lp> | <anchor-size>
+
+-webkit-box-flex: <number>
+-webkit-box-ordinal-group: <integer1>
+-webkit-line-clamp: none | <integer1>
+-webkit-text-stroke-width: <line-width>
+-webkit-text-stroke: <line-width> || <color>
+align-content: <align-content>
+align-items: <align-items>
+align-self: auto | <align-self>
+animation-delay: <time>#
+animation-duration: [ auto | <time+> ]#
+animation-fill-mode: [ none | forwards | backwards | both ]#
+animation-iteration-count: [ infinite | <number+> ]#
+animation-name: <animation-name>#
+animation-timing-function: <easing>#
+animation: <animation>#
+background-clip: <bg-clip>#
+background-image mask-image: <bg-image>#
+background-position-x -webkit-mask-position-x: <position-x>#
+background-position-y -webkit-mask-position-y: <position-y>#
+background-position: <bg-position>#
+background-size mask-size: <bg-size>#
+background: [ <bg-layer> , ]* <bg-last-layer>
+border border-top border-right border-bottom border-left border-block border-inline border-block-start border-block-end border-inline-start border-inline-end column-rule: <line>
+border-block-style border-inline-style: <line-style>{1,2}
+border-block-width border-inline-width: <line-width>{1,2}
+border-image -webkit-mask-box-image: [ none | <image> ] || <border-slice> [ / <border-reach>? [ / <border-outset> ]? ]? || <border-repeat>
+border-image-outset -webkit-mask-box-image-outset: <border-outset>
+border-image-repeat -webkit-mask-box-image-repeat: <border-repeat>
+border-image-slice -webkit-mask-box-image-slice: <border-slice>
+border-image-source -webkit-mask-box-image-source: none | <image>
+border-image-width -webkit-mask-box-image-width: <border-reach>
+border-radius: <radius>{1,4} [ / <radius>{1,4} ]?
+border-spacing: <length+>{1,2}
+border-style: <line-style>{1,4}
+border-top-left-radius border-top-right-radius border-bottom-right-radius border-bottom-left-radius border-start-start-radius border-start-end-radius border-end-start-radius border-end-end-radius: <radius>{1,2}
+border-top-width border-right-width border-bottom-width border-left-width border-block-start-width border-block-end-width border-inline-start-width border-inline-end-width outline-width column-rule-width: <line-width>
+border-width: <line-width>{1,4}
+bottom inset-block-end inset-block-start inset-inline-end inset-inline-start left right top: <offset>
+box-shadow: none | <shadow>#
+column-gap row-gap: normal | <lp+>
+column-width: auto | <length+>
+columns: [ auto | <length+> ] || [ auto | <integer1> ]
+container-name: none | <name>+
+container-type: <container-type>
+container: [ none | <name>+ ] [ / <container-type> ]?
+content: normal | none | [ <image> | <string> | <counter> | <quote> ]+ [ / [ <string> | <counter> ]+ ]?
+counter-increment counter-set: none | [ <name> <integer>? ]+
+counter-reset: none | [ [ <name> | reversed( <name> ) ] <integer>? ]+
+cursor: [ <image> [ <number>{2} ]? , ]* [ auto | default | none | context-menu | help | pointer | progress | wait | cell | crosshair | text | vertical-text | alias | copy | move | no-drop | not-allowed | grab | grabbing | -webkit-grab | -webkit-grabbing | all-scroll | col-resize | row-resize | n-resize | e-resize | s-resize | w-resize | ne-resize | nw-resize | se-resize | sw-resize | ew-resize | ns-resize | nesw-resize | nwse-resize | zoom-in | zoom-out | -webkit-zoom-in | -webkit-zoom-out ]
+cx cy x y: <coordinate>
+d: none | path( <string> )
+fill stroke: <paint>
+fill-opacity stroke-opacity stop-opacity flood-opacity opacity: <opacity>
+flex-basis: <flex-basis>
+flex-grow flex-shrink: <number+>
+flex: none | [ <number+> <number+>? || <flex-basis> ]
+font-family: <family>#
+font-size: <font-size>
+font-style: <font-style>
+font-variation-settings: normal | [ <string> <number> ]#
+font-weight: <font-weight>
+font: caption | icon | menu | message-box | small-caption | status-bar | [ <font-style> || [ normal | small-caps ] || <font-weight> || <font-stretch> ]? <font-size> [ / <line-height> ]? <family>#
+gap: [ normal | <lp+> ]{1,2}
+grid-area: <grid-line> [ / <grid-line> ]{0,3}
+grid-auto-columns grid-auto-rows: <track>+
+grid-column grid-row: <grid-line> [ / <grid-line> ]?
+grid-column-start grid-column-end grid-row-start grid-row-end: <grid-line>
+grid-template-areas: none | <string>+
+height width block-size inline-size: <size> | auto
+inset-block inset-inline: <offset>{1,2}
+inset: <offset>{1,4}
+justify-content: <justify-content>
+justify-items: <legacy> | <justify-items>
+justify-self: auto | <justify-self>
+letter-spacing word-spacing: normal | <lp>
+line-height: <line-height>
+list-style-image: none | <image>
+list-style-type: <counter-style> | none | <string>
+margin-block margin-inline: <margin>{1,2}
+margin-top margin-right margin-bottom margin-left margin-block-start margin-block-end margin-inline-start margin-inline-end: <margin>
+margin: <margin>{1,4}
+marker marker-start marker-mid marker-end: none | <url>
+mask-position: <position>#
+mask: <mask-layer>#
+max-height max-width max-block-size max-inline-size: <size> | none
+min-height min-width min-block-size min-inline-size: <size> | auto
+object-fit: fill | contain | cover | none | scale-down
+object-position: <position>
+offset-distance: <lp>
+order: <integer>
+outline-offset: <length>
+outline: [ auto | none | dotted | dashed | solid | double | groove | ridge | inset | outset ] || <line-width> || <color>
+padding-block padding-inline: <lp+>{1,2}
+padding-top padding-right padding-bottom padding-left padding-block-start padding-block-end padding-inline-start padding-inline-end: <lp+>
+padding: <lp+>{1,4}
+paint-order: normal | [ fill || stroke || markers ]
+perspective-origin: <position>
+perspective: none | <length+>
+place-content: <align-content> <justify-content>?
+place-items: <align-items> <justify-items>?
+place-self: [ auto | <align-self> ] [ auto | <justify-self> ]?
+r: <coordinate+>
+rx ry: auto | <coordinate+>
+scroll-margin-block scroll-margin-inline: <length>{1,2}
+scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-margin-block-start scroll-margin-block-end scroll-margin-inline-start scroll-margin-inline-end: <length>
+scroll-margin: <length>{1,4}
+scroll-padding-block scroll-padding-inline: [ auto | <lp+> ]{1,2}
+scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-padding-block-start scroll-padding-block-end scroll-padding-inline-start scroll-padding-inline-end: auto | <lp+>
+scroll-padding: [ auto | <lp+> ]{1,4}
+shape-margin: <lp+>
+stroke-dasharray: none | [ <coordinate+>+ ]#
+stroke-dashoffset: <coordinate>
+stroke-miterlimit: <number+>
+stroke-width: <coordinate+>
+tab-size: <number+> | <length+>
+text-decoration-thickness: <thickness>
+text-decoration: <text-line> || <text-style> || <color> || <thickness>
+text-emphasis-position: [ over | under ] && [ left | right ]?
+text-emphasis-style: <emphasis>
+text-emphasis: <emphasis> || <color>
+text-indent: <lp>
+text-overflow: clip | ellipsis
+text-shadow: none | [ <color>? && [ <length>{2} <length+>? ] ]#
+text-underline-offset: auto | <lp>
+transform-origin: [ <side-x> | <side-y> | <lp> | [ <side-x> && <side-y> ] | [ <side-x> | <lp> ] [ <side-y> | <lp> ] ] <length>?
+transition-delay: <time>#
+transition-duration: <time+>#
+transition-property: none | <ident>#
+transition-timing-function: <easing>#
+transition: none | <transition>#
+z-index: auto | <integer>

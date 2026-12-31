@@ -429,6 +429,7 @@ fn patch_transform(layout: &mut LayoutBox, styles: [&Style; 2], font_size: f32) 
         || layout.position == Position::Sticky
         || last.has_transform() != next.has_transform()
         || passes_containing_block(last) != passes_containing_block(next)
+        || passes_fixed(last) != passes_fixed(next)
     {
         return false;
     }
@@ -496,14 +497,11 @@ fn settle_reach(last: &LayoutBox, layout: &mut LayoutBox, state: &StyleState) ->
     if scrolls && !follow_snap_targets(last, layout, state) {
         return false;
     }
-    let contains_absolute = layout.position != Position::Static
-        || layout.anchoring.contains_absolute()
-        || layout.is_document();
     // before it is scrolled, and without the height of the flow, which the box does not keep
     let reach = |layout: &LayoutBox| {
         let flow = f32::NEG_INFINITY;
         let (far, bottom) =
-            raw_scroll_extent(layout, padding, contains_absolute, flow, layout.from_right);
+            raw_scroll_extent(layout, padding, Holds::of(layout), flow, layout.from_right);
         (
             far + layout.scroll_offset.0,
             bottom + layout.scroll_offset.1,
@@ -719,7 +717,8 @@ fn assert_placed(patched: &LayoutDocument, fresh: &LayoutDocument) {
                     && close(patched.scroll_size.width, fresh.scroll_size.width)
                     && close(patched.scroll_size.height, fresh.scroll_size.height)
                     && patched.moved == fresh.moved
-                    && patched.contains_absolute == fresh.contains_absolute,
+                    && patched.contains_absolute == fresh.contains_absolute
+                    && patched.contains_fixed == fresh.contains_fixed,
                 "{node:?} stands elsewhere once patched: {patched:#?} and not {fresh:#?}"
             );
         }

@@ -1,6 +1,8 @@
 // border sides, corner radii and outlines: their values and the properties that set them
 
-use crate::css::{Color, Length, Style, parse_length, split_words};
+use crate::css::{Color, LayerList, Length, Style, parse_length, split_words, whole_image};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BorderStyle {
@@ -110,19 +112,91 @@ impl BorderSide {
 
 const CONTROL_GRAY: Color = Color::opaque(118, 118, 118);
 const CONTROL_FACE: Color = Color::opaque(240, 240, 240);
-// the default sheet's border, line color and background for each kind of control, and the
-// radius its corners then get: a field, a button, a select or textarea, and a color input
-const CONTROL_LOOKS: [(BorderStyle, f32, Color, Color, f32); 4] = [
-    (BorderStyle::Field, 2.0, CONTROL_GRAY, Color::WHITE, 2.0),
-    (BorderStyle::Button, 2.0, Color::BLACK, CONTROL_FACE, 3.0),
-    (BorderStyle::Line, 1.0, CONTROL_GRAY, Color::WHITE, 2.0),
-    (BorderStyle::Line, 1.0, Color::BLACK, CONTROL_FACE, 3.0),
+const DARK_GRAY: Color = Color::opaque(133, 133, 133);
+const DARK_FIELD: Color = Color::opaque(59, 59, 59);
+const DARK_FACE: Color = Color::opaque(107, 107, 107);
+// the default sheet's border, line color and background for each kind of control, on a light
+// page and then a dark one, the radius its corners then get and the color its line is drawn in:
+// a field, a button, a select or textarea, and a color input
+const CONTROL_LOOKS: [(BorderStyle, f32, Color, Color, f32, Color); 8] = [
+    (
+        BorderStyle::Field,
+        2.0,
+        CONTROL_GRAY,
+        Color::WHITE,
+        2.0,
+        CONTROL_GRAY,
+    ),
+    (
+        BorderStyle::Button,
+        2.0,
+        Color::BLACK,
+        CONTROL_FACE,
+        3.0,
+        CONTROL_GRAY,
+    ),
+    (
+        BorderStyle::Line,
+        1.0,
+        CONTROL_GRAY,
+        Color::WHITE,
+        2.0,
+        CONTROL_GRAY,
+    ),
+    (
+        BorderStyle::Line,
+        1.0,
+        Color::BLACK,
+        CONTROL_FACE,
+        3.0,
+        CONTROL_GRAY,
+    ),
+    (
+        BorderStyle::Field,
+        2.0,
+        DARK_GRAY,
+        DARK_FIELD,
+        2.0,
+        DARK_GRAY,
+    ),
+    (
+        BorderStyle::Button,
+        2.0,
+        Color::WHITE,
+        DARK_FACE,
+        3.0,
+        DARK_FACE,
+    ),
+    (
+        BorderStyle::Line,
+        1.0,
+        DARK_GRAY,
+        DARK_FIELD,
+        2.0,
+        DARK_GRAY,
+    ),
+    (
+        BorderStyle::Line,
+        1.0,
+        Color::WHITE,
+        DARK_FACE,
+        3.0,
+        DARK_FACE,
+    ),
 ];
 // the line and the fill of a disabled control
 pub(crate) const DISABLED_LOOK: (Color, Color) = (
     Color::rgba(118, 118, 118, 77),
     Color::rgba(239, 239, 239, 77),
 );
+// the same on a dark page: of a field, then of a button
+const DARK_DISABLED_LOOKS: [(Color, Color); 2] = [
+    (Color::rgba(133, 133, 133, 77), Color::rgba(59, 59, 59, 77)),
+    (
+        Color::rgba(107, 107, 107, 77),
+        Color::rgba(107, 107, 107, 77),
+    ),
+];
 
 // the corner radius and the line color of a control whose border and background a page has left
 // as the default sheet sets them
@@ -134,15 +208,20 @@ pub(crate) fn control_look(style: &Style) -> Option<(f32, Color)> {
             && style.border_radius == SQUARE_CORNERS
             && style.layers().is_empty()
     })?;
-    let disabled =
-        color == DISABLED_LOOK.0 && [DISABLED_LOOK.1, Color::WHITE].contains(&style.background);
+    let disabled = [
+        (DISABLED_LOOK, Color::WHITE),
+        (DARK_DISABLED_LOOKS[0], DARK_FIELD),
+        (DARK_DISABLED_LOOKS[1], DARK_FIELD),
+    ]
+    .iter()
+    .any(|((line, fill), field)| color == *line && [*fill, *field].contains(&style.background));
     CONTROL_LOOKS
         .iter()
         .find(|look| {
             (look.0, look.1) == (side.style, side.width)
                 && (disabled || (look.2, look.3) == (color, style.background))
         })
-        .map(|look| (look.4, if disabled { color } else { CONTROL_GRAY }))
+        .map(|look| (look.4, if disabled { color } else { look.5 }))
 }
 
 // an outline draws outside the border box and takes no space
@@ -160,6 +239,159 @@ impl OutlineStyle {
 }
 
 // corner radii as horizontal and vertical lengths, from the top-left corner clockwise
+// how a border image fills the room along a side
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TileFit {
+    Stretch,
+    Repeat,
+    Round,
+    Space,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Reach {
+    // as far as the slice is
+    Auto,
+    // times the width of the border
+    Times(f32),
+    Length(Length),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BorderImage {
+    pub(crate) image: Option<LayerList>,
+    // pixels of the image, or percentages of its size
+    pub(crate) slices: [Length; 4],
+    pub(crate) fill: bool,
+    pub(crate) widths: [Reach; 4],
+    pub(crate) outsets: [Reach; 4],
+    // across and down
+    pub(crate) fits: [TileFit; 2],
+}
+
+// a border image kept outside the copyable computed style
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BorderImageId(u32);
+
+thread_local! {
+    static BORDER_IMAGES: RefCell<crate::intern::Table<BorderImage>> =
+        RefCell::new(crate::intern::Table::new());
+}
+
+impl BorderImageId {
+    pub(crate) fn get(self) -> BorderImage {
+        BORDER_IMAGES
+            .with(|images| images.borrow().get(self.0))
+            .map_or(BorderImage::INITIAL, |image| *image)
+    }
+}
+
+impl BorderImage {
+    const INITIAL: Self = Self {
+        image: None,
+        slices: [Length::Percent(100.0); 4],
+        fill: false,
+        widths: [Reach::Times(1.0); 4],
+        outsets: [Reach::Times(0.0); 4],
+        fits: [TileFit::Stretch; 2],
+    };
+
+    fn kept(self) -> Option<BorderImageId> {
+        if self == Self::INITIAL {
+            return None;
+        }
+        let key = format!("{self:?}");
+        let id = BORDER_IMAGES.with(|images| images.borrow_mut().insert(&key, Rc::new(self)));
+        Some(BorderImageId(id))
+    }
+
+    fn set(&mut self, property: &str, value: &str) -> Option<()> {
+        match property {
+            "border-image-source" => self.image = whole_image(property, value)?,
+            "border-image-slice" => {
+                let edge = |word: &str| match word.parse::<f32>() {
+                    Ok(pixels) => Some(Length::Px(pixels)),
+                    Err(_) => parse_length(word),
+                };
+                let words = split_words(value);
+                let is_fill = |word: &&&str| word.eq_ignore_ascii_case("fill");
+                self.fill = words.iter().any(|word| is_fill(&word));
+                let sides = words.iter().filter(|word| !is_fill(word));
+                self.slices = expand(&sides.map(|word| edge(word)).collect::<Option<Vec<_>>>()?)?;
+            }
+            "border-image-width" => self.widths = expand(&parse_each(value, reach)?)?,
+            "border-image-outset" => self.outsets = expand(&parse_each(value, reach)?)?,
+            "border-image-repeat" => {
+                let fits = parse_each(value, |word| {
+                    Some(match word.to_ascii_lowercase().as_str() {
+                        "stretch" => TileFit::Stretch,
+                        "repeat" => TileFit::Repeat,
+                        "round" => TileFit::Round,
+                        "space" => TileFit::Space,
+                        _ => return None,
+                    })
+                })?;
+                self.fits = [*fits.first()?, *fits.last()?];
+            }
+            _ => {
+                *self = Self::INITIAL;
+                for (longhand, value) in border_image_parts(value) {
+                    self.set(longhand, &value)?;
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+fn reach(word: &str) -> Option<Reach> {
+    if word.eq_ignore_ascii_case("auto") {
+        return Some(Reach::Auto);
+    }
+    match word.parse::<f32>() {
+        Ok(times) => Some(Reach::Times(times)),
+        Err(_) => parse_length(word).map(Reach::Length),
+    }
+}
+
+// what a border-image value gives each longhand it names; the numbers before the first slash are
+// the slices, those after it the widths, and after a second one the outsets
+pub(crate) fn border_image_parts(value: &str) -> Vec<(&'static str, String)> {
+    const NUMBERS: [&str; 3] = [
+        "border-image-slice",
+        "border-image-width",
+        "border-image-outset",
+    ];
+    let mut parts: Vec<(&'static str, String)> = Vec::new();
+    let mut slashes = 0;
+    let mut add = |longhand: &'static str, word: &str| match parts
+        .iter_mut()
+        .find(|(name, _)| *name == longhand)
+    {
+        Some((_, text)) => {
+            text.push(' ');
+            text.push_str(word);
+        }
+        None => parts.push((longhand, word.to_string())),
+    };
+    for word in split_words(value) {
+        let lower = word.to_ascii_lowercase();
+        if matches!(lower.as_str(), "stretch" | "repeat" | "round" | "space") {
+            add("border-image-repeat", word);
+        } else if lower == "none" || crate::css::is_image(word) {
+            add("border-image-source", word);
+        } else {
+            for (index, piece) in word.split('/').enumerate() {
+                slashes += usize::from(index > 0);
+                if !piece.is_empty() {
+                    add(NUMBERS[slashes.min(2)], piece);
+                }
+            }
+        }
+    }
+    parts
+}
+
 pub(crate) type CornerLengths = [(Length, Length); 4];
 
 pub(crate) const SQUARE_CORNERS: CornerLengths = [(Length::px(0.0), Length::px(0.0)); 4];
@@ -270,17 +502,44 @@ pub(crate) fn apply_logical_corner(style: &mut Style, corner: usize, value: &str
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 
 // the border, border-radius and outline properties; false when the property is another one
+fn apply_image(style: &mut Style, property: &str, value: &str) {
+    let mut image = (style.border_image).map_or(BorderImage::INITIAL, BorderImageId::get);
+    if image.set(property, value).is_some() {
+        style.border_image = image.kept();
+    }
+}
+
+// one longhand of the border image as another style has it
+pub(crate) fn copy_image(style: &mut Style, from: &Style, property: &str) {
+    let [mut image, other] = [style.border_image, from.border_image]
+        .map(|image| image.map_or(BorderImage::INITIAL, BorderImageId::get));
+    match property {
+        "border-image-source" => image.image = other.image,
+        "border-image-slice" => (image.slices, image.fill) = (other.slices, other.fill),
+        "border-image-width" => image.widths = other.widths,
+        "border-image-outset" => image.outsets = other.outsets,
+        "border-image-repeat" => image.fits = other.fits,
+        _ => image = other,
+    }
+    style.border_image = image.kept();
+}
+
 pub(crate) fn apply(
     style: &mut Style,
     property: &str,
     value: &str,
     color: &dyn Fn(&str) -> Option<Color>,
 ) -> bool {
+    if property.starts_with("border-image") {
+        apply_image(style, property, value);
+        return true;
+    }
     let sides = &mut style.border;
     match property {
         "border" => {
             if let Some(side) = parse_side(value, color) {
                 *sides = [side; 4];
+                style.border_image = None;
             }
         }
         "border-width" => {

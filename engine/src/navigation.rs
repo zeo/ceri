@@ -10939,6 +10939,12 @@ pub(crate) fn collect_image_sources<'a>(
             sources.push((layout, Some(source)));
         }
     }
+    if let Some(image) = layout.border_image().and_then(|border| border.image)
+        && let [layer, ..] = image.layers().as_slice()
+        && let crate::css::LayerImage::Url(source) = layer.image
+    {
+        sources.push((layout, Some(source)));
+    }
     if layout.tag == "img"
         && !layout
             .backgrounds
@@ -30089,7 +30095,7 @@ rustup</i></span></p>
         assert_eq!(
             browser
                 .evaluate_script(
-                    "const f = document.getElementById('fixed'); f.style.background = 'red local, url(x.png) fixed'; \
+                    "const f = document.getElementById('fixed'); f.style.background = 'url(y.png) local, url(x.png) fixed red'; \
                      [getComputedStyle(f).backgroundAttachment, f.style.backgroundAttachment, CSS.supports('background-attachment', 'fixed')].join('|')"
                 )
                 .unwrap(),
@@ -30151,7 +30157,7 @@ rustup</i></span></p>
                 "a",
                 "margin padding border borderTop borderRadius marginBlock borderInline outline inset flexFlow columns columnRule"
             ),
-            "1px 2px 3px 4px | 16px 32px | 2px solid rgb(255, 0, 0) | 2px solid rgb(255, 0, 0) | 10px 5px | 1px 3px | 2px solid rgb(255, 0, 0) | 3px none rgb(0, 0, 0) | auto | column wrap | 100px 3 | 2px solid rgb(255, 0, 0)"
+            "1px 2px 3px 4px | 16px 32px | 2px solid rgb(255, 0, 0) | 2px solid rgb(255, 0, 0) | 10px 5px | 1px 3px | 2px solid rgb(255, 0, 0) | rgb(0, 0, 0) none 3px | auto | column wrap | 100px 3 | 2px solid rgb(255, 0, 0)"
         );
         assert_eq!(
             read(

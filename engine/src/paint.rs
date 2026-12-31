@@ -1,7 +1,7 @@
-use crate::border::BorderStyle;
+use crate::border::{BorderStyle, Reach, TileFit};
 use crate::css::{
     BackgroundLayer, BackgroundSize, BlendMode, Color, Gradient, GradientKind, GradientStop,
-    LayerImage, MaskBox, MaskMode, ObjectFit, Overflow, Position, PseudoElement, Radial,
+    LayerImage, Length, MaskBox, MaskMode, ObjectFit, Overflow, Position, PseudoElement, Radial,
     RadialSize, Style, TextLayer,
 };
 use crate::hashing::{HashMap, HashSet};
@@ -7913,6 +7913,214 @@ fn border_area(layout_box: &LayoutBox, rect: Rect) -> (Rect, Option<[Rect; 3]>) 
     )
 }
 
+// the tiles a stretch of an image makes of some room: where the first starts, how far each is
+// from the next, how large they are and how many
+fn border_tiles(fit: TileFit, size: f32, room: f32) -> (f32, f32, f32, usize) {
+    const MOST: f32 = 4096.0;
+    let whole = (0.0, room, room, 1);
+    if size <= 0.0 || room / size > MOST {
+        return whole;
+    }
+    match fit {
+        TileFit::Stretch => whole,
+        TileFit::Repeat => {
+            let before = ((room - size) / 2.0 / size).ceil().max(0.0);
+            let start = (room - size) / 2.0 - before * size;
+            (start, size, size, 2 * before as usize + 1)
+        }
+        TileFit::Round => {
+            let count = (room / size).round().max(1.0);
+            (0.0, room / count, room / count, count as usize)
+        }
+        TileFit::Space => {
+            let count = (room / size).floor();
+            let gap = (room - count * size) / (count + 1.0);
+            (gap, size + gap, size, count as usize)
+        }
+    }
+}
+
+// draws the border image in nine parts, the corners first, and tells whether there was one to
+// draw, which takes the place of the border's lines
+fn paint_border_image(
+    canvas: &mut Canvas,
+    layout_box: &LayoutBox,
+    images: &[ImageLayer],
+    outer: Shape,
+    opacity: f32,
+    clip: Option<Rect>,
+) -> bool {
+    let Some(border) = layout_box.border_image() else {
+        return false;
+    };
+    let layers = border.image.map(|image| image.layers()).unwrap_or_default();
+    let Some(layer) = layers.first() else {
+        return false;
+    };
+    let found = match &layer.image {
+        LayerImage::Url(source) => {
+            let of_box = |image: &&ImageLayer| {
+                image.background == Some(*source) && image.node == layout_box.node
+            };
+            match images.iter().find(of_box) {
+                Some(found) => Some(&found.image),
+                None => return false,
+            }
+        }
+        LayerImage::Gradient(_) => None,
+        _ => return false,
+    };
+    let font_size = layout_box.font_size;
+    let widths = layout_box.border.widths;
+    let widths = [widths.top, widths.right, widths.bottom, widths.left];
+    let outsets: [f32; 4] = std::array::from_fn(|side| match border.outsets[side] {
+        Reach::Auto => 0.0,
+        Reach::Times(times) => times * widths[side],
+        Reach::Length(length) => length.resolve(0.0, font_size).unwrap_or(0.0),
+    });
+    let area = inset_rect_by(shape_rect(outer), outsets.map(|outset| -outset));
+    let (width, height) = found
+        .and_then(|image| image.natural(layer.resolution.max(1e-3)).size)
+        .unwrap_or((area.width, area.height));
+    if width <= 0.0 || height <= 0.0 || area.width <= 0.0 || area.height <= 0.0 {
+        return true;
+    }
+    let across = |side: usize, size: (f32, f32)| if side % 2 == 1 { size.0 } else { size.1 };
+    let slices: [f32; 4] = std::array::from_fn(|side| {
+        let extent = across(side, (width, height));
+        let slice = match border.slices[side] {
+            Length::Px(pixels) if found.is_some() => pixels / layer.resolution.max(1e-3),
+            length => length.resolve(extent, font_size).unwrap_or(0.0),
+        };
+        slice.clamp(0.0, extent)
+    });
+    let mut edges: [f32; 4] = std::array::from_fn(|side| match border.widths[side] {
+        Reach::Auto => slices[side],
+        Reach::Times(times) => times * widths[side],
+        Reach::Length(length) => length
+            .resolve(across(side, (area.width, area.height)), font_size)
+            .unwrap_or(0.0),
+    });
+    let shrink = (area.width / (edges[1] + edges[3]))
+        .min(area.height / (edges[0] + edges[2]))
+        .min(1.0);
+    edges = edges.map(|edge| edge * shrink);
+    let from = [
+        [
+            (0.0, slices[3]),
+            (slices[3], width - slices[1] - slices[3]),
+            (width - slices[1], slices[1]),
+        ],
+        [
+            (0.0, slices[0]),
+            (slices[0], height - slices[0] - slices[2]),
+            (height - slices[2], slices[2]),
+        ],
+    ];
+    let to = [
+        [
+            (area.x, edges[3]),
+            (area.x + edges[3], area.width - edges[1] - edges[3]),
+            (area.right() - edges[1], edges[1]),
+        ],
+        [
+            (area.y, edges[0]),
+            (area.y + edges[0], area.height - edges[0] - edges[2]),
+            (area.bottom() - edges[2], edges[2]),
+        ],
+    ];
+    let scale =
+        |edge: usize| (slices[edge] > 0.0 && edges[edge] > 0.0).then(|| edges[edge] / slices[edge]);
+    for (column, row) in [
+        (0, 0),
+        (2, 0),
+        (0, 2),
+        (2, 2),
+        (1, 0),
+        (1, 2),
+        (0, 1),
+        (2, 1),
+        (1, 1),
+    ] {
+        let ((left, slice_width), (top, slice_height)) = (from[0][column], from[1][row]);
+        let ((x, room_x), (y, room_y)) = (to[0][column], to[1][row]);
+        let unseen = [slice_width, slice_height, room_x, room_y]
+            .iter()
+            .any(|side| *side <= 0.0);
+        if unseen || (column, row) == (1, 1) && !border.fill {
+            continue;
+        }
+        // a side keeps the image's proportions, and the middle takes the scale of the sides by it
+        let tile_x = match (column, row) {
+            (1, 1) => scale(0).or(scale(2)).unwrap_or(1.0),
+            (1, _) => room_y / slice_height,
+            _ => room_x / slice_width,
+        };
+        let tile_y = match (column, row) {
+            (1, 1) => scale(3).or(scale(1)).unwrap_or(1.0),
+            (_, 1) => room_x / slice_width,
+            _ => room_y / slice_height,
+        };
+        let fit = |middle: bool, axis: usize| match middle {
+            true => border.fits[axis],
+            false => TileFit::Stretch,
+        };
+        let tiles_x = border_tiles(fit(column == 1, 0), tile_x * slice_width, room_x);
+        let tiles_y = border_tiles(fit(row == 1, 1), tile_y * slice_height, room_y);
+        let Some(clip) = intersect_clip(
+            clip,
+            Rect {
+                x,
+                y,
+                width: room_x,
+                height: room_y,
+            },
+        ) else {
+            continue;
+        };
+        for (at_y, at_x) in (0..tiles_y.3).flat_map(|y| (0..tiles_x.3).map(move |x| (y, x))) {
+            let tile = Rect {
+                x: x + tiles_x.0 + tiles_x.1 * at_x as f32,
+                y: y + tiles_y.0 + tiles_y.1 * at_y as f32,
+                width: tiles_x.2,
+                height: tiles_y.2,
+            };
+            let (scale_x, scale_y) = (tile.width / slice_width, tile.height / slice_height);
+            let placement = Rect {
+                x: tile.x - left * scale_x,
+                y: tile.y - top * scale_y,
+                width: width * scale_x,
+                height: height * scale_y,
+            };
+            let shape = Shape::square(tile);
+            match (&layer.image, found) {
+                (_, Some(image)) => paint_image(
+                    canvas,
+                    ImageDraw {
+                        image,
+                        placement,
+                        area: shape,
+                        clip: Some(clip),
+                        opacity,
+                        repeat: (false, false),
+                        video: None,
+                        nearest: layout_box.pixelated,
+                    },
+                ),
+                (LayerImage::Gradient(gradient), _) => {
+                    let once = (false, false);
+                    let ramp = Ramp::new(canvas, gradient, placement, once, font_size, opacity);
+                    if let Some(ramp) = ramp {
+                        canvas.fill_shape(shape, &Paint::Ramp(ramp), Some(clip));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
 fn paint_border(
     canvas: &mut Canvas,
     outer: Shape,
@@ -8102,6 +8310,7 @@ fn paint_control(
             styled: false,
             travel: (start, length),
             thumb,
+            dark,
         } => {
             // chromium's slider: an 8px bordered track inset a pixel from each end, filled with
             // the accent up to a 16px thumb whose position snaps to whole pixels
@@ -8112,15 +8321,19 @@ fn paint_control(
                 width: (length + thumb - 2.0).max(0.0),
                 height: 8.0,
             };
-            let (filled, filled_border, empty, empty_border, knob) = if disabled {
+            let (filled, filled_border, empty, empty_border, knob) = if dark {
+                let (empty, border) = EMPTY_BAR[1];
+                let accent = if disabled { border } else { accent };
+                (accent, accent, empty, border, accent)
+            } else if disabled {
                 let gray = Color::opaque(203, 203, 203);
                 let border = Color::opaque(177, 177, 177);
                 let empty = Color::opaque(250, 250, 250);
                 (gray, border, empty, Color::opaque(210, 210, 210), gray)
             } else {
                 let border = accent.mix(Color::opaque(117, 117, 117), 0.5);
-                let empty = Color::opaque(239, 239, 239);
-                (accent, border, empty, Color::opaque(178, 178, 178), accent)
+                let (empty, empty_border) = EMPTY_BAR[0];
+                (accent, border, empty, empty_border, accent)
             };
             let mut bar = |width: f32, (fill, border): (Color, Color)| {
                 let outer = Rect { width, ..track };
@@ -8160,14 +8373,27 @@ fn paint_control(
                 clip,
             );
         }
-        ControlPaint::Progress { fraction, accent } => {
-            let edge = accent.mix(Color::opaque(117, 117, 117), 0.5);
+        ControlPaint::Progress {
+            fraction,
+            accent,
+            dark,
+        } => {
+            let edge = match dark {
+                true => accent,
+                false => accent.mix(Color::opaque(117, 117, 117), 0.5),
+            };
             let span = fraction.map_or((0.01, 0.21), |fraction| (0.0, fraction));
-            paint_bar(canvas, rect, span, (accent, edge), opacity, clip);
+            let colors = [EMPTY_BAR[usize::from(dark)], (accent, edge)];
+            paint_bar(canvas, rect, span, colors, opacity, clip);
         }
-        ControlPaint::Meter { fraction, color } => {
-            let edge = Color::opaque(178, 178, 178);
-            paint_bar(canvas, rect, (0.0, fraction), (color, edge), opacity, clip);
+        ControlPaint::Meter {
+            fraction,
+            color,
+            dark,
+        } => {
+            let empty = EMPTY_BAR[usize::from(dark)];
+            let colors = [empty, (color, empty.1)];
+            paint_bar(canvas, rect, (0.0, fraction), colors, opacity, clip);
         }
         ControlPaint::Swatch(color) => {
             let well = Rect {
@@ -8187,18 +8413,18 @@ fn paint_control(
             let fill = Paint::Solid(color.scale_alpha(opacity));
             canvas.fill_shape(Shape::square(inner), &fill, clip);
         }
-        ControlPaint::FileButton { width } => {
+        ControlPaint::FileButton { width, dark } => {
             let button = Rect {
                 width: width.min(rect.width),
                 ..rect
             };
             let outer = Shape::from_rect(button, round(3.0));
-            canvas.fill_shape(
-                outer,
-                &Paint::Solid(Color::opaque(239, 239, 239).scale_alpha(opacity)),
-                clip,
-            );
-            let edge = Color::opaque(118, 118, 118).scale_alpha(opacity);
+            let (face, edge) = match dark {
+                true => (Color::opaque(107, 107, 107), Color::opaque(107, 107, 107)),
+                false => (Color::opaque(239, 239, 239), Color::opaque(118, 118, 118)),
+            };
+            canvas.fill_shape(outer, &Paint::Solid(face.scale_alpha(opacity)), clip);
+            let edge = edge.scale_alpha(opacity);
             let border = BoxBorder {
                 widths: ResolvedEdges {
                     top: 1.0,
@@ -8222,12 +8448,18 @@ fn paint_control(
     }
 }
 
+// the fill and the edge of what a slider or a bar leaves empty, on a light page and a dark one
+const EMPTY_BAR: [(Color, Color); 2] = [
+    (Color::opaque(239, 239, 239), Color::opaque(178, 178, 178)),
+    (Color::opaque(59, 59, 59), Color::opaque(133, 133, 133)),
+];
+
 // a progress or meter bar: a track 8px tall across the middle of its box, filled over a span
 fn paint_bar(
     canvas: &mut Canvas,
     rect: Rect,
     (from, to): (f32, f32),
-    filled: (Color, Color),
+    [empty, filled]: [(Color, Color); 2],
     opacity: f32,
     clip: Option<Rect>,
 ) {
@@ -8249,10 +8481,7 @@ fn paint_bar(
             canvas.fill_shape(shape, &Paint::Solid(color.scale_alpha(opacity)), clip);
         }
     };
-    bar(
-        (Color::opaque(239, 239, 239), Color::opaque(178, 178, 178)),
-        clip,
-    );
+    bar(empty, clip);
     let span = Rect {
         x: track.x + track.width * from.clamp(0.0, 1.0),
         width: track.width * (to - from).clamp(0.0, 1.0),
@@ -12025,8 +12254,7 @@ fn paint_context_contents(
 fn order_for_paint(parent: &LayoutBox, entries: &mut [StackingContextEntry<'_>]) {
     entries.sort_by_key(|entry| (top_layer_order(entry.layout), entry.z_index, entry.order));
     let Some(first) = entries.iter().position(|entry| {
-        entry.layout.position == Position::Fixed
-            || (parent.has_sticky && entry.layout.moves_with_scroll())
+        entry.layout.stands_in_viewport() || (parent.has_sticky && entry.layout.moves_with_scroll())
     }) else {
         return;
     };
@@ -12043,12 +12271,12 @@ fn order_for_paint(parent: &LayoutBox, entries: &mut [StackingContextEntry<'_>])
             continue;
         }
         let rect = visual_rect_for(node, entry.ancestor_offset);
-        if node.position == Position::Fixed || node.moves_with_scroll() {
+        if node.stands_in_viewport() || node.moves_with_scroll() {
             // include the whole scroll path so text smoothing stays stable while scrolling
             if !unbounded {
                 if clipped.count == ClipList::MAX {
                     unbounded = true;
-                } else if node.position == Position::Fixed {
+                } else if node.stands_in_viewport() {
                     clipped.push(Rect {
                         x: rect.x + span.x.0 - parent.scroll_offset.0,
                         y: rect.y + span.y.0 - parent.scroll_offset.1,
@@ -12434,7 +12662,11 @@ fn paint_box_surface_with_runs(
                 }
             }
         }
-        None => paint_border(canvas, outer, surface, &layout_box.border, opacity, clip),
+        None => {
+            if !paint_border_image(canvas, layout_box, images, outer, opacity, clip) {
+                paint_border(canvas, outer, surface, &layout_box.border, opacity, clip);
+            }
+        }
     }
     if let Some(control) = layout_box.control
         && !matches!(layout_box.tag.as_str(), "audio" | "video")
@@ -13091,7 +13323,11 @@ fn paint_box_surface_multi(
         }
     }
     paint_backgrounds_multi(canvas, layout_box, images, outer, surface, opacity, clips);
-    if !layout_box.border.is_none() {
+    let mut has_image = false;
+    for &clip in clips {
+        has_image |= paint_border_image(canvas, layout_box, images, outer, opacity, Some(clip));
+    }
+    if !has_image && !layout_box.border.is_none() {
         for clip in clips.iter().flat_map(|&clip| match border_parts {
             Some(parts) => parts.map(|part| intersect_clip(Some(clip), part)),
             None => [Some(clip), None, None],
@@ -13249,6 +13485,10 @@ fn paint_backgrounds(
         paint_backgrounds_clipped(canvas, layout_box, images, reach, reach, opacity, &clips);
         return;
     }
+    if blends_layers(layout_box) {
+        paint_blended_layers(canvas, layout_box, images, (outer, surface), opacity, clip);
+        return;
+    }
     let backdrop_clip =
         is_likely_opaque_gradient_box(layout_box).then(|| clip.unwrap_or_else(|| canvas.extent()));
     if let Some(clip) = backdrop_clip
@@ -13274,6 +13514,42 @@ fn paint_backgrounds(
         opacity,
         clip,
     );
+}
+
+fn blends_layers(layout_box: &LayoutBox) -> bool {
+    (layout_box.backgrounds.iter()).any(|layer| layer.blend != BlendMode::Normal)
+}
+
+// the layers of a box blend with each other and its color, not with what is behind the box
+#[cold]
+#[inline(never)]
+fn paint_blended_layers(
+    canvas: &mut Canvas,
+    layout_box: &LayoutBox,
+    images: &[ImageLayer],
+    (outer, surface): (Shape, Shape),
+    opacity: f32,
+    clip: Option<Rect>,
+) {
+    let rect = shape_rect(outer);
+    let Some(bounds) = DeviceBounds::of(canvas, rect, clip) else {
+        return;
+    };
+    let mut group = canvas.layer(bounds);
+    let Some(whole) = DeviceBounds::of(&group, rect, None) else {
+        return;
+    };
+    let color = Paint::Solid(layout_box.background);
+    group.fill_shape(color_area(layout_box, outer, surface), &color, None);
+    for layer in layout_box.backgrounds.iter().rev() {
+        let mut sheet = group.layer(whole);
+        let one = std::slice::from_ref(layer);
+        paint_layers(
+            &mut sheet, one, layout_box, images, surface, outer, 1.0, None,
+        );
+        group.composite_blended(sheet, whole, 1.0, layer.blend);
+    }
+    canvas.composite(group, bounds, opacity);
 }
 
 fn paint_backgrounds_multi(
@@ -13314,6 +13590,13 @@ fn paint_backgrounds_clipped(
     clips: &[Rect],
 ) {
     if clips.is_empty() {
+        return;
+    }
+    if blends_layers(layout_box) {
+        for &clip in clips {
+            let shapes = (outer, surface);
+            paint_blended_layers(canvas, layout_box, images, shapes, opacity, Some(clip));
+        }
         return;
     }
     if is_likely_opaque_gradient_box(layout_box)
@@ -15979,15 +16262,17 @@ fn paint_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, offset: (f
             }
         }
     }
-    paint_glyphs(canvas, run, clip, offset, false);
     let stroke = run.decoration.stroke;
-    let fonts = crate::font::active_fonts();
-    if stroke.width > 0.0 && !fonts.is_builtin() {
-        let stroked = TextRun {
-            color: stroke.color.unwrap_or(run.color),
-            ..run.clone()
-        };
-        paint_outline_text(canvas, &stroked, clip, offset, &fonts, false, stroke.width);
+    if stroke.width > 0.0 {
+        for outlined in [stroke.under, !stroke.under] {
+            if outlined {
+                paint_text_stroke(canvas, run, clip, offset);
+            } else {
+                paint_glyphs(canvas, run, clip, offset, false);
+            }
+        }
+    } else {
+        paint_glyphs(canvas, run, clip, offset, false);
     }
     if run.decoration.has_lines() {
         paint_decoration_lines(canvas, run, clip, offset);
@@ -15995,6 +16280,21 @@ fn paint_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, offset: (f
     if run.decoration.has_emphasis() {
         paint_horizontal_emphasis(canvas, run, clip, offset);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn paint_text_stroke(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, offset: (f32, f32)) {
+    let stroke = run.decoration.stroke;
+    let fonts = crate::font::active_fonts();
+    if fonts.is_builtin() {
+        return;
+    }
+    let stroked = TextRun {
+        color: stroke.color.unwrap_or(run.color),
+        ..run.clone()
+    };
+    paint_outline_text(canvas, &stroked, clip, offset, &fonts, false, stroke.width);
 }
 
 #[cold]
@@ -17668,6 +17968,7 @@ fn paint_shaped_line(
         let Some(face) = &glyph.face else {
             continue;
         };
+        let glyph_size = device_size * glyph.scale;
         let (gx_off, gy_off) = shaped.offset(index, rtl || glyph.rtl);
         let offset = glyph.x + spacing * index as f32;
         // right-to-left glyphs are laid from the run's right edge leftward
@@ -17698,7 +17999,7 @@ fn paint_shaped_line(
                 last_face_has_color = crate::color_glyph::has_color(&face.face);
             }
             if last_face_has_color {
-                fonts.color_glyph(face, glyph.glyph, device_size, x, color)
+                fonts.color_glyph(face, glyph.glyph, glyph_size, x, color)
             } else {
                 None
             }
@@ -17719,7 +18020,7 @@ fn paint_shaped_line(
             };
             canvas.blend_color_glyph(px, py, &colored, color, silhouette, device_clip);
         } else if color.alpha != 0
-            && let Some(bitmap) = fonts.text_glyph(face, glyph.glyph, device_size, x, stroke)
+            && let Some(bitmap) = fonts.text_glyph(face, glyph.glyph, glyph_size, x, stroke)
         {
             let Some((px, py)) = origin(bitmap.left, bitmap.top, bitmap.width, bitmap.height)
             else {
@@ -18049,6 +18350,7 @@ mod tests {
             origin: crate::css::MaskBox::BorderBox,
             mask_insets: None,
             attachment: crate::css::Attachment::Scroll,
+            blend: BlendMode::Normal,
             replaces: false,
         };
         let ratio = crate::image::parse_svg(r#"<svg viewBox="0 0 40 20"></svg>"#).expect("svg");
@@ -19633,6 +19935,70 @@ mod tests {
             Some(false)
         );
         assert_eq!(crate::css::parse_underline_position("under under"), None);
+    }
+
+    #[test]
+    fn the_layers_of_a_background_blend_with_each_other() {
+        let render = |css: &str| {
+            let document = Document::parse_markup("<div></div>").expect("document should parse");
+            let sheet = format!(
+                "html, body {{ margin: 0; background: #ffffff }} div {{ height: 20px; {css} }}"
+            );
+            let stylesheet = Stylesheet::parse(&sheet).expect("stylesheet should parse");
+            let size = Size {
+                width: 20.0,
+                height: 20.0,
+            };
+            let canvas = paint(&crate::layout::layout(&document, &stylesheet, size));
+            let start = (10 * canvas.width as usize + 10) * 4;
+            canvas.rgba_pixels()[start..start + 3].to_vec()
+        };
+        let layers = "background: linear-gradient(#ff0000, #ff0000), #00ff00";
+        assert_eq!(render(layers), [255, 0, 0]);
+        assert_eq!(
+            render(&format!("{layers}; background-blend-mode: screen")),
+            [255, 255, 0]
+        );
+        assert_eq!(
+            render(&format!("{layers}; background-blend-mode: multiply")),
+            [0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn a_border_image_takes_the_place_of_the_border() {
+        let render = |css: &str| {
+            let document = Document::parse_markup("<div></div>").expect("document should parse");
+            let sheet = format!(
+                "html, body {{ margin: 0; background: #ffffff }}
+                 div {{ width: 20px; height: 20px; border: 10px solid #00ff00; {css} }}"
+            );
+            let stylesheet = Stylesheet::parse(&sheet).expect("stylesheet should parse");
+            let size = Size {
+                width: 40.0,
+                height: 40.0,
+            };
+            let canvas = paint(&crate::layout::layout(&document, &stylesheet, size));
+            move |x: usize, y: usize| {
+                let start = (y * canvas.width as usize + x) * 4;
+                canvas.rgba_pixels()[start..start + 3].to_vec()
+            }
+        };
+        let (red, blue) = (vec![255, 0, 0], vec![0, 0, 255]);
+        let (green, white) = (vec![0, 255, 0], vec![255, 255, 255]);
+        let halves = "border-image: linear-gradient(90deg, red 50%, blue 50%) 25%";
+        let at = render(halves);
+        assert_eq!(
+            [at(2, 2), at(37, 37)],
+            [red.clone(), blue.clone()],
+            "corners"
+        );
+        assert_eq!([at(15, 2), at(25, 37)], [red.clone(), blue], "sides");
+        assert_eq!(at(20, 20), white, "the middle is left out");
+        let at = render(&format!("{halves} fill"));
+        assert_eq!(at(15, 20), red, "the middle is filled");
+        let at = render(&format!("{halves}; border: 10px solid #00ff00"));
+        assert_eq!(at(2, 2), green, "a later border takes the image away");
     }
 
     #[test]

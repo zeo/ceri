@@ -355,7 +355,12 @@ pub(super) fn create(
             "CSSFontFaceRule" | "CSSNestedDeclarations" => &[style],
             "CSSKeyframeRule" => &[("keyText", M::KeyText, Some(M::SetKeyText)), style],
             "CSSMediaRule" => &[("media", M::Media, Some(M::SetMedia))],
-            "CSSLayerBlockRule" => &[("name", M::RuleName, None)],
+            "CSSLayerBlockRule"
+            | "CSSPropertyRule"
+            | "CSSCounterStyleRule"
+            | "CSSFontPaletteValuesRule"
+            | "CSSFunctionRule" => &[("name", M::RuleName, None)],
+            "CSSPositionTryRule" => &[("name", M::RuleName, None), style],
             "CSSScopeRule" => &[("start", M::ScopeStart, None), ("end", M::ScopeEnd, None)],
             "CSSKeyframesRule" => &[
                 ("name", M::RuleName, Some(M::SetName)),

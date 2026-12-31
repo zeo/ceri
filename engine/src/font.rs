@@ -1431,6 +1431,8 @@ pub(crate) struct RunGlyph {
     pub(crate) glyph: u16,
     pub(crate) x: f32,
     pub(crate) advance: f32,
+    // how much smaller than the run it is drawn, as a small capital is
+    pub(crate) scale: f32,
 }
 
 #[derive(Default)]
@@ -1612,6 +1614,7 @@ impl FontStyle {
             no_kerning: false,
             settings: FontFeatureSettings(0),
             no_synthesis: 0,
+            capitals: Capitals::Normal,
         },
     };
 
@@ -1903,6 +1906,25 @@ pub struct FontFeatures {
     pub settings: FontFeatureSettings,
     // a bit per SYNTHESIS_KEYWORDS entry that font-synthesis turns off
     pub no_synthesis: u8,
+    pub capitals: Capitals,
+}
+
+// which letters font-variant-caps draws as small capitals
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Capitals {
+    #[default]
+    Normal,
+    Small,
+    AllSmall,
+}
+
+pub(crate) fn parse_variant_caps(value: &str) -> Option<Capitals> {
+    Some(match value.trim().to_ascii_lowercase().as_str() {
+        "normal" | "unicase" | "titling-caps" => Capitals::Normal,
+        "small-caps" | "petite-caps" => Capitals::Small,
+        "all-small-caps" | "all-petite-caps" => Capitals::AllSmall,
+        _ => return None,
+    })
 }
 
 pub(crate) const SYNTHESIS_KEYWORDS: [&str; 3] = ["weight", "style", "small-caps"];
@@ -2022,6 +2044,7 @@ impl FontFeatures {
             && self.numeric == 0
             && !self.no_kerning
             && self.settings == FontFeatureSettings::default()
+            && self.capitals == Capitals::Normal
     }
 
     // the features to set over a font's defaults, zero for off, later ones winning: the variant
@@ -2899,7 +2922,10 @@ impl FontSet {
     }
 
     pub fn measure(&self, text: &str, stack: FontStack, size: f32, style: FontStyle) -> f32 {
-        if self.source.is_none() && self.web_faces.borrow().is_empty() {
+        if self.source.is_none()
+            && self.web_faces.borrow().is_empty()
+            && style.features.capitals == Capitals::Normal
+        {
             return text.chars().count() as f32 * builtin_advance(size);
         }
         self.shape(text, stack, size, style, true).width
@@ -3093,6 +3119,10 @@ impl FontSet {
         if let Some(cached) = self.answers.borrow().shaped.borrow().get(&key) {
             return cached.clone();
         }
+        if style.features.capitals != Capitals::Normal && style.features.no_synthesis & 0b100 == 0 {
+            let run = self.shape_capitals(text, stack, size, style, ligatures, scale_factor);
+            return self.keep_shaped(key, run);
+        }
         let characters = text.chars().collect::<Vec<_>>();
         let features = if style.features.has_no_overrides(ligatures) {
             Vec::new()
@@ -3241,6 +3271,7 @@ impl FontSet {
                             glyph: shaped.glyph,
                             x,
                             advance,
+                            scale: 1.0,
                         });
                         x += advance;
                     }
@@ -3257,6 +3288,7 @@ impl FontSet {
                             glyph: 0,
                             x,
                             advance: builtin_advance(size),
+                            scale: 1.0,
                         });
                         x += builtin_advance(size);
                     }
@@ -3264,11 +3296,16 @@ impl FontSet {
             }
             start = end;
         }
-        let run = Rc::new(ShapedRun {
+        let run = ShapedRun {
             glyphs,
             width: x,
             offsets,
-        });
+        };
+        self.keep_shaped(key, run)
+    }
+
+    fn keep_shaped(&self, key: ShapeKey, run: ShapedRun) -> Rc<ShapedRun> {
+        let run = Rc::new(run);
         let answers = self.answers();
         let mut shaped = answers.shaped.borrow_mut();
         if shaped.len() >= MAX_SHAPED_RUNS {
@@ -3276,6 +3313,58 @@ impl FontSet {
         }
         shaped.insert(key, run.clone());
         run
+    }
+
+    // small capitals are the capital letters drawn at seven tenths of the size, as blink
+    // synthesizes them
+    fn shape_capitals(
+        &self,
+        text: &str,
+        stack: FontStack,
+        size: f32,
+        style: FontStyle,
+        ligatures: bool,
+        scale_factor: f32,
+    ) -> ShapedRun {
+        const SMALL: f32 = 0.7;
+        let all = style.features.capitals == Capitals::AllSmall;
+        let style = FontStyle {
+            features: FontFeatures {
+                capitals: Capitals::Normal,
+                ..style.features
+            },
+            ..style
+        };
+        let small = |c: char| c.is_lowercase() || all && !c.is_whitespace();
+        let characters = text.chars().collect::<Vec<_>>();
+        let mut line = ShapedRun::default();
+        let mut start = 0;
+        for part in characters.chunk_by(|left, right| small(*left) == small(*right)) {
+            let is_small = small(part[0]);
+            let mut origins = Vec::with_capacity(part.len());
+            let mut drawn = String::with_capacity(part.len());
+            for (index, &character) in part.iter().enumerate() {
+                let before = origins.len();
+                if is_small {
+                    drawn.extend(character.to_uppercase());
+                    origins.resize(before + character.to_uppercase().count(), start + index);
+                } else {
+                    drawn.push(character);
+                    origins.push(start + index);
+                }
+            }
+            let scale = if is_small { SMALL } else { 1.0 };
+            let run =
+                self.shape_scaled(&drawn, stack, size * scale, style, ligatures, scale_factor);
+            let first = line.glyphs.len();
+            line.extend(&run, 0);
+            for glyph in &mut line.glyphs[first..] {
+                glyph.cluster = origins[glyph.cluster as usize] as u32;
+                glyph.scale = scale;
+            }
+            start += part.len();
+        }
+        line
     }
 
     // width and glyph count matching shape() without allocating run buffers on plain ascii
@@ -4933,6 +5022,40 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn small_capitals_are_capitals_at_seven_tenths_of_the_size() {
+        let fonts = FontSet::new(Rc::new(fixture("ceri-test.woff2")), None);
+        let stack = intern_font_stack("Ceri Test");
+        let width = |text: &str, capitals: Capitals| {
+            let features = FontFeatures {
+                capitals,
+                ..FontFeatures::default()
+            };
+            let style = FontStyle {
+                features,
+                ..FontStyle::NORMAL
+            };
+            fonts.measure(text, stack, 1000.0, style)
+        };
+        let [a, b] = ["A", "B"].map(|letter| width(letter, Capitals::Normal));
+        for (text, capitals, wanted) in [
+            ("Ab", Capitals::Normal, a + width("b", Capitals::Normal)),
+            ("Ab", Capitals::Small, a + 0.7 * b),
+            ("aB", Capitals::Small, 0.7 * a + b),
+            (
+                "Ab",
+                Capitals::AllSmall,
+                0.7 * width("AB", Capitals::Normal),
+            ),
+        ] {
+            let drawn = width(text, capitals);
+            assert!(
+                (drawn - wanted).abs() < 1.0,
+                "{text} {capitals:?}: {drawn} {wanted}"
+            );
+        }
+    }
+
     fn features(ligatures: &str, numeric: &str, settings: &str) -> FontStyle {
         FontStyle {
             features: FontFeatures {
@@ -4941,6 +5064,7 @@ pub(crate) mod tests {
                 no_kerning: false,
                 settings: parse_feature_settings(settings).expect("settings"),
                 no_synthesis: 0,
+                capitals: Capitals::Normal,
             },
             ..FontStyle::NORMAL
         }

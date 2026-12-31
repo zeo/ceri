@@ -51,6 +51,14 @@ pub(crate) const PROPERTIES: &[&str] = &[
     "color-interpolation-filters",
     "flood-color",
     "flood-opacity",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "x",
+    "y",
+    "d",
 ];
 
 // attributes of svg elements that act as author style below every author rule
@@ -145,6 +153,8 @@ struct SvgExtras {
     color_interpolation_filters: u8,
     flood_color: Paint,
     flood_opacity: f32,
+    // the shape a sheet gives, as interned declarations; one from attributes is not kept here
+    geometry: u32,
 }
 
 impl Default for SvgExtras {
@@ -168,6 +178,7 @@ impl Default for SvgExtras {
             color_interpolation_filters: 0,
             flood_color: Paint::Color(Color::BLACK),
             flood_opacity: 1.0,
+            geometry: 0,
         }
     }
 }
@@ -194,6 +205,7 @@ struct ExtrasKey {
     color_interpolation_filters: u8,
     flood_color: (u8, u32),
     flood_opacity: u32,
+    geometry: u32,
 }
 
 fn color_bytes(color: Color) -> [u8; 4] {
@@ -229,6 +241,7 @@ fn extras_key(extras: SvgExtras) -> ExtrasKey {
         color_interpolation_filters: extras.color_interpolation_filters,
         flood_color: paint_key(extras.flood_color),
         flood_opacity: extras.flood_opacity.to_bits(),
+        geometry: extras.geometry,
     }
 }
 
@@ -351,10 +364,10 @@ pub(crate) fn parse_url_ref(value: &str) -> Option<u32> {
 }
 
 fn split_url_fragment(value: &str) -> Option<(&str, &str)> {
-    if value.len() < 4 || !value[..4].eq_ignore_ascii_case("url(") {
+    let (name, after_open) = value.split_at_checked(4)?;
+    if !name.eq_ignore_ascii_case("url(") {
         return None;
     }
-    let after_open = &value[4..];
     let close = after_open.find(')')?;
     let inside = after_open[..close].trim();
     let unquoted = inside
@@ -545,6 +558,7 @@ fn inherited_extras(handle: u32) -> u32 {
     next.stop_opacity = 1.0;
     next.flood_color = Paint::Color(Color::BLACK);
     next.flood_opacity = 1.0;
+    next.geometry = 0;
     intern_extras(next)
 }
 
@@ -806,9 +820,45 @@ pub(crate) fn apply_property(
                 presentation.update_extras(|extras| extras.dominant_baseline = baseline);
             }
         }
+        // a bare number is what an attribute holds, which the shape reads itself
+        "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" | "d" => {
+            if parse_number(value).is_none() {
+                presentation.update_extras(|extras| {
+                    extras.geometry = shaped(extras, property, Some(value))
+                });
+            }
+        }
         _ => return,
     }
     presentation.custom = true;
+}
+
+// the interned geometry with one property given another value, or none
+fn shaped(extras: &SvgExtras, property: &str, value: Option<&str>) -> u32 {
+    let held = ref_name(extras.geometry);
+    let kept = held.as_deref().unwrap_or_default().split_terminator(';');
+    let kept = kept.filter(|part| {
+        part.split_once(':')
+            .is_some_and(|(name, _)| name != property)
+    });
+    let given = value.map(|value| format!("{property}:{value}"));
+    let text = kept
+        .map(str::to_string)
+        .chain(given)
+        .map(|part| part + ";")
+        .collect::<String>();
+    if text.is_empty() {
+        0
+    } else {
+        intern_ref(&text)
+    }
+}
+
+fn geometry_value<'a>(geometry: &'a str, property: &str) -> Option<&'a str> {
+    geometry
+        .split_terminator(';')
+        .filter_map(|part| part.split_once(':'))
+        .find_map(|(name, value)| (name == property).then_some(value))
 }
 
 pub(crate) fn reset_property(presentation: &mut Presentation, from: &Presentation, property: &str) {
@@ -843,6 +893,14 @@ pub(crate) fn reset_property(presentation: &mut Presentation, from: &Presentatio
         | "marker-end"
         | "text-anchor"
         | "dominant-baseline"
+        | "cx"
+        | "cy"
+        | "r"
+        | "rx"
+        | "ry"
+        | "x"
+        | "y"
+        | "d"
             if presentation.extras != 0 || from.extras != 0 =>
         {
             let source = from.extras();
@@ -869,6 +927,13 @@ pub(crate) fn reset_property(presentation: &mut Presentation, from: &Presentatio
                 "marker-end" => extras.marker_end = source.marker_end,
                 "text-anchor" => extras.text_anchor = source.text_anchor,
                 "dominant-baseline" => extras.dominant_baseline = source.dominant_baseline,
+                "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" | "d" => {
+                    let geometry = ref_name(source.geometry);
+                    let value = geometry
+                        .as_deref()
+                        .and_then(|it| geometry_value(it, property));
+                    extras.geometry = shaped(extras, property, value);
+                }
                 _ => {}
             });
         }
@@ -1836,7 +1901,7 @@ fn append_shaped_run(
         let left = origin.0 + glyph.x + ox;
         let base_y = origin.1 - oy;
         if track.is_none()
-            && let Some([l, t, r, b]) = fonts.glyph_ink(chosen, glyph.glyph, size)
+            && let Some([l, t, r, b]) = fonts.glyph_ink(chosen, glyph.glyph, size * glyph.scale)
         {
             ink = union(
                 ink,
@@ -1851,7 +1916,7 @@ fn append_shaped_run(
         let Some(outline) = chosen.face.outline(glyph.glyph) else {
             continue;
         };
-        let scale = font_size / chosen.face.units_per_em();
+        let scale = font_size * glyph.scale / chosen.face.units_per_em();
         // font units grow upwards and user space grows downwards
         append_glyph(path, &outline.contours, |gx, gy| {
             map(turn, (left + gx * scale, base_y - gy * scale))
@@ -2076,7 +2141,7 @@ fn run_characters(
 
 // the outline getTotalLength and its kin measure, for the shapes that have one
 pub(crate) fn outline(element: &Element, viewport: Point, font_size: f32) -> Option<Rc<[Segment]>> {
-    shape_path(element, viewport, font_size).map(|(path, ..)| path)
+    shape_path(element, None, viewport, font_size).map(|(path, ..)| path)
 }
 
 // a path cut into straight edges, each with the distance along the path it starts at
@@ -2208,17 +2273,37 @@ fn text_cell(
     box_path(union(Some(cell), ink).unwrap_or(cell))
 }
 
+// the outline of a shape, each measure of it from its style where a sheet gives one
 fn shape_path(
     element: &Element,
+    style: Option<&Style>,
     viewport: Point,
     font_size: f32,
 ) -> Option<(Rc<[Segment]>, Option<Extent>)> {
     let diagonal = (viewport.0.hypot(viewport.1)) / std::f32::consts::SQRT_2;
-    let length = |name: &str, reference: f32| length_attribute(element, name, reference, font_size);
+    let geometry = style.and_then(|style| ref_name(style.svg.extras().geometry));
+    let styled = |name: &str| geometry_value(geometry.as_deref()?, name);
+    let length = |name: &str, reference: f32| {
+        let given = match (name, style) {
+            ("width", Some(style)) => Some(style.width),
+            ("height", Some(style)) => Some(style.height),
+            _ => styled(name).and_then(crate::css::parse_length),
+        };
+        match given.filter(|length| *length != Length::Auto) {
+            Some(length) => length.resolve(reference, font_size),
+            None => length_attribute(element, name, reference, font_size),
+        }
+    };
     let x = |name: &str| length(name, viewport.0).unwrap_or(0.0);
     let y = |name: &str| length(name, viewport.1).unwrap_or(0.0);
     match element.name.as_str() {
-        "path" => Some(parse_path_cached(element.attr("d")?)),
+        "path" => {
+            let given = styled("d").and_then(|value| {
+                let inner = value.strip_prefix("path(")?.strip_suffix(')')?.trim();
+                Some(inner.trim_matches(['"', '\'']))
+            });
+            Some(parse_path_cached(given.or_else(|| element.attr("d"))?))
+        }
         "rect" => {
             let width = length("width", viewport.0)?;
             let height = length("height", viewport.1)?;
@@ -2360,6 +2445,8 @@ struct Stroke {
     miter_limit: f32,
     dash: Vec<f32>,
     dash_offset: f32,
+    // drawn before the fill
+    under: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3498,49 +3585,51 @@ fn render(
                 None
             }
         }
-        tag => shape_path(element, frame.size, font_size).and_then(|(path, local)| {
-            let shape_bbox = if has_effects
-                || matches!(style.svg.fill, Paint::Server(_))
-                || matches!(style.svg.stroke, Paint::Server(_))
-            {
-                let bbox = local.or_else(|| extent(&path, IDENTITY));
-                local_bbox = bbox;
-                bbox
-            } else {
-                None
-            };
-            let extent = extent_with_local(&path, local, frame.transform);
-            walk.outlines.push((
-                walk.use_owner.unwrap_or(node),
-                path.clone(),
-                frame.transform,
-            ));
-            walk.take_shape(node, &path, frame, &style, font_size);
-            if style.visibility == Visibility::Visible {
-                target.push(Item::Shape(painted(
-                    walk,
-                    path.clone(),
-                    shape_bbox,
-                    frame,
-                    &style,
-                    parent.1,
-                    font_size,
-                )));
-                if (marker_urls.0 | marker_urls.1 | marker_urls.2) != 0
-                    && matches!(tag, "path" | "line" | "polyline" | "polygon")
+        tag => {
+            shape_path(element, Some(&*style), frame.size, font_size).and_then(|(path, local)| {
+                let shape_bbox = if has_effects
+                    || matches!(style.svg.fill, Paint::Server(_))
+                    || matches!(style.svg.stroke, Paint::Server(_))
                 {
-                    render_markers(
+                    let bbox = local.or_else(|| extent(&path, IDENTITY));
+                    local_bbox = bbox;
+                    bbox
+                } else {
+                    None
+                };
+                let extent = extent_with_local(&path, local, frame.transform);
+                walk.outlines.push((
+                    walk.use_owner.unwrap_or(node),
+                    path.clone(),
+                    frame.transform,
+                ));
+                walk.take_shape(node, &path, frame, &style, font_size);
+                if style.visibility == Visibility::Visible {
+                    target.push(Item::Shape(painted(
                         walk,
-                        &path,
-                        marker_urls,
+                        path.clone(),
+                        shape_bbox,
                         frame,
-                        (&style, parent.1, font_size),
-                        target,
-                    );
+                        &style,
+                        parent.1,
+                        font_size,
+                    )));
+                    if (marker_urls.0 | marker_urls.1 | marker_urls.2) != 0
+                        && matches!(tag, "path" | "line" | "polyline" | "polygon")
+                    {
+                        render_markers(
+                            walk,
+                            &path,
+                            marker_urls,
+                            frame,
+                            (&style, parent.1, font_size),
+                            target,
+                        );
+                    }
                 }
-            }
-            extent
-        }),
+                extent
+            })
+        }
     };
     // what a use draws belongs to the use, not to the element it copies
     if walk.using.is_empty() {
@@ -4902,6 +4991,7 @@ fn stroke_of(style: &Style, viewport: Point, font_size: f32, paint: FillPaint) -
         miter_limit,
         dash,
         dash_offset,
+        under: style.text_decoration.stroke.under,
     }
 }
 
@@ -5473,7 +5563,8 @@ fn collect_clip_shapes(
                                 .map(|outline| outline.path)
                                 .filter(|path| !path.is_empty())
                             } else {
-                                shape_path(target_el, t_frame.size, t_font).map(|(p, _)| p)
+                                shape_path(target_el, Some(&*t_style), t_frame.size, t_font)
+                                    .map(|(p, _)| p)
                             };
                             if let Some(path) = path {
                                 out.push((
@@ -5501,7 +5592,7 @@ fn collect_clip_shapes(
             .map(|outline| outline.path)
             .filter(|path| !path.is_empty())
         } else {
-            shape_path(element, child_frame.size, font_size).map(|(p, _)| p)
+            shape_path(element, Some(&*style), child_frame.size, font_size).map(|(p, _)| p)
         };
         if let Some(path) = path {
             out.push((
@@ -7693,6 +7784,22 @@ fn fill_edges_paint(
 
 fn paint_shape(shape: &Shape, image: &mut Image, transform: Affine, fade: f32, layers: usize) {
     let matrix = multiply(transform, shape.transform);
+    if let Some(stroke) = shape.stroke.as_ref().filter(|stroke| stroke.under) {
+        let mut stroke = stroke.clone();
+        stroke.under = false;
+        let line = Shape {
+            fill: None,
+            stroke: Some(stroke),
+            ..shape.clone()
+        };
+        let area = Shape {
+            stroke: None,
+            ..shape.clone()
+        };
+        paint_shape(&line, image, transform, fade, layers);
+        paint_shape(&area, image, transform, fade, layers);
+        return;
+    }
     let subpaths = flatten(&shape.path, matrix);
     if let Some((paint, even_odd)) = &shape.fill {
         let mut edges = Vec::new();
@@ -7883,6 +7990,7 @@ pub(crate) fn pen_outline(
         miter_limit: pen.miter_limit,
         dash: pen.dash.to_vec(),
         dash_offset: pen.dash_offset,
+        under: false,
     };
     stroke_outline(subpaths, &stroke, matrix, emit);
 }

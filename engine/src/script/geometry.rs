@@ -443,7 +443,8 @@ const PLAIN: &[(&str, &str)] = &[
     ("flex-basis", "auto"),
     ("order", "0"),
     ("-webkit-line-clamp", "none"),
-    ("-webkit-box-orient", "horizontal"),
+    ("-webkit-box-align", "stretch"),
+    ("-webkit-box-pack", "start"),
     ("min-width", "auto"),
     ("min-height", "auto"),
     ("max-width", "none"),
@@ -763,7 +764,7 @@ const DERIVED_SHORTHANDS: &[(&str, &[&str])] = &[
     ),
     (
         "outline",
-        &["outline-width", "outline-style", "outline-color"],
+        &["outline-color", "outline-style", "outline-width"],
     ),
     ("flex", &["flex-grow", "flex-shrink", "flex-basis"]),
     ("flex-flow", &["flex-direction", "flex-wrap"]),
@@ -2866,6 +2867,7 @@ impl ScriptRuntime {
                         inset: Default::default(),
                         moved: part.moved,
                         contains_absolute: false,
+                        contains_fixed: false,
                         clips: [false; 2],
                         edge_base: None,
                         inline: true,
@@ -3477,6 +3479,7 @@ impl ScriptRuntime {
             let part = document.descendants(node).find_map(first)?;
             Some(BoxGeometry {
                 contains_absolute: false,
+                contains_fixed: false,
                 clips: [false; 2],
                 ..part
             })
@@ -3487,12 +3490,18 @@ impl ScriptRuntime {
         let own = *self.node_boxes(node).first()?;
         let document = self.document.borrow();
         let tag = document.element(node)?.name.clone();
-        if own.position == Position::Fixed || tag == "body" || tag == "html" {
+        if tag == "body" || tag == "html" {
             return None;
         }
         let ancestors = document.ancestors(node).collect::<Vec<_>>();
         drop(document);
         for ancestor in ancestors {
+            if own.position == Position::Fixed {
+                match self.first_box(ancestor) {
+                    Some(geometry) if geometry.contains_fixed => return Some(ancestor),
+                    _ => continue,
+                }
+            }
             let name = self.document.borrow().element(ancestor)?.name.clone();
             if name == "body" {
                 return Some(ancestor);
@@ -5853,6 +5862,36 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             crate::css::Visibility::Collapse => "collapse",
         }
         .to_string(),
+        "display"
+            if style.old_box.shown
+                && matches!(style.display, crate::Display::Block | crate::Display::Flex) =>
+        {
+            "-webkit-box".to_string()
+        }
+        "display"
+            if style.old_box.shown
+                && matches!(
+                    style.display,
+                    crate::Display::InlineBlock | crate::Display::InlineFlex
+                ) =>
+        {
+            match blockified {
+                true => "-webkit-box".to_string(),
+                false => "-webkit-inline-box".to_string(),
+            }
+        }
+        "-webkit-box-orient" => match style.old_box.vertical {
+            true => "vertical",
+            false => "horizontal",
+        }
+        .to_string(),
+        "-webkit-box-direction" => match style.old_box.reversed {
+            true => "reverse",
+            false => "normal",
+        }
+        .to_string(),
+        "-webkit-box-flex" => css_number(f64::from(style.old_box.flex)),
+        "-webkit-box-ordinal-group" => style.old_box.group.to_string(),
         "display" => match style.alt_box.unwrap_or(style.display) {
             display if blockified => display.blockified(),
             display => display,
@@ -5877,8 +5916,10 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             let percent = css_number(f64::from(style.font_stretch) / 100.0);
             format!("{percent}%")
         }
-        "font-family" => crate::font::font_stack_names(style.font_family)
-            .map_or_else(|| "sans-serif".to_string(), |names| names.join(", ")),
+        "font-family" => crate::font::font_stack_names(style.font_family).map_or_else(
+            || "\"Times New Roman\"".to_string(),
+            |names| names.join(", "),
+        ),
         // each shadow as its colour, offsets, blur and spread, inset last
         "box-shadow" => style.shadows.map_or_else(
             || "none".to_string(),
@@ -6018,9 +6059,16 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
             };
             let (horizontal, vertical) = style.border_radius[index];
             let rect = geometry.map(|geometry| geometry.rect).unwrap_or_default();
+            // a percentage computes to itself, whatever it comes to on this box
+            let radius = |value: crate::css::Length, basis: f32| match value {
+                crate::css::Length::Percent(percent) => {
+                    format!("{}%", css_number(f64::from(percent)))
+                }
+                value => length(value, basis),
+            };
             let (horizontal, vertical) = (
-                length(horizontal, rect.width),
-                length(vertical, rect.height),
+                radius(horizontal, rect.width),
+                radius(vertical, rect.height),
             );
             if horizontal == vertical {
                 horizontal

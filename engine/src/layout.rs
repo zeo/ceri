@@ -322,6 +322,7 @@ pub(crate) struct Placement {
     legend: Option<(f32, f32, f32)>,
     // the heights of a table's captions above and below its border
     captions: (f32, f32),
+    pub(crate) border_image: Option<crate::border::BorderImageId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -403,6 +404,10 @@ impl LayoutBox {
 
     pub(crate) fn legend_gap(&self) -> Option<(f32, f32, f32)> {
         self.placement.as_ref()?.legend
+    }
+
+    pub(crate) fn border_image(&self) -> Option<crate::border::BorderImage> {
+        Some(self.placement.as_ref()?.border_image?.get())
     }
 
     pub(crate) fn caption_insets(&self) -> (f32, f32) {
@@ -540,18 +545,21 @@ pub(crate) enum BoxFlowMeta {
 // the two leaves alone, whether a box is the containing block of the absolute boxes in it, and
 // whether it is a box of a positioned inline element, which is drawn in the flow as a static one
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Anchoring(u8);
+pub(crate) struct Anchoring(u16);
 
 impl Anchoring {
-    const PINNED_X: u8 = 1;
-    const PINNED_Y: u8 = 2;
-    const CONTAINS_ABSOLUTE: u8 = 4;
-    const POSITIONED_INLINE: u8 = 8;
+    const PINNED_X: u16 = 1;
+    const PINNED_Y: u16 = 2;
+    const CONTAINS_ABSOLUTE: u16 = 4;
+    const POSITIONED_INLINE: u16 = 8;
     // a table row or row group, whose background shows only under its cells
-    const UNDER_CELLS: u8 = 16;
+    const UNDER_CELLS: u16 = 16;
     // layout containment, under which the box has no baseline for others to stand on
-    const NO_BASELINE: u8 = 32;
-    const PAINT_ROOT: u8 = 64;
+    const NO_BASELINE: u16 = 32;
+    const PAINT_ROOT: u16 = 64;
+    const CONTAINS_FIXED: u16 = 128;
+    // a fixed box that a box around it holds, in place of the viewport
+    const HELD: u16 = 256;
 
     fn with_pins(self, pins: Self) -> Self {
         Self((self.0 & !(Self::PINNED_X | Self::PINNED_Y)) | pins.0 | Self::CONTAINS_ABSOLUTE)
@@ -584,19 +592,73 @@ impl Anchoring {
     fn pinned(style: &Style) -> Self {
         let x = style.inset.left != Length::Auto || style.inset.right != Length::Auto;
         let y = style.inset.top != Length::Auto || style.inset.bottom != Length::Auto;
-        Self((u8::from(x) * Self::PINNED_X) | (u8::from(y) * Self::PINNED_Y))
+        Self((u16::from(x) * Self::PINNED_X) | (u16::from(y) * Self::PINNED_Y))
     }
 
     fn pinned_axes(self) -> [bool; 2] {
         [self.0 & Self::PINNED_X != 0, self.0 & Self::PINNED_Y != 0]
     }
 
+    fn held(self) -> Self {
+        Self(self.0 | Self::HELD)
+    }
+
+    fn is_held(self) -> bool {
+        self.0 & Self::HELD != 0
+    }
+
+    pub(crate) fn contains_fixed(self) -> bool {
+        self.0 & Self::CONTAINS_FIXED != 0
+    }
+
     fn contains_absolute(self) -> bool {
         self.0 & Self::CONTAINS_ABSOLUTE != 0
     }
 
-    fn with_contains_absolute(self, contains: bool) -> Self {
-        Self((self.0 & !Self::CONTAINS_ABSOLUTE) | (u8::from(contains) * Self::CONTAINS_ABSOLUTE))
+    fn containing(self, holds: Holds) -> Self {
+        let bits = (u16::from(holds.absolute) * Self::CONTAINS_ABSOLUTE)
+            | (u16::from(holds.fixed) * Self::CONTAINS_FIXED);
+        Self((self.0 & !(Self::CONTAINS_ABSOLUTE | Self::CONTAINS_FIXED)) | bits)
+    }
+}
+
+// which of the out-of-flow boxes inside a box are placed against it, or against one in it
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Holds {
+    absolute: bool,
+    fixed: bool,
+}
+
+impl Holds {
+    fn by(node: Subject<'_>, style: &Style) -> Self {
+        Self {
+            absolute: !passes_containing_block(style),
+            fixed: holds_fixed(node, style),
+        }
+    }
+
+    fn of(layout: &LayoutBox) -> Self {
+        Self {
+            absolute: layout.position != Position::Static
+                || layout.anchoring.contains_absolute()
+                || layout.is_document(),
+            fixed: layout.anchoring.contains_fixed(),
+        }
+    }
+
+    fn within(self, layout: &LayoutBox) -> Self {
+        Self {
+            absolute: self.absolute || layout.anchoring.contains_absolute(),
+            fixed: self.fixed || layout.anchoring.contains_fixed(),
+        }
+    }
+
+    fn carries(self, child: &LayoutBox) -> bool {
+        match child.position {
+            Position::Fixed => self.fixed,
+            Position::Absolute => self.absolute,
+            _ => true,
+        }
     }
 }
 
@@ -714,18 +776,22 @@ pub(crate) enum ControlPaint {
         // where the thumb's left edge starts from the box's left edge, and how far it travels
         travel: (f32, f32),
         thumb: f32,
+        dark: bool,
     },
     // none is indeterminate
     Progress {
         fraction: Option<f32>,
         accent: Color,
+        dark: bool,
     },
     Meter {
         fraction: f32,
         color: Color,
+        dark: bool,
     },
     FileButton {
         width: f32,
+        dark: bool,
     },
     // the color a color input holds
     Swatch(Color),
@@ -1167,13 +1233,17 @@ impl InlineLine {
         (content_x, content_width): (f32, f32),
         align: TextAlign,
     ) -> StaticSpot {
+        // the space before it still takes its room, as content in its place would show
+        let space = (self.trailing_space_fragment.as_ref())
+            .filter(|_| self.trailing_space && self.has_content())
+            .map_or(0.0, |space| space.width);
         let inward = if inline {
             let free = if self.has_content() {
                 0.0
             } else {
                 self.aligned_offset(align, self.available(content_width))
             };
-            self.indent() + free + self.used
+            self.indent() + free + self.used + space
         } else {
             0.0
         };
@@ -1188,7 +1258,7 @@ impl InlineLine {
         if inline || self.has_content() {
             self.spots.push(LineSpot {
                 spot: spot.clone(),
-                used: inline.then_some(self.used),
+                used: inline.then_some(self.used + space),
                 carried,
             });
         } else {
@@ -1387,7 +1457,23 @@ impl InlineLine {
     }
 
     fn available(&self, content_width: f32) -> f32 {
-        (content_width - self.left - self.right).max(0.0)
+        let cloned: f32 = [(&self.open_inlines, 0), (&self.nesting, 1)]
+            .into_iter()
+            .flat_map(|(open, side)| open.iter().map(move |&at| self.cloned_edges(at)[side]))
+            .sum();
+        (content_width - self.left - self.right - cloned).max(0.0)
+    }
+
+    // how wide the left and right edges are that an inline element has again on each line
+    fn cloned_edges(&self, decoration: usize) -> [f32; 2] {
+        let cloned = |it: &&InlineDecoration| it.style.clones_edges && !self.rtl;
+        let Some(it) = self.decorations.get(decoration).filter(cloned) else {
+            return [0.0; 2];
+        };
+        [
+            it.margin.left + it.border.left + it.padding.left,
+            it.margin.right + it.border.right + it.padding.right,
+        ]
     }
 
     // a line measured piece by piece lands a rounding error past the width the same text
@@ -3203,6 +3289,39 @@ struct ContainingBlock {
     y: f32,
     width: f32,
     height: f32,
+    // the block fixed boxes are placed in, none where that is the viewport
+    fixed: Option<Rect>,
+}
+
+impl ContainingBlock {
+    // what the children of a box are placed in: its own block where it holds them, or else what
+    // it was placed in itself
+    fn within(self, node: Subject<'_>, style: &Style, own: Self) -> Self {
+        if passes_containing_block(style) {
+            return self;
+        }
+        let fixed = if holds_fixed(node, style) {
+            Some(Rect {
+                x: own.x,
+                y: own.y,
+                width: own.width,
+                height: own.height,
+            })
+        } else {
+            self.fixed
+        };
+        Self { fixed, ..own }
+    }
+
+    fn for_fixed(self, viewport: Self) -> Self {
+        self.fixed.map_or(viewport, |block| Self {
+            x: block.x,
+            y: block.y,
+            width: block.width,
+            height: block.height,
+            fixed: self.fixed,
+        })
+    }
 }
 
 // absolutely positioned descendants place and size themselves against the padding box
@@ -3215,6 +3334,7 @@ fn padding_block(layout: &LayoutBox) -> ContainingBlock {
         y: layout.rect.y + border.top + legend,
         width: (layout.rect.width - border.left - border.right).max(0.0),
         height: (layout.rect.height - border.top - border.bottom - legend).max(0.0),
+        fixed: None,
     }
 }
 
@@ -3585,7 +3705,13 @@ fn lay_out_document(
             let body = html.children.iter().find(|child| child.tag == "body");
             body.unwrap_or(html).from_right
         });
-        finalize_scroll(root, ResolvedEdges::default(), true, 0.0, style_state);
+        finalize_scroll(
+            root,
+            ResolvedEdges::default(),
+            Holds::of(root),
+            0.0,
+            style_state,
+        );
         let shown = scrollbar_metrics(root).scrollport;
         let mut wanted = ScrollbarRoom {
             width: root.rect.width - shown.width,
@@ -4037,20 +4163,19 @@ fn collect_anchors_and_targets(
         }
         if (layout.position.is_out_of_flow() || layout.top_layer) && data.uses_anchor_positioning()
         {
-            let (eff_cb_node, eff_cb_rect) =
-                if layout.position == Position::Fixed || layout.top_layer {
-                    (
-                        ctx.document.root(),
-                        Rect {
-                            x: 0.0,
-                            y: 0.0,
-                            width: ctx.viewport.width,
-                            height: ctx.viewport.height,
-                        },
-                    )
-                } else {
-                    (cb_node, cb_rect)
-                };
+            let (eff_cb_node, eff_cb_rect) = if layout.stands_in_viewport() || layout.top_layer {
+                (
+                    ctx.document.root(),
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: ctx.viewport.width,
+                        height: ctx.viewport.height,
+                    },
+                )
+            } else {
+                (cb_node, cb_rect)
+            };
             let (cb_wm, cb_rtl) =
                 writing_mode_of(ctx.document, ctx.stylesheet, ctx.style_state, eff_cb_node);
             let dom_order = ctx.dom_order.get(&layout.node).copied().unwrap_or(0);
@@ -4713,6 +4838,7 @@ fn layout_anchor_candidate(
             y: imcb.y,
             width: imcb.width,
             height: imcb.height,
+            fixed: None,
         }
     } else {
         cand_style.inset = resolved_insets;
@@ -4721,6 +4847,7 @@ fn layout_anchor_candidate(
             y: target.cb_rect.y,
             width: target.cb_rect.width,
             height: target.cb_rect.height,
+            fixed: None,
         }
     };
 
@@ -5943,7 +6070,13 @@ fn resolve_scroll_driven_animations(
     root.has_anchor_data = flags.has_anchor_data;
     root.has_motion_path = flags.has_motion_path;
     flush_child_shifts(root, (0.0, 0.0));
-    finalize_scroll(root, ResolvedEdges::default(), true, 0.0, style_state);
+    finalize_scroll(
+        root,
+        ResolvedEdges::default(),
+        Holds::of(root),
+        0.0,
+        style_state,
+    );
     if root.has_child_shift {
         flush_child_shifts(root, (0.0, 0.0));
     }
@@ -7712,6 +7845,7 @@ pub(crate) struct BoxGeometry {
     pub(crate) moved: (f32, f32),
     // whether absolute boxes inside are placed against it
     pub(crate) contains_absolute: bool,
+    pub(crate) contains_fixed: bool,
     // whether what overflows it sideways, and up or down, is cut off
     pub(crate) clips: [bool; 2],
     // the width its percentage margins and paddings were taken of, when it has any
@@ -7766,6 +7900,7 @@ impl BoxGeometry {
             inset: ResolvedEdges::default(),
             moved: place.moved,
             contains_absolute: false,
+            contains_fixed: false,
             clips: [false; 2],
             edge_base: None,
             inline: true,
@@ -7830,6 +7965,7 @@ struct Place {
     offset: (f32, f32),
     moved: (f32, f32),
     absolute_moved: (f32, f32),
+    fixed_moved: (f32, f32),
     transform: Option<crate::transform::Matrix>,
     blocks: (Rect, Rect),
 }
@@ -7932,6 +8068,7 @@ impl LayoutDocument {
             offset: (0.0, 0.0),
             moved: (0.0, 0.0),
             absolute_moved: (0.0, 0.0),
+            fixed_moved: (0.0, 0.0),
             transform: None,
             blocks: self.initial_blocks(),
         }
@@ -9190,6 +9327,7 @@ fn viewport_block(viewport: Size) -> ContainingBlock {
         y: 0.0,
         width: viewport.width,
         height: viewport.height,
+        fixed: None,
     }
 }
 
@@ -9396,6 +9534,7 @@ struct DeferredAbspos {
     node: NodeId,
     generated: Option<(PseudoElement, String)>,
     parent: ParentStyle,
+    fixed: bool,
 }
 
 thread_local! {
@@ -9445,7 +9584,12 @@ fn push_deferred_abspos(item: DeferredAbspos) {
 }
 
 fn deferred_matches_box(layout: &LayoutBox, item: &DeferredAbspos) -> bool {
-    if layout.node != item.node || layout.position != Position::Absolute {
+    let position = if item.fixed {
+        Position::Fixed
+    } else {
+        Position::Absolute
+    };
+    if layout.node != item.node || layout.position != position {
         return false;
     }
     match &item.generated {
@@ -9459,40 +9603,36 @@ fn deferred_matches_box(layout: &LayoutBox, item: &DeferredAbspos) -> bool {
 
 // a box moved within its container carries its descendants along, save the out-of-flow ones
 // whose insets fix them to a containing block outside it, which keep their place along those
-// axes; this engine places fixed boxes against the viewport whatever lies between
+// axes
 fn hold_pinned(layout: &mut LayoutBox, dx: f32, dy: f32) {
     if layout.has_stacking_descendant && (dx != 0.0 || dy != 0.0) {
-        let absolute = !layout.anchoring.contains_absolute();
-        hold_pinned_children(layout, (dx, dy), absolute);
+        let held = Holds {
+            absolute: layout.anchoring.contains_absolute(),
+            fixed: layout.anchoring.contains_fixed(),
+        };
+        hold_pinned_children(layout, (dx, dy), held);
     }
 }
 
 // whether a box inside may keep its place, so that no other is copied to look for one
-fn holds_pinned(layout: &LayoutBox, absolute: bool) -> bool {
+fn holds_pinned(layout: &LayoutBox, held: Holds) -> bool {
     layout.has_stacking_descendant
         && layout.children.iter().any(|child| {
-            let held = child.position == Position::Fixed
-                || (absolute && child.position == Position::Absolute);
-            held && child.anchoring.pinned_axes() != [false; 2]
-                || holds_pinned(child, absolute && !child.anchoring.contains_absolute())
+            !held.carries(child) && child.anchoring.pinned_axes() != [false; 2]
+                || holds_pinned(child, held.within(child))
         })
 }
 
-fn hold_pinned_children(layout: &mut LayoutBox, (dx, dy): (f32, f32), absolute: bool) {
+fn hold_pinned_children(layout: &mut LayoutBox, (dx, dy): (f32, f32), held: Holds) {
     for child in &mut layout.children {
-        let held = match child.position {
-            Position::Fixed => true,
-            Position::Absolute => absolute,
-            _ => false,
-        };
-        let [x, y] = if held {
-            child.anchoring.pinned_axes()
-        } else {
+        let [x, y] = if held.carries(child) {
             [false; 2]
+        } else {
+            child.anchoring.pinned_axes()
         };
         let undo = (if x { -dx } else { 0.0 }, if y { -dy } else { 0.0 });
         let carried = (dx + undo.0, dy + undo.1);
-        let deeper = absolute && !child.anchoring.contains_absolute();
+        let deeper = held.within(child);
         let descend = carried != (0.0, 0.0) && holds_pinned(child, deeper);
         if undo == (0.0, 0.0) && !descend {
             continue;
@@ -9530,7 +9670,7 @@ fn resolve_deferred_abspos(
                     .map(|(pseudo, content)| (*pseudo, content.as_str())),
             };
             let style = stylesheet.style_for_rc(subject.style_context(&item.parent, style_state));
-            if style.position == Position::Absolute
+            if style.position == child.position
                 && let Some(rebuilt) = layout_element_rc(ElementLayoutInput {
                     node: subject,
                     containing_x: 0.0,
@@ -9556,6 +9696,9 @@ fn resolve_deferred_abspos(
             {
                 let mut rebuilt_box = Rc::try_unwrap(rebuilt).unwrap_or_else(|rc| (*rc).clone());
                 rebuilt_box.anchoring = rebuilt_box.anchoring.with_pins(Anchoring::pinned(&style));
+                if item.fixed {
+                    rebuilt_box.anchoring = rebuilt_box.anchoring.held();
+                }
                 let [pinned_x, pinned_y] = rebuilt_box.anchoring.pinned_axes();
                 let dx = if pinned_x {
                     -shift.0
@@ -9574,7 +9717,9 @@ fn resolve_deferred_abspos(
             }
             continue;
         }
-        if child.position == Position::Static {
+        let outside = child.position == Position::Static
+            || !child.anchoring.contains_fixed() && deferred.iter().any(|item| item.fixed);
+        if outside {
             let child_mut = Rc::make_mut(child);
             let shift = (
                 shift.0 + child_mut.child_shift.0,
@@ -9634,16 +9779,19 @@ fn append_positioned_nodes_with_static(
         let before_style = crate::css::moment_reports();
         let style = stylesheet.style_for_rc(node.style_context(parent, style_state));
         let style_momentary = crate::css::moment_reports() != before_style;
-        let mode = if style.position == Position::Fixed {
+        let fixed = style.position == Position::Fixed;
+        let held = fixed && containing_block.fixed.is_some();
+        let mode = if fixed && !held {
             LayoutMode::Fixed
         } else {
             LayoutMode::Absolute
         };
-        let inline_block = anchor
-            .filter(|_| mode == LayoutMode::Absolute)
-            .map(|anchor| inline_containing_block(children, anchor, static_spot.as_ref()));
-        let block = if mode == LayoutMode::Fixed {
-            viewport
+        let inline_block = anchor.filter(|_| !fixed).map(|anchor| ContainingBlock {
+            fixed: containing_block.fixed,
+            ..inline_containing_block(children, anchor, static_spot.as_ref())
+        });
+        let block = if fixed {
+            containing_block.for_fixed(viewport)
         } else {
             inline_block.unwrap_or(containing_block)
         };
@@ -9680,6 +9828,7 @@ fn append_positioned_nodes_with_static(
                     node: node.node,
                     generated: node.generated.map(|(p, c)| (p, c.to_string())),
                     parent: parent.clone(),
+                    fixed,
                 });
             }
             // a box held by an inline box moves with the block that inline box is in
@@ -9688,7 +9837,10 @@ fn append_positioned_nodes_with_static(
             } else {
                 Anchoring::pinned(&style)
             };
-            let anchoring = layout.anchoring.with_pins(pinned);
+            let mut anchoring = layout.anchoring.with_pins(pinned);
+            if held {
+                anchoring = anchoring.held();
+            }
             if layout.anchoring != anchoring {
                 Rc::make_mut(&mut layout).anchoring = anchoring;
             }
@@ -9731,6 +9883,7 @@ fn inline_containing_block(
             y,
             width: 0.0,
             height: anchor.content_height,
+            fixed: None,
         };
     };
     let last = boxes.next_back().unwrap_or(first);
@@ -9748,6 +9901,7 @@ fn inline_containing_block(
         y,
         width: (last_rect.right() - last.border.widths.right - x).max(0.0),
         height: (last_rect.bottom() - last.border.widths.bottom - y).max(0.0),
+        fixed: None,
     }
 }
 
@@ -9792,7 +9946,7 @@ fn walk_boxes(
         (outer, inner) => outer.or(inner.map(|inner| inner.about(own.x, own.y))),
     };
     let carried = match layout.position {
-        Position::Fixed => (0.0, 0.0),
+        Position::Fixed => above.fixed_moved,
         Position::Absolute => above.absolute_moved,
         _ => above.moved,
     };
@@ -9838,6 +9992,7 @@ fn walk_boxes(
                 inset: used_inset(layout, place.blocks),
                 moved: place.moved,
                 contains_absolute,
+                contains_fixed: layout.anchoring.contains_fixed(),
                 clips: cut_axes(layout),
                 edge_base: layout.edge_base(),
                 inline: layout.inline,
@@ -9888,6 +10043,10 @@ fn walk_boxes(
         absolute_moved: match contains_absolute || layout.is_document() {
             true => moved,
             false => place.absolute_moved,
+        },
+        fixed_moved: match layout.anchoring.contains_fixed() {
+            true => moved,
+            false => place.fixed_moved,
         },
         blocks: inner_blocks(layout, place.blocks),
         ..place
@@ -9950,6 +10109,7 @@ fn find_pseudo_box(
             inset: ResolvedEdges::default(),
             moved: (0.0, 0.0),
             contains_absolute: layout.position != Position::Static,
+            contains_fixed: layout.anchoring.contains_fixed(),
             clips: cut_axes(layout),
             edge_base: layout.edge_base(),
             inline: layout.inline,
@@ -9977,7 +10137,10 @@ fn inner_blocks(layout: &LayoutBox, (absolute, fixed): (Rect, Rect)) -> (Rect, R
         width: (scrollport.width - border.left - border.right).max(0.0),
         height: (scrollport.height - border.top - border.bottom).max(0.0),
     };
-    (padding_box, fixed)
+    match layout.anchoring.contains_fixed() {
+        true => (padding_box, padding_box),
+        false => (padding_box, fixed),
+    }
 }
 
 fn used_inset(layout: &LayoutBox, (absolute, fixed): (Rect, Rect)) -> ResolvedEdges {
@@ -10679,6 +10842,11 @@ fn stacking_child_clip(
 }
 
 impl LayoutBox {
+    // whether it is a fixed box that no box around it holds
+    pub(crate) fn stands_in_viewport(&self) -> bool {
+        self.position == Position::Fixed && !self.anchoring.is_held()
+    }
+
     pub(crate) fn moves_with_scroll(&self) -> bool {
         self.position == Position::Sticky
             && self
@@ -10774,7 +10942,7 @@ fn local_point(
 }
 
 pub(crate) fn visual_offset_for(layout: &LayoutBox, ancestor_offset: (f32, f32)) -> (f32, f32) {
-    if layout.position == Position::Fixed {
+    if layout.stands_in_viewport() {
         layout.visual_offset
     } else {
         (
@@ -11512,6 +11680,7 @@ const ANY_DIM: u32 = u32::MAX;
 #[derive(Clone, PartialEq)]
 struct BoxInputs {
     numbers: [u32; 11],
+    fixed_block: Option<[u32; 4]>,
     percent_width: Option<u32>,
     heights: (Option<u32>, Option<u32>, Option<u32>),
     open_height: bool,
@@ -11552,7 +11721,8 @@ impl BoxInputs {
             && self.heights.2 == query.heights.2
             && self.open_height == query.open_height
             && self.numbers[3..7] == query.numbers[3..7]
-            && (self.numbers[9] == ANY_DIM || self.numbers[9..] == query.numbers[9..])
+            && (self.numbers[9] == ANY_DIM
+                || self.numbers[9..] == query.numbers[9..] && self.fixed_block == query.fixed_block)
             && self.list_ordinal == query.list_ordinal
             && self.color == query.color
             && self.weight == query.weight
@@ -11563,6 +11733,10 @@ impl BoxInputs {
             && self.among_floats == query.among_floats
             && self.shared_border == query.shared_border
     }
+}
+
+fn rect_bits(rect: Rect) -> [u32; 4] {
+    [rect.x, rect.y, rect.width, rect.height].map(f32::to_bits)
 }
 
 // where a box was laid out and where the block its absolute boxes are placed in was, as bits
@@ -11603,13 +11777,16 @@ impl Origin {
 // whether a box inside is placed against the viewport or, where asked for, against a containing
 // block around this one
 fn holds_escaping_box(layout: &LayoutBox, absolute: bool) -> bool {
-    let absolute = absolute && !layout.anchoring.contains_absolute();
-    layout.has_stacking_descendant
-        && layout.children.iter().any(|child| {
-            child.position == Position::Fixed
-                || (absolute && child.position == Position::Absolute)
-                || holds_escaping_box(child, absolute)
-        })
+    fn escapes(layout: &LayoutBox, held: Holds) -> bool {
+        let held = held.within(layout);
+        layout.has_stacking_descendant
+            && (layout.children.iter()).any(|child| !held.carries(child) || escapes(child, held))
+    }
+    let held = Holds {
+        absolute: !absolute,
+        fixed: false,
+    };
+    escapes(layout, held)
 }
 
 // whether two layouts of a box are the same but for the rounding of a move
@@ -11733,6 +11910,7 @@ impl PartialEq for SharedColumns {
 #[derive(Clone, PartialEq)]
 struct TableRowInputs {
     numbers: [u32; 13],
+    fixed_block: Option<[u32; 4]>,
     halves: Option<RowHalves>,
     columns: SharedColumns,
     color: Color,
@@ -11927,7 +12105,7 @@ struct KeptAnswers {
 #[derive(Clone, Copy, PartialEq)]
 enum Move {
     Flush([u32; 2]),
-    Scroll([u32; 2], bool),
+    Scroll([u32; 2], Holds),
 }
 
 struct MovedBox {
@@ -12606,6 +12784,7 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
             block.height,
         ]
         .map(bits),
+        fixed_block: block.fixed.map(rect_bits),
         percent_width: input.percent_width.map(bits),
         heights: (
             input.containing_height.map(bits),
@@ -12965,6 +13144,31 @@ fn viewport_propagated_style(
     (Rc::new(adjusted), is_body)
 }
 
+// whether a child is a block, without which an old flexible box has its content in one item
+fn holds_block_level(input: &ElementLayoutInput<'_, '_>, style: &Style) -> bool {
+    let parent = &input.parent;
+    let font_size =
+        (style.font_size.resolve(parent.font_size, parent.font_size)).unwrap_or(parent.font_size);
+    let inherited = ParentStyle {
+        font_size,
+        color: style.color,
+        weight: style.font_weight,
+        text: parent.text.child(style),
+        opacity: 1.0,
+    };
+    let LayoutContext {
+        stylesheet,
+        style_state,
+        ..
+    } = input.context;
+    let document = input.node.document;
+    document.element_children(input.node.node).any(|child| {
+        let context = Subject::new(document, child).style_context(&inherited, style_state);
+        let display = stylesheet.style_for_rc(context).display;
+        display != Display::None && !display.is_inline_level()
+    })
+}
+
 fn layout_element_fresh_with_style(
     input: ElementLayoutInput<'_, '_>,
     style: &Style,
@@ -12974,7 +13178,20 @@ fn layout_element_fresh_with_style(
         return None;
     }
     let edge_base = input.percent_width.unwrap_or(input.containing_width);
-    let generated = input.node.generated.is_some();
+    let node = input.node;
+    let mut in_lines = None;
+    if style.old_box.shown
+        && matches!(style.display, Display::Flex | Display::InlineFlex)
+        && !holds_block_level(&input, style)
+    {
+        let display = match style.display {
+            Display::Flex => Display::FlowRoot,
+            _ => Display::InlineBlock,
+        };
+        in_lines = Some(Box::new(Style { display, ..*style }));
+    }
+    let style = in_lines.as_deref().unwrap_or(style);
+    let generated = node.generated.is_some();
     let mut layout = lay_out_styled_element(input, style, fit)?;
     if !generated {
         layout.anchor_style = Some(ScrollAnchorStyle::of(style));
@@ -12982,9 +13199,13 @@ fn layout_element_fresh_with_style(
     if style.margin.has_percent() || style.padding.has_percent() {
         layout.placement.get_or_insert_default().edge_base = Some(edge_base);
     }
-    layout.anchoring = layout
-        .anchoring
-        .with_contains_absolute(!passes_containing_block(style));
+    layout.anchoring = layout.anchoring.containing(Holds::by(node, style));
+    if let Some(image) = style
+        .border_image
+        .filter(|image| image.get().image.is_some())
+    {
+        layout.placement.get_or_insert_default().border_image = Some(image);
+    }
     if style.contain.clips() {
         layout.anchoring.0 |= Anchoring::PAINT_ROOT;
     }
@@ -13326,6 +13547,7 @@ fn layout_element_with_clamp(
             y: 0.0,
             width: viewport.width,
             height: viewport.height,
+            fixed: None,
         },
     };
     let font_size = style
@@ -13380,11 +13602,24 @@ fn layout_element_with_clamp(
     if contain_height {
         control_size.1 = None;
     }
+    // one stretched on purpose keeps its ratio by its width
+    let width_from_ratio = style.aspect_ratio.is_some()
+        && style.width == Length::Auto
+        && style.align_self == Some(Alignment::Stretch)
+        && matches!(style.justify_self, None | Some(Alignment::Normal))
+        && inset.top.is_some()
+        && inset.bottom.is_some();
     // an out-of-flow box with both block insets set stretches between them
     let explicit_height = resolve_height(style.height, containing_height, font_size)
         .map(inner_height)
         .or_else(|| {
-            let stretch = mode != LayoutMode::Flow && fills_insets(style, 1);
+            // a box that has its width takes its height from its ratio before the room there is
+            let has_width = style.width != Length::Auto
+                || fills_insets(style, 0) && inset.left.is_some() && inset.right.is_some();
+            let from_ratio = style.aspect_ratio.is_some()
+                && has_width
+                && matches!(style.align_self, None | Some(Alignment::Normal));
+            let stretch = mode != LayoutMode::Flow && fills_insets(style, 1) && !from_ratio;
             (stretch && inset.top.is_some() && inset.bottom.is_some()).then(|| {
                 (position_block.height
                     - inset.top.unwrap_or(0.0)
@@ -13470,7 +13705,8 @@ fn layout_element_with_clamp(
                         .map(inner_width)
                 })
                 .or_else(|| {
-                    let stretch = mode != LayoutMode::Flow && fills_insets(style, 0);
+                    let stretch =
+                        mode != LayoutMode::Flow && fills_insets(style, 0) && !width_from_ratio;
                     (stretch && inset.left.is_some() && inset.right.is_some()).then(|| {
                         (position_block.width
                             - inset.left.unwrap_or(0.0)
@@ -13584,7 +13820,7 @@ fn layout_element_with_clamp(
         .box_length(containing_width, font_size)
         .map(inner_width)
         .or_else(|| {
-            let stretch = mode != LayoutMode::Flow && fills_insets(style, 0);
+            let stretch = mode != LayoutMode::Flow && fills_insets(style, 0) && !width_from_ratio;
             (stretch && inset.left.is_some() && inset.right.is_some()).then(|| {
                 (position_block.width
                     - inset.left.unwrap_or(0.0)
@@ -13831,13 +14067,10 @@ fn layout_element_with_clamp(
         width: (border_box_width - border.left - border.right - gutter).max(0.0),
         height: explicit_height
             .map_or(0.0, |height| height.max(0.0) + padding.top + padding.bottom),
+        fixed: None,
     };
     let static_passthrough = passes_containing_block(style);
-    let descendant_block = if static_passthrough {
-        containing_block
-    } else {
-        local_containing_block
-    };
+    let descendant_block = containing_block.within(node, style, local_containing_block);
     let mut deferred_cb =
         (!static_passthrough && explicit_height.is_none()).then(DeferredCbGuard::push);
     let _child_window = if track_viewport {
@@ -13878,9 +14111,15 @@ fn layout_element_with_clamp(
     });
     let mut finish_rendered = |mut layout: LayoutBox| {
         if let Some(guard) = deferred_cb.take() {
-            let deferred = guard.take_items();
+            let mut deferred = guard.take_items();
+            if !holds_fixed(node, style) {
+                let (outer, own) = deferred.into_iter().partition(|item| item.fixed);
+                deferred = own;
+                Vec::into_iter(outer).for_each(push_deferred_abspos);
+            }
             if !deferred.is_empty() {
-                let mut positioned_block = padding_block(&layout);
+                let mut positioned_block =
+                    containing_block.within(node, style, padding_block(&layout));
                 positioned_block.width = (positioned_block.width - gutter).max(0.0);
                 positioned_block.height = (positioned_block.height - bars.height).max(0.0);
                 // what is placed in a scroller now has missed being scrolled
@@ -15238,7 +15477,7 @@ fn layout_skipped_element_box(
     finalize_scroll(
         &mut layout,
         padding,
-        !passes_containing_block(style),
+        Holds::by(node, style),
         0.0,
         style_state,
     );
@@ -15662,11 +15901,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if passes_containing_block(style) {
-                containing_block
-            } else {
-                positioned_block
-            },
+            containing_block: containing_block.within(node, style, positioned_block),
             viewport: viewport_block(viewport),
             viewport_size: viewport,
             parent: child_parent,
@@ -15679,7 +15914,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
     finalize_scroll(
         &mut layout,
         padding,
-        !passes_containing_block(style),
+        Holds::by(node, style),
         flow_height,
         style_state,
     );
@@ -16927,6 +17162,10 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             }
             Child::Element(child) => {
                 let (child_style, child_momentary) = pre_style.expect("display child style");
+                let child_style = match style.old_box.shown {
+                    true => Rc::new(child_style.as_old_box_item()),
+                    false => child_style,
+                };
                 if let Some(pieces) = flush_text_pieces(&mut pending_text, &mut run) {
                     has_text_item = true;
                     items.push(build_flex_item(
@@ -17956,11 +18195,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             &mut layout,
             vec![subject],
             PositionedLayoutContext {
-                containing_block: if passes_containing_block(style) {
-                    inherited_containing_block
-                } else {
-                    positioned_block
-                },
+                containing_block: inherited_containing_block.within(node, style, positioned_block),
                 viewport: viewport_block(viewport),
                 viewport_size: viewport,
                 parent: child_parent.clone(),
@@ -18015,7 +18250,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     finalize_scroll(
         &mut layout,
         padding,
-        !passes_containing_block(style),
+        Holds::by(node, style),
         0.0,
         style_state,
     );
@@ -19175,7 +19410,9 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         y: layout.rect.y + border.top + padding.top,
         width: content_width,
         height: content_height,
+        fixed: None,
     };
+    let around = inherited_containing_block.within(node, style, positioned_block);
     for (subject, inherits) in positioned {
         let child_parent = inherits.as_deref().unwrap_or(&child_parent);
         let child_style = stylesheet.style_for_rc(subject.style_context(child_parent, style_state));
@@ -19207,9 +19444,10 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 y: content_box.y + top,
                 width,
                 height,
+                fixed: around.fixed,
             }
         } else {
-            inherited_containing_block
+            around
         };
         let before = layout.children.len();
         append_positioned_to(
@@ -19268,7 +19506,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     finalize_scroll(
         &mut layout,
         padding,
-        !passes_containing_block(style),
+        Holds::by(node, style),
         0.0,
         style_state,
     );
@@ -19612,11 +19850,7 @@ fn layout_vertical_block_element(
         opacity: 1.0,
     };
     let box_opacity = style.opacity * parent_opacity;
-    let descendant_block = if passes_containing_block(style) {
-        inherited_containing_block
-    } else {
-        containing_block
-    };
+    let descendant_block = inherited_containing_block.within(node, style, containing_block);
     let is_rl = style.writing_mode.is_vertical_rl();
     let mut state = VerticalLineState {
         is_rl,
@@ -20482,11 +20716,7 @@ fn layout_vertical_block_element(
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if passes_containing_block(style) {
-                inherited_containing_block
-            } else {
-                positioned_block
-            },
+            containing_block: inherited_containing_block.within(node, style, positioned_block),
             viewport: viewport_block(viewport),
             viewport_size: viewport,
             parent: child_parent,
@@ -20499,7 +20729,7 @@ fn layout_vertical_block_element(
     finalize_scroll(
         &mut layout,
         padding,
-        !passes_containing_block(style),
+        Holds::by(node, style),
         0.0,
         style_state,
     );
@@ -23090,11 +23320,7 @@ fn layout_multicol_element(
         opacity: 1.0,
     };
     let box_opacity = style.opacity * parent_opacity;
-    let descendant_block = if passes_containing_block(style) {
-        inherited_containing_block
-    } else {
-        containing_block
-    };
+    let descendant_block = inherited_containing_block.within(node, style, containing_block);
     let inline_context = InlineContext {
         font_size,
         line_height,
@@ -23224,12 +23450,19 @@ fn layout_multicol_element(
         if atoms.is_empty() {
             return;
         }
+        // the margin the content starts with stays in its box, as one after a forced break does
+        if *cur_y == content_y {
+            atoms[0].break_before = BreakEdge::Column;
+        }
         let mut total_h = 0.0_f32;
         let mut max_atom_h = 0.0_f32;
         let mut prev_mb = 0.0_f32;
         for (idx, atom) in atoms.iter().enumerate() {
             let mt = if idx == 0 {
-                0.0
+                match atom.break_before.forces_column_break() {
+                    true => atom.margin_top.max(0.0),
+                    false => 0.0,
+                }
             } else {
                 collapse_margins(prev_mb, atom.margin_top)
             };
@@ -23704,11 +23937,7 @@ fn layout_multicol_element(
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if passes_containing_block(style) {
-                inherited_containing_block
-            } else {
-                positioned_block
-            },
+            containing_block: inherited_containing_block.within(node, style, positioned_block),
             viewport: viewport_block(viewport),
             viewport_size: viewport,
             parent: child_parent,
@@ -23721,7 +23950,7 @@ fn layout_multicol_element(
     finalize_scroll(
         &mut layout,
         padding,
-        !passes_containing_block(style),
+        Holds::by(node, style),
         0.0,
         style_state,
     );
@@ -24643,11 +24872,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if passes_containing_block(style) {
-                inherited_containing_block
-            } else {
-                positioned_block
-            },
+            containing_block: inherited_containing_block.within(node, style, positioned_block),
             viewport: viewport_block(viewport),
             viewport_size: viewport,
             parent: child_parent,
@@ -24660,7 +24885,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     finalize_scroll(
         &mut layout,
         padding,
-        !passes_containing_block(style),
+        Holds::by(node, style),
         0.0,
         style_state,
     );
@@ -25979,16 +26204,17 @@ fn finalize_subgrid(
         (border_width - sub.border.left - sub.border.right - sub.padding.left - sub.padding.right)
             .max(0.0);
 
-    let item_block = if sub.style.position == Position::Static {
-        env.containing_block
-    } else {
+    let item_block = env.containing_block.within(
+        sub.node,
+        &sub.style,
         ContainingBlock {
             x: border_x,
             y: fallback_cell.1 + sub.margin.top,
             width: border_width,
             height: 0.0,
-        }
-    };
+            fixed: None,
+        },
+    );
     let (border_y, border_height, row_edges, row_collapsed) = if let Some(slice) = row_slice {
         let by = slice.tracks[0].0 + sub.margin.top;
         let bh = (slice.tracks[slice.tracks.len() - 1].1
@@ -26566,11 +26792,9 @@ fn finalize_subgrid(
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if passes_containing_block(&sub.style) {
-                env.containing_block
-            } else {
-                positioned_block
-            },
+            containing_block: env
+                .containing_block
+                .within(sub.node, &sub.style, positioned_block),
             viewport: viewport_block(env.viewport),
             viewport_size: env.viewport,
             parent: sub.child_parent.clone(),
@@ -26583,7 +26807,7 @@ fn finalize_subgrid(
     finalize_scroll(
         &mut layout,
         sub.padding,
-        !passes_containing_block(&sub.style),
+        Holds::by(sub.node, &sub.style),
         0.0,
         env.style_state,
     );
@@ -29193,7 +29417,11 @@ impl TableRowLayoutCtx<'_> {
                     laid.has_child_shift = true;
                     // content alignment moves the flow, leaving the cell's padding box in place
                     if laid.has_stacking_descendant {
-                        hold_pinned_children(laid, (0.0, shift), true);
+                        let held = Holds {
+                            absolute: false,
+                            fixed: false,
+                        };
+                        hold_pinned_children(laid, (0.0, shift), held);
                     }
                 }
                 for run in &mut laid.text {
@@ -29439,6 +29667,7 @@ fn layout_cached_table_row<'a>(
                 ctx.item_block.height,
             ]
             .map(f32::to_bits),
+            fixed_block: ctx.item_block.fixed.map(rect_bits),
             halves: row_halves.cloned(),
             columns: columns_bits.clone(),
             color: ctx.child_parent.color,
@@ -30279,11 +30508,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if passes_containing_block(style) {
-                inherited_containing_block
-            } else {
-                positioned_block
-            },
+            containing_block: inherited_containing_block.within(node, style, positioned_block),
             viewport: viewport_block(viewport),
             viewport_size: viewport,
             parent: child_parent,
@@ -30296,7 +30521,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     finalize_scroll(
         &mut layout,
         padding,
-        !passes_containing_block(style),
+        Holds::by(node, style),
         0.0,
         style_state,
     );
@@ -30789,7 +31014,12 @@ fn control_paint(
         return None;
     }
     let element = node.element()?;
-    let accent = style.accent_color.unwrap_or(Color::opaque(0, 117, 255));
+    let dark =
+        style.color_scheme.resolve(style_state.color_scheme) == crate::css::ColorScheme::Dark;
+    let accent = style.accent_color.unwrap_or(match dark {
+        true => Color::opaque(153, 200, 255),
+        false => Color::opaque(0, 117, 255),
+    });
     let disabled = style_state.is_disabled(element, node.node);
     let checked = style_state.is_checked(element, node.node);
     let colors = |filled| check_colors(node.node, style, style_state, disabled, checked, filled);
@@ -30824,6 +31054,7 @@ fn control_paint(
                 styled: style.appearance_none,
                 travel: (0.0, 0.0),
                 thumb: 0.0,
+                dark,
             }
         }
         ControlType::Progress => {
@@ -30832,7 +31063,11 @@ fn control_paint(
                 .unwrap_or(1.0);
             let fraction =
                 number_attribute(element, "value").map(|value| (value / maximum).clamp(0.0, 1.0));
-            ControlPaint::Progress { fraction, accent }
+            ControlPaint::Progress {
+                fraction,
+                accent,
+                dark,
+            }
         }
         ControlType::Meter => {
             let minimum = number_attribute(element, "min").unwrap_or(0.0);
@@ -30846,6 +31081,7 @@ fn control_paint(
             // how many of the marks stand between the value and the best part of the range
             let part = |at: f32| i32::from(at >= low) + i32::from(at > high);
             let color = match (part(value) - part(optimum)).abs() {
+                0 if dark => Color::opaque(116, 179, 116),
                 0 => Color::opaque(16, 124, 16),
                 1 => Color::opaque(255, 185, 0),
                 _ => Color::opaque(216, 59, 1),
@@ -30855,14 +31091,18 @@ fn control_paint(
             } else {
                 0.0
             };
-            ControlPaint::Meter { fraction, color }
+            ControlPaint::Meter {
+                fraction,
+                color,
+                dark,
+            }
         }
         ControlType::File => {
             let measure = |text: &str| {
                 measure_text(text, style.font_family, font_size, FontStyle::NORMAL, 0.0)
             };
             let width = file_button_width(&measure, style.zoom);
-            ControlPaint::FileButton { width }
+            ControlPaint::FileButton { width, dark }
         }
         ControlType::Color => ControlPaint::Swatch(
             style_state
@@ -31456,7 +31696,8 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     };
     let aspect_ratio_width = from_height(style.height).map(constrained);
     let contain_width = style.size_containment()[0];
-    if (contain_width || node.replaced(&style))
+    // the narrowest a box's content can be stays what its content needs, whatever its ratio
+    if (contain_width || !minimum || node.replaced(&style))
         && let Some(width) = aspect_ratio_width
     {
         return extras + bounded(width);
@@ -31499,6 +31740,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             y: 0.0,
             width: containing_width,
             height: height_limit,
+            fixed: None,
         };
         if let Some(measured) = layout_element_rc(ElementLayoutInput {
             node,
@@ -31910,11 +32152,11 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 };
                 // an inline child's own text may begin or end with a space, which collapses
                 // with those around the child and takes width only between content
-                let own_text = (!wraps_to_min
-                    && keeps_spaces
-                    && child_display == Display::Inline
-                    && child.generated.is_none())
-                .then(|| child.document.text_content(child.node));
+                let own_text = (!wraps_to_min && keeps_spaces && child_display == Display::Inline)
+                    .then(|| match child.generated {
+                        Some((_, content)) => content.to_string(),
+                        None => child.document.text_content(child.node),
+                    });
                 let edge = |end: bool| {
                     own_text.as_deref().is_some_and(|text| {
                         let edge = if end {
@@ -32158,6 +32400,7 @@ fn measure_grid_intrinsic_width(
             y: 0.0,
             width: containing_width,
             height: 600.0,
+            fixed: None,
         },
         track_viewport: false,
     };
@@ -33393,15 +33636,31 @@ fn resolve_box_masks(
 #[inline(always)]
 fn passes_containing_block(style: &Style) -> bool {
     style.position == Position::Static
-        && style.content_visibility == ContentVisibility::Visible
-        && !style.contain.holds_absolute()
         && !style.will_change.holds_absolute()
+        && passes_fixed(style)
+        && style.filter.is_none()
+        && style.backdrop_filter.is_none()
+}
+
+// whether a box is what fixed boxes inside it are placed against. a filter on the root element
+// leaves them to the viewport, as the filter effects specification has it
+#[inline(always)]
+fn holds_fixed(node: Subject<'_>, style: &Style) -> bool {
+    !passes_fixed(style)
+        || (style.filter.is_some() || style.backdrop_filter.is_some())
+            && !(node.name() == "html"
+                && node.document.parent(node.node) == Some(node.document.root()))
+}
+
+#[inline(always)]
+fn passes_fixed(style: &Style) -> bool {
+    style.content_visibility == ContentVisibility::Visible
+        && !style.contain.holds_absolute()
+        && !style.will_change.holds_fixed()
         && !style.transform_style_3d
         && style.perspective.is_none()
         && style.transform.is_none()
         && style.translate == (Length::px(0.0), Length::px(0.0))
-        && style.filter.is_none()
-        && style.backdrop_filter.is_none()
         && !style.creates_motion_or_individual_cb()
 }
 
@@ -33750,6 +34009,7 @@ fn relative_inset(style: &Style, (width, height): RelativeBasis, font_size: f32)
         y: 0.0,
         width,
         height: height.unwrap_or(0.0),
+        fixed: None,
     };
     let mut inset = resolve_insets(style.inset, containing, font_size);
     // a percentage of an indefinite height leaves the offset auto
@@ -33780,7 +34040,7 @@ fn offset_static_fixed(layout: &mut LayoutBox, (dx, dy): (f32, f32)) {
         return;
     }
     for child in &mut layout.children {
-        if child.position == Position::Fixed {
+        if child.stands_in_viewport() {
             let [x, y] = child.anchoring.pinned_axes();
             if !(x && y) {
                 let shift = (if x { 0.0 } else { dx }, if y { 0.0 } else { dy });
@@ -33796,7 +34056,7 @@ fn offset_static_fixed(layout: &mut LayoutBox, (dx, dy): (f32, f32)) {
 fn finalize_scroll(
     layout: &mut LayoutBox,
     padding: ResolvedEdges,
-    contains_absolute: bool,
+    holds: Holds,
     flow_height: f32,
     style_state: &StyleState,
 ) {
@@ -33815,13 +34075,7 @@ fn finalize_scroll(
         width: layout.rect.width,
         height: layout.rect.height,
     };
-    let raw = raw_scroll_extent(
-        layout,
-        padding,
-        contains_absolute,
-        flow_height,
-        layout.from_right,
-    );
+    let raw = raw_scroll_extent(layout, padding, holds, flow_height, layout.from_right);
     layout.scroll_content = scroll_content_from_raw(layout, raw, size);
     let is_document = layout.is_document();
     // clip never scrolls; hidden scrolls only when script asks
@@ -33838,14 +34092,14 @@ fn finalize_scroll(
         };
         layout.scroll_content = scroll_content_from_raw(layout, raw, floor);
     }
-    settle_scroll(layout, padding, contains_absolute, style_state);
+    settle_scroll(layout, padding, holds, style_state);
 }
 
 // scrolls a scroller as far as asked and its content goes, and settles what sticks and snaps in it
 fn settle_scroll(
     layout: &mut LayoutBox,
     padding: ResolvedEdges,
-    contains_absolute: bool,
+    holds: Holds,
     style_state: &StyleState,
 ) {
     let span = scroll_span(layout);
@@ -33881,7 +34135,7 @@ fn settle_scroll(
         return;
     }
     flush_child_shifts(layout, (0.0, 0.0));
-    scroll_contents(layout, contains_absolute, (-offset.0, -offset.1), false);
+    scroll_contents(layout, holds, (-offset.0, -offset.1), false);
     stick_contents(layout, padding);
 }
 
@@ -34090,7 +34344,7 @@ impl AnchorSearch {
         after: &LayoutBox,
         offset: (f32, f32),
         pending: (f32, f32),
-        contains_absolute: bool,
+        holds: Holds,
     ) -> Option<AnchorMatch> {
         let shift = (
             pending.0 + after.child_shift.0,
@@ -34098,7 +34352,7 @@ impl AnchorSearch {
         );
         for (index, child) in before.children.iter().enumerate() {
             if matches!(child.position, Position::Fixed | Position::Sticky)
-                || (child.position == Position::Absolute && !contains_absolute)
+                || !holds.carries(child)
                 || child.top_layer
                 || child
                     .anchor_style
@@ -34145,13 +34399,8 @@ impl AnchorSearch {
             if (!candidate || visible != bounds)
                 && descend
                 && !is_scroll_container_box(&next)
-                && let Some(mut found) = self.select(
-                    child,
-                    &next,
-                    visual,
-                    pending,
-                    contains_absolute || child.anchoring.contains_absolute(),
-                )
+                && let Some(mut found) =
+                    self.select(child, &next, visual, pending, holds.within(child))
             {
                 found.previous += previous;
                 found.current += current;
@@ -34274,7 +34523,7 @@ fn anchor_adjustment(
         preferred,
         ancestors: Default::default(),
     };
-    let contains = before.is_document() || before.anchoring.contains_absolute();
+    let contains = Holds::of(before);
     if let Some(id) = preferred {
         add_all_above(document, id, &mut search.ancestors);
     }
@@ -34343,7 +34592,7 @@ fn scroll_on(layout: &mut LayoutBox, offset: (f32, f32), preview: bool) {
         layout.scroll_offset.1 - offset.1,
     );
     layout.cached_extent.clear();
-    let contains = layout.anchoring.contains_absolute() || layout.is_document();
+    let contains = Holds::of(layout);
     if layout.has_child_shift && can_shift_contents(layout) {
         shift_contents(layout, shift);
     } else {
@@ -34517,10 +34766,8 @@ fn overflow_reach(layout: &LayoutBox, shift: (f32, f32), from_right: bool) -> Re
     let extent = if layout.from_right == from_right || x != Overflow::Visible || is_control {
         content.width
     } else {
-        let contains_absolute =
-            layout.position != Position::Static || layout.anchoring.contains_absolute();
         let padding = ResolvedEdges::default();
-        let (far, _) = raw_scroll_extent(layout, padding, contains_absolute, 0.0, from_right);
+        let (far, _) = raw_scroll_extent(layout, padding, Holds::of(layout), 0.0, from_right);
         if from_right {
             layout.rect.right() - far
         } else {
@@ -34551,31 +34798,32 @@ fn overflow_reach(layout: &LayoutBox, shift: (f32, f32), from_right: bool) -> Re
     )
 }
 
-// the absolute boxes inside static ones, which the nearest box to contain them reaches around
+// the out-of-flow boxes deeper inside, which the nearest box to contain them reaches around
 fn for_each_outlying_box(
     children: &[Rc<LayoutBox>],
     shift: (f32, f32),
+    holds: Holds,
     visit: &mut impl FnMut(&LayoutBox, (f32, f32)),
 ) {
     for child in children {
-        if !child.has_stacking_descendant
-            || child.position != Position::Static
-            || child.anchoring.contains_absolute()
-        {
+        let own = Holds::of(child);
+        let holds = Holds {
+            absolute: holds.absolute && !own.absolute,
+            fixed: holds.fixed && !own.fixed,
+        };
+        if !child.has_stacking_descendant || !(holds.absolute || holds.fixed) {
             continue;
         }
         let shift = (shift.0 + child.child_shift.0, shift.1 + child.child_shift.1);
         for inner in &child.children {
-            if inner.position == Position::Absolute {
+            if inner.position.is_out_of_flow() && holds.carries(inner) {
                 visit(inner, shift);
             }
         }
-        for_each_outlying_box(&child.children, shift, visit);
+        for_each_outlying_box(&child.children, shift, holds, visit);
     }
 }
 
-// how far down a box's content goes, and how far away from the side it starts at, in border box
-// coordinates, so the extent counts both borders as the scrollport does
 // takes in the boxes that were placed only once the height of what contains them was known
 fn reach_placed(layout: &mut LayoutBox, padding: ResolvedEdges, style_state: &StyleState) {
     let scrolls = matches!(layout.overflow, Overflow::Auto | Overflow::Hidden);
@@ -34585,17 +34833,20 @@ fn reach_placed(layout: &mut LayoutBox, padding: ResolvedEdges, style_state: &St
         scroll_on(layout, (0.0, 0.0), false);
         unstick_contents(&mut layout.children);
     }
-    let raw = raw_scroll_extent(layout, padding, true, f32::NEG_INFINITY, layout.from_right);
+    let holds = Holds::of(layout);
+    let raw = raw_scroll_extent(layout, padding, holds, f32::NEG_INFINITY, layout.from_right);
     layout.scroll_content = scroll_content_from_raw(layout, raw, layout.scroll_content);
     if scrolls {
-        settle_scroll(layout, padding, true, style_state);
+        settle_scroll(layout, padding, holds, style_state);
     }
 }
 
+// how far down a box's content goes, and how far away from the side it starts at, in border box
+// coordinates, so the extent counts both borders as the scrollport does
 fn raw_scroll_extent(
     layout: &LayoutBox,
     padding: ResolvedEdges,
-    contains_absolute: bool,
+    holds: Holds,
     flow_height: f32,
     from_right: bool,
 ) -> (f32, f32) {
@@ -34641,13 +34892,11 @@ fn raw_scroll_extent(
     };
     let shift = layout.child_shift;
     for child in &layout.children {
-        if child.position == Position::Fixed
-            || (child.position == Position::Absolute && !contains_absolute)
-        {
+        if !holds.carries(child) {
             continue;
         }
         (far, bottom) = drawn(far, bottom, overflow_reach(child, shift, from_right));
-        if scrolls && child.position != Position::Absolute && !child.inline {
+        if scrolls && !child.position.is_out_of_flow() && !child.inline {
             let (rect, margin) = (child.rect, child.margin);
             let left = rect.x + shift.0 - margin.left;
             let right = rect.right() + shift.0 + margin.right;
@@ -34661,11 +34910,9 @@ fn raw_scroll_extent(
             bottom = bottom.max(edge + end.1);
         }
     }
-    if contains_absolute {
-        for_each_outlying_box(&layout.children, shift, &mut |child, shift| {
-            (far, bottom) = drawn(far, bottom, overflow_reach(child, shift, from_right));
-        });
-    }
+    for_each_outlying_box(&layout.children, shift, holds, &mut |child, shift| {
+        (far, bottom) = drawn(far, bottom, overflow_reach(child, shift, from_right));
+    });
     let far = if from_right {
         far - border.left
     } else {
@@ -34701,20 +34948,13 @@ fn scroll_content_from_raw(layout: &LayoutBox, (far, bottom): (f32, f32), floor:
 
 // moves what a scroller holds: its own text and every box inside, save those placed against
 // something outside it
-fn scroll_contents(
-    layout: &mut LayoutBox,
-    contains_absolute: bool,
-    shift: (f32, f32),
-    preview: bool,
-) {
+fn scroll_contents(layout: &mut LayoutBox, holds: Holds, shift: (f32, f32), preview: bool) {
     if shift == (0.0, 0.0) {
         return;
     }
     translate_text(layout, shift);
     for child in &mut layout.children {
-        if child.position == Position::Fixed
-            || (child.position == Position::Absolute && !contains_absolute)
-        {
+        if !holds.carries(child) {
             continue;
         }
         let move_child = |child: &mut LayoutBox| {
@@ -34727,13 +34967,12 @@ fn scroll_contents(
             }
             child.rect.x += shift.0;
             child.rect.y += shift.1;
-            let contains_absolute = contains_absolute || child.anchoring.contains_absolute();
-            scroll_contents(child, contains_absolute, shift, preview);
+            scroll_contents(child, holds.within(child), shift, preview);
         };
         if preview {
             move_child(Rc::make_mut(child));
         } else {
-            let how = Move::Scroll([shift.0.to_bits(), shift.1.to_bits()], contains_absolute);
+            let how = Move::Scroll([shift.0.to_bits(), shift.1.to_bits()], holds);
             move_shared(child, how, move_child);
         }
     }
@@ -35499,7 +35738,8 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
         } else {
             1
         };
-        if line.has_content() || !line.placed.is_empty() {
+        let holds_content = line.has_content();
+        if holds_content || !line.placed.is_empty() {
             flush_line(
                 line,
                 text,
@@ -35511,6 +35751,11 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
             );
             line.open_inlines.clear();
             self.children.extend(line.placed.drain(..).map(Rc::new));
+            if holds_content {
+                // the inline element the block splits may have begun the box with this line
+                *self.at_top_edge = false;
+                *self.has_in_flow_content = true;
+            }
         } else {
             clear_empty_line_edges(line);
         }
@@ -35748,6 +35993,16 @@ enum BlockInlineTarget<'b, 'r, 'doc> {
 }
 
 impl<'b, 'r, 'doc> BlockInlineTarget<'b, 'r, 'doc> {
+    // what follows a block inside an inline element starts below the block's margin
+    fn settle_margin(&mut self, line: &mut InlineLine) {
+        if let Self::Flow(host) = self
+            && let Some(pending) = host.pending_margin.take()
+        {
+            line.y += pending.total();
+            line.fit_to_floats(host.content_x, host.content_width);
+        }
+    }
+
     fn push_positioned(
         &mut self,
         child: Subject<'_>,
@@ -35957,6 +36212,9 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
             "input" | "select" | "textarea" | "button" | "meter" | "progress"
         )
     {
+        if let Some(target) = split {
+            target.settle_margin(line);
+        }
         append_atomic(input, &style, text, line);
         return;
     }
@@ -36015,6 +36273,9 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
             &mut |child, _, _| match child {
                 Child::Text(text_node, value) => {
                     let source = source_in(node.document, text_node, value);
+                    if let Some(target) = split.as_deref_mut().filter(|_| has_item_text(value)) {
+                        target.settle_margin(line);
+                    }
                     append_inline_text(value, child_context, source, text, line)
                 }
                 Child::Element(child) => append_inline_element(
@@ -36089,6 +36350,9 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         &mut |child, _, _| match child {
             Child::Text(text_node, value) => {
                 let source = source_in(node.document, text_node, value);
+                if let Some(target) = split.as_deref_mut().filter(|_| has_item_text(value)) {
+                    target.settle_margin(line);
+                }
                 append_inline_text(value, child_context, source, text, line)
             }
             Child::Element(child) => append_inline_element(
@@ -37271,6 +37535,7 @@ impl TextPlacer {
                     wrap_line(line, text, content_x, content_width, self.context.align);
                 }
                 space_width = 0.0;
+                line.make_room(active_width, content_x, content_width);
             } else {
                 flush_at_last_break(line, text, content_x, content_width, self.context.align);
             }
@@ -37987,6 +38252,7 @@ fn append_atomic(
             context.content_width,
             context.align,
         );
+        line.make_room(outer_width, context.content_x, context.content_width);
     }
     line.used += outer_width;
     line.height = line.height.max(outer_height);
@@ -38438,6 +38704,17 @@ fn flush_line_inner(
         (false, _) => start,
     };
     let mut x = content_x + line.left + offset;
+    // the edges that elements open since an earlier line have again on this one, outermost first
+    let mut started = HashMap::default();
+    let mut opened = line.open_inlines.clone();
+    opened.sort_unstable();
+    for decoration in opened {
+        let [left, _] = line.cloned_edges(decoration);
+        if left > 0.0 {
+            started.insert(decoration, x);
+            x += left;
+        }
+    }
     let line_start = x;
     let (mut above, mut below) = line.strut.resolve();
     let (mut from_top, mut from_bottom) = (0.0_f32, 0.0_f32);
@@ -38617,9 +38894,22 @@ fn flush_line_inner(
     places.push(x);
     // an element is made before those in it and paints beneath them
     active.sort_unstable();
+    let mut ended = HashMap::default();
+    let mut edge = x;
+    for &decoration in active.iter().rev().filter(|it| !closed.contains(it)) {
+        let [_, right] = line.cloned_edges(decoration);
+        if right > 0.0 {
+            edge += right;
+            ended.insert(decoration, edge);
+        }
+    }
     for &decoration in &active {
         let margin = line.decorations[decoration].margin;
-        let (left, right) = (sides[0].get(&decoration), sides[1].get(&decoration));
+        let again = |at: &f32| (*at, *at);
+        let left = sides[0].get(&decoration).copied();
+        let right = sides[1].get(&decoration).copied();
+        let left = left.or_else(|| started.get(&decoration).map(again));
+        let right = right.or_else(|| ended.get(&decoration).map(again));
         let (from, to) = extents
             .get(&decoration)
             .map_or((line_start, x), |&(from, to)| (places[from], places[to]));
@@ -40643,6 +40933,7 @@ fn layout_foreign_object_subtree(
             y: 0.0,
             width,
             height,
+            fixed: None,
         },
         mode: LayoutMode::Flow,
         stylesheet,
@@ -43455,6 +43746,7 @@ mod tests {
                 styled: true,
                 travel: (0.0, 166.0),
                 thumb: 14.0,
+                dark: false,
             })
         );
         let [track] = &styled.children[..] else {
@@ -43499,6 +43791,7 @@ mod tests {
                 styled: false,
                 travel: (0.0, 164.0),
                 thumb: 16.0,
+                dark: false,
                 ..
             })
         ));
@@ -50337,7 +50630,8 @@ mod tests {
 
     // the box of each element with an id, as "id x,y,w,h"
     fn placed(markup: &str) -> Vec<String> {
-        let document = Document::parse_markup(markup).expect("document should parse");
+        let page = format!("<!doctype html>{markup}");
+        let document = Document::parse(&page).expect("document should parse");
         let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
         let result = layout(
             &document,
@@ -50359,6 +50653,255 @@ mod tests {
                 ))
             })
             .collect()
+    }
+
+    #[test]
+    fn an_inline_box_that_clones_its_edges_has_them_on_every_line() {
+        let lines = |style: &str| {
+            let document = Document::parse(&format!(
+                "<!doctype html><style>body{{margin:0;width:60px;font:10px/20px serif}}\
+                 span{{padding:0 8px;{style}}}b{{display:inline-block;width:40px;height:9px}}</style>\
+                 <span id=a><b></b> <b></b> <b></b></span>"
+            ))
+            .expect("document should parse");
+            let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+            let size = Size {
+                width: 400.0,
+                height: 300.0,
+            };
+            let index = layout(&document, &stylesheet, size).box_index();
+            let node = document.find_element_by_id("a").expect("the span");
+            let parts = index.get(&node).expect("its boxes");
+            parts
+                .iter()
+                .map(|part| (part.rect.x, part.rect.width))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines("box-decoration-break: clone"),
+            [(0.0, 56.0), (0.0, 56.0), (0.0, 56.0)]
+        );
+        assert_eq!(lines(""), [(0.0, 48.0), (0.0, 40.0), (0.0, 48.0)]);
+    }
+
+    #[test]
+    fn a_sheet_gives_drawn_shapes_their_geometry() {
+        assert_eq!(
+            placed(
+                "<style>body{margin:0}svg{display:block}.dot{cx:50px;cy:40%;r:20px}\
+                 rect{x:10px;width:30px;height:20px}path{d:path('M10 60H40V80')}</style>\
+                 <svg width=100 height=100><circle id=given cx=5 cy=5 r=5 />\
+                 <circle id=dot class=dot cx=5 cy=5 r=5 /><rect id=box width=5 height=5 />\
+                 <path id=line d='M0 0H1' /></svg>"
+            ),
+            [
+                "given 0,0,10,10",
+                "dot 30,20,40,40",
+                "box 10,0,30,20",
+                "line 10,60,30,20"
+            ]
+        );
+    }
+
+    #[test]
+    fn small_capitals_take_the_room_of_capitals_at_seven_tenths() {
+        let width = |content: &str| {
+            let boxes = placed(&format!(
+                "<style>body{{margin:0;font:30px serif}}</style>\
+                 <i id=a style='display:inline-block;font-style:normal'>{content}</i>"
+            ));
+            boxes[0]
+                .split(',')
+                .nth(2)
+                .and_then(|it| it.parse::<f32>().ok())
+                .expect("a width")
+        };
+        let drawn = width("A<b style='font-weight:400;font-size:.7em'>BC</b>");
+        for style in ["font-variant:small-caps", "font-variant-caps:petite-caps"] {
+            let capitals = width(&format!("<b style='font-weight:400;{style}'>Abc</b>"));
+            assert!(
+                (capitals - drawn).abs() < 0.1,
+                "{style}: {capitals} {drawn}"
+            );
+        }
+        let all = width("<b style='font-weight:400;font-variant:all-small-caps'>Abc</b>");
+        assert!(all < drawn, "{all} {drawn}");
+    }
+
+    #[test]
+    fn a_ratio_sizes_flex_items_and_boxes_held_by_their_insets() {
+        let held = |style: &str| {
+            placed(&format!(
+                "<div style='position:relative;width:200px;height:100px'>\
+                 <i id=held style='position:absolute;aspect-ratio:1;{style}'></i></div>"
+            ))
+        };
+        assert_eq!(
+            placed(
+                "<style>body{margin:0}</style><div style='display:flex;width:300px'>\
+                 <div id=square style='aspect-ratio:1;height:60px'></div>\
+                 <div id=rest style='flex:1;height:10px'></div></div>"
+            ),
+            ["square 0,0,60,60", "rest 60,0,240,10"]
+        );
+        assert_eq!(held("inset:0"), ["held 8,8,200,200"]);
+        assert_eq!(held("top:0;bottom:0"), ["held 8,8,100,100"]);
+        assert_eq!(held("inset:0;align-self:stretch"), ["held 8,8,100,100"]);
+    }
+
+    #[test]
+    fn a_block_inside_an_inline_element_keeps_its_margins() {
+        assert_eq!(
+            placed(
+                "<style>body{margin:0;font:10px/20px serif}</style><div id=all><span>\
+                 a<div id=block style='margin:5px;height:10px'></div>\
+                 <b id=box style='display:inline-block;width:9px;height:20px;vertical-align:top'></b>\
+                 </span></div>"
+            ),
+            ["all 0,0,400,60", "block 5,25,390,10", "box 0,40,9,20"]
+        );
+    }
+
+    #[test]
+    fn a_word_that_wraps_drops_below_floats_it_does_not_fit_beside() {
+        let page = |last: &str| {
+            placed(&format!(
+                "<style>body{{margin:0;font:10px/20px serif;width:200px}}i{{width:80px}}</style>\
+                 <i style='float:left;height:47px'></i><i style='float:right;height:70px'></i>\
+                 a {last}"
+            ))
+        };
+        let boxed = "<b id=wide style='display:inline-block;width:60px;height:20px;vertical-align:top'></b>";
+        assert_eq!(page(boxed), ["wide 0,47,60,20"]);
+        let word = page("<b id=wide style='letter-spacing:20px'>abc</b>");
+        assert!(word[0].starts_with("wide 0,5"), "{word:?}");
+    }
+
+    #[test]
+    fn the_first_margin_in_columns_stays_and_one_after_a_break_goes() {
+        assert_eq!(
+            placed(
+                "<style>body{margin:0}p{margin:16px 0;height:30px;break-inside:avoid}</style>\
+                 <div style='columns:2;width:300px;column-gap:0'><p id=a></p><p id=b></p></div>"
+            ),
+            ["a 0,16,150,30", "b 150,0,150,30"]
+        );
+    }
+
+    #[test]
+    fn a_positioned_box_after_a_space_stands_where_content_would() {
+        let line = placed(
+            "<style>body{margin:0;font:10px/20px serif}</style><div>a <i id=out \
+             style='position:absolute;width:5px;height:5px'></i>b</div><div>a <b id=in \
+             style='display:inline-block;width:5px;height:5px;vertical-align:top'></b></div>",
+        );
+        let across = |text: &str| text.split([' ', ',']).nth(1).map(str::to_string);
+        assert_eq!(across(&line[0]), across(&line[1]), "{line:?}");
+    }
+
+    #[test]
+    fn rules_are_as_tall_as_their_size_says() {
+        assert_eq!(
+            placed(
+                "<style>body,hr{margin:0}</style><hr id=a size=5 noshade><hr id=b size=5><hr id=c size=1>"
+            ),
+            ["a 0,0,400,5", "b 0,5,400,5", "c 0,10,400,1"]
+        );
+    }
+
+    #[test]
+    fn a_transformed_box_holds_the_fixed_boxes_in_it() {
+        const FIXED: &str =
+            "<i id=fixed style='position:fixed;right:5px;bottom:5px;width:20px;height:20px'></i>";
+        let held = |around: &str, inside: &str, end: &str| {
+            placed(&format!(
+                "<style>body{{margin:10px 0 0}}</style>\
+                 <div style='width:200px;height:100px;{around}'>{inside}{FIXED}{end}</div>"
+            ))
+        };
+        let viewport = ["fixed 375,275,20,20"];
+        let block = ["fixed 175,85,20,20"];
+        for around in [
+            "",
+            "position:relative",
+            "will-change:position",
+            "opacity:.5",
+        ] {
+            assert_eq!(held(around, "", ""), viewport, "{around}");
+        }
+        for around in [
+            "transform:scale(1)",
+            "translate:0 0 1px",
+            "filter:blur(1px)",
+            "backdrop-filter:blur(1px)",
+            "perspective:100px",
+            "contain:paint",
+            "will-change:transform",
+        ] {
+            assert_eq!(held(around, "", ""), block, "{around}");
+            // whatever lies between that holds only absolute boxes, and however it is laid out
+            for inside in [
+                "<div style='position:relative;width:50px'>",
+                "<div style='display:flex;margin-left:9px'><div style='position:relative'>",
+                "<div style='display:grid;overflow:auto;position:relative;height:30px'>",
+            ] {
+                assert_eq!(held(around, inside, ""), block, "{around} {inside}");
+            }
+        }
+        // the height of the holder is known only once it is laid out
+        assert_eq!(
+            held(
+                "height:auto;transform:scale(1)",
+                "<div style='height:60px;position:relative'>",
+                ""
+            ),
+            ["fixed 175,45,20,20"]
+        );
+    }
+
+    #[test]
+    fn a_filter_on_the_root_leaves_fixed_boxes_to_the_viewport() {
+        let fixed = |css: &str| {
+            placed(&format!(
+                "<style>html{{height:50px;{css}}}</style>\
+                 <i id=fixed style='position:fixed;right:0;bottom:0;width:20px;height:20px'></i>"
+            ))
+        };
+        assert_eq!(fixed("filter:invert(1)"), ["fixed 380,280,20,20"]);
+        assert_eq!(fixed("transform:scale(1)"), ["fixed 380,30,20,20"]);
+    }
+
+    #[test]
+    fn an_old_flexible_box_lays_its_blocks_out_in_a_row() {
+        let row = |style: &str, children: &str| {
+            placed(&format!(
+                "<style>body{{margin:0}}div{{display:-webkit-box;width:300px;height:50px}}\
+                 p{{margin:0;width:200px;height:10px}}</style><div style='{style}'>{children}</div>"
+            ))
+        };
+        // without a share of the room a child neither grows nor shrinks
+        assert_eq!(
+            row("", "<p id=a></p><p id=b></p>"),
+            ["a 0,0,200,10", "b 200,0,200,10"]
+        );
+        assert_eq!(
+            row(
+                "",
+                "<p id=a style='-webkit-box-flex:1'></p><p id=b style='-webkit-box-flex:1'></p>"
+            ),
+            ["a 0,0,150,10", "b 150,0,150,10"]
+        );
+        assert_eq!(
+            row(
+                "-webkit-box-pack:justify;-webkit-box-align:end",
+                "<p id=a style='width:20px;-webkit-box-ordinal-group:2'></p><p id=b style='width:20px'></p>"
+            ),
+            ["a 280,40,20,10", "b 0,40,20,10"]
+        );
+        assert_eq!(
+            row("-webkit-box-orient:vertical", "<p id=a></p><p id=b></p>"),
+            ["a 0,0,200,10", "b 0,10,200,10"]
+        );
     }
 
     #[test]
@@ -50504,7 +51047,7 @@ mod tests {
     fn elements_of_one_cascade_inherit_from_their_own_parents() {
         for value in ["inherit", "var(--none, inherit)"] {
             let boxes = placed(&format!(
-                "<style>div, p, b {{ display: block; margin: 0 }} p {{ padding-left: {value} }}
+                "<style>body, div, p, b {{ display: block; margin: 0 }} p {{ padding-left: {value} }}
                  .a {{ padding-left: 5px }} .b {{ padding-left: 9px }}</style>
                  <div class=a><p><b id=one>x</b></p><p><b id=two>x</b></p></div>
                  <div class=b><p><b id=three>x</b></p></div>

@@ -25,7 +25,7 @@ static LAYER_STATEMENT: RuleKind = kind("@layer", 0, "CSSLayerStatementRule");
 static UNKNOWN: RuleKind = kind("", 0, "CSSRule");
 
 // the type numbers of CSSRule, and the interface each at-rule answers to
-static AT_RULES: [RuleKind; 13] = [
+static AT_RULES: [RuleKind; 20] = [
     kind("@charset", 2, "CSSCharsetRule"),
     kind("@import", 3, "CSSImportRule"),
     kind("@media", 4, "CSSMediaRule"),
@@ -34,6 +34,13 @@ static AT_RULES: [RuleKind; 13] = [
     kind("@keyframes", 7, "CSSKeyframesRule"),
     kind("@-webkit-keyframes", 7, "CSSKeyframesRule"),
     kind("@namespace", 10, "CSSNamespaceRule"),
+    kind("@counter-style", 11, "CSSCounterStyleRule"),
+    kind("@font-feature-values", 14, "CSSFontFeatureValuesRule"),
+    kind("@font-palette-values", 0, "CSSFontPaletteValuesRule"),
+    kind("@property", 0, "CSSPropertyRule"),
+    kind("@view-transition", 0, "CSSViewTransitionRule"),
+    kind("@position-try", 0, "CSSPositionTryRule"),
+    kind("@function", 0, "CSSFunctionRule"),
     kind("@supports", 12, "CSSSupportsRule"),
     kind("@layer", 0, "CSSLayerBlockRule"),
     kind("@container", 0, "CSSContainerRule"),
@@ -107,7 +114,15 @@ impl RuleKind {
 
     // whether its block holds descriptors, which need not be properties
     fn describes(&self) -> bool {
-        matches!(self.interface, "CSSFontFaceRule" | "CSSPageRule")
+        matches!(
+            self.interface,
+            "CSSFontFaceRule"
+                | "CSSPageRule"
+                | "CSSCounterStyleRule"
+                | "CSSFontPaletteValuesRule"
+                | "CSSPropertyRule"
+                | "CSSViewTransitionRule"
+        )
     }
 
     // whether script reads and writes its declarations through a style object
@@ -115,7 +130,7 @@ impl RuleKind {
         self.describes()
             || matches!(
                 self.interface,
-                "CSSStyleRule" | "CSSKeyframeRule" | "CSSNestedDeclarations"
+                "CSSStyleRule" | "CSSKeyframeRule" | "CSSNestedDeclarations" | "CSSPositionTryRule"
             )
     }
 
@@ -275,10 +290,27 @@ pub(super) fn split_rules(text: &str) -> Vec<String> {
         }
     }
     let rest = current.trim();
-    if rest.starts_with('@') && !rest.contains('{') {
+    if depth > 0 {
+        rules.push(format!("{rest}{}", "}".repeat(depth as usize)));
+    } else if rest.starts_with('@') {
         rules.push(format!("{rest};"));
     }
+    rules.retain(|rule| is_known(rule));
     rules
+}
+
+// whether a rule is one browsers keep, which one with a selector or a name they do not know is
+// not
+fn is_known(rule: &str) -> bool {
+    let kind = RuleKind::of(rule, Context::Top);
+    match kind.interface {
+        "CSSStyleRule" => match next_css_item(rule, &mut 0) {
+            Some(Ok(CssItem::Block { header, .. })) => is_selector(header, false),
+            _ => false,
+        },
+        "CSSRule" | "CSSCharsetRule" => false,
+        _ => true,
+    }
 }
 
 // a rule taken apart: what comes before its block, the declarations it holds itself, and the
@@ -642,6 +674,10 @@ mod tests {
             ]
         );
         assert_eq!(
+            split_rules("@tailwind base; p, _::-moz-x { top: 0 } @foo { a { top: 0 } } b { top: 0"),
+            ["b { top: 0}"]
+        );
+        assert_eq!(
             split_rules(r#".url\(\"a\"\){top:0}.it\'s{left:0}.y{color:red}"#),
             [
                 r#".url\(\"a\"\){top:0}"#,
@@ -669,6 +705,11 @@ mod tests {
                 "@font-face { font-family: X; src: url(\"x;y.woff\"); }",
             ),
             ("@import url(a.css);", "@import url(a.css);"),
+            (
+                "@property --x{syntax:\"<length>\";inherits:false;initial-value:0px}",
+                "@property --x { syntax: \"<length>\"; inherits: false; initial-value: 0px; }",
+            ),
+            (".a{--x: {b:c};top:0}", ".a { --x: {b:c}; top: 0px; }"),
             (
                 ".a{color:red;&:hover{color:blue}.b{top:1px}left:1px;@media print{top:2px}}",
                 ".a {\n  color: red;\n  &:hover { color: blue; }\n  & .b { top: 1px; }\n  left: 1px;\n  @media print {\n  top: 2px;\n}\n}",

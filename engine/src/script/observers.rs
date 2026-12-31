@@ -1200,14 +1200,15 @@ impl ScriptRuntime {
             .map_or(Position::Static, |geometry| geometry.position);
         let mut within = element_root.is_none();
         for holder in holders {
-            if position == Position::Fixed {
-                break;
-            }
             let boxes = self.node_boxes(holder);
             let Some(geometry) = boxes.first() else {
                 continue;
             };
-            let places = position != Position::Absolute || geometry.contains_absolute;
+            let places = match position {
+                Position::Fixed => geometry.contains_fixed,
+                Position::Absolute => geometry.contains_absolute,
+                _ => true,
+            };
             if element_root == Some(holder) {
                 within = places;
                 break;
