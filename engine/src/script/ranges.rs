@@ -1399,7 +1399,9 @@ impl ScriptRuntime {
                     self.parse_fragment_in(context, &source)?
                 };
                 self.document.borrow_mut().unmark_started_scripts(fragment);
-                self.node_value(fragment)
+                let value = self.node_value(fragment);
+                self.upgrade_tree(fragment)?;
+                value
             }
             _ => Value::String(self.range_text(live).into()),
         })

@@ -2010,6 +2010,8 @@ pub struct ScriptRuntime {
     // custom elements by the index of their definition
     custom_states: HashMap<NodeId, usize>,
     failed_custom: HashSet<NodeId>,
+    // elements that markup just written into the page made, which upgrade wherever they land
+    parsed_custom: HashSet<NodeId>,
     custom_reactions: HashMap<NodeId, VecDeque<custom::Reaction>>,
     // counts changes to custom_states, which keys the set :defined reads
     custom_version: u64,
@@ -3646,6 +3648,7 @@ impl ScriptRuntime {
             custom_registered: 0,
             custom_states: HashMap::default(),
             failed_custom: HashSet::default(),
+            parsed_custom: HashSet::default(),
             custom_reactions: HashMap::default(),
             custom_version: 0,
             custom_elements: RefCell::new(None),
@@ -4384,6 +4387,7 @@ impl ScriptRuntime {
         old_parent: Option<NodeId>,
         inserted: &[NodeId],
     ) -> Result<(), ScriptError> {
+        self.load_arrived_images();
         if self.document.borrow().has_iframes {
             self.prepare_frame_trees(inserted);
         }
@@ -10631,7 +10635,24 @@ impl ScriptRuntime {
 
     // copies a node as cloneNode does, with the values and checked states of the inputs in it
     fn clone_with_state(&mut self, node: NodeId, deep: bool) -> Option<NodeId> {
+        let copy = self.copy_with_state(node, deep)?;
+        self.load_images_in(copy);
+        Some(copy)
+    }
+
+    // the same for importNode, whose copy belongs to the page wherever the node comes from
+    fn import_with_state(&mut self, node: NodeId, deep: bool) -> Option<NodeId> {
+        let copy = self.copy_with_state(node, deep)?;
+        self.document.borrow_mut().give_page(copy);
+        self.load_images_in(copy);
+        Some(copy)
+    }
+
+    fn copy_with_state(&mut self, node: NodeId, deep: bool) -> Option<NodeId> {
         let copy = self.document.borrow_mut().clone_node(node, deep)?;
+        if self.registry_root(node).is_none() || self.is_document_root(node) {
+            self.document.borrow_mut().take_page(copy);
+        }
         if !self.dirty_controls.is_empty()
             || !self.dirty_checked_controls.is_empty()
             || !self.indeterminate.is_empty()
@@ -10674,7 +10695,6 @@ impl ScriptRuntime {
                 }
             }
         }
-        self.load_images_in(copy);
         Some(copy)
     }
 
@@ -10865,8 +10885,13 @@ impl ScriptRuntime {
         }
         let mut document = self.document.borrow_mut();
         let (fragment, _) = document.parse_fragment_in(Some(context), source);
+        let loads =
+            document.ensure_template_content(context).is_none() && !document.is_pageless(context);
         drop(document);
-        self.load_images_in(fragment);
+        if loads {
+            self.load_images_in(fragment);
+            self.note_parsed_custom(fragment);
+        }
         Ok(fragment)
     }
 
@@ -12256,7 +12281,7 @@ impl ScriptRuntime {
                 if import {
                     let deep = arguments.get(1).is_some_and(Value::truthy);
                     let copy = self
-                        .clone_with_state(node, deep)
+                        .import_with_state(node, deep)
                         .ok_or_else(|| runtime_error("node is no longer in the document"))?;
                     let value = self.node_value(copy);
                     self.upgrade_tree(copy)?;
@@ -12265,6 +12290,8 @@ impl ScriptRuntime {
                 if self.document.borrow().parent(node).is_some() {
                     self.remove_node(node)?;
                 }
+                self.document.borrow_mut().give_page(node);
+                self.load_images_in(node);
                 Ok(self.node_value(node))
             }
             Builtin::DocumentCreateTextNode => {
@@ -14036,7 +14063,9 @@ impl ScriptRuntime {
                 let copy = self
                     .clone_with_state(handle.id, deep)
                     .ok_or_else(|| runtime_error("node is no longer in the document"))?;
-                Ok(self.node_value(copy))
+                let value = self.node_value(copy);
+                self.upgrade_tree(copy)?;
+                Ok(value)
             }
             Builtin::ElementSetAttribute(handle) => {
                 let name = arguments
@@ -20167,6 +20196,7 @@ impl ScriptRuntime {
             custom_registered: _,
             custom_states: _,
             failed_custom: _,
+            parsed_custom: _,
             custom_reactions: _,
             custom_version: _,
             custom_elements: _,
@@ -26462,6 +26492,58 @@ mod tests {
                 .unwrap();
             assert_eq!(status_text(&doc).as_deref(), Some(want), "{command}");
         }
+    }
+
+    // what a template holds upgrades once it is adopted and cloned, imported or inserted
+    #[test]
+    fn custom_elements_from_templates_upgrade_as_they_reach_the_page() {
+        let document = document(r#"<main id="root"></main><p id="status">idle</p>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                let made = 0;
+                customElements.define("x-e", class E extends HTMLElement { constructor() { super(); made++; } });
+                const holder = document.getElementById("root"), seen = [];
+                const template = () => {
+                    const template = document.createElement("template");
+                    template.innerHTML = "<div><x-e></x-e></div>";
+                    return template;
+                };
+                const note = (step, tree) => seen.push(step + made + tree.querySelector("x-e").constructor.name[0]);
+                note("parsed", template().content);
+                note("cloned", template().content.cloneNode(true));
+                note("in a template", template().cloneNode(true).content);
+                note("imported", document.importNode(template().content, true));
+                const adopted = document.adoptNode(template().content);
+                note("adopted", adopted);
+                note("cloned after", adopted.cloneNode(true));
+                const taken = template().content.firstChild;
+                taken.remove();
+                note("taken", taken.cloneNode(true));
+                const aside = document.createElement("div");
+                aside.append(template().content.cloneNode(true));
+                note("aside", aside);
+                note("cloned aside", aside.cloneNode(true));
+                aside.innerHTML = "<x-e></x-e>";
+                note("written aside", aside);
+                holder.append(aside);
+                note("inserted", holder);
+                note("in a range", document.createRange().createContextualFragment("<x-e></x-e>"));
+                note("elsewhere", new DOMParser().parseFromString("<x-e></x-e>", "text/html").cloneNode(true));
+                for (let turn = 0; turn < 100; turn++) document.importNode(template().content, true);
+                seen.push("hot" + made);
+                document.getElementById("status").textContent = seen.join();
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            status_text(&document).as_deref(),
+            Some(
+                "parsed0H,cloned0H,in a template0H,imported1E,adopted1H,cloned after2E,taken2H,\
+                 aside2H,cloned aside3E,written aside4E,inserted4E,in a range5E,elsewhere5H,hot105"
+            )
+        );
     }
 
     #[test]

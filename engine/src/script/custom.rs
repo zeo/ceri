@@ -125,13 +125,18 @@ impl ScriptRuntime {
     }
 
     // the document whose registry names a node's element: the one it is in, or while it is in
-    // none the one whose code runs
-    fn registry_root(&self, node: NodeId) -> NodeId {
-        let root = self.document.borrow().shadow_including_root(node);
+    // none the one whose code runs. documents without a page, and templates, have no registry
+    pub(super) fn registry_root(&self, node: NodeId) -> Option<NodeId> {
+        let document = self.document.borrow();
+        let root = document.shadow_including_root(node);
         if self.is_document_root(root) {
-            root
+            Some(root)
+        } else if matches!(document.kind(root), Some(NodeKind::Document))
+            || document.is_pageless(root)
+        {
+            None
         } else {
-            self.active_root()
+            Some(self.active_root())
         }
     }
 
@@ -498,6 +503,20 @@ impl ScriptRuntime {
         Ok(Some(Value::Element(handle)))
     }
 
+    pub(super) fn note_parsed_custom(&mut self, fragment: NodeId) {
+        if !self.has_custom_elements() {
+            return;
+        }
+        let elements = self.elements_within(fragment);
+        let document = self.document.borrow();
+        self.parsed_custom
+            .extend(elements.into_iter().filter(|&node| {
+                document
+                    .element(node)
+                    .is_some_and(|element| element.name.contains('-'))
+            }));
+    }
+
     pub(super) fn upgrade_tree(&mut self, root: NodeId) -> Result<(), ScriptError> {
         if !self.has_custom_elements() {
             return Ok(());
@@ -522,7 +541,10 @@ impl ScriptRuntime {
             }
             _ => return Ok(()),
         };
-        let Some(index) = self.definition_index(self.registry_root(node), &name) else {
+        let Some(index) = self
+            .registry_root(node)
+            .and_then(|root| self.definition_index(root, &name))
+        else {
             return Ok(());
         };
         let constructor = self.custom_definitions[index].constructor.clone();
@@ -690,6 +712,7 @@ impl ScriptRuntime {
         loop {
             let entries = self.document.borrow_mut().take_element_reactions();
             if entries.is_empty() {
+                self.parsed_custom.clear();
                 return Ok(());
             }
 
@@ -761,7 +784,8 @@ impl ScriptRuntime {
                                             Reaction::Connect,
                                         );
                                     }
-                                } else if !self.failed_custom.contains(&element)
+                                } else if (connected || self.parsed_custom.contains(&element))
+                                    && !self.failed_custom.contains(&element)
                                     && self
                                         .document
                                         .borrow()

@@ -2821,6 +2821,13 @@ impl ScriptRuntime {
         }
         let name = member.name();
         match (this, name, member.access) {
+            // custom elements in the copy run their constructors
+            (Value::Element(_), "cloneNode", Access::Call)
+            | (Value::Document, "importNode", Access::Call)
+                if self.has_custom_elements() =>
+            {
+                None
+            }
             (Value::Element(handle), "cloneNode", Access::Call) => {
                 let deep = arguments.first().is_some_and(Value::truthy);
                 let copy = self.clone_with_state(handle.id, deep)?;
@@ -2839,7 +2846,7 @@ impl ScriptRuntime {
                     return None;
                 }
                 let deep = arguments.get(1).is_some_and(Value::truthy);
-                let copy = self.clone_with_state(handle.id, deep)?;
+                let copy = self.import_with_state(handle.id, deep)?;
                 Some(self.node_value(copy))
             }
             (Value::Element(parent), "removeChild", Access::Call) => {
@@ -2926,6 +2933,7 @@ impl ScriptRuntime {
                     .borrow_mut()
                     .insert_before(parent.id, child.id, reference)
                     .ok()?;
+                self.load_arrived_images();
                 match old_parent {
                     Some(old_parent) => self.refresh_select_state_after_move(old_parent, child.id),
                     None if has_select || parent_in_select => {
@@ -3092,7 +3100,9 @@ impl ScriptRuntime {
                 let copy = self
                     .clone_with_state(handle.id, deep)
                     .ok_or_else(|| runtime_error("node is no longer in the document"))?;
-                Ok(Some(self.node_value(copy)))
+                let value = self.node_value(copy);
+                self.upgrade_tree(copy)?;
+                Ok(Some(value))
             }
             (
                 Value::Document,
@@ -3125,7 +3135,7 @@ impl ScriptRuntime {
                 }
                 let deep = arguments.get(1).is_some_and(Value::truthy);
                 let copy = self
-                    .clone_with_state(node, deep)
+                    .import_with_state(node, deep)
                     .ok_or_else(|| runtime_error("node is no longer in the document"))?;
                 let value = self.node_value(copy);
                 // the copy belongs to this document, so its custom elements upgrade before the

@@ -937,6 +937,11 @@ pub struct Document {
     // script a parse makes counts, as the page's own run once by the navigation
     started_scripts: std::collections::HashSet<NodeId>,
     template_contents: HashMap<NodeId, NodeId>,
+    // the roots of trees that belong to no page: what templates hold and what left them for no
+    // other tree. nothing in them loads or becomes a custom element
+    pageless_trees: HashSet<NodeId>,
+    // what came out of such trees into others since the last take
+    page_arrivals: Vec<NodeId>,
     // the forms of controls that a parse put outside the form they were written in
     parsed_forms: HashMap<NodeId, NodeId>,
     // document nodes whose markup asks for the ways of old browsers
@@ -1214,6 +1219,8 @@ impl Document {
             orphans: Vec::new(),
             started_scripts: std::collections::HashSet::default(),
             template_contents: HashMap::default(),
+            pageless_trees: HashSet::default(),
+            page_arrivals: Vec::new(),
             parsed_forms: HashMap::default(),
             quirks_documents: HashSet::default(),
             sources: HashMap::default(),
@@ -1916,6 +1923,9 @@ impl Document {
             self.slots[next.index()].sibling_index.set(index as u32);
         }
         self.note_child_move(parent, id, index, false);
+        if self.is_pageless(parent) {
+            self.pageless_trees.insert(id);
+        }
         self.data_mut(id)?.parent = None;
         // removing an ancestor also destroys the browsing contexts in its shadow trees
         if !self.frame_hosts.is_empty() && !self.is_character_data(id) {
@@ -3735,8 +3745,33 @@ impl Document {
             return None;
         }
         let content = self.allocate_inner(NodeKind::Fragment, false);
-        self.template_contents.insert(id, content);
+        self.hold_template_content(id, content);
         Some(content)
+    }
+
+    fn hold_template_content(&mut self, template: NodeId, content: NodeId) {
+        self.template_contents.insert(template, content);
+        self.pageless_trees.insert(content);
+    }
+
+    pub(crate) fn is_pageless(&self, id: NodeId) -> bool {
+        !self.pageless_trees.is_empty()
+            && self
+                .pageless_trees
+                .contains(&self.shadow_including_root(id))
+    }
+
+    pub(crate) fn take_page(&mut self, root: NodeId) {
+        self.pageless_trees.insert(root);
+    }
+
+    // what importNode and adoptNode do to a tree of no parent, whose templates keep what they hold
+    pub(crate) fn give_page(&mut self, root: NodeId) {
+        self.pageless_trees.remove(&root);
+    }
+
+    pub(crate) fn take_page_arrivals(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.page_arrivals)
     }
 
     pub fn document_element(&self) -> Option<NodeId> {
@@ -3996,6 +4031,7 @@ impl Document {
         record: bool,
     ) -> Result<Vec<NodeId>, DomError> {
         let from_fragment = matches!(self.kind(node), Some(NodeKind::Fragment));
+        let arrives = self.is_pageless(node) && !self.is_pageless(parent);
         let inserted = if from_fragment {
             self.listing_mut(node)
                 .map(|data| std::mem::take(&mut data.children))
@@ -4064,7 +4100,11 @@ impl Document {
         } else {
             for &child in &inserted {
                 self.detach_recorded(child, true);
+                self.pageless_trees.remove(&child);
             }
+        }
+        if arrives {
+            self.page_arrivals.extend(&inserted);
         }
         let index = match reference {
             Some(reference) => self
@@ -4205,6 +4245,7 @@ impl Document {
                 self.enabled_sheets.remove(&node);
             }
             self.template_contents.remove(&node);
+            self.pageless_trees.remove(&node);
             self.parsed_forms.remove(&node);
             self.quirks_documents.remove(&node);
             self.sources.remove(&node);

@@ -235,7 +235,7 @@ impl ScriptRuntime {
     pub(super) fn load_images_in(&mut self, root: NodeId) {
         let (image_nodes, media_nodes, track_nodes) = {
             let document = self.document.borrow();
-            if !document.has_images_or_media {
+            if !document.has_images_or_media || document.is_pageless(root) {
                 return;
             }
             let mut image_nodes = Vec::new();
@@ -254,22 +254,11 @@ impl ScriptRuntime {
                     }
                 }
             };
-            visit(root);
-            let root_kids = document.children(root);
-            if !root_kids.is_empty() {
-                let mut stack = Vec::with_capacity(root_kids.len());
-                for &child in root_kids.iter().rev() {
-                    stack.push(child);
-                }
-                while let Some(node) = stack.pop() {
-                    visit(node);
-                    let kids = document.children(node);
-                    if !kids.is_empty() {
-                        for &child in kids.iter().rev() {
-                            stack.push(child);
-                        }
-                    }
-                }
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                visit(node);
+                stack.extend(document.children(node).iter().rev());
+                stack.extend(document.shadow_root(node));
             }
             (image_nodes, media_nodes, track_nodes)
         };
@@ -288,10 +277,22 @@ impl ScriptRuntime {
         }
     }
 
+    // starts the loads of images that left a template's content for a tree of the page
+    pub(super) fn load_arrived_images(&mut self) {
+        let arrivals = self.document.borrow_mut().take_page_arrivals();
+        for node in arrivals {
+            self.load_images_in(node);
+        }
+    }
+
     // runs when src is set, even to the value it had, or removed
     pub(super) fn update_image(&mut self, node: NodeId) {
-        if !is_image(&self.document.borrow(), node) && !self.image_loads.contains_key(&node) {
-            return;
+        {
+            let document = self.document.borrow();
+            let loads = is_image(&document, node) || self.image_loads.contains_key(&node);
+            if !loads || document.is_pageless(node) {
+                return;
+            }
         }
         let chosen = self.select_image_source(node);
         let source = chosen.as_ref().map(|(reference, _)| reference.clone());
@@ -1267,6 +1268,32 @@ mod tests {
         for (node, load) in &runtime.image_loads {
             assert_eq!(load.natural, Some((32, 32)));
             assert!(!handles.contains_key(node));
+        }
+    }
+
+    #[test]
+    fn images_in_templates_load_once_they_leave_them() {
+        let mut runtime = loading("<main></main>");
+        let source = format!(
+            r#"
+            const template = document.createElement("template");
+            template.innerHTML = `{IMAGE}`;
+            const copy = template.content.cloneNode(true);
+            "#
+        );
+        runtime.execute(&source).unwrap();
+        assert_eq!(runtime.image_loads.len(), 0);
+        for (step, loads) in [
+            ("document.querySelector('main').append(copy)", 1),
+            ("document.importNode(template.content, true)", 2),
+            (
+                "document.createElement('div').append(template.content.cloneNode(true))",
+                3,
+            ),
+            ("document.adoptNode(template.content)", 4),
+        ] {
+            runtime.execute(step).unwrap();
+            assert_eq!(runtime.image_loads.len(), loads, "{step}");
         }
     }
 
