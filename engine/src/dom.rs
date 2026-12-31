@@ -3670,6 +3670,18 @@ impl Document {
         self.note_sheets_changed(node);
     }
 
+    // puts one rule among those a script has written already, and says whether there were any
+    pub(crate) fn insert_cssom_rule(&mut self, node: NodeId, index: usize, rule: &str) -> bool {
+        let text = self.text_content(node);
+        let Some((_, rules)) = (self.sheet_rules.get_mut(&node)).filter(|(own, _)| *own == text)
+        else {
+            return false;
+        };
+        rules.insert(index, rule.to_string());
+        self.note_sheets_changed(node);
+        true
+    }
+
     // a shadow tree's own sheets reach no further than its host and are read again once the
     // tree is written, while the page's reach everything
     fn note_sheets_changed(&mut self, node: NodeId) {

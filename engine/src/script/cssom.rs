@@ -566,7 +566,11 @@ impl ScriptRuntime {
                 self.refresh_adopters(state);
             }
         }
-        // a list script holds shows the rules as they are now
+        self.refresh_read_rules(state, sheet);
+    }
+
+    // a list script holds shows the rules as they are now
+    fn refresh_read_rules(&self, state: &SheetState, sheet: &Value) {
         let read = state.list.borrow().is_some();
         if read {
             self.rule_list(state, sheet);
@@ -1307,16 +1311,22 @@ impl ScriptRuntime {
                 "Failed to execute 'insertRule' on 'CSSStyleSheet': Can't insert @import rules into a constructed stylesheet.",
             )));
         }
-        let mut rules = self.sheet_rule_list(state);
-        if index > rules.len() {
+        let count = self.with_sheet_rules(state, <[String]>::len);
+        if index > count {
             return Err(self.throw_value(dom_exception(
                 "IndexSizeError",
                 &format!(
-                    "Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided ({index}) is larger than the maximum index ({}).",
-                    rules.len()
+                    "Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided ({index}) is larger than the maximum index ({count})."
                 ),
             )));
         }
+        if let Some(node) = state.owner
+            && (self.document.borrow_mut()).insert_cssom_rule(node, index, single)
+        {
+            self.refresh_read_rules(state, sheet);
+            return Ok(index);
+        }
+        let mut rules = self.sheet_rule_list(state);
         rules.insert(index, single.clone());
         self.store_rules(state, sheet, rules);
         Ok(index)
