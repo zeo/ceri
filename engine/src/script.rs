@@ -728,7 +728,8 @@ struct NodeListData {
     nodes: RefCell<Vec<ElementHandle>>,
     // what a live list shows, read again when its inputs change
     live: Option<LiveQuery>,
-    version: Cell<u64>,
+    // when it was last found to be current, by the count or stamp its query goes by
+    version: Cell<Option<u64>>,
     // what the page added to the list
     added: std::cell::OnceCell<ObjectHandle>,
 }
@@ -880,6 +881,20 @@ impl LiveQuery {
         }
     }
 
+    // the attributes that choose its nodes, where nothing else but the tree does
+    fn chosen_by(&self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::TagName(..) => Some(&[]),
+            Self::ClassNames(..) => Some(&["[class]"]),
+            Self::Name(..) => Some(&["[name]"]),
+            Self::WindowNamed(..) => Some(&["[id]", "[name]"]),
+            Self::DocumentMember(_, "links") => Some(&["[href]"]),
+            Self::DocumentMember(_, "anchors") => Some(&["[name]"]),
+            Self::DocumentMember(..) => Some(&[]),
+            _ => None,
+        }
+    }
+
     // an HTMLCollection, where a NodeList is the rest
     fn is_collection(&self) -> bool {
         !matches!(
@@ -894,7 +909,7 @@ impl NodeListData {
         Rc::new(Self {
             nodes: RefCell::new(nodes),
             live: None,
-            version: Cell::new(0),
+            version: Cell::new(None),
             added: std::cell::OnceCell::new(),
         })
     }
@@ -903,7 +918,7 @@ impl NodeListData {
         Rc::new(Self {
             nodes: RefCell::default(),
             live: Some(query),
-            version: Cell::new(u64::MAX),
+            version: Cell::new(None),
             added: std::cell::OnceCell::new(),
         })
     }
@@ -1605,10 +1620,16 @@ struct GlobalBox {
 #[derive(Clone)]
 struct GlobalEnv(Rc<GlobalBox>);
 
+fn next_global_version() -> u64 {
+    thread_local!(static LAST: Cell<u64> = const { Cell::new(0) });
+    LAST.set(LAST.get() + 1);
+    LAST.get()
+}
+
 impl GlobalEnv {
     fn new() -> Self {
         Self(Rc::new(GlobalBox {
-            version: Cell::new(1),
+            version: Cell::new(next_global_version()),
             env: RefCell::new(Environment::default()),
         }))
     }
@@ -2069,6 +2090,7 @@ pub struct ScriptRuntime {
     arrival: Arrival,
     inline_modules: u64,
     kept_lists: RefCell<HashMap<(NodeId, u8), std::rc::Weak<NodeListData>>>,
+    recent_lists: RefCell<std::collections::VecDeque<NodeListHandle>>,
     // the roots of the documents whose designMode is on
     design_documents: HashSet<NodeId>,
     // nonces a script set through the property, each with the attribute it then had, since
@@ -3706,6 +3728,7 @@ impl ScriptRuntime {
             arrival: Arrival::default(),
             inline_modules: 0,
             kept_lists: RefCell::default(),
+            recent_lists: RefCell::default(),
             design_documents: HashSet::default(),
             nonces: HashMap::default(),
             xml_documents: HashMap::default(),
@@ -4059,6 +4082,7 @@ impl ScriptRuntime {
 
     // frees detached trees that no script value reaches, along with their runtime state
     fn collect_detached_nodes(&mut self) {
+        self.recent_lists.get_mut().clear();
         if !self.custom_reactions.is_empty()
             || self.is_content_script
             || self
@@ -9036,6 +9060,12 @@ impl ScriptRuntime {
             lists.retain(|_, list| list.strong_count() > 0);
         }
         lists.insert(key, Rc::downgrade(&list));
+        // a loop that asks for node.childNodes[i] at every step lets go of the list each time
+        let mut recent = self.recent_lists.borrow_mut();
+        if recent.len() == 4 {
+            recent.pop_front();
+        }
+        recent.push_back(list.clone());
         list
     }
 
@@ -9171,16 +9201,7 @@ impl ScriptRuntime {
         let current = names.read.is_some_and(|(read, identity, since)| {
             read == root
                 && identity == document.identity()
-                && document.structural_stamp() <= since
-                && document
-                    .selector_changes_since(since)
-                    .is_some_and(|mut changes| {
-                        changes.all(|(_, changed)| {
-                            !changed
-                                .iter()
-                                .any(|key| matches!(key.as_str(), "[id]" | "[name]" | "*"))
-                        })
-                    })
+                && document.tree_stands_since(since, &["[id]", "[name]"])
         });
         if !current {
             names.nodes.clear();
@@ -9207,13 +9228,20 @@ impl ScriptRuntime {
 
     fn list_nodes<'a>(&self, list: &'a NodeListData) -> std::cell::Ref<'a, Vec<ElementHandle>> {
         if let Some(query) = &list.live {
-            let version = {
+            let read = list.version.get();
+            let (version, current) = {
                 let document = self.document.borrow();
-                match query {
-                    // A change to this child vector writes its parent. Writing an
-                    // attribute on a child doesn't change membership or tree order.
-                    LiveQuery::Children(parent, _) => document.direct_write_stamp(*parent),
-                    _ => document.version(),
+                if let Some(attributes) = query.chosen_by() {
+                    let stands = read.is_some_and(|read| document.tree_stands_since(read, attributes));
+                    (document.change_stamp(), stands)
+                } else {
+                    let version = match query {
+                        // A change to this child vector writes its parent. Writing an
+                        // attribute on a child doesn't change membership or tree order.
+                        LiveQuery::Children(parent, _) => document.direct_write_stamp(*parent),
+                        _ => document.version(),
+                    };
+                    (version, read == Some(version))
                 }
             };
             // choosing an option changes what is selected and not the document
@@ -9223,13 +9251,13 @@ impl ScriptRuntime {
                 }
                 _ => false,
             };
-            if selection_changed || list.version.get() != version {
+            list.version.set(Some(version));
+            if selection_changed || !current {
                 let found = self.query_nodes(query);
                 *list.nodes.borrow_mut() = found
                     .into_iter()
                     .map(|node| self.node_handle(node))
                     .collect();
-                list.version.set(version);
             }
         }
         list.nodes.borrow()
@@ -20452,6 +20480,7 @@ impl ScriptRuntime {
             arrival: _,
             inline_modules: _,
             kept_lists: _,
+            recent_lists: _,
             design_documents: _,
             nonces: _,
             xml_documents: _,
@@ -20825,6 +20854,9 @@ impl ScriptRuntime {
 
     #[cfg_attr(debug_assertions, inline(never))]
     fn trace_roots_modules_and_dom(&self, tracer: &mut heap::Tracer) {
+        for list in &*self.recent_lists.borrow() {
+            tracer.trace_value(&Value::NodeList(list.clone()));
+        }
         for scope in &self.active_module_scopes {
             tracer.mark_scope(scope.clone());
         }
@@ -27526,6 +27558,53 @@ mod tests {
             )
             .expect("replaceChild should execute");
         assert_eq!(status_text(&document).as_deref(), Some("bc|c"));
+    }
+
+    #[test]
+    fn live_lists_are_read_again_only_when_what_chooses_their_nodes_changed() {
+        let document = document(
+            r#"<main><i class="k" name="n"></i><i class="k"></i><b class="k"></b></main>"#,
+        );
+        let mut runtime = ScriptRuntime::new(document.clone());
+        let root = document.borrow().root();
+        let main = document.borrow().find_element_by_selector("main").unwrap();
+        // nobody holds the list between two steps of a loop over main.childNodes[i]
+        let first = Rc::as_ptr(&runtime.kept_list(LiveQuery::Children(main, false)));
+        assert_eq!(
+            Rc::as_ptr(&runtime.kept_list(LiveQuery::Children(main, false))),
+            first
+        );
+        let tags = NodeListData::live(LiveQuery::TagName(root, "i".into()));
+        let classes = NodeListData::live(LiveQuery::ClassNames(root, vec!["k".into()]));
+        let names = NodeListData::live(LiveQuery::Name(root, "n".into()));
+        let found = |runtime: &ScriptRuntime| {
+            [&tags, &classes, &names].map(|list| runtime.list_nodes(list).len())
+        };
+        // a list that reads its nodes again takes the mark out
+        let mark = |runtime: &ScriptRuntime| {
+            for list in [&tags, &classes, &names] {
+                list.nodes.borrow_mut().push(runtime.node_handle(main));
+            }
+        };
+        assert_eq!(found(&runtime), [2, 3, 1]);
+        mark(&runtime);
+        let run = |runtime: &mut ScriptRuntime, script: &str| runtime.execute(script).unwrap();
+        run(
+            &mut runtime,
+            "for (const el of document.querySelectorAll('i')) { el.title = 'x'; el.style.color = 'red'; }",
+        );
+        assert_eq!(found(&runtime), [3, 4, 2]);
+        run(&mut runtime, "document.querySelector('i').className = ''");
+        assert_eq!(found(&runtime), [3, 2, 2]);
+        run(&mut runtime, "document.querySelector('b').setAttribute('name', 'n')");
+        assert_eq!(found(&runtime), [3, 2, 2]);
+        run(
+            &mut runtime,
+            "document.querySelector('main').append(document.createElement('i'))",
+        );
+        assert_eq!(found(&runtime), [3, 2, 2]);
+        run(&mut runtime, "document.querySelector('main').textContent = ''");
+        assert_eq!(found(&runtime), [0, 0, 0]);
     }
 
     #[test]

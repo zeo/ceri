@@ -2433,6 +2433,22 @@ impl Document {
         })
     }
 
+    // whether the tree is as it was at the stamp, and so are the attributes of these names on
+    // all of its elements
+    pub(crate) fn tree_stands_since(&self, stamp: u64, attributes: &[&str]) -> bool {
+        self.structural_stamp <= stamp
+            && (attributes.is_empty()
+                || self
+                    .selector_changes_since(stamp)
+                    .is_some_and(|mut changes| {
+                        changes.all(|(_, changed)| {
+                            !changed
+                                .iter()
+                                .any(|key| key == "*" || attributes.contains(&key.as_str()))
+                        })
+                    }))
+    }
+
     // whether the element had a child before the stamp that no write has touched since and that
     // :empty minds, so that it was not empty then and is not now
     fn stays_filled_since(&self, id: NodeId, stamp: u64) -> bool {
