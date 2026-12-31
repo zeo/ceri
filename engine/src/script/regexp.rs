@@ -739,7 +739,9 @@ impl ScriptRuntime {
         if let Some(start) = start {
             self.note_match(&data, text, start);
         }
-        Ok(Some(Value::Number(start.map_or(-1.0, |start| start as f64))))
+        Ok(Some(Value::Number(
+            start.map_or(-1.0, |start| start as f64),
+        )))
     }
 
     pub(super) fn regexp_match_str(

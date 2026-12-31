@@ -6470,15 +6470,48 @@ impl ScriptRuntime {
         self.set_scroll_offset(root, offset)
     }
 
-    // what moves when an element is scrolled: the document itself for its root element
-    fn scroller_of(&self, node: NodeId) -> NodeId {
-        let document = self.document.borrow();
-        if !(document.element(node)).is_some_and(|element| element.name == "html") {
-            return node;
-        }
-        (document.parent(node))
-            .filter(|&parent| matches!(document.kind(parent), Some(NodeKind::Document)))
+    // what moves when an element is scrolled: the document itself for its root element, or for
+    // the body of a page in quirks mode
+    fn scroller_of(&mut self, node: NodeId) -> NodeId {
+        let root = {
+            let document = self.document.borrow();
+            let root = match document.element(node).map(|element| element.name.as_str()) {
+                Some("html") => document.parent(node),
+                Some("body") => (document.parent(node)).and_then(|html| document.parent(html)),
+                _ => return node,
+            };
+            root.filter(|&root| matches!(document.kind(root), Some(NodeKind::Document)))
+        };
+        root.filter(|&root| self.scrolling_element(root) == Some(node))
             .unwrap_or(node)
+    }
+
+    pub(super) fn answers_for_viewport(&mut self, node: NodeId, scrolling: bool) -> bool {
+        let root = {
+            let document = self.document.borrow();
+            if !document.quirks() {
+                return document.document_element() == Some(node);
+            }
+            if document.body() != Some(node) {
+                return false;
+            }
+            document.root()
+        };
+        !scrolling || self.scrolling_element(root) == Some(node)
+    }
+
+    // the element that stands for the viewport of a document; a body that scrolls on its own
+    // cannot
+    pub(super) fn scrolling_element(&mut self, root: NodeId) -> Option<NodeId> {
+        let body = {
+            let document = self.document.borrow();
+            if !document.is_quirky(root) {
+                return document.document_element_of(root);
+            }
+            document.body_of(root)?
+        };
+        let scrolls = self.scroll_range(body).flatten().is_some();
+        (!scrolls).then_some(body)
     }
 
     // how far a scroller goes and how far it is, none inside for one that does not scroll and
@@ -9313,7 +9346,8 @@ impl ScriptRuntime {
             let (version, current) = {
                 let document = self.document.borrow();
                 if let Some(attributes) = query.chosen_by() {
-                    let stands = read.is_some_and(|read| document.tree_stands_since(read, attributes));
+                    let stands =
+                        read.is_some_and(|read| document.tree_stands_since(read, attributes));
                     (document.change_stamp(), stands)
                 } else {
                     let version = match query {
@@ -27682,14 +27716,20 @@ mod tests {
         assert_eq!(found(&runtime), [3, 4, 2]);
         run(&mut runtime, "document.querySelector('i').className = ''");
         assert_eq!(found(&runtime), [3, 2, 2]);
-        run(&mut runtime, "document.querySelector('b').setAttribute('name', 'n')");
+        run(
+            &mut runtime,
+            "document.querySelector('b').setAttribute('name', 'n')",
+        );
         assert_eq!(found(&runtime), [3, 2, 2]);
         run(
             &mut runtime,
             "document.querySelector('main').append(document.createElement('i'))",
         );
         assert_eq!(found(&runtime), [3, 2, 2]);
-        run(&mut runtime, "document.querySelector('main').textContent = ''");
+        run(
+            &mut runtime,
+            "document.querySelector('main').textContent = ''",
+        );
         assert_eq!(found(&runtime), [0, 0, 0]);
     }
 

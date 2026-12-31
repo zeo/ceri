@@ -757,12 +757,7 @@ mod tests {
         assert_eq!(touching.columns, 4);
         assert_eq!(touching.areas[1].columns, (1, 3));
         assert_eq!(touching.areas[3].columns, (3, 4));
-        for invalid in [
-            "\"a b\" \"a\"",
-            "\"a b\" \"b a\"",
-            "\"a b a\"",
-            "\"a / b\"",
-        ] {
+        for invalid in ["\"a b\" \"a\"", "\"a b\" \"b a\"", "\"a b a\"", "\"a / b\""] {
             assert_eq!(Areas::parse(invalid), None, "should reject {invalid}");
         }
         assert_eq!(

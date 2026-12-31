@@ -3729,7 +3729,7 @@ mod tests {
             .insert(
                 "/index.html",
                 "text/html; charset=utf-8",
-                format!("{PAGE_RESET}{source}").into_bytes(),
+                format!("<!doctype html>{PAGE_RESET}{source}").into_bytes(),
             )
             .expect("HTML resource should be accepted");
         resources

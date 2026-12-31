@@ -285,7 +285,9 @@ impl Closure {
             let fields = Rc::make_mut(&mut class.fields);
             let position = fields
                 .iter()
-                .position(|field| matches!(field.kind, FieldKind::Constant(_) | FieldKind::Field(_)))
+                .position(|field| {
+                    matches!(field.kind, FieldKind::Constant(_) | FieldKind::Field(_))
+                })
                 .unwrap_or(fields.len());
             fields.insert(position, definition);
         });
@@ -1856,7 +1858,11 @@ impl ScriptRuntime {
         closure: &Rc<Closure>,
         instance: &Value,
     ) -> Result<(), ScriptError> {
-        for field in closure.class_fields().iter().flat_map(|fields| fields.iter()) {
+        for field in closure
+            .class_fields()
+            .iter()
+            .flat_map(|fields| fields.iter())
+        {
             self.install_field(field, instance)?;
         }
         Ok(())

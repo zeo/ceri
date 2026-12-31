@@ -36255,8 +36255,7 @@ fn registered_custom_map(
             None
         };
     }
-    let fallback_for =
-        |prop: &str| fallback_property(inherited, regs, prop).map(str::to_string);
+    let fallback_for = |prop: &str| fallback_property(inherited, regs, prop).map(str::to_string);
     let declared_value = |prop: &str, raw: &str| -> Option<String> {
         declared_property(inherited, regs, prop, raw).map(str::to_string)
     };
@@ -36349,9 +36348,9 @@ fn fallback_property<'a>(
     prop: &str,
 ) -> Option<&'a str> {
     match regs.get(prop) {
-        Some(registered) if registered.inherits => inherited
-            .get(prop)
-            .or(registered.initial_value.as_deref()),
+        Some(registered) if registered.inherits => {
+            inherited.get(prop).or(registered.initial_value.as_deref())
+        }
         Some(registered) => registered.initial_value.as_deref(),
         None => inherited.get(prop),
     }

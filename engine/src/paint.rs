@@ -968,7 +968,9 @@ impl Canvas {
                             let row_pixels = &mut self.pixels
                                 [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
                             let pixels = row_pixels.as_chunks_mut::<4>().0;
-                            for pixel_x in (touched.start..whole.start).chain(whole.end..touched.end) {
+                            for pixel_x in
+                                (touched.start..whole.start).chain(whole.end..touched.end)
+                            {
                                 let center = (pixel_x as f32 + 0.5, row);
                                 let coverage = device.coverage(center);
                                 if coverage <= 0.0 {
@@ -2711,8 +2713,7 @@ impl Canvas {
         let stride = self.width as usize * 4;
         for pixel_y in bounds.top..bounds.bottom {
             let y = (pixel_y as f32 + 0.5) / self.scale + self.shift.1;
-            let unmasked =
-                self.masks_whole_run(pixel_y as f32 + 0.5, bounds.left..bounds.right);
+            let unmasked = self.masks_whole_run(pixel_y as f32 + 0.5, bounds.left..bounds.right);
             for pixel_x in bounds.left..bounds.right {
                 let x = (pixel_x as f32 + 0.5) / self.scale + self.shift.0;
                 let Some((local_x, local_y)) = unmapping.point(x, y) else {
@@ -6393,17 +6394,19 @@ impl Shape {
     fn side_distance(self, (x, y): (f32, f32), side: usize) -> f32 {
         let offsets = crate::layout::corner_offsets(shape_rect(self), x, y);
         let (top, bottom) = (offsets[0].1, offsets[2].1);
-        [side, 3 - side].into_iter().fold(
-            -offsets[side].0.min(top).min(bottom),
-            |edge, corner| match corner_distance(
-                self.radii[corner],
-                offsets[corner],
-                CurveEdge::Outer,
-            ) {
-                Some(distance) => edge.max(distance),
-                None => edge,
-            },
-        )
+        [side, 3 - side]
+            .into_iter()
+            .fold(
+                -offsets[side].0.min(top).min(bottom),
+                |edge, corner| match corner_distance(
+                    self.radii[corner],
+                    offsets[corner],
+                    CurveEdge::Outer,
+                ) {
+                    Some(distance) => edge.max(distance),
+                    None => edge,
+                },
+            )
     }
 
     fn signed_distance(self, point: (f32, f32)) -> f32 {
@@ -6438,11 +6441,7 @@ impl Shape {
 
 // the signed distance to a corner's curve, for a point that lies in the corner
 #[inline(always)]
-fn corner_distance(
-    (rx, ry): (f32, f32),
-    (dx, dy): (f32, f32),
-    kind: CurveEdge,
-) -> Option<f32> {
+fn corner_distance((rx, ry): (f32, f32), (dx, dy): (f32, f32), kind: CurveEdge) -> Option<f32> {
     if rx <= 0.0 || ry <= 0.0 || dx >= rx || dy >= ry {
         return None;
     }
@@ -20428,7 +20427,10 @@ mod tests {
             // a scale that is no whole number and a perspective leave the last bits of a position
             // to rounding
             let near = u8::from(style.contains("scale") || style.contains("perspective"));
-            assert!(most <= near, "{style}: {differing} channels differ by up to {most}");
+            assert!(
+                most <= near,
+                "{style}: {differing} channels differ by up to {most}"
+            );
             let bounds = Rect {
                 x: -200.0,
                 y: -150.0,
@@ -20468,9 +20470,15 @@ mod tests {
                 for x in 0..410 {
                     let coverage = shape.coverage((x as f32 + 0.5, y));
                     if whole.contains(&x) {
-                        assert!(coverage > 0.9999, "{radii:?} covers {coverage} at {x},{row}");
+                        assert!(
+                            coverage > 0.9999,
+                            "{radii:?} covers {coverage} at {x},{row}"
+                        );
                     } else if !touched.contains(&x) {
-                        assert!(coverage < 0.0001, "{radii:?} covers {coverage} at {x},{row}");
+                        assert!(
+                            coverage < 0.0001,
+                            "{radii:?} covers {coverage} at {x},{row}"
+                        );
                     }
                 }
                 let middle = shape.runs(75.5, 0..410).1;

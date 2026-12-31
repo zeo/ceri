@@ -3907,6 +3907,19 @@ impl Document {
         self.document_element_of(self.root.get())
     }
 
+    // whether the document lays out the way old browsers did
+    pub(crate) fn quirks(&self) -> bool {
+        self.is_quirky(self.root.get())
+    }
+
+    pub(crate) fn set_quirks(&mut self, document: NodeId, quirks: bool) {
+        if quirks {
+            self.quirks_documents.insert(document);
+        } else {
+            self.quirks_documents.remove(&document);
+        }
+    }
+
     // the same parts of any document node, such as one DOMParser made
     pub fn document_element_of(&self, document: NodeId) -> Option<NodeId> {
         self.element_children(document).next()
@@ -5944,7 +5957,8 @@ mod tests {
             let inner = doc.create_element("section");
             doc.append_child(shadow, inner).unwrap();
             let nested = doc.attach_shadow(inner, false).unwrap();
-            let [image, deep, frame] = ["img", "img", "iframe"].map(|name| doc.create_element(name));
+            let [image, deep, frame] =
+                ["img", "img", "iframe"].map(|name| doc.create_element(name));
             doc.append_child(nested, deep).unwrap();
             doc.append_child(shadow, image).unwrap();
             doc.append_child(shadow, frame).unwrap();

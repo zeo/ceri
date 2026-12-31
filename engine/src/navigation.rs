@@ -11493,7 +11493,7 @@ mod tests {
             .insert(
                 "/index.html",
                 "text/html; charset=utf-8",
-                format!("{PAGE_RESET}{shell}").into_bytes(),
+                format!("<!doctype html>{PAGE_RESET}{shell}").into_bytes(),
             )
             .expect("shell should be accepted");
         resources
@@ -17588,6 +17588,105 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
                 .evaluate_script("report()")
                 .expect("output should read"),
             "true,a,b,true,false,x,false,true,<option></option>,true,Option,0,b,true,true,true,true,TypeError,TypeError i:true:true m:true:[object MutationRecord] r:true:10"
+        );
+    }
+
+    fn sizes_of(page: &str) -> String {
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert("/index.html", "text/html", page.as_bytes().to_vec())
+            .expect("the page is accepted");
+        let mut browser = Browser::new(resources);
+        let size = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        browser.set_viewport(size, 1.0);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser
+            .evaluate_script(
+                "[document.compatMode, ...[...document.querySelectorAll('[id]')].map(e => e.id + ' ' + e.offsetWidth + 'x' + e.offsetHeight)].join()",
+            )
+            .expect("sizes should read")
+    }
+
+    // the numbers of these are chromium's
+    #[test]
+    fn quirks_mode_takes_percentage_heights_of_the_viewport() {
+        let seven = "<p style='height:7px;width:7px;margin:0'></p>";
+        let page = format!(
+            r#"<body id="body" style="margin:10px"><div><div id="half" style="height:50%">{seven}</div></div>
+            <div style="display:flex"><div id="item" style="height:50%">{seven}</div></div>
+            <table><tr><td><div id="cell" style="height:50%">{seven}</div></td></tr></table>
+            <div style="position:absolute"><div id="out" style="height:50%">{seven}</div></div>
+            <span style="display:inline-block"><div id="block" style="height:25%">{seven}</div></span>
+            <iframe id="frame" width="100%" height="100%" frameborder="0" style="height:100vh;height:-webkit-fill-available"></iframe>"#
+        );
+        let sizes = sizes_of(&page);
+        assert!(
+            sizes.ends_with("half 765x290,item 7x7,cell 7x7,out 7x7,block 7x145,frame 765x580")
+                && sizes.starts_with("BackCompat,"),
+            "{sizes}"
+        );
+        assert_eq!(
+            sizes_of(r#"<html id="html"><body id="body" style="margin:10px"><div id="own"></div>"#),
+            "BackCompat,html 800x600,body 780x580,own 780x0"
+        );
+        assert_eq!(
+            sizes_of(
+                r#"<!doctype html><html id="html"><body id="body" style="margin:10px"><div id="own" style="height:50%">"#
+            ),
+            "CSS1Compat,html 800x10,body 780x0,own 780x0"
+        );
+    }
+
+    #[test]
+    fn a_frame_without_a_height_to_go_by_is_150_tall() {
+        assert_eq!(
+            sizes_of(
+                r#"<!doctype html><body style="margin:10px"><iframe id="percent" height="100%" frameborder="1"></iframe>
+                <iframe id="filling" frameborder="no" style="height:-webkit-fill-available"></iframe>
+                <div style="display:flex;height:200px"><iframe id="item" frameborder="0"></iframe></div>
+                <div style="position:relative;height:90px"><iframe id="out" frameborder="0" style="position:absolute;inset:0"></iframe></div>"#
+            ),
+            "CSS1Compat,percent 304x154,filling 300x150,item 300x200,out 300x150"
+        );
+    }
+
+    #[test]
+    fn the_body_scrolls_the_page_in_quirks_mode() {
+        let mut resources = ResourceBundle::default();
+        let page = r#"<body style="margin:0;height:3000px"><iframe id="empty"></iframe><iframe id="written" srcdoc="<p>"></iframe>"#;
+        resources
+            .insert("/index.html", "text/html", page.as_bytes().to_vec())
+            .expect("the page is accepted");
+        let mut browser = Browser::new(resources);
+        let size = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        browser.set_viewport(size, 1.0);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser.advance_time(16).expect("the frames load");
+        let read = "(() => {
+            const { body, documentElement: html, scrollingElement } = document;
+            const r = [scrollingElement === body, body.clientHeight, body.scrollHeight, html.clientHeight];
+            body.scrollTop = 50;
+            r.push(body.scrollTop, html.scrollTop, scrollY);
+            html.scrollTop = 20;
+            r.push(scrollY, ...['empty', 'written'].map(id => document.getElementById(id).contentDocument.compatMode));
+            const d = document.getElementById('empty').contentDocument;
+            d.write('<!doctype html><p>'); d.close();
+            r.push(d.compatMode);
+            return r.join();
+        })()";
+        assert_eq!(
+            browser.evaluate_script(read).expect("the page reads"),
+            "true,600,3000,3000,50,0,50,50,BackCompat,CSS1Compat,CSS1Compat"
         );
     }
 
@@ -26713,10 +26812,7 @@ b</code></pre>
                 ))
                 .expect("the script should run")
         };
-        assert_eq!(
-            read("0"),
-            "16px,12px,20px,5px,16px,15px,20px,10px,10px"
-        );
+        assert_eq!(read("0"), "16px,12px,20px,5px,16px,15px,20px,10px,10px");
         assert_eq!(
             read(r#"document.getElementById("outer").style.fontSize = "18px""#),
             "16px,12px,20px,5px,16px,15px,20px,10px,18px"

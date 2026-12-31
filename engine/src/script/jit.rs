@@ -4039,9 +4039,7 @@ extern "sysv64-unwind" fn helper_add_to_member(
                     match (&*left.sub(2), &*left.sub(1)) {
                         (Value::Array(array), Value::Number(index)) => (*heap)
                             .array_mut(array)
-                            .filter(|data| {
-                                data.extra.is_none() && *index as usize as f64 == *index
-                            })
+                            .filter(|data| data.extra.is_none() && *index as usize as f64 == *index)
                             .and_then(|data| data.values.get_mut(*index as usize)),
                         _ => None,
                     }
@@ -13097,9 +13095,9 @@ impl<'a> Compiler<'a> {
                         Some(Op::SetReg { reg, .. } | Op::SetRegPop { reg }) => {
                             self.asm.lea_mem(R8, R_REGS, reg as i32 * VAL_SIZE);
                         }
-                        Some(Op::SetLocal { depth, index, .. } | Op::SetLocalPop { depth, index })
-                            if (depth as usize) < SCOPE_CACHE_DEPTH =>
-                        {
+                        Some(
+                            Op::SetLocal { depth, index, .. } | Op::SetLocalPop { depth, index },
+                        ) if (depth as usize) < SCOPE_CACHE_DEPTH => {
                             let ready = self.asm.label();
                             self.asm.xor_r32_rr(R8, R8);
                             self.asm.load_scope_ptr(depth, index, R8, ready);

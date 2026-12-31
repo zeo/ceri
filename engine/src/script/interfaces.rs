@@ -4505,7 +4505,10 @@ impl ScriptRuntime {
                     document.content_type(node).unwrap_or("text/html").into()
                 }
             }),
-            ("compatMode", Access::Get) => Value::String("CSS1Compat".into()),
+            ("compatMode", Access::Get) => {
+                let quirks = self.document.borrow().is_quirky(node);
+                Value::String(if quirks { "BackCompat" } else { "CSS1Compat" }.into())
+            }
             ("implementation", Access::Get) => self.dom_implementation_object(),
             ("referrer", Access::Get) => Value::String(self.referrer_text(node).into()),
             ("lastModified", Access::Get) => {
@@ -4552,8 +4555,8 @@ impl ScriptRuntime {
             }
             ("location", Access::Get) if on_document => self.member(Value::Window, "location")?,
             ("scrollingElement", Access::Get) => {
-                let root = self.document.borrow().document_element_of(node);
-                self.optional_node(root)
+                let element = self.scrolling_element(node);
+                self.optional_node(element)
             }
             ("dir", _) if on_document => {
                 let root = self.document.borrow().document_element_of(node);

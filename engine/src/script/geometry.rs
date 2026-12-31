@@ -3698,9 +3698,9 @@ impl ScriptRuntime {
         ) {
             self.reveal(node);
         }
-        let boxes = || self.node_boxes(node);
         let number = |value: f32| Value::Number(f64::from(value.round()));
-        // the root element answers for the viewport, and for all there is to scroll in it
+        // the root element answers for the viewport, and for all there is to scroll in it, or
+        // the body does in quirks mode
         if matches!(
             name,
             "clientWidth"
@@ -3709,7 +3709,7 @@ impl ScriptRuntime {
                 | "clientLeft"
                 | "scrollWidth"
                 | "scrollHeight"
-        ) && self.document.borrow().document_element() == Some(node)
+        ) && self.answers_for_viewport(node, name.starts_with("scroll"))
             && let Some(layout) = self.measure_layout()
         {
             let (port, content) = layout.page_sizes();
@@ -3721,6 +3721,7 @@ impl ScriptRuntime {
                 _ => 0.0,
             })));
         }
+        let boxes = || self.node_boxes(node);
         Ok(Some(match name {
             "getBoundingClientRect" => {
                 self.rect_object(self.bounding_box(node).unwrap_or_default())

@@ -1344,8 +1344,9 @@ impl ScriptRuntime {
                     return Ok(Value::Number(text.utf16_len() as f64));
                 }
                 if let Some(index) = array_index(key) {
-                    return Ok(super::strings::unit_at(text, index as usize)
-                        .unwrap_or(Value::Undefined));
+                    return Ok(
+                        super::strings::unit_at(text, index as usize).unwrap_or(Value::Undefined)
+                    );
                 }
                 self.host_get(value, key)
             }

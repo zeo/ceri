@@ -1060,6 +1060,9 @@ impl ScriptRuntime {
                     if source.srcdoc.is_none() {
                         let around = document.encoding(document.document_of(owner));
                         document.set_source(root, around, None);
+                    } else {
+                        // markup in an attribute needs no doctype
+                        document.set_quirks(root, false);
                     }
                     root
                 }

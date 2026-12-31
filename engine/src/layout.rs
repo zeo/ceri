@@ -12741,7 +12741,8 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
         .any(Length::has_percent)
         || relative && (style.inset.top.has_percent() || style.inset.bottom.has_percent())
         // its lines run down and wrap at that height
-        || style.writing_mode.is_vertical();
+        || style.writing_mode.is_vertical()
+        || hands_height_down(input.node, &style);
     if !reads_height {
         inputs.heights.0 = Some(ANY_DIM);
     }
@@ -13443,6 +13444,14 @@ fn layout_element_with_clamp(
     let max_height = resolve_height(style.max_height, containing_height, font_size)
         .map(inner_height)
         .unwrap_or(f32::INFINITY);
+    // in quirks mode the root element and the body are as tall as the viewport at least
+    let viewport_fill = (explicit_height.is_none()
+        && mode == LayoutMode::Flow
+        && fills_viewport(node, style))
+    .then(|| containing_height.map(|room| room - margin.top - margin.bottom - vertical_inner))
+    .flatten()
+    .map(|fill| fill.min(max_height).max(min_height).max(0.0));
+    let min_height = viewport_fill.unwrap_or(min_height);
     let has_auto_visibility = style.content_visibility == ContentVisibility::Auto;
     let intrinsic_axes = style.contain_intrinsic_axes();
     if has_auto_visibility || intrinsic_axes[0].auto || intrinsic_axes[1].auto {
@@ -13750,6 +13759,13 @@ fn layout_element_with_clamp(
     } else {
         [false, false]
     };
+    // the height that percentages in the children are taken of
+    let children_height = |own: Option<f32>| {
+        let handed_down = mode == LayoutMode::Flow && hands_height_down(node, style);
+        own.filter(|_| !open_height)
+            .or(viewport_fill)
+            .or(containing_height.filter(|_| handed_down))
+    };
     let can_pass_top = in_block_flow
         && margins_pass_through(node, style)
         && border.top == 0.0
@@ -13762,7 +13778,7 @@ fn layout_element_with_clamp(
             style,
             font_size,
             content_width,
-            explicit_height.filter(|_| !open_height),
+            children_height(explicit_height),
             (stylesheet, style_state),
         );
         if scan.any {
@@ -14161,7 +14177,7 @@ fn layout_element_with_clamp(
         text: *child_text,
         opacity: 1.0,
         content_width,
-        content_height: explicit_height.filter(|_| !open_height),
+        content_height: children_height(explicit_height),
         content_x,
         align: style.text_align,
         align_last: style.text_align_last,
@@ -14499,7 +14515,7 @@ fn layout_element_with_clamp(
         line_height,
         content_x,
         content_width,
-        explicit_height: explicit_height.filter(|_| !open_height),
+        explicit_height: inline_context.content_height,
         viewport,
         descendant_block,
         stylesheet,
@@ -33220,10 +33236,7 @@ fn box_backgrounds(style: &Style, padding: ResolvedEdges) -> Vec<crate::css::Bac
     backgrounds_inset(style, Some(&[top, right, bottom, left]))
 }
 
-fn backgrounds_inset(
-    style: &Style,
-    insets: Option<&[f32; 4]>,
-) -> Vec<crate::css::BackgroundLayer> {
+fn backgrounds_inset(style: &Style, insets: Option<&[f32; 4]>) -> Vec<crate::css::BackgroundLayer> {
     let mut layers = style.layers();
     for layer in &mut layers {
         if reaches_content_box(layer) {
@@ -39587,6 +39600,26 @@ struct FlowTopInfo {
     self_collapsing: bool,
 }
 
+// quirks mode takes a percentage height past the blocks around it whose own height is auto
+fn hands_height_down(node: Subject<'_>, style: &Style) -> bool {
+    node.document.quirks()
+        && style.height == Length::Auto
+        && !style.position.is_out_of_flow()
+        && matches!(
+            style.display,
+            Display::Block | Display::InlineBlock | Display::FlowRoot | Display::ListItem
+        )
+}
+
+fn fills_viewport(node: Subject<'_>, style: &Style) -> bool {
+    hands_height_down(node, style)
+        && style.float == Float::None
+        && style.display != Display::InlineBlock
+        && node.own().is_some_and(|own| {
+            [node.document.document_element(), node.document.body()].contains(&Some(own))
+        })
+}
+
 // whether a block is of a kind that lets its children's margins through its edges; its
 // border, padding and height decide the rest
 fn margins_pass_through(node: Subject<'_>, style: &Style) -> bool {
@@ -43988,7 +44021,10 @@ mod tests {
         let anchored = || {
             let page = laid_out_page(page);
             let found = find_box(&page.root, "b").expect("the box is laid out");
-            found.anchor_style.clone().expect("a block may be an anchor")
+            found
+                .anchor_style
+                .clone()
+                .expect("a block may be an anchor")
         };
         let before = anchored();
         for turn in 0..5000 {
