@@ -3701,11 +3701,10 @@ impl Browser {
         rest: &mut Unfinished,
         inputs: &RefCell<LayoutInputs>,
         runtime: &mut ScriptRuntime,
-        until: usize,
+        mut until: usize,
         time: Option<std::time::Duration>,
     ) -> bool {
         let started = std::time::Instant::now();
-        let count = rest.scripts.all.len();
         rest.waiting = None;
         let pending = || {
             inputs
@@ -3715,7 +3714,17 @@ impl Browser {
                 .is_some_and(|sheets| !sheets.pending.is_empty())
         };
         let mut arrived = Vec::new();
-        while rest.next < until {
+        loop {
+            if rest.next == rest.scripts.blocking {
+                let known = rest.scripts.all.len();
+                take_written_scripts(&mut rest.scripts, runtime);
+                if until == known {
+                    until = rest.scripts.all.len();
+                }
+            }
+            if rest.next >= until {
+                break;
+            }
             let script = &rest.scripts.all[rest.next];
             if rest.next == rest.scripts.blocking
                 && let Err(error) = runtime.become_interactive()
@@ -3763,7 +3772,7 @@ impl Browser {
         }
         if !rest.content_announced {
             self.read_parsed_sheets(&rest.url, &rest.base, inputs, runtime);
-            if rest.next < count {
+            if rest.next < rest.scripts.all.len() {
                 if pending() {
                     rest.waiting = self.settle_sheets(rest, inputs, runtime, true, None);
                 }
@@ -9360,6 +9369,28 @@ fn page_scripts(document: &Document) -> (Vec<PageScript>, usize) {
     scripts.sort_by_key(|script| script.order);
     let blocking = scripts.partition_point(|script| script.order == ScriptOrder::Blocking);
     (scripts, blocking)
+}
+
+// puts the deferred scripts and modules that others wrote among the page's own
+fn take_written_scripts(scripts: &mut PageScripts, runtime: &mut ScriptRuntime) {
+    let document = runtime.document();
+    let document = document.borrow();
+    for (node, request) in runtime.take_written_scripts(document.root()) {
+        let Some(source) = document.script_source(node) else {
+            continue;
+        };
+        let at = scripts.all.partition_point(|script| {
+            script.order != ScriptOrder::Deferred || document.tree_order(script.node, node).is_lt()
+        });
+        let script = PageScript {
+            node,
+            nonce: document.attribute(node, "nonce").map(str::to_string),
+            source,
+            order: ScriptOrder::Deferred,
+            request,
+        };
+        scripts.all.insert(at, script);
+    }
 }
 
 // sends for the sheets and scripts a parsed page names, which it then takes one after another
@@ -31106,6 +31137,53 @@ rustup</i></span></p>
         );
         let asked = site.asked.borrow();
         assert_eq!(asked.iter().filter(|url| url.ends_with(".css")).count(), 1);
+    }
+
+    #[test]
+    fn written_scripts_wait_for_the_end_of_the_markup_if_they_ask_to() {
+        let markup = r#"<!doctype html><html><head><script>
+                window.seen = [];
+                const load = (name, how) => document.write(`<script src="/${name}.js" ${how}></` + "script>");
+                load("a", "defer");
+                load("b", "");
+                load("c", "async");
+                document.write(`<script type="module">seen.push("module " + document.readyState)</` + "script>");
+            </script><script defer src="/d.js"></script></head>
+            <body><script>seen.push("body"); load("e", "defer")</script></body></html>"#;
+        let sources = ["a", "b", "c", "d", "e"].map(|name| {
+            let source = format!("seen.push('{name} ' + document.readyState)");
+            (format!("/{name}.js"), source)
+        });
+        for framed in [false, true] {
+            let mut resources = if framed {
+                bundle(r#"<iframe src="/framed.html"></iframe>"#)
+            } else {
+                bundle(markup)
+            };
+            resources
+                .insert("/framed.html", "text/html", markup.as_bytes().to_vec())
+                .unwrap();
+            for (path, source) in &sources {
+                resources
+                    .insert(path, "text/javascript", source.as_bytes().to_vec())
+                    .unwrap();
+            }
+            let mut browser = Browser::new(resources);
+            browser.navigate("https://app.ceri.invalid/").unwrap();
+            for _ in 0..5 {
+                browser.advance_time(10).unwrap();
+            }
+            let seen = browser
+                .evaluate_script("(window[0]?.seen ?? seen).join()")
+                .unwrap();
+            let (loaded, in_order): (Vec<_>, Vec<_>) =
+                seen.split(',').partition(|entry| entry.starts_with("c "));
+            assert_eq!(loaded.len(), 1, "{seen}");
+            assert_eq!(
+                in_order.join(","),
+                "b loading,body,a interactive,module interactive,d interactive,e interactive"
+            );
+        }
     }
 
     #[test]

@@ -234,7 +234,7 @@ impl ScriptRuntime {
 
     // sends for a script's file as soon as the element names it; a refusal is left for the load
     // itself to find and report
-    fn read_script_ahead(&self, node: NodeId, source: &ScriptSource) -> Option<u64> {
+    pub(super) fn read_script_ahead(&self, node: NodeId, source: &ScriptSource) -> Option<u64> {
         let asks = cors::ElementLoad::of(&self.document.borrow(), node);
         let (reference, asks) = match source {
             ScriptSource::External(reference) => (reference, asks),

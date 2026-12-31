@@ -2075,6 +2075,8 @@ pub struct ScriptRuntime {
     // what has been written to each document a script made and opened, until it is closed
     document_writes: HashMap<NodeId, String>,
     frame_script: Option<frames::FrameScript>,
+    // scripts written into the markup of a document, by its root, that run at the end of it
+    written_scripts: Vec<(NodeId, NodeId, Option<u64>)>,
     scrolls: RefCell<ScrollState>,
     // scrolled by script since the last frame, to be told of it once
     scrolled: Vec<NodeId>,
@@ -3692,6 +3694,7 @@ impl ScriptRuntime {
             cors_images: HashMap::default(),
             document_writes: HashMap::default(),
             frame_script: None,
+            written_scripts: Vec::new(),
             bridge: None,
             scrolls: RefCell::default(),
             scrolled: Vec::new(),
@@ -20210,6 +20213,7 @@ impl ScriptRuntime {
             cors_images: _,
             document_writes: _,
             frame_script: _,
+            written_scripts: _,
             scrolls: _,
             scrolled: _,
             smooth_scrolls: _,

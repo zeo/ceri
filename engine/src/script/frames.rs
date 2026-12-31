@@ -2203,9 +2203,20 @@ impl ScriptRuntime {
         let Some(source) = source else {
             return Ok(());
         };
+        if depth > 0 && self.runs_after_markup(node, &source) {
+            let request = self.read_script_ahead(node, &source);
+            self.written_scripts.push((root, node, request));
+            return Ok(());
+        }
         let script = self.markup_script(root, node, depth);
         let outer = std::mem::replace(&mut self.frame_script, script);
         let ran = match source {
+            crate::dom::ScriptSource::External(_)
+                if depth > 0 && self.document.borrow().attribute(node, "async").is_some() =>
+            {
+                self.start_script(node, source);
+                Ok(())
+            }
             // the markup after a script with src waits for it, so it runs here and now
             crate::dom::ScriptSource::External(_)
                 if self.document.borrow().attribute(node, "nomodule").is_none() =>
@@ -2226,6 +2237,30 @@ impl ScriptRuntime {
             self.drain_microtasks()?;
         }
         script.map_or(Ok(()), |script| self.place_written(script))
+    }
+
+    // whether a script of a document's markup waits for the end of it
+    fn runs_after_markup(&self, node: NodeId, source: &crate::dom::ScriptSource) -> bool {
+        let document = self.document.borrow();
+        document.attribute(node, "async").is_none()
+            && match source {
+                crate::dom::ScriptSource::External(_) => {
+                    document.attribute(node, "defer").is_some()
+                        && document.attribute(node, "nomodule").is_none()
+                }
+                crate::dom::ScriptSource::InlineModule(_)
+                | crate::dom::ScriptSource::ExternalModule(_) => true,
+                _ => false,
+            }
+    }
+
+    // the scripts other scripts wrote into a document that wait for the end of its markup, with
+    // the requests sent for them
+    pub(crate) fn take_written_scripts(&mut self, root: NodeId) -> Vec<(NodeId, Option<u64>)> {
+        self.written_scripts
+            .extract_if(.., |(of, ..)| *of == root)
+            .map(|(_, node, request)| (node, request))
+            .collect()
     }
 
     fn markup_script(&self, root: NodeId, node: NodeId, depth: usize) -> Option<FrameScript> {
@@ -2455,7 +2490,7 @@ impl ScriptRuntime {
             }
             self.load_images_in(root);
             let deferred = if scripts_run {
-                let (deferred, blocking): (Vec<_>, Vec<_>) = {
+                let (mut deferred, blocking): (Vec<_>, Vec<_>) = {
                     let document = self.document.borrow();
                     scripts
                         .into_iter()
@@ -2476,6 +2511,12 @@ impl ScriptRuntime {
                         return Ok(());
                     }
                     self.run_markup_script(root, node, 0)?;
+                }
+                for (node, _) in self.take_written_scripts(root) {
+                    let document = self.document.borrow();
+                    let at =
+                        deferred.partition_point(|&other| document.tree_order(other, node).is_lt());
+                    deferred.insert(at, node);
                 }
                 deferred
             } else {
