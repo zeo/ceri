@@ -300,10 +300,11 @@ impl<T> Slab<T> {
             let base = *self.chunks_ptr.get().add(chunk);
             base.add(offset)
         };
-        debug_assert!({
-            let meta = unsafe { (*entry).meta.get() };
-            (meta & (META_ALIVE | META_GEN_MASK)) == (META_ALIVE | expected_gen)
-        });
+        // a handle the collector did not know of must end the page, and not read what is there now
+        let meta = unsafe { (*entry).meta.get() };
+        if (meta & (META_ALIVE | META_GEN_MASK)) != (META_ALIVE | expected_gen) {
+            outlived();
+        }
         entry
     }
 
@@ -473,6 +474,24 @@ impl<T> Slab<T> {
                 false
             }
         });
+    }
+
+    // what was made since a floor and is still there, by index and generation
+    fn young_from(&self, floor: u64) -> Vec<(u32, u32)> {
+        let chunks = unsafe { &*self.chunks.get() };
+        let births = unsafe { &*self.births.get() };
+        let young = unsafe { &*self.young.get() };
+        (young.iter())
+            .filter_map(|&index| {
+                let (chunk, offset) = (index as usize >> CHUNK_SHIFT, index as usize & CHUNK_MASK);
+                let base = chunks[chunk];
+                if base.is_null() || births[chunk][offset] < floor {
+                    return None;
+                }
+                let meta = unsafe { (*base.add(offset)).meta.get() };
+                (meta & META_ALIVE != 0).then_some((index, meta & META_GEN_MASK))
+            })
+            .collect()
     }
 
     fn push_young_born_before(&self, floor: u64, out: &mut Vec<*const Entry<T>>) {
@@ -715,6 +734,12 @@ impl<T> Slab<T> {
         self.live.set(total_live);
         swept
     }
+}
+
+#[cold]
+#[inline(never)]
+fn outlived() -> ! {
+    panic!("a script value outlived what it refers to")
 }
 
 #[inline(always)]
@@ -1487,6 +1512,18 @@ fn worth_it_in_run(id: u16, floor: [u64; 3]) -> bool {
 #[inline]
 pub(super) fn birth_floor(id: u16) -> [u64; 3] {
     heap_for(id).map_or([0; 3], |ptr| unsafe { (*ptr).birth_floor() })
+}
+
+// every object made since a floor, for one that keeps them all; nothing may have been
+// collected in between
+pub(super) fn objects_since(id: u16, floor: [u64; 3]) -> Vec<ObjectHandle> {
+    let Some(heap) = heap_for(id) else {
+        return Vec::new();
+    };
+    let made = unsafe { (*heap).objects.young_from(floor[0]) };
+    made.into_iter()
+        .map(|(index, epoch)| ObjectHandle(pack_handle(id, epoch, index)))
+        .collect()
 }
 
 #[inline]

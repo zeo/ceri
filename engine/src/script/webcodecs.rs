@@ -46,23 +46,6 @@ pub(super) struct WebCodecsInterfaces {
 }
 
 impl WebCodecsInterfaces {
-    pub(super) fn collect_roots(&self, out: &mut Vec<ObjectHandle>) {
-        out.extend([
-            self.encoded_video_chunk.clone(),
-            self.encoded_audio_chunk.clone(),
-            self.video_frame.clone(),
-            self.video_color_space.clone(),
-            self.audio_data.clone(),
-            self.video_decoder.clone(),
-            self.audio_decoder.clone(),
-            self.video_encoder.clone(),
-            self.audio_encoder.clone(),
-            self.image_decoder.clone(),
-            self.image_track_list.clone(),
-            self.image_track.clone(),
-        ]);
-    }
-
     pub(super) fn matching_prototype(
         &self,
         proto: &ObjectHandle,

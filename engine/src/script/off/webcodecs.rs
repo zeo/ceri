@@ -8,8 +8,6 @@ use super::*;
 pub(super) struct WebCodecsInterfaces;
 
 impl WebCodecsInterfaces {
-    pub(super) fn collect_roots(&self, _out: &mut Vec<ObjectHandle>) {}
-
     pub(super) fn matching_prototype(
         &self,
         _proto: &ObjectHandle,

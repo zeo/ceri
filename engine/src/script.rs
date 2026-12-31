@@ -4987,8 +4987,11 @@ impl ScriptRuntime {
         let realm_id = u16::try_from(index + 1).ok()?;
         let buffer_objects = self.intrinsics.buffer_objects.clone();
         let buffer_flags = self.intrinsics.buffer_flags.clone();
-        let (intrinsics, intrinsic_globals, mut tracked) =
+        let floor = heap::birth_floor(self.heap_id);
+        let (intrinsics, intrinsic_globals, tracked) =
             realm::create_intrinsics_for_realm(buffer_objects, buffer_flags);
+        // all of it lasts as long as the realm, whatever holds it there
+        let roots = heap::objects_since(self.heap_id, floor);
         if !self.secure_context {
             intrinsics.remove_secure_members();
         }
@@ -5025,13 +5028,12 @@ impl ScriptRuntime {
         for handle in &tracked {
             handle.borrow_mut().realm = realm_id;
         }
-        intrinsics.collect_roots(&mut tracked);
         let slot = Some((Box::new(intrinsics), GlobalEnv::new(), Box::default()));
         let realm = Some(ExtraRealm {
             isolated,
             global_object: global_object.clone(),
             this_value,
-            roots: tracked,
+            roots,
             retired: false,
         });
         if index == self.extra_realms.len() {

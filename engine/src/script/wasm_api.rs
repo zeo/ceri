@@ -50,22 +50,6 @@ pub(super) struct WasmInterfaces {
 }
 
 impl WasmInterfaces {
-    pub(super) fn collect_roots(&self, out: &mut Vec<ObjectHandle>) {
-        out.extend([
-            self.namespace.clone(),
-            self.abstract_module_source.clone(),
-            self.abstract_module_source_proto.clone(),
-            self.module.clone(),
-            self.instance.clone(),
-            self.memory.clone(),
-            self.table.clone(),
-            self.global.clone(),
-            self.compile_error_prototype.clone(),
-            self.link_error_prototype.clone(),
-            self.runtime_error_prototype.clone(),
-        ]);
-    }
-
     pub(super) fn matching_prototype(
         &self,
         proto: &ObjectHandle,

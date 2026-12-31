@@ -52,10 +52,6 @@ impl Interfaces {
         [&self.source, &self.buffer, &self.list, &self.ranges]
     }
 
-    pub(in crate::script) fn collect_roots(&self, out: &mut Vec<ObjectHandle>) {
-        out.extend(self.prototypes().into_iter().cloned());
-    }
-
     pub(in crate::script) fn matching_prototype(
         &self,
         proto: &ObjectHandle,

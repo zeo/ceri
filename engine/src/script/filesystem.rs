@@ -604,21 +604,7 @@ pub(super) struct FileSystemInterfaces {
     sync_constructor: ObjectHandle,
 }
 
-impl FileSystemInterfaces {
-    pub(super) fn collect_roots(&self, out: &mut Vec<ObjectHandle>) {
-        out.extend(
-            [
-                &self.file,
-                &self.directory,
-                &self.writable,
-                &self.sync,
-                &self.listing,
-                &self.sync_constructor,
-            ]
-            .map(Clone::clone),
-        );
-    }
-}
+impl FileSystemInterfaces {}
 
 const STREAM_MODE: &str = "\u{10ffff}#file stream mode";
 

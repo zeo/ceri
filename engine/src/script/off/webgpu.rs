@@ -9,8 +9,6 @@ use super::*;
 pub(super) struct WebGpuInterfaces;
 
 impl WebGpuInterfaces {
-    pub(super) fn collect_roots(&self, _out: &mut Vec<ObjectHandle>) {}
-
     pub(super) fn matching_prototype(
         &self,
         _proto: &ObjectHandle,

@@ -80,15 +80,6 @@ pub(super) struct MediaRecorderInterfaces {
 }
 
 impl MediaRecorderInterfaces {
-    pub(super) fn collect_roots(&self, out: &mut Vec<ObjectHandle>) {
-        out.extend([
-            self.media_stream.clone(),
-            self.media_stream_track.clone(),
-            self.blob_event.clone(),
-            self.media_recorder.clone(),
-        ]);
-    }
-
     pub(super) fn matching_prototype(
         &self,
         proto: &ObjectHandle,

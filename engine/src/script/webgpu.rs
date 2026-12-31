@@ -61,33 +61,6 @@ pub(super) struct WebGpuInterfaces {
 }
 
 impl WebGpuInterfaces {
-    pub(super) fn collect_roots(&self, out: &mut Vec<ObjectHandle>) {
-        out.extend([
-            self.gpu_instance.clone(),
-            self.gpu.clone(),
-            self.adapter.clone(),
-            self.adapter_info.clone(),
-            self.device.clone(),
-            self.queue.clone(),
-            self.buffer.clone(),
-            self.texture.clone(),
-            self.texture_view.clone(),
-            self.sampler.clone(),
-            self.shader_module.clone(),
-            self.bind_group_layout.clone(),
-            self.pipeline_layout.clone(),
-            self.bind_group.clone(),
-            self.compute_pipeline.clone(),
-            self.render_pipeline.clone(),
-            self.command_encoder.clone(),
-            self.compute_pass_encoder.clone(),
-            self.render_pass_encoder.clone(),
-            self.command_buffer.clone(),
-            self.query_set.clone(),
-            self.canvas_context.clone(),
-        ]);
-    }
-
     pub(super) fn matching_prototype(
         &self,
         proto: &ObjectHandle,

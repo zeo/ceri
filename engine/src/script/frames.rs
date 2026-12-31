@@ -4375,6 +4375,48 @@ mod tests {
     }
 
     #[test]
+    fn all_that_a_frames_window_offers_outlives_collections() {
+        let (mut runtime, _) = page(
+            r#"<iframe id="f" srcdoc="<p>a</p><script>
+            // reads all there is, a few steps deep, and keeps none of it
+            function walk() {
+                const seen = new Set([parent, parent.document]);
+                const visit = (thing, depth) => {
+                    if (Object(thing) !== thing || seen.has(thing)) return;
+                    seen.add(thing);
+                    for (let from = depth < 3 && thing; from; from = Object.getPrototypeOf(from))
+                        for (const name of Reflect.ownKeys(from)) {
+                            let found;
+                            try { found = thing[name] } catch { continue }
+                            visit(found, depth + 1);
+                        }
+                };
+                visit(window, 0);
+                return seen.size;
+            }
+            </script>"></iframe>"#,
+            "",
+        );
+        let mut walk = || {
+            let count = runtime.eval_script_value("f.contentWindow.walk()");
+            runtime.collect_auto();
+            runtime.collect_garbage();
+            // what was freed is taken again
+            runtime
+                .execute("Array.from({ length: 20000 }, (_, i) => ({ i }))")
+                .expect("others");
+            let count = count.expect("a walk").string_value();
+            count.parse::<u32>().expect("a number")
+        };
+        let first = walk();
+        assert!(first > 3000, "{first}");
+        for _ in 0..2 {
+            let again = walk();
+            assert!(again > 3000, "{again}");
+        }
+    }
+
+    #[test]
     fn a_removed_frame_is_freed_whatever_its_scripts_left() {
         for (left, script) in [
             (0, "const a = document.querySelector('p'); a.own = () => a"),
