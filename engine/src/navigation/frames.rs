@@ -2,7 +2,7 @@ use super::{
     Browser, Page, SheetLoader, StyleState, animation_layers, collect_image_sources, page_sheet,
     refresh_stylesheet, size_markers,
 };
-use crate::css::{Shared, Stylesheet};
+use crate::css::Stylesheet;
 use crate::dom::{Document, NodeId};
 use crate::font::FontSet;
 use crate::layout::{ImageLayer, LayoutBox, LayoutDocument, Size, layout_with_state};
@@ -279,15 +279,9 @@ impl Browser {
             None => {
                 crate::css::take_animation_wake();
                 let mut layout = layout_with_state(&document, &styled, viewport, &state);
-                if styled.reads_container_sizes() {
-                    let measured = Shared::from_value(crate::layout::take_layout_containers());
-                    if measured != state.container_sizes {
-                        state.container_sizes = measured;
-                        if styled.has_container_queries() {
-                            layout = layout_with_state(&document, &styled, viewport, &state);
-                        }
-                    }
-                }
+                crate::layout::settle_containers(&styled, &mut state, &mut layout, |state| {
+                    layout_with_state(&document, &styled, viewport, state)
+                });
                 let load = |url: &str| Some(picture(url)?.map(|image| image.natural(1.0)));
                 if size_markers(&layout, &mut state, load) {
                     layout = layout_with_state(&document, &styled, viewport, &state);

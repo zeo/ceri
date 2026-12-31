@@ -2389,17 +2389,12 @@ impl ScriptRuntime {
                 layout = self.run_layout(&inputs, &state);
                 marker_images = Some(state.marker_images.clone());
             }
-            // container queries read sizes from a layout, so a change in them lays out again
-            if inputs.stylesheet.reads_container_sizes() {
-                let measured =
-                    crate::css::Shared::from_value(crate::layout::take_layout_containers());
-                if measured != state.container_sizes {
-                    state.container_sizes = measured;
-                    if inputs.stylesheet.has_container_queries() {
-                        layout = self.run_layout(&inputs, &state);
-                    }
-                }
-            }
+            crate::layout::settle_containers(
+                &inputs.stylesheet,
+                &mut state,
+                &mut layout,
+                |state| self.run_layout(&inputs, state),
+            );
             self.anchor_scroll(&mut state, &mut layout, |state| {
                 self.run_layout(&inputs, state)
             });

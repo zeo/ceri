@@ -7650,17 +7650,11 @@ impl Browser {
                 crate::css::take_animation_wake();
                 crate::css::record_motion();
                 let mut layout = build_layout(&document, stylesheet, viewport, &style_state);
-                // container queries read sizes from a layout, so a change in them lays out once more
-                if stylesheet.reads_container_sizes() {
-                    let measured = Shared::from_value(crate::layout::take_layout_containers());
-                    if measured != style_state.container_sizes {
-                        style_state.container_sizes = measured;
-                        if stylesheet.has_container_queries() {
-                            page.populate_custom_properties(&document, &mut style_state);
-                            layout = build_layout(&document, stylesheet, viewport, &style_state);
-                        }
-                    }
-                }
+                let again = |state: &mut StyleState| {
+                    page.populate_custom_properties(&document, state);
+                    build_layout(&document, stylesheet, viewport, state)
+                };
+                crate::layout::settle_containers(stylesheet, &mut style_state, &mut layout, again);
                 // a marker's picture is known by the layout that draws it, and sizes the next
                 let load = |url: &str| {
                     let Some(base) = self.current_url.as_ref() else {
@@ -23456,6 +23450,26 @@ b</code></pre>
             "worked out {}",
             calls("style: cascade")
         );
+    }
+
+    #[test]
+    fn containers_in_containers_have_their_sizes_by_the_first_read() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                div { container-type: inline-size; width: 300px }
+                b { display: block }
+                @container (min-width: 200px) { #second { width: 150px } }
+                @container (max-width: 150px) { #third { width: 90px } }
+                @container (max-width: 90px) { #fourth { width: 60px } }
+                @container (max-width: 60px) { b { width: 40px } }
+            </style>
+            <div><div id="second"><div id="third"><div id="fourth"><b id="b"></b></div></div></div></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let width = browser.evaluate_script(r#"document.getElementById("b").offsetWidth"#);
+        assert_eq!(width.as_deref(), Ok("40"));
     }
 
     #[test]

@@ -3300,6 +3300,32 @@ pub(crate) fn take_layout_containers() -> std::collections::BTreeMap<NodeId, Con
     CONTAINERS.with(|containers| std::mem::take(&mut *containers.borrow_mut()))
 }
 
+// container queries read sizes from a layout, so one that sizes a container differently lays
+// out again; a container in another one can take a time more for each
+pub(crate) fn settle_containers<Layout>(
+    stylesheet: &Stylesheet,
+    state: &mut StyleState,
+    layout: &mut Layout,
+    mut again: impl FnMut(&mut StyleState) -> Layout,
+) {
+    // a size can depend on itself through a query, and then never settles
+    const MOST: usize = 6;
+    if !stylesheet.reads_container_sizes() {
+        return;
+    }
+    for _ in 0..MOST {
+        let measured = Shared::from_value(take_layout_containers());
+        if measured == state.container_sizes {
+            return;
+        }
+        state.container_sizes = measured;
+        if !stylesheet.has_container_queries() {
+            return;
+        }
+        *layout = again(state);
+    }
+}
+
 pub fn layout_with_state(
     document: &Document,
     stylesheet: &Stylesheet,
