@@ -177,7 +177,8 @@ impl KeptStyles {
             touched.alone.is_empty() && touched.below.is_empty() && written.relisted.is_empty();
         let sheet = std::ptr::from_ref(sheet);
         entries.retain(|&(node, _), slot| {
-            let moving = |(_, _, wake, moving): &MemoizedStyle| *moving || wake.is_some();
+            let moving =
+                |(_, _, wake, moving): &MemoizedStyle| *moving != Moves::Nothing || wake.is_some();
             if moved && slot.as_slice().iter().any(moving) || !untouched && !stands(node) {
                 return false;
             }
@@ -219,6 +220,17 @@ impl Stylesheet {
         node: NodeId,
         state: &StyleState,
     ) -> Option<(Style, f32)> {
+        let (style, font_size, _) = self.computed_with_text(document, node, state)?;
+        Some((*style, font_size))
+    }
+
+    // the same with what the text in it inherits
+    pub(crate) fn computed_with_text(
+        &self,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+    ) -> Option<(Rc<Style>, f32, SharedText)> {
         document.element(node)?;
         let inputs = (std::ptr::from_ref(self), std::ptr::from_ref(state));
         let (environment, zero_font) = (layout_environment(), ZERO_FONT.with(std::cell::Cell::get));
@@ -294,6 +306,6 @@ impl Stylesheet {
             }
             computed = Some(style);
         }
-        computed.map(|style| (*style, font_size))
+        computed.map(|style| (style, font_size, text))
     }
 }

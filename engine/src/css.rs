@@ -16,7 +16,7 @@ mod kept_styles;
 mod lookup;
 mod names_above;
 #[cfg(test)]
-mod random_pages;
+pub(crate) mod random_pages;
 mod rematch;
 mod restyled;
 mod siblings;
@@ -2948,7 +2948,7 @@ fn has_node_transition(state: &StyleState, node: NodeId) -> bool {
 }
 
 // a style worked out under some inputs, with when it next changes and whether it moves
-type MemoizedStyle = (StyleInputs, Rc<Style>, Option<u64>, bool);
+type MemoizedStyle = (StyleInputs, Rc<Style>, Option<u64>, Moves);
 
 // a style and the key it was worked out under; the cascade, the parent's style and the custom
 // properties are held so that their addresses in the key stay theirs
@@ -3944,6 +3944,8 @@ thread_local! {
     // the part of those that read the clock, which a later moment with the same state but
     // another time cannot reuse
     static CLOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // the part that can change what is counted or generated, which most motion does not
+    static CONTENT_MOMENTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn container_queries_asked() -> u64 {
@@ -3952,11 +3954,56 @@ fn container_queries_asked() -> u64 {
 
 pub(crate) fn report_moment() {
     MOMENT_REPORTS.with(|reports| reports.set(reports.get() + 1));
+    CONTENT_MOMENTS.set(CONTENT_MOMENTS.get() + 1);
 }
 
-fn report_clock_read() {
+fn report_clock_read(moves: Moves) {
+    let content = CONTENT_MOMENTS.get();
     report_moment();
+    if moves != Moves::Content {
+        CONTENT_MOMENTS.set(content);
+    }
     CLOCK_READS.with(|reads| reads.set(reads.get() + 1));
+}
+
+// what of an element is in motion
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moves {
+    Nothing,
+    Looks,
+    // what it counts or generates, or a custom property that can tell
+    Content,
+}
+
+impl Moves {
+    // what the reports since some other ones amount to
+    fn since((moments, content): (u64, u64)) -> Self {
+        if CONTENT_MOMENTS.get() != content {
+            return Self::Content;
+        }
+        match moment_reports() == moments {
+            true => Self::Nothing,
+            false => Self::Looks,
+        }
+    }
+}
+
+pub(crate) fn content_moments() -> u64 {
+    CONTENT_MOMENTS.get()
+}
+
+fn moves_content(property: &str) -> bool {
+    const CONTENT: [&str; 8] = [
+        "all",
+        "content",
+        "counter-increment",
+        "counter-reset",
+        "counter-set",
+        "display",
+        "list-style",
+        "quotes",
+    ];
+    CONTENT.contains(&property) || property.starts_with("--")
 }
 
 pub(crate) fn moment_reports() -> u64 {
@@ -3979,15 +4026,22 @@ fn without_reports<T>(work: impl FnOnce() -> T) -> T {
 }
 
 fn note_animation_wake(delay: u64) {
-    report_clock_read();
+    report_clock_read(Moves::Looks);
     ANIMATION_WAKE
         .with(|wake| wake.set(Some(wake.get().map_or(delay, |soonest| soonest.min(delay)))));
 }
 
-// the elements a layout pass sampled motion for, and whether any of it can move a box
-#[derive(Default)]
+// what a layout pass sampled motion for that the next frame can patch into its boxes
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Motion {
-    nodes: BTreeSet<NodeId>,
+    pub(crate) nodes: BTreeSet<NodeId>,
+    // the ::before and ::after of these
+    pub(crate) generated: [BTreeSet<NodeId>; 2],
+    // the outer svg elements that something moves in
+    pub(crate) scenes: BTreeSet<NodeId>,
+    // whether it draws a box elsewhere
+    pub(crate) moves: bool,
+    // it resizes a box, or moves one that others stand around
     relayout: bool,
 }
 
@@ -4008,6 +4062,9 @@ const REPAINT_ONLY: [&str; 9] = [
     "opacity",
 ];
 
+// those that draw a box elsewhere and leave the rest where it is
+const TRANSFORMS: [&str; 4] = ["transform", "translate", "rotate", "scale"];
+
 pub(crate) fn record_motion() {
     MOTION.with(|motion| *motion.borrow_mut() = Some(Motion::default()));
 }
@@ -4016,19 +4073,34 @@ pub(crate) fn push_motion() -> Option<Motion> {
     MOTION.with(|motion| motion.borrow_mut().replace(Motion::default()))
 }
 
-pub(crate) fn pop_motion(outer: Option<Motion>) -> Option<BTreeSet<NodeId>> {
+// none when some of the motion needs a layout
+pub(crate) fn pop_motion(outer: Option<Motion>) -> Option<Motion> {
     MOTION
         .with(|motion| std::mem::replace(&mut *motion.borrow_mut(), outer))
         .filter(|motion| !motion.relayout)
-        .map(|motion| motion.nodes)
 }
 
-// the elements whose motion only repaints them, or none when some motion needs a layout
-pub(crate) fn take_motion() -> Option<BTreeSet<NodeId>> {
+pub(crate) fn take_motion() -> Option<Motion> {
     MOTION
         .with(|motion| motion.borrow_mut().take())
         .filter(|motion| !motion.relayout)
-        .map(|motion| motion.nodes)
+}
+
+// goes on with the record from before an svg element was drawn, in which any motion since is
+// that of the drawing
+pub(crate) fn note_moving_scene(node: NodeId, outer: Option<Motion>) {
+    MOTION.with(|motion| {
+        let mut motion = motion.borrow_mut();
+        let inner = std::mem::replace(&mut *motion, outer).unwrap_or_default();
+        let still = !inner.relayout
+            && inner.nodes.is_empty()
+            && inner.scenes.is_empty()
+            && inner.generated.iter().all(BTreeSet::is_empty);
+        if !still && let Some(motion) = motion.as_mut() {
+            motion.scenes.insert(node);
+            motion.moves |= inner.moves || inner.relayout;
+        }
+    });
 }
 
 thread_local! {
@@ -4057,15 +4129,29 @@ fn is_asked_moving(node: NodeId) -> bool {
     })
 }
 
-fn note_motion<'a>(node: Option<NodeId>, mut properties: impl Iterator<Item = &'a str>) {
-    report_clock_read();
+fn note_motion<'a>(
+    node: NodeId,
+    pseudo: Option<PseudoElement>,
+    properties: impl Iterator<Item = &'a str> + Clone,
+) {
+    report_clock_read(match properties.clone().any(moves_content) {
+        true => Moves::Content,
+        false => Moves::Looks,
+    });
     MOTION.with(|motion| {
         if let Some(motion) = motion.borrow_mut().as_mut() {
-            match node {
-                Some(node) if properties.all(|property| REPAINT_ONLY.contains(&property)) => {
-                    motion.nodes.insert(node);
+            match pseudo {
+                None => motion.nodes.insert(node),
+                Some(PseudoElement::Before) => motion.generated[0].insert(node),
+                Some(PseudoElement::After) => motion.generated[1].insert(node),
+                Some(_) => std::mem::replace(&mut motion.relayout, true),
+            };
+            for property in properties {
+                match property {
+                    _ if REPAINT_ONLY.contains(&property) => {}
+                    _ if TRANSFORMS.contains(&property) => motion.moves = true,
+                    _ => motion.relayout = true,
                 }
-                _ => motion.relayout = true,
             }
         }
     });
@@ -9877,7 +9963,7 @@ fn has_anchors(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Vec<Ha
     anchors
 }
 
-fn next_identity() -> u64 {
+pub(crate) fn next_identity() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -14236,8 +14322,8 @@ impl Stylesheet {
                 note_animation_wake(delay);
             }
             // a style is only moving through what it sampled of motion, which reads the clock
-            if moving {
-                report_clock_read();
+            if moving != Moves::Nothing {
+                report_clock_read(moving);
             }
             return style;
         }
@@ -14347,7 +14433,7 @@ impl Stylesheet {
                 };
                 STYLE_MEMO.with(|memo| {
                     if let Some(memo) = memo.borrow_mut().as_mut() {
-                        let item = (inputs, shared.clone(), None, false);
+                        let item = (inputs, shared.clone(), None, Moves::Nothing);
                         match memo.entries.entry(key) {
                             std::collections::hash_map::Entry::Occupied(mut entry) => {
                                 entry.get_mut().push(item);
@@ -14362,7 +14448,7 @@ impl Stylesheet {
             }
         }
         let outer = ANIMATION_WAKE.with(std::cell::Cell::take);
-        let reported = moment_reports();
+        let reported = (moment_reports(), content_moments());
         let mut shareable = cascade_key.is_some();
         let style = self.compute_style_with(
             &context,
@@ -14386,7 +14472,7 @@ impl Stylesheet {
             zero_font,
             container: input_container,
         };
-        let moving = moment_reports() != reported;
+        let moving = Moves::since(reported);
         let wake = ANIMATION_WAKE.with(|current| current.replace(outer));
         if let Some(delay) = wake {
             note_animation_wake(delay);
@@ -14405,7 +14491,7 @@ impl Stylesheet {
                     }
                 }
                 if shareable
-                    && !moving
+                    && moving == Moves::Nothing
                     && wake.is_none()
                     && let Some((hash, ckey)) = cascade_key
                 {
@@ -14870,7 +14956,7 @@ impl Stylesheet {
         {
             let range = (node, AnimatableProperty::FIRST)..=(node, AnimatableProperty::LAST);
             for ((_, property), active) in state.transitions.range(range) {
-                note_motion(own, std::iter::once(property.name()));
+                note_motion(node, None, std::iter::once(property.name()));
                 let Some(value) = active.value(self, document, *property, state.clock) else {
                     continue;
                 };
@@ -14922,7 +15008,8 @@ impl Stylesheet {
             // reading the clock and a layout of it can stand from one frame to the next
             if let Some(wake) = effect.next_change(state.clock) {
                 note_motion(
-                    own,
+                    node,
+                    pseudo,
                     effect.tracks.iter().map(|track| track.property.as_str()),
                 );
                 note_animation_wake(wake);

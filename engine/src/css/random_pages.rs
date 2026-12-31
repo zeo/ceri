@@ -2,7 +2,7 @@
 
 use crate::navigation::{Browser, ResourceBundle};
 
-pub(super) fn page(body: &str) -> Browser {
+pub(crate) fn page(body: &str) -> Browser {
     let mut resources = ResourceBundle::default();
     // the text of a sheet stays as it was when script writes into it
     let reset = "body { margin: 0 } head, style { display: none !important }";
@@ -17,22 +17,22 @@ pub(super) fn page(body: &str) -> Browser {
     browser
 }
 
-pub(super) struct Dice(pub(super) u64);
+pub(crate) struct Dice(pub(crate) u64);
 
 impl Dice {
-    pub(super) fn below(&mut self, sides: usize) -> usize {
+    pub(crate) fn below(&mut self, sides: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 % sides as u64) as usize
     }
 
-    pub(super) fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+    pub(crate) fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
         from[self.below(from.len())]
     }
 }
 
-pub(super) const STYLES: &str = "(() => {
+pub(crate) const STYLES: &str = "(() => {
     const seen = [];
     const read = (node, pseudo) => {
         const style = getComputedStyle(node, pseudo);
@@ -49,14 +49,14 @@ pub(super) const STYLES: &str = "(() => {
     return seen.join('\\n');
 })()";
 
-pub(super) const BOXES: &str =
+pub(crate) const BOXES: &str =
     "Array.from(document.querySelectorAll('body, main, main *'), node => {
     const { x, y, width, height } = node.getBoundingClientRect();
     return [node.id || node.localName, x, y, width, height].join(' ');
 }).join('\\n')";
 
 // looks at a new page, on a thread that keeps nothing of the others
-pub(super) fn on_a_fresh_page<Seen: Send + 'static>(
+pub(crate) fn on_a_fresh_page<Seen: Send + 'static>(
     html: String,
     look: impl FnOnce(&mut Browser) -> Seen + Send + 'static,
 ) -> Seen {

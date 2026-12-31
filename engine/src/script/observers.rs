@@ -171,8 +171,8 @@ pub(super) struct ObserverRecord {
     queue: Vec<Value>,
     removed: BTreeMap<NodeId, crate::hashing::HashSet<NodeId>>,
     intersection: IntersectionConfig,
-    // the layout every observed element was last looked at in
-    looked: Weak<LayoutDocument>,
+    // the layouts every observed element was last looked at in, that of the page first
+    looked: Vec<Option<u64>>,
 }
 
 impl ObserverRecord {
@@ -322,7 +322,7 @@ impl ScriptRuntime {
                 queue: Vec::new(),
                 removed: BTreeMap::new(),
                 intersection,
-                looked: Weak::new(),
+                looked: Vec::new(),
             },
         );
         Ok(Value::Object(object))
@@ -582,13 +582,13 @@ impl ScriptRuntime {
                             && old != new
                         {
                             record.observations[index] = observation;
-                            record.looked = Weak::new();
+                            record.looked.clear();
                         }
                     }
                     (Some(_), _) => {}
                     (None, _) => {
                         record.observations.push(observation);
-                        record.looked = Weak::new();
+                        record.looked.clear();
                     }
                 }
                 record.held = record.object.upgrade();
@@ -947,24 +947,36 @@ impl ScriptRuntime {
         self.drain_microtasks()
     }
 
-    // whether an observer may find something new: what it reports follows from the layout alone,
-    // but for the elements of a frame, which has a layout of its own
+    // whether an observer may find something new: what it reports follows from the layout of the
+    // page and those of the frames that hold what it observes, and sizes stay as they were where
+    // something only moves
     fn looks_again(&mut self, id: u32) -> bool {
-        let layout = self.measure_layout();
         let record = &self.observers[&id];
-        if layout
-            .as_ref()
-            .is_some_and(|layout| std::ptr::eq(record.looked.as_ptr(), Rc::as_ptr(layout)))
-        {
+        let sizes = record.kind == ObserverKind::Resize;
+        let mut owners = crate::hashing::HashSet::default();
+        let framed: Vec<NodeId> = (record.observations.iter().map(Observation::node))
+            .filter(|&node| {
+                self.frame_of_node(node)
+                    .is_some_and(|owner| owners.insert(owner))
+            })
+            .collect();
+        let layout = |runtime: &Self| {
+            let measured = runtime.measure()?;
+            Some(match sizes {
+                true => measured.sized,
+                false => measured.placed,
+            })
+        };
+        let mut layouts = vec![layout(self)];
+        for node in framed {
+            layouts.push(self.in_frame(node, |runtime| layout(runtime)).flatten());
+        }
+        let Some(record) = self.observers.get_mut(&id) else {
             return false;
-        }
-        let framed = (record.observations.iter())
-            .any(|observation| self.frame_of_node(observation.node()).is_some());
-        let looked = layout.filter(|_| !framed);
-        if let Some(record) = self.observers.get_mut(&id) {
-            record.looked = looked.as_ref().map(Rc::downgrade).unwrap_or_default();
-        }
-        true
+        };
+        let known = record.looked == layouts;
+        record.looked = layouts;
+        !known
     }
 
     fn observed_sizes(&mut self, node: NodeId) -> ResizeSizes {
@@ -1011,7 +1023,7 @@ impl ScriptRuntime {
         let record = self.observers.get_mut(&id).unwrap();
         record.observations = observations;
         if skipped {
-            record.looked = Weak::new();
+            record.looked.clear();
         }
         (shallowest, skipped)
     }
@@ -1031,6 +1043,7 @@ impl ScriptRuntime {
             }
             let mut shallowest = usize::MAX;
             let mut skipped = false;
+            let whole = self.sizes_only.replace(true);
             let mut layout = self.with_pinned_measure(|rt| {
                 ids.retain(|&id| {
                     let (level, deferred) = rt.gather_resizes(id, depth);
@@ -1043,6 +1056,7 @@ impl ScriptRuntime {
                     .map(Rc::downgrade)
                     .unwrap_or_default()
             });
+            self.sizes_only.set(whole);
             if ids.is_empty() {
                 if skipped {
                     self.resize_retry = Some(self.clock.saturating_add(self.frame_interval));

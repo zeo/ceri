@@ -1,3 +1,5 @@
+mod moving;
+
 use crate::bidi::{
     BidiClass, bidi_class, first_strong_direction, mirrored, resolve_levels, resolve_levels_chars,
     visual_order,
@@ -27,6 +29,10 @@ use crate::range::RangeBounds;
 use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+
+#[cfg(feature = "recheck")]
+pub(crate) use moving::assert_patched;
+pub(crate) use moving::{forget_drawn, repaint_motion};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Size {
@@ -21585,9 +21591,9 @@ impl<'a> CounterWalk<'a> {
             self.quote_depth = walked.quote_depth;
             return;
         }
-        let reported = crate::css::moment_reports();
+        let reported = crate::css::content_moments();
         self.walk(node, depth, parent, lang);
-        if crate::css::moment_reports() != reported {
+        if crate::css::content_moments() != reported {
             self.kept.walked.remove(&node);
             return;
         }
@@ -39870,174 +39876,6 @@ pub(crate) fn resolve_edges(edges: Edges, containing_width: f32, font_size: f32)
     }
 }
 
-// a frame that only moves the clock keeps the boxes of the last layout when every element in
-// motion animates paint-only properties; it gives up when a box did not take those values from
-// its own style, which leaves a full layout to get it right
-pub(crate) fn repaint_motion(
-    document: &Document,
-    stylesheet: &Stylesheet,
-    viewport: Size,
-    [last_state, next_state]: [&StyleState; 2],
-    (nodes, last): (&std::collections::BTreeSet<NodeId>, &LayoutDocument),
-) -> Option<LayoutDocument> {
-    if (stylesheet.has_style_container_queries()
-        && last_state.custom_properties != next_state.custom_properties)
-        || !crate::css::Stylesheet::active_overlay_transitions(last_state).is_empty()
-        || !crate::css::Stylesheet::active_overlay_transitions(next_state).is_empty()
-    {
-        return None;
-    }
-    let _viewport_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
-        viewport,
-        root_font_size: 16.0,
-        root_line_height: crate::css::INITIAL_LINE_HEIGHT,
-        zoom: None,
-    });
-    let (root_font, root_line_height) = {
-        let _styles = crate::css::memoize_styles();
-        root_metrics(document, stylesheet, viewport, next_state)
-    };
-    let _root_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
-        viewport,
-        root_font_size: root_font,
-        root_line_height,
-        zoom: None,
-    });
-    let mut styles: HashMap<NodeId, Box<Style>> = HashMap::default();
-    {
-        let _styles = crate::css::memoize_styles();
-        for &node in nodes {
-            // their backgrounds reach the canvas, which a box patch does not
-            if document
-                .element(node)
-                .is_none_or(|element| matches!(element.name.as_str(), "html" | "body"))
-            {
-                return None;
-            }
-            let (last_style, _) = stylesheet.computed_style(document, node, last_state)?;
-            styles.insert(node, Box::new(last_style));
-        }
-    }
-    // the wake belongs to the frame drawn now, not the last one
-    crate::css::take_animation_wake();
-    let mut moved: HashMap<NodeId, Box<(Style, Style, f32)>> = HashMap::default();
-    {
-        let _styles = crate::css::memoize_styles();
-        for (node, last_style) in styles {
-            let (next_style, font_size) = stylesheet.computed_style(document, node, next_state)?;
-            moved.insert(node, Box::new((*last_style, next_style, font_size)));
-        }
-    }
-    let mut ancestors = crate::hashing::HashSet::default();
-    for &node in moved.keys() {
-        ancestors.extend(document.ancestors(node));
-    }
-    let mut next = last.clone();
-    patch_motion(&mut next.root, document, &moved, &ancestors).then_some(next)
-}
-
-fn patch_motion(
-    layout: &mut LayoutBox,
-    document: &Document,
-    moved: &HashMap<NodeId, Box<(Style, Style, f32)>>,
-    ancestors: &crate::hashing::HashSet<NodeId>,
-) -> bool {
-    layout.cached_extent.clear();
-    // a field moves only when it holds what the last style gives it
-    fn swap<T: PartialEq>(field: &mut T, [last, next]: [T; 2]) -> bool {
-        if *field == last {
-            *field = next;
-            true
-        } else {
-            last == next
-        }
-    }
-    if let Some(entry) = moved.get(&layout.node)
-        && document
-            .element(layout.node)
-            .is_some_and(|element| element.name == layout.tag)
-    {
-        let (last, next, font_size) = (&entry.0, &entry.1, &entry.2);
-        let styles = [last, next];
-        let width = layout.rect.width;
-        let widths = layout.border.widths;
-        let shadows = styles.map(|style| resolve_shadows(style.shadows, width, *font_size));
-        // inline fragments draw no shadows
-        let shadows_moved = if layout.inline {
-            shadows[0] == shadows[1]
-        } else {
-            swap(&mut layout.shadows, shadows)
-        };
-        // block, flex and grid children inherit opacity 1.0 unless wrapped as ::text or table parts
-        let opacity_moved = if last.opacity == next.opacity {
-            true
-        } else if !layout.inline
-            && layout.opacity == last.opacity
-            && !matches!(
-                layout.tag.as_str(),
-                "table" | "thead" | "tbody" | "tfoot" | "tr"
-            )
-            && !layout.children.iter().any(|child| child.tag == "::text")
-        {
-            layout.opacity = next.opacity;
-            layout.creates_stacking_context = creates_stacking_context(next) || next.opacity < 1.0;
-            layout.preserve_3d = preserves_3d(next, next.opacity);
-            true
-        } else {
-            false
-        };
-        let moved = layout.control.is_none()
-            && last.mix_blend_mode == next.mix_blend_mode
-            && last.isolate == next.isolate
-            && last.contain == next.contain
-            && last.will_change == next.will_change
-            && last.anchor == next.anchor
-            && last.transform == next.transform
-            && last.translate == next.translate
-            && last.translate_property == next.translate_property
-            && last.rotate_property == next.rotate_property
-            && last.scale_property == next.scale_property
-            && last.motion_path == next.motion_path
-            && shadows_moved
-            && opacity_moved
-            && swap(&mut layout.background, styles.map(|style| style.background))
-            && swap(&mut layout.backgrounds, styles.map(Style::layers))
-            && swap(
-                &mut layout.border,
-                styles.map(|style| BoxBorder {
-                    widths,
-                    ..BoxBorder::of(style)
-                }),
-            )
-            && swap(&mut layout.outline, styles.map(box_outline));
-        if !moved {
-            return false;
-        }
-    }
-    // leave subtrees with no moving node shared so damage skips them by pointer identity
-    let mut visited_child = false;
-    for child in &mut layout.children {
-        if child.tag.starts_with("::")
-            || (!moved.contains_key(&child.node) && !ancestors.contains(&child.node))
-        {
-            continue;
-        }
-        visited_child = true;
-        if !patch_motion(Rc::make_mut(child), document, moved, ancestors) {
-            return false;
-        }
-    }
-    if visited_child {
-        let flags = child_flags(&layout.children);
-        layout.has_stacking_descendant = flags.has_stacking_descendant;
-        layout.has_blend_descendant = flags.has_blend_descendant;
-        layout.has_blend_subtree =
-            layout.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
-    }
-    true
-}
-
-// rem resolves against the root element font size, which itself may only use absolute units
 // the root element's font size and line height, which rem and rlh measure
 pub(crate) fn root_metrics(
     document: &Document,
@@ -40807,6 +40645,8 @@ fn build_svg_scene_cached(
     }
     let moment_before = crate::css::moment_reports();
     let reads_before = crate::svg::reference_reads();
+    // whatever moves in it, drawing it again is all that takes
+    let around = crate::css::push_motion();
     let scene = Rc::new(crate::svg::build_with_foreign(
         document,
         node,
@@ -40816,6 +40656,7 @@ fn build_svg_scene_cached(
         Some(&foreign_layout),
         &pictures,
     ));
+    crate::css::note_moving_scene(node, around);
     let had_ref_reads = crate::svg::reference_reads() != reads_before;
     if crate::css::moment_reports() == moment_before {
         SVG_SCENE_CACHE.with(|cell| {
@@ -48306,8 +48147,8 @@ mod tests {
         );
         crate::css::record_motion();
         let initial = layout_with_state(&document, &stylesheet, viewport, &start_state);
-        let nodes = crate::css::take_motion().expect("opacity animation should be repaint-only");
-        assert!(nodes.contains(&badge));
+        let motion = crate::css::take_motion().expect("opacity animation should be repaint-only");
+        assert!(motion.nodes.contains(&badge) && !motion.moves);
         let mid_state = StyleState {
             clock: 500,
             ..start_state.clone()
@@ -48317,7 +48158,7 @@ mod tests {
             &stylesheet,
             viewport,
             [&start_state, &mid_state],
-            (&nodes, &initial),
+            (&motion, &initial),
         )
         .expect("opacity motion should patch without full relayout");
         let fresh = layout_afresh(&document, &stylesheet, viewport, &mid_state);

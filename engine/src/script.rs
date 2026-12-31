@@ -1828,6 +1828,8 @@ pub struct ScriptRuntime {
     // set while a pass that runs no script reads many boxes, so each read takes the last
     // measurement as it is instead of building the style state again to check it
     measure_pinned: Cell<bool>,
+    // a pass that asks for sizes alone, which hold while boxes only move
+    sizes_only: Cell<bool>,
     // elements that skip their contents for being out of view, but were measured by a script
     revealed: RefCell<crate::css::Shared<std::collections::BTreeSet<NodeId>>>,
     // set while a frame's own document stands in for the page's
@@ -2157,6 +2159,12 @@ pub struct ScriptRuntime {
     // what the last look at resized and visible elements took, which bounds how often they
     // are looked at while tasks keep coming
     observers_took: std::time::Duration,
+    // when the observers of a window next look, once a turn came too soon after the last frame
+    observers_due: Option<u64>,
+    observed_at: Option<u64>,
+    // when the lazy images were last looked for, and when they are to be once more
+    lazy_looked: Option<u64>,
+    lazy_due: Option<u64>,
     resize_retry: Option<u64>,
     fonts_ready: Option<PromiseHandle>,
     font_loading: Option<fontfaces::LoadCycle>,
@@ -3514,6 +3522,7 @@ impl ScriptRuntime {
             layout_inputs: None,
             measured: RefCell::new(None),
             measure_pinned: Cell::new(false),
+            sizes_only: Cell::new(false),
             revealed: RefCell::default(),
             in_frame_view: false,
             frame_unrendered: false,
@@ -3739,6 +3748,10 @@ impl ScriptRuntime {
             font_sheet_faces: RefCell::new(Vec::new()),
             font_requests: Vec::new(),
             observers_took: std::time::Duration::ZERO,
+            observers_due: None,
+            observed_at: None,
+            lazy_looked: None,
+            lazy_due: None,
             resize_retry: None,
             fonts_ready: None,
             font_loading: None,
@@ -6897,6 +6910,13 @@ impl ScriptRuntime {
             .map(|task| task.due.saturating_sub(self.clock))
             .chain(self.resize_retry.map(|due| due.saturating_sub(self.clock)))
             .chain(
+                [self.observers_due, self.lazy_due]
+                    .into_iter()
+                    .flatten()
+                    .filter(|_| self.visible)
+                    .map(|due| due.saturating_sub(self.clock)),
+            )
+            .chain(
                 self.content_worlds
                     .iter()
                     .filter_map(|world| world.runtime.next_task_delay()),
@@ -7513,14 +7533,24 @@ impl ScriptRuntime {
             } else {
                 None
             };
-            if let Some(frame) = waiting {
+            // and timers and messages can come many times a frame, for which one look will do
+            let next = self
+                .observed_at
+                .map(|at| at.saturating_add(self.frame_interval));
+            let soon = next.filter(|&due| one_frame && next_frame.is_none() && self.clock < due);
+            self.observers_due = soon.filter(|_| waiting.is_none() && !self.observers.is_empty());
+            if let Some(frame) = waiting.or(soon) {
                 if let Some(retry) = &mut self.resize_retry {
                     *retry = (*retry).max(frame);
                 }
             } else {
+                self.observed_at = Some(self.clock);
                 self.run_layout_observers()?;
             }
-            self.start_lazy_images();
+            match soon {
+                Some(due) => self.lazy_due = self.lazy_due.map(|other| other.max(due)),
+                None => self.start_lazy_images(),
+            }
         }
         self.observers_took = observed.elapsed();
         let _profile = crate::profile::scope("script: workers");
@@ -20033,6 +20063,7 @@ impl ScriptRuntime {
             layout_inputs: _,
             measured: _,
             measure_pinned: _,
+            sizes_only: _,
             revealed: _,
             in_frame_view: _,
             frame_unrendered: _,
@@ -20242,6 +20273,10 @@ impl ScriptRuntime {
             font_sheet_faces: _,
             font_requests: _,
             observers_took: _,
+            observers_due: _,
+            observed_at: _,
+            lazy_looked: _,
+            lazy_due: _,
             resize_retry: _,
             fonts_ready: _,
             font_loading: _,

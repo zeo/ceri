@@ -583,6 +583,8 @@ impl ScriptRuntime {
 
     // starts the lazy images now within reach of the viewport; one with no box never loads
     pub(super) fn start_lazy_images(&mut self) {
+        // how often a window looks while something scrolls or moves
+        const PACE: u64 = 100;
         let mut deferred: Vec<NodeId> = self
             .image_loads
             .iter()
@@ -590,8 +592,15 @@ impl ScriptRuntime {
             .map(|(&node, _)| node)
             .collect();
         if deferred.is_empty() {
+            self.lazy_due = None;
             return;
         }
+        let next = self.lazy_looked.map(|at| at.saturating_add(PACE));
+        self.lazy_due = next.filter(|&due| self.page_time.live && self.clock < due);
+        if self.lazy_due.is_some() {
+            return;
+        }
+        self.lazy_looked = Some(self.clock);
         // in the order the elements were made, so their loads report in a stable order
         deferred.sort_unstable();
         let near: Vec<NodeId> = self.with_pinned_measure(|runtime| {

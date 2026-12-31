@@ -3021,8 +3021,8 @@ impl OverlayScrollbars {
 struct CachedLayout {
     key: LayoutKey,
     layout: Rc<LayoutDocument>,
-    // the elements in motion, when all of it only repaints them
-    motion: Option<BTreeSet<NodeId>>,
+    // what is in motion, when the next frame of it can be patched in
+    motion: Option<crate::css::Motion>,
     // shared by layouts that differ only in where their scrollers are scrolled to
     generation: u64,
 }
@@ -5104,6 +5104,12 @@ impl Browser {
         self.page
             .as_ref()
             .is_some_and(|page| !page.layout_inputs.borrow().extras.transitions.is_empty())
+    }
+
+    // the layout a script's read of a box would find
+    #[cfg(test)]
+    pub(crate) fn measured_layout(&self) -> Option<Rc<LayoutDocument>> {
+        self.page.as_ref()?.runtime.measure_layout()
     }
 
     // settles what the styles of this frame set in motion and tells the page's script of it,
@@ -7596,6 +7602,7 @@ impl Browser {
             return Ok((layout, true));
         }
         page.populate_custom_properties(&document, &mut style_state);
+        let sheet_id = SheetIdentity::of(stylesheet);
         let repainted = self.layout_cache.borrow().as_ref().and_then(|cached| {
             let last = &cached.key;
             let clock = last.state.clock;
@@ -7606,7 +7613,15 @@ impl Browser {
                 && last.scale == key.scale
                 && last.selections == key.selections
                 && last.state.eq_ignoring_clock(&key.state);
-            let nodes = cached.motion.as_ref().filter(|_| clock_only)?;
+            let motion = cached.motion.as_ref().filter(|_| clock_only)?;
+            // a read of this very moment has patched it in already
+            if let Some((boxes, wake_at)) = page.runtime.boxes_in_motion(&sheet_id, &style_state) {
+                let layout = LayoutDocument {
+                    root: boxes.root.clone(),
+                    ..(*cached.layout).clone()
+                };
+                return Some((Rc::new(layout), cached.motion.clone(), wake_at));
+            }
             let last_state = StyleState {
                 clock,
                 ..style_state.clone()
@@ -7616,16 +7631,24 @@ impl Browser {
                 stylesheet,
                 viewport,
                 [&last_state, &style_state],
-                (nodes, &cached.layout),
+                (motion, &cached.layout),
             )
-            .map(|layout| (layout, cached.motion.clone()))
+            .map(|layout| {
+                let wake_at = crate::css::take_animation_wake()
+                    .map(|delay| style_state.clock.saturating_add(delay));
+                let layout = Rc::new(layout);
+                (page.runtime).adopt_motion(&sheet_id, &style_state, (&layout, wake_at));
+                (layout, cached.motion.clone(), wake_at)
+            })
         });
-        if let Some((layout, motion)) = repainted {
-            page.animation_wake.set(
-                crate::css::take_animation_wake()
-                    .map(|delay| style_state.clock.saturating_add(delay)),
-            );
-            let layout = Rc::new(layout);
+        #[cfg(feature = "recheck")]
+        if let Some((layout, ..)) = &repainted {
+            let fresh =
+                crate::layout::layout_with_state(&document, stylesheet, viewport, &style_state);
+            crate::layout::assert_patched(layout, &fresh);
+        }
+        if let Some((layout, motion, wake_at)) = repainted {
+            page.animation_wake.set(wake_at);
             *self.layout_cache.borrow_mut() = Some(CachedLayout {
                 key,
                 layout: layout.clone(),
@@ -7636,7 +7659,6 @@ impl Browser {
             return Ok((layout, false));
         }
         // a script that read a box since the document last changed has made this layout already
-        let sheet_id = SheetIdentity::of(stylesheet);
         let measured = page
             .runtime
             .measured_layout(sheet_id.clone(), &mut style_state)
@@ -7749,6 +7771,7 @@ impl Browser {
     fn rest_layout_caches(&self) {
         self.last_full_layout.set(None);
         crate::layout::forget_kept_answers();
+        crate::layout::forget_drawn();
         crate::css::forget_custom_property_passes();
         if let Some(page) = self.page.as_ref() {
             self.stylesheet(page).forget_cascades();

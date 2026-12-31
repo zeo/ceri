@@ -91,6 +91,9 @@ pub(super) struct MeasuredLayout {
     checked: u64,
     // how often the page's own fonts had changed
     faces: u64,
+    // told apart by these, the first of which is the same where something only moved since
+    pub(super) sized: u64,
+    pub(super) placed: u64,
     // the sheet it was styled by, which devtools can replace while the document stays
     stylesheet: crate::navigation::SheetIdentity,
     state: StyleState,
@@ -100,8 +103,8 @@ pub(super) struct MeasuredLayout {
     holds_until: Option<u64>,
     // when the next animation step or tick is due, even if transitions also run
     wake_at: Option<u64>,
-    // elements whose motion only repaints them, so frame layout keeps repaint_motion active
-    motion: Option<std::collections::BTreeSet<NodeId>>,
+    // what is in motion, where its next frame can be patched in
+    motion: Option<crate::css::Motion>,
     // boxes are painted otherwise since this layout was built
     paint_dirty: bool,
     sizes_dirty: bool,
@@ -112,6 +115,17 @@ pub(super) struct MeasuredLayout {
 }
 
 impl MeasuredLayout {
+    // puts the next moment of the same boxes in place of the last
+    fn show(&mut self, layout: Rc<LayoutDocument>) {
+        self.layout = layout;
+        self.boxes = RefCell::new(BoxCache::default());
+        self.lines = RefCell::default();
+        self.placed = crate::css::next_identity();
+        // what a drawing holds can also grow
+        if (self.motion.as_ref()).is_some_and(|motion| !motion.scenes.is_empty()) {
+            self.sized = self.placed;
+        }
+    }
     fn lookup_boxes(&self, document: &Document, node: NodeId) -> Vec<BoxGeometry> {
         let mut cache = self.boxes.borrow_mut();
         if let Some(found) = cache.found.get(&node) {
@@ -1903,11 +1917,7 @@ pub(super) fn camel_case(property: &str) -> String {
 }
 
 // the layout a script's read of a box last made, together with its wake time and repaint-only motion
-pub(crate) type MeasuredFrame = (
-    Rc<LayoutDocument>,
-    Option<u64>,
-    Option<std::collections::BTreeSet<NodeId>>,
-);
+pub(crate) type MeasuredFrame = (Rc<LayoutDocument>, Option<u64>, Option<crate::css::Motion>);
 
 #[cfg_attr(debug_assertions, inline(never))]
 fn parent_display(
@@ -2207,6 +2217,62 @@ impl ScriptRuntime {
         repainted
     }
 
+    // takes the last measured layout on to the clock as it is now where only transforms move, and
+    // says whether it could
+    fn follow_motion_of_boxes(&self, inputs: &LayoutInputs, state: &StyleState) -> bool {
+        let document = self.document.borrow();
+        let mut measured = self.measured.borrow_mut();
+        let Some(last) = measured.as_mut().filter(|last| {
+            !last.sizes_dirty
+                && last.version == document.version()
+                && last.stylesheet == crate::navigation::SheetIdentity::of(&inputs.stylesheet)
+                && last.state.eq_for_measured(state)
+        }) else {
+            return false;
+        };
+        let Some(motion) = last.motion.as_ref().filter(|motion| motion.moves) else {
+            return false;
+        };
+        let viewport = Size {
+            width: self.viewport.width,
+            height: self.viewport.height,
+        };
+        let _fonts = self.viewport_fonts();
+        let mut now = state.clone();
+        inputs
+            .stylesheet
+            .populate_custom_properties(&document, &mut now);
+        let before = StyleState {
+            clock: last.state.clock,
+            ..now.clone()
+        };
+
+        let outer = crate::css::take_animation_wake();
+        let layout = crate::layout::repaint_motion(
+            &document,
+            &inputs.stylesheet,
+            viewport,
+            [&before, &now],
+            (motion, &last.layout),
+        );
+        let wake = crate::css::take_animation_wake();
+        crate::css::restore_animation_wake(outer.into_iter().chain(wake).min());
+        let Some(layout) = layout else {
+            return false;
+        };
+        #[cfg(feature = "recheck")]
+        {
+            let mut fresh = self.run_layout(inputs, state);
+            fresh.finish_scroll();
+            crate::layout::assert_patched(&layout, &fresh);
+        }
+        last.state.clock = state.clock;
+        last.wake_at = wake.map(|delay| state.clock.saturating_add(delay));
+        last.holds_until = last.wake_at.filter(|_| state.transitions.is_empty());
+        last.show(Rc::new(layout));
+        true
+    }
+
     pub(super) fn viewport_fonts(&self) -> Option<crate::font::ActiveFonts> {
         self.layout_inputs.as_ref().map(|inputs| {
             crate::font::use_fonts(
@@ -2367,8 +2433,11 @@ impl ScriptRuntime {
             let held = measured
                 .holds_until
                 .is_some_and(|until| (measured.state.clock..until).contains(&state.clock));
-            // repaint-only motion never moves or resizes boxes, so geometry stays valid
-            let paint_only = measured.motion.is_some();
+            // motion that draws no box elsewhere leaves the geometry as it is, and one that only
+            // does that leaves the sizes
+            let paint_only = measured.motion.as_ref().is_some_and(|motion| {
+                !motion.moves || self.sizes_only.get() && motion.scenes.is_empty()
+            });
             measured.sizes_dirty
                 || measured.version != version
                 || measured.stylesheet != stylesheet
@@ -2400,19 +2469,9 @@ impl ScriptRuntime {
                 measured.boxes = RefCell::new(BoxCache::default());
                 measured.lines = RefCell::default();
                 measured.layout = Rc::new(layout);
+                measured.placed = crate::css::next_identity();
             }
             return std::cell::Ref::filter_map(self.measured.borrow(), Option::as_ref).ok();
-        }
-        if stale && let Some(measured) = self.measured.borrow().as_ref() {
-            crate::profile::count(if measured.version != version {
-                "measure: again, document changed"
-            } else if measured.stylesheet != stylesheet {
-                "measure: again, sheet changed"
-            } else if measured.state.eq_for_measured(&state) {
-                "measure: again, clock moved under a timed layout"
-            } else {
-                "measure: again, state changed"
-            });
         }
         if stale {
             drop(inputs);
@@ -2420,6 +2479,20 @@ impl ScriptRuntime {
             let mut marker_images = None;
             let inputs = inputs_cell.borrow();
             let mut state = self.layout_state(&inputs);
+            if self.follow_motion_of_boxes(&inputs, &state) {
+                return std::cell::Ref::filter_map(self.measured.borrow(), Option::as_ref).ok();
+            }
+            if let Some(measured) = self.measured.borrow().as_ref() {
+                crate::profile::count(if measured.version != version {
+                    "measure: again, document changed"
+                } else if measured.stylesheet != stylesheet {
+                    "measure: again, sheet changed"
+                } else if measured.state.eq_for_measured(&state) {
+                    "measure: again, clock moved under a timed layout"
+                } else {
+                    "measure: again, state changed"
+                });
+            }
             let reported = crate::css::clock_reads();
             let outer_wake = crate::css::take_animation_wake();
             let outer_motion = crate::css::push_motion();
@@ -2449,6 +2522,8 @@ impl ScriptRuntime {
                 stamp: self.document.borrow().change_stamp(),
                 checked: stylesheet.sheet().last_check(),
                 faces: inputs.fonts.web_face_changes(),
+                sized: crate::css::next_identity(),
+                placed: crate::css::next_identity(),
                 stylesheet,
                 timeless: crate::css::clock_reads() == reported && state.transitions.is_empty(),
                 holds_until: wake_at.filter(|_| state.transitions.is_empty()),
@@ -2577,7 +2652,7 @@ impl ScriptRuntime {
         state: StyleState,
         timeless: bool,
         wake_at: Option<u64>,
-        motion: Option<std::collections::BTreeSet<NodeId>>,
+        motion: Option<crate::css::Motion>,
         layout: Rc<LayoutDocument>,
     ) {
         if state.viewport_width != self.viewport.width
@@ -2596,6 +2671,8 @@ impl ScriptRuntime {
             stamp: self.document.borrow().change_stamp(),
             checked: stylesheet.sheet().last_check(),
             faces,
+            sized: crate::css::next_identity(),
+            placed: crate::css::next_identity(),
             stylesheet,
             timeless,
             holds_until,
@@ -2608,6 +2685,50 @@ impl ScriptRuntime {
             lines: RefCell::default(),
             layout,
         });
+    }
+
+    // the boxes of the last measured layout and when they next change by themselves, where it is
+    // of the state's own moment and of a page in motion
+    pub(crate) fn boxes_in_motion(
+        &self,
+        stylesheet: &crate::navigation::SheetIdentity,
+        state: &StyleState,
+    ) -> Option<(Rc<LayoutDocument>, Option<u64>)> {
+        let measured = self.measured.borrow();
+        let measured = measured.as_ref()?;
+        (measured.motion.is_some()
+            && measured.state.clock == state.clock
+            && !measured.paint_dirty
+            && !measured.sizes_dirty
+            && measured.version == self.document.borrow().version()
+            && measured.stylesheet == *stylesheet
+            && measured.state.eq_for_measured(state))
+        .then(|| (measured.layout.clone(), measured.wake_at))
+    }
+
+    // takes over a frame that motion was patched into, for the reads of this moment to come
+    pub(crate) fn adopt_motion(
+        &self,
+        stylesheet: &crate::navigation::SheetIdentity,
+        state: &StyleState,
+        (layout, wake_at): (&Rc<LayoutDocument>, Option<u64>),
+    ) {
+        let version = self.document.borrow().version();
+        let mut measured = self.measured.borrow_mut();
+        let Some(last) = measured.as_mut().filter(|last| {
+            last.motion.is_some()
+                && !last.paint_dirty
+                && !last.sizes_dirty
+                && last.version == version
+                && last.stylesheet == *stylesheet
+                && last.state.eq_for_measured(state)
+        }) else {
+            return;
+        };
+        last.state.clock = state.clock;
+        last.wake_at = wake_at;
+        last.holds_until = wake_at.filter(|_| state.transitions.is_empty());
+        last.show(layout.clone());
     }
 
     // reads boxes through one measurement taken at the start, for a pass that runs no script
@@ -3301,12 +3422,12 @@ impl ScriptRuntime {
 
     pub(super) fn box_sizes(&self, node: NodeId) -> Option<(Rect, Rect)> {
         let geometry = *self.node_boxes(node).first()?;
-        let padding = self.with_style(node, |style, font_size| {
-            resolve_edges(
-                style.used_padding(),
-                geometry.edge_base.unwrap_or(0.0),
-                font_size,
-            )
+        let known = geometry.content.map(|(padding, _)| padding);
+        let padding = known.or_else(|| {
+            self.with_style(node, |style, font_size| {
+                let base = geometry.edge_base.unwrap_or(0.0);
+                resolve_edges(style.used_padding(), base, font_size)
+            })
         })?;
         let zoom = geometry.zoom;
         let BoxGeometry { rect, border, .. } = geometry.unzoomed();
