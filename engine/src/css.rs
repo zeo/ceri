@@ -24919,6 +24919,8 @@ pub(crate) fn parse_unicode_ranges(value: &str) -> Vec<(u32, u32)> {
 // rewrites each url() in a stylesheet with what resolve makes of it, so rules keep pointing
 // at what their own sheet meant once its text is merged with others
 pub(crate) fn absolutize_urls(source: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
+    // the byte order mark a file may start with is no part of its first selector
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let mut output = String::with_capacity(source.len());
     let mut rest = source;
     while let Some(start) = rest.find("url(") {
