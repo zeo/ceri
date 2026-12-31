@@ -25014,13 +25014,9 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
             .find(|declaration| declaration.property == name)
             .map(|declaration| declaration.value.as_str())
     };
-    let family = value("font-family")?
-        .trim()
-        .trim_matches(['"', '\''])
-        .trim()
-        .to_string();
+    let family = crate::font::first_family(value("font-family")?)?;
     let sources = parse_font_sources(value("src")?);
-    if family.is_empty() || sources.is_empty() {
+    if sources.is_empty() {
         return None;
     }
     // a missing, auto or unreadable font-weight leaves the range to the face itself
@@ -41932,6 +41928,17 @@ mod tests {
         };
         assert_eq!(style("p").font_stretch, 7_500);
         assert_eq!(style("em").font_stretch, crate::font::NORMAL_STRETCH);
+    }
+
+    #[test]
+    fn a_font_face_names_its_family_without_escapes() {
+        for name in [r"Source\ Sans\ 3", "'Source Sans 3'", r"Source  Sans\ \33 "] {
+            let sheet = Stylesheet::parse(&format!(
+                "@font-face {{ font-family: {name}; src: url(a.woff2) }}"
+            ))
+            .expect("stylesheet should parse");
+            assert_eq!(sheet.font_faces()[0].family, "Source Sans 3", "{name}");
+        }
     }
 
     #[test]

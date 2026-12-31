@@ -1742,6 +1742,15 @@ fn font_families(source: &str) -> Vec<(String, String)> {
     families
 }
 
+// the family an @font-face rule names
+pub(crate) fn first_family(source: &str) -> Option<String> {
+    font_families(source)
+        .into_iter()
+        .next()
+        .map(|(name, _)| name)
+        .filter(|name| !name.is_empty())
+}
+
 // a font-family list as chrome serializes it, for the value script reads back
 pub fn font_family_text(source: &str) -> String {
     font_families(source)
