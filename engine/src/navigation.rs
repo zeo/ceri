@@ -30715,6 +30715,31 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn compiled_code_loads_the_frames_in_a_shadow_tree_it_adds() {
+        let mut browser = Browser::new(bundle("<div id=box></div>"));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser
+            .evaluate_script(
+                "let loads = 0;
+                const add = (into, node) => into.appendChild(node);
+                for (let n = 0; n < 5000; n++) {
+                    const child = document.createElement('p');
+                    add(box, child); child.remove();
+                }
+                for (let n = 0; n < 5; n++) {
+                    const host = document.createElement('div');
+                    const tree = host.attachShadow({ mode: 'open' });
+                    tree.innerHTML = '<p><iframe srcdoc=\"<p>hello</p>\"></iframe></p>';
+                    tree.querySelector('iframe').onload = () => { loads++; };
+                    add(box, host);
+                }",
+            )
+            .unwrap();
+        browser.advance_time(16).unwrap();
+        assert_eq!(browser.evaluate_script("loads").unwrap(), "5");
+    }
+
+    #[test]
     fn a_measured_layout_stands_while_what_is_written_moves_no_box() {
         let mut browser = Browser::new(bundle(
             r#"<style>

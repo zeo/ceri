@@ -2896,32 +2896,17 @@ impl ScriptRuntime {
                     let acts = |el: &Element| {
                         live && matches!(el.name.as_str(), "script" | "link" | "iframe" | "frame")
                     };
-                    let mut found_select = false;
-                    if let Some(el) = doc.element(child.id) {
-                        if acts(el) {
-                            return None;
+                    let (mut found_select, mut found_acting) = (false, false);
+                    // the shadow trees in it are inserted along with it
+                    doc.walk_subtree(child.id, |node| {
+                        if let Some(el) = doc.element(node) {
+                            found_acting |= acts(el);
+                            found_select |= el.name == "select";
                         }
-                        if el.name == "select" {
-                            found_select = true;
-                        }
-                    }
-                    let kids = doc.children(child.id);
-                    if !kids.is_empty() && (live || (old_parent.is_none() && !found_select)) {
-                        let mut stack = Vec::from(kids);
-                        while let Some(cand) = stack.pop() {
-                            if let Some(el) = doc.element(cand) {
-                                if acts(el) {
-                                    return None;
-                                }
-                                if el.name == "select" {
-                                    found_select = true;
-                                }
-                            }
-                            let sub = doc.children(cand);
-                            if !sub.is_empty() {
-                                stack.extend_from_slice(sub);
-                            }
-                        }
+                        !found_acting && (live || (old_parent.is_none() && !found_select))
+                    });
+                    if found_acting {
+                        return None;
                     }
                     let in_select = old_parent.is_none()
                         && (doc.element(parent.id).is_some_and(|el| el.name == "select")
