@@ -644,14 +644,10 @@ impl Stylesheet {
                     gathered.add(node, &Subject::Any);
                     continue;
                 }
-                if (used.own.iter().chain(&used.sized).chain(&used.painted)).any(asks) {
+                if used.own.iter().any(asks) {
                     gathered.add(node, own);
                 }
-                for (styled, _) in used
-                    .styled_below
-                    .iter()
-                    .filter(|(_, by)| by.iter().any(asks))
-                {
+                for (styled, _) in used.below.iter().filter(|(_, by)| by.iter().any(asks)) {
                     gathered.below.entry(node).or_default().insert(styled);
                 }
             }

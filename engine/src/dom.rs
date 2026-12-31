@@ -579,6 +579,9 @@ pub struct NodeData {
     placed: u64,
     // when it was made or last given a parent
     came: u64,
+    // when a write to it last changed something that a layout reads for itself, and not by the
+    // styles alone
+    laid_out: u64,
     // when nothing but its list of children last was
     relisted: u64,
     // when an attribute that matters to selectors alone last was
@@ -650,6 +653,8 @@ enum Part {
     // one that more than selectors read, which changes the rules of no element below but by
     // the selectors that name it
     OwnAttribute,
+    // the same where a layout reads it by the styles alone
+    StyleAttribute,
 }
 
 // where writes since a stamp can have changed which rules apply
@@ -1463,6 +1468,7 @@ impl Document {
             written_within: stamp,
             placed: stamp,
             came: stamp,
+            laid_out: stamp,
             relisted: 0,
             attributed: 0,
             hosts: false,
@@ -1594,9 +1600,8 @@ impl Document {
     fn mark_attribute(&mut self, id: NodeId, attribute: &str) {
         let part = match attribute {
             _ if self.matters_to_selectors_alone(id, attribute) => Part::Attribute,
-            "style" | "id" | "tabindex" | "title" | "alt" | "src" | "srcset" | "href" => {
-                Part::OwnAttribute
-            }
+            "style" | "tabindex" | "title" => Part::StyleAttribute,
+            "id" | "alt" | "src" | "srcset" | "href" => Part::OwnAttribute,
             _ => Part::Whole,
         };
         self.mark(id, part);
@@ -1656,7 +1661,10 @@ impl Document {
                 data.relisted = stamp;
             }
             Part::Attribute => data.attributed = stamp,
-            Part::OwnAttribute => data.written = stamp,
+            Part::OwnAttribute | Part::StyleAttribute => data.written = stamp,
+        }
+        if !matches!(part, Part::Attribute | Part::StyleAttribute) {
+            data.laid_out = stamp;
         }
         // a chain already stamped at this stamp was stamped all the way up
         if std::mem::replace(&mut data.written_within, stamp) != stamp {
@@ -1815,6 +1823,7 @@ impl Document {
         {
             data.written = stamp;
             data.placed = stamp;
+            data.laid_out = stamp;
             data.written_within = stamp;
             data.came = stamp;
             data.parent = Some(parent);
@@ -2403,6 +2412,39 @@ impl Document {
             }
         }
         replaced
+    }
+
+    // the head where nothing in it is of use to what is drawn elsewhere
+    pub(crate) fn plain_head(&self) -> Option<NodeId> {
+        const PLAIN: [&str; 7] = [
+            "link", "meta", "noscript", "script", "style", "template", "title",
+        ];
+        let plain = |&child: &NodeId| {
+            self.element(child)
+                .is_none_or(|element| PLAIN.contains(&element.name.as_str()))
+        };
+        self.head()
+            .filter(|&head| self.children(head).iter().all(plain))
+    }
+
+    // whether a layout reads the document as it did at the stamp but for the styles, whatever
+    // the one node holds now
+    pub(crate) fn reads_alike_since(&self, stamp: u64, but_for: Option<NodeId>) -> bool {
+        let mut pending = vec![self.root.get()];
+        while let Some(node) = pending.pop() {
+            let written = |data: &&NodeData| data.written_within > stamp && but_for != Some(node);
+            let Some(data) = self.data(node).filter(written) else {
+                continue;
+            };
+            if data.laid_out > stamp {
+                return false;
+            }
+            pending.extend(data.children.iter().copied());
+            if data.hosts {
+                pending.extend(self.shadow_root(node));
+            }
+        }
+        true
     }
 
     // the elements with an attribute written since that tells nothing of what is in them but
@@ -4008,6 +4050,7 @@ impl Document {
                         debug_assert_eq!(data.parent, Some(node));
                         data.written = stamp;
                         data.placed = stamp;
+                        data.laid_out = stamp;
                         data.written_within = stamp;
                         data.came = stamp;
                         data.parent = Some(parent);

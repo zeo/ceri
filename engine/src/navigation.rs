@@ -30251,7 +30251,6 @@ rustup</i></span></p>
         let canvas = browser.paint(viewport).unwrap();
         assert_eq!(pixel_at(&canvas, 100, 10), [1, 2, 3, 255]);
 
-        // also verify the bench-compete html pattern hits plain_bg_class_changes_only
         let mut bench = Browser::new(bundle(
             r#"<style>
               body { margin: 0; font: 14px/1.4 system-ui, sans-serif; color: #111; background: #fff; }
@@ -30300,6 +30299,86 @@ rustup</i></span></p>
             Rc::ptr_eq(&before_active, &after_active),
             "a class that only repaints must reuse the measured layout"
         );
+    }
+
+    #[test]
+    fn a_measured_layout_stands_while_what_is_written_moves_no_box() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>
+              body { margin: 0 } p { margin: 0; height: 20px }
+              .lit { background: red } .tall { height: 40px } [data-wide] { width: 9px }
+              p::after { content: attr(data-note) }
+            </style>
+            <p id=a>text</p><p id=b>more</p><div hidden id=gone><i id=inner>x</i></div>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let mut stands = |script: &str, height: &str| {
+            let measured =
+                |browser: &Browser| browser.page.as_ref().unwrap().runtime.measure_layout();
+            let before = measured(&browser).unwrap();
+            let script = format!("{script}; document.body.offsetHeight");
+            assert_eq!(
+                browser.evaluate_script(&script).unwrap(),
+                height,
+                "{script}"
+            );
+            Rc::ptr_eq(&before, &measured(&browser).unwrap())
+        };
+        for script in [
+            "a.className = 'other'",
+            "a.dataset.other = 'x'",
+            "a.setAttribute('aria-label', 'x')",
+            "a.title = 'said'",
+            "a.tabIndex = 3",
+            "a.className = 'lit'",
+            "a.style.background = 'blue'",
+            "a.removeAttribute('style')",
+            "inner.className = 'tall'",
+            "inner.style.width = '3px'",
+            "document.head.append(document.createElement('style'))",
+            "document.head.lastChild.textContent = '.unused { height: 90px }'",
+        ] {
+            let height = "40";
+            assert!(stands(script, height), "{script}");
+        }
+        for (script, height) in [
+            ("a.className = 'tall'", "60"),
+            ("a.dataset.note = 'longer'", "60"),
+            ("a.dataset.wide = ''", "60"),
+            ("a.style.height = '50px'", "70"),
+            ("a.textContent = 'else'", "70"),
+            ("a.append('more')", "70"),
+            ("b.remove()", "50"),
+            (
+                "inner.style.height = '7px'; gone.hidden = false; inner.style.display = 'block'",
+                "57",
+            ),
+            (
+                "document.head.lastChild.textContent = 'p { height: 90px !important }'",
+                "97",
+            ),
+        ] {
+            assert!(!stands(script, height), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_transition_starts_from_the_paint_a_read_of_a_box_has_seen() {
+        let mut browser = Browser::new(bundle("<p id=a>text</p>"));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser
+            .evaluate_script(
+                "a.offsetHeight;
+                a.style.backgroundColor = 'rgb(200, 0, 0)';
+                a.offsetHeight;
+                a.style.transition = 'background-color 1s linear';
+                a.style.backgroundColor = 'rgb(0, 0, 200)';
+                a.offsetHeight",
+            )
+            .unwrap();
+        browser.advance_time(500).unwrap();
+        let colour = "getComputedStyle(a).backgroundColor";
+        assert_eq!(browser.evaluate_script(colour).unwrap(), "rgb(100, 0, 100)");
     }
 
     #[test]

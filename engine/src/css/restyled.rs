@@ -49,6 +49,16 @@ impl Restyles {
         }
     }
 
+    // whether the boxes of the elements that are shown are where they were, and whether any is
+    // painted otherwise
+    pub(crate) fn repaint_only(&self, shown: impl Fn(NodeId) -> bool) -> Option<bool> {
+        let mut elements = self.elements.iter().filter(|found| shown(found.node));
+        let moved = self.everything
+            || self.whole.iter().any(|&node| shown(node))
+            || (elements.clone()).any(|found| found.extent != Extent::Paint);
+        (!moved).then(|| elements.next().is_some())
+    }
+
     fn is_empty(&self) -> bool {
         !self.everything
             && !self.keyframes
@@ -213,6 +223,10 @@ impl Stylesheet {
             let found = self.compare(dropped, &seen_pseudos, document, state);
             self.cascades.borrow_mut().log.note(found);
         }
+        self.cascades.borrow().log.last
+    }
+
+    pub(crate) fn last_check(&self) -> u64 {
         self.cascades.borrow().log.last
     }
 

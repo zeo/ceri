@@ -86,8 +86,11 @@ impl BoxCache {
 // a layout of the document as it stood, shared with the frame and indexed lazily on box reads
 pub(super) struct MeasuredLayout {
     version: u64,
-    rules_version: u64,
     stamp: u64,
+    // the last check of the styles
+    checked: u64,
+    // how often the page's own fonts had changed
+    faces: u64,
     // the sheet it was styled by, which devtools can replace while the document stays
     stylesheet: crate::navigation::SheetIdentity,
     state: StyleState,
@@ -99,7 +102,7 @@ pub(super) struct MeasuredLayout {
     wake_at: Option<u64>,
     // elements whose motion only repaints them, so frame layout keeps repaint_motion active
     motion: Option<std::collections::BTreeSet<NodeId>>,
-    // true when only plain background colors changed since this layout was built
+    // boxes are painted otherwise since this layout was built
     paint_dirty: bool,
     sizes_dirty: bool,
     boxes: RefCell<BoxCache>,
@@ -2142,37 +2145,63 @@ impl ScriptRuntime {
         crate::navigation::refresh_stylesheet(&self.document.borrow(), inputs, &base, &load);
     }
 
-    fn measured_version(&self, stylesheet: &crate::navigation::SheetIdentity) -> u64 {
+    // takes the last measured layout on to the document as it is now where what was written since
+    // left every box as it was, and says whether any of them is painted otherwise
+    fn follow_writes(&self, inputs: &LayoutInputs, state: &StyleState) -> bool {
         let document = self.document.borrow();
         let version = document.version();
-        if let Ok(mut measured) = self.measured.try_borrow_mut()
-            && let Some(last) = measured.as_mut()
-            && last.version != version
-            && last.stylesheet == *stylesheet
-        {
-            if (last.rules_version == document.rules_version()
-                && document.unwritten_since(document.root(), last.stamp))
-                || stylesheet
-                    .sheet()
-                    .ignores_class_changes(&document, last.stamp, last.version)
-            {
-                last.version = version;
-                last.stamp = document.change_stamp();
-            } else if last.rules_version == document.rules_version()
-                && last.state.transitions.is_empty()
-                && last.state.script_animations.is_empty()
-                && stylesheet.sheet().plain_bg_class_changes_only(
-                    &document,
-                    last.stamp,
-                    last.version,
-                )
-            {
-                last.version = version;
-                last.stamp = document.change_stamp();
-                last.paint_dirty = true;
-            }
+        let sheet = &inputs.stylesheet;
+        let stylesheet = crate::navigation::SheetIdentity::of(sheet);
+        let Ok(mut measured) = self.measured.try_borrow_mut() else {
+            return false;
+        };
+        let head = document.plain_head();
+        let Some(last) = measured.as_mut().filter(|last| {
+            (last.version != version || last.stylesheet != stylesheet)
+                && last.stylesheet.sheet().lineage() == sheet.lineage()
+                && last.faces == inputs.fonts.web_face_changes()
+                && !last.sizes_dirty
+                && document.reads_alike_since(last.stamp, head)
+                && !sheet.may_read_written(&document, last.stamp)
+        }) else {
+            return false;
+        };
+        let styles = crate::css::memoize_styles();
+        let root = (state.root).or_else(|| crate::css::root_element(&document));
+        let rooted = StyleState {
+            root,
+            ..state.clone()
+        };
+        let checked = sheet.check_styles(&document, &rooted);
+        let head = head.filter(|&head| sheet.hides_head(&document, head, &rooted));
+        if head.is_none() && !document.reads_alike_since(last.stamp, None) {
+            return false;
         }
-        version
+        let shown =
+            |node| Some(node) != head && !document.ancestors(node).any(|above| Some(above) == head);
+        let Some(repainted) = sheet.restyled_since(last.checked).repaint_only(shown) else {
+            return false;
+        };
+        drop(styles);
+        if cfg!(feature = "recheck") && last.state.eq_for_measured(state) {
+            let clock = last.state.clock;
+            let again = StyleState {
+                clock,
+                ..state.clone()
+            };
+            let mut again = self.run_layout(inputs, &again);
+            again.finish_scroll();
+            assert!(
+                again.box_index() == last.layout.box_index(),
+                "a write moved a box and was taken not to"
+            );
+        }
+        last.version = version;
+        last.stylesheet = stylesheet;
+        last.stamp = document.change_stamp();
+        last.checked = checked;
+        last.paint_dirty |= repainted;
+        repainted
     }
 
     pub(super) fn viewport_fonts(&self) -> Option<crate::font::ActiveFonts> {
@@ -2319,10 +2348,17 @@ impl ScriptRuntime {
         }
         self.refresh_stylesheet();
         let inputs_cell = self.layout_inputs.as_ref()?;
-        let inputs = inputs_cell.borrow();
-        let state = self.layout_state(&inputs);
+        let mut inputs = inputs_cell.borrow();
+        let mut state = self.layout_state(&inputs);
+        if self.follow_writes(&inputs, &state) {
+            // a transition starts from the styles that a read has seen
+            drop(inputs);
+            self.settle_motion_for_read();
+            inputs = inputs_cell.borrow();
+            state = self.layout_state(&inputs);
+        }
         let stylesheet = crate::navigation::SheetIdentity::of(&inputs.stylesheet);
-        let version = self.measured_version(&stylesheet);
+        let version = self.document.borrow().version();
         let stale = self.measured.borrow().as_ref().is_none_or(|measured| {
             // a stepping animation shows the same thing until its next step
             let held = measured
@@ -2407,8 +2443,9 @@ impl ScriptRuntime {
             let wake_at = wake.map(|delay| state.clock.saturating_add(delay));
             *self.measured.borrow_mut() = Some(MeasuredLayout {
                 version,
-                rules_version: self.document.borrow().rules_version(),
                 stamp: self.document.borrow().change_stamp(),
+                checked: stylesheet.sheet().last_check(),
+                faces: inputs.fonts.web_face_changes(),
                 stylesheet,
                 timeless: crate::css::clock_reads() == reported && state.transitions.is_empty(),
                 holds_until: wake_at.filter(|_| state.transitions.is_empty()),
@@ -2500,7 +2537,10 @@ impl ScriptRuntime {
         stylesheet: crate::navigation::SheetIdentity,
         state: &mut StyleState,
     ) -> Option<MeasuredFrame> {
-        let version = self.measured_version(&stylesheet);
+        if let Some(inputs) = &self.layout_inputs {
+            self.follow_writes(&inputs.borrow(), state);
+        }
+        let version = self.document.borrow().version();
         let measured = self.measured.borrow();
         let measured = measured.as_ref()?;
         let same = measured.state.eq_for_measured(state);
@@ -2542,12 +2582,17 @@ impl ScriptRuntime {
         {
             return;
         }
+        let Some(inputs) = &self.layout_inputs else {
+            return;
+        };
+        let faces = inputs.borrow().fonts.web_face_changes();
         let holds_until = wake_at.filter(|_| state.transitions.is_empty());
         *self.revealed.borrow_mut() = Default::default();
         *self.measured.borrow_mut() = Some(MeasuredLayout {
             version,
-            rules_version: self.document.borrow().rules_version(),
             stamp: self.document.borrow().change_stamp(),
+            checked: stylesheet.sheet().last_check(),
+            faces,
             stylesheet,
             timeless,
             holds_until,

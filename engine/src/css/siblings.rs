@@ -231,6 +231,11 @@ impl Stylesheet {
         if uses.is_empty() {
             return;
         }
+        let first_of_ua = self.sibling_uses().count();
+        let lookups = [(self, 0), (ua, first_of_ua)].map(|(sheet, first)| {
+            let of = || lookup::Lookup::of_siblings(sheet.sibling_uses());
+            (sheet.indexes.siblings.get_or_init(of), first)
+        });
         let mut moves: Option<HashMap<NodeId, Vec<&ChildMove>>> = None;
         if !written.relisted.is_empty()
             && let Some(moved) = document.child_moves_since(written.since)
@@ -255,7 +260,11 @@ impl Stylesheet {
                 let Some(element) = document.element(child) else {
                     continue;
                 };
-                for used in uses.iter().filter(|used| used.fit.fits(element)) {
+                let mut fitting = Vec::new();
+                for (lookup, first) in lookups {
+                    lookup.each_for(element, |index| fitting.push(uses[first + index]));
+                }
+                for used in fitting.into_iter().filter(|used| used.fit.fits(element)) {
                     let differs = |lists: &Relisted| lists.differs(&used.asks, at);
                     if relisted.as_ref().is_none_or(differs) && restyled(child, used).is_break() {
                         break;
@@ -291,20 +300,24 @@ impl Stylesheet {
                 *last = at.max(*last);
             }
         };
-        let asking = |asks: &dyn Fn(&SiblingUse) -> bool| -> Vec<usize> {
-            (0..uses.len()).filter(|&index| asks(uses[index])).collect()
-        };
+
         // elements made alike change alike
         let mut reading: HashMap<&[String], Vec<usize>> = HashMap::default();
         for (node, changed) in written.changes {
             let reading = reading.entry(changed).or_insert_with(|| {
                 let keys = Changed::of(changed);
-                asking(&|used| used.keys.overlap(&keys))
+                let of = |(lookup, first): (&lookup::Lookup, usize)| {
+                    let found = lookup.reading(&keys).map(|index| first + index);
+                    found.collect::<Vec<_>>()
+                };
+                lookups.into_iter().flat_map(of).collect()
             });
             ask(node, reading);
         }
         if !written.subjects.is_empty() {
-            let unversioned = asking(&|used| used.unversioned);
+            let unversioned: Vec<usize> = (0..uses.len())
+                .filter(|&index| uses[index].unversioned)
+                .collect();
             for &node in written.subjects {
                 ask(node, &unversioned);
             }

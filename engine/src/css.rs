@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
 
+mod lookup;
 mod names_above;
 #[cfg(test)]
 mod random_pages;
@@ -2853,6 +2854,16 @@ fn default_tag_kind(name: &str) -> u8 {
         "audio" => 8,
         _ => 0,
     }
+}
+
+// the controls whose type says more of their style than their rules do
+fn input_kind(element: &Element) -> u8 {
+    let kind = element.attr("type").unwrap_or_default();
+    let known = ["checkbox", "radio", "hidden"];
+    let at = known
+        .iter()
+        .position(|known| kind.eq_ignore_ascii_case(known));
+    at.map_or(0, |at| 11 + at as u8)
 }
 
 // what is kept of the last few documents read besides the one read now: a page and the frames
@@ -9018,27 +9029,6 @@ impl Edges {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct ClassKeys {
-    exact: BTreeSet<String>,
-    substrings: BTreeSet<(String, bool)>,
-}
-
-impl ClassKeys {
-    fn reads(&self, key: &str) -> bool {
-        self.exact.contains(key)
-            || key.strip_prefix("class:").is_some_and(|token| {
-                self.substrings.iter().any(|(value, ignore_case)| {
-                    if *ignore_case {
-                        contains_ascii_ci(token, value.as_bytes())
-                    } else {
-                        token.contains(value)
-                    }
-                })
-            })
-    }
-}
-
 #[derive(Debug, Default)]
 struct RuleFeatures {
     motion: Vec<usize>,
@@ -9056,12 +9046,29 @@ struct RuleFeatures {
     has_bidi_properties: bool,
     has_rollback: bool,
     has_variable_rollback: bool,
-    has_attr_functions: bool,
+    // the attributes that attr() reads, an empty name standing for one not spelled out
+    attributes_read: BTreeSet<String>,
     has_replacing_content: bool,
     has_scroll_timelines: bool,
     has_css_counters: bool,
     variable_content: bool,
     custom_counters: bool,
+}
+
+fn note_attributes_read(value: &str, names: &mut BTreeSet<String>) {
+    const ATTR: &str = "attr(";
+    if !value.as_bytes().contains(&b'(') || !contains_ascii_ci(value, ATTR.as_bytes()) {
+        return;
+    }
+    let value = value.to_ascii_lowercase();
+    for (at, _) in value.match_indices(ATTR) {
+        let name = value[at + ATTR.len()..].trim_start();
+        let name = name.strip_prefix("*|").unwrap_or(name);
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        let end = name.find(|c| !plain(c)).unwrap_or(name.len());
+        let spelled = !name[end..].starts_with(['(', '|', '\\']);
+        names.insert(if spelled { &name[..end] } else { "" }.to_string());
+    }
 }
 
 impl RuleFeatures {
@@ -9125,10 +9132,7 @@ impl RuleFeatures {
                 }
                 found.has_container_units =
                     found.has_container_units || uses_container_units(value);
-                found.has_attr_functions = found.has_attr_functions
-                    || (value.len() >= 5
-                        && value.as_bytes().contains(&b'(')
-                        && contains_ascii_ci(value, b"attr("));
+                note_attributes_read(value, &mut found.attributes_read);
                 found.has_variable_rollback =
                     found.has_variable_rollback || variable_rollback(value);
                 found.has_logical_properties = found.has_logical_properties
@@ -9168,8 +9172,7 @@ impl RuleFeatures {
 #[derive(Debug, Default)]
 struct SelectorKeys {
     features: RuleFeatures,
-    classes: std::cell::OnceCell<ClassKeys>,
-    uses: std::cell::OnceCell<HashMap<String, KeyUse>>,
+    places: std::cell::OnceCell<HashMap<u64, KeyPlaces>>,
     // per-:has() anchor invalidation specs for ancestor and sibling pruning
     has_anchors: Vec<HasAnchor>,
     // what an attribute change must touch for a sibling selector to see it, as the document
@@ -9368,6 +9371,9 @@ struct StylesheetIndexes {
     writing_mode_index: RuleIndex,
     container_name_index: Option<RuleIndex>,
     starting_index: Option<RuleIndex>,
+    // the compounds that ask for siblings and those with a :has(), as the lists of them go
+    siblings: std::cell::OnceCell<lookup::Lookup>,
+    anchors: std::cell::OnceCell<lookup::Lookup>,
 }
 
 // the document and rules version the sheets were read at, and each shadow root's own sheet
@@ -9412,6 +9418,7 @@ pub struct Stylesheet {
     has_generated_content: bool,
     has_css_counters: bool,
     has_attr_functions: bool,
+    attributes_read: BTreeSet<String>,
     has_rollback: bool,
     has_variable_rollback: bool,
     has_replacing_content: bool,
@@ -9587,7 +9594,7 @@ impl HasAnchor {
 #[derive(Clone, Debug, Default)]
 struct Keys {
     // their hashes, in order
-    hashes: Box<[u64]>,
+    hashes: Vec<u64>,
     // it can read any
     any: bool,
 }
@@ -9599,21 +9606,62 @@ struct Changed {
     any: bool,
 }
 
+// a key as it is spelled where a change is noted
+#[derive(Clone, Copy)]
+enum Key<'a> {
+    Class(&'a str),
+    Id(&'a str),
+    Attribute(&'a str),
+    Named(&'static str),
+}
+
+const KEY_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn hash_on(hash: u64, part: &str) -> u64 {
+    part.bytes().fold(hash, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
 fn key_hash(key: &str) -> u64 {
-    use std::hash::Hasher;
-    let mut hasher = crate::hashing::Fast::default();
-    hasher.write(key.as_bytes());
-    hasher.finish()
+    hash_on(KEY_SEED, key)
+}
+
+impl Key<'_> {
+    fn hash(self) -> u64 {
+        match self {
+            Self::Class(class) => hash_on(key_hash("class:"), class),
+            Self::Id(id) => hash_on(key_hash("#"), id),
+            Self::Attribute(name) => {
+                hash_on(hash_on(key_hash("["), &name.to_ascii_lowercase()), "]")
+            }
+            Self::Named(key) => key_hash(key),
+        }
+    }
+
+    fn is(self, key: &str) -> bool {
+        match self {
+            Self::Class(class) => key.strip_prefix("class:") == Some(class),
+            Self::Id(id) => key.strip_prefix('#') == Some(id),
+            Self::Attribute(name) => (key.strip_prefix('['))
+                .and_then(|key| key.strip_suffix(']'))
+                .is_some_and(|key| key.eq_ignore_ascii_case(name)),
+            Self::Named(named) => key == named,
+        }
+    }
 }
 
 impl Keys {
-    fn of(keys: &std::collections::BTreeSet<String>) -> Self {
-        let mut hashes: Box<[u64]> = keys.iter().map(|key| key_hash(key)).collect();
-        hashes.sort_unstable();
-        Self {
-            hashes,
-            any: keys.contains("*"),
-        }
+    fn add(&mut self, key: Key<'_>) {
+        self.any |= key.is("*");
+        self.hashes.push(key.hash());
+    }
+
+    fn finish(mut self) -> Self {
+        self.hashes.sort_unstable();
+        self.hashes.dedup();
+        self.hashes.shrink_to_fit();
+        self
     }
 
     fn overlap(&self, changed: &Changed) -> bool {
@@ -9664,14 +9712,13 @@ fn relative_has_relation(relative: &RelativeSelector) -> HasRelation {
     }
 }
 
-fn collect_relative_keys(
-    relative: &RelativeSelector,
-    keys: &mut std::collections::BTreeSet<String>,
-) {
-    for part in &relative.selector.parts {
-        compound_keys(&part.compound, keys);
-    }
+fn relative_keys(relative: &RelativeSelector) -> Keys {
     // tag-only relative selectors depend on structural mutations, not arbitrary attributes
+    let mut keys = Keys::default();
+    for part in &relative.selector.parts {
+        compound_keys(&part.compound, &mut |key| keys.add(key));
+    }
+    keys.finish()
 }
 
 fn effect_after_part(parts: &[SelectorPart], index: usize, parent_wide: bool) -> HasEffect {
@@ -9710,9 +9757,7 @@ fn collect_compound_has_anchors(
         match class {
             PseudoClass::Has(relatives) => {
                 for relative in relatives {
-                    let mut keys = std::collections::BTreeSet::new();
-                    collect_relative_keys(relative, &mut keys);
-                    let keys = Keys::of(&keys);
+                    let keys = relative_keys(relative);
                     anchors.push(HasAnchor {
                         seed: true,
                         tag: compound.tag.clone(),
@@ -10020,18 +10065,21 @@ type ChangedKeys<'a> = HashMap<NodeId, Vec<&'a String>>;
 struct KeyUse {
     // the compounds that ask for the key and that rules style
     own: crate::hashing::HashSet<Asker>,
-    // the same where the rules only change the element's dimensions
-    sized: crate::hashing::HashSet<Asker>,
-    // the same where the rules only paint the element's own box
-    painted: crate::hashing::HashSet<Asker>,
-    // those that ask for it of an element above the one they style, with that one
-    below: HashMap<Fit, crate::hashing::HashSet<Asker>>,
-    // the same by what is styled there in the end
-    styled_below: HashMap<rematch::Styled, crate::hashing::HashSet<Asker>>,
+    // those that ask for it of an element above the one they style, by what that has to be
+    below: HashMap<rematch::Styled, crate::hashing::HashSet<Asker>>,
     // whether it can reach anything below, as through a scope or a value that is inherited
     whole: bool,
-    // true once a rule that asks for the key does more than paint a box
-    beyond_paint: bool,
+}
+
+// where a key is asked for, by its hash, and what that comes to once it is wanted: few keys of a
+// large sheet ever change
+#[derive(Debug, Default)]
+struct KeyPlaces {
+    // the rules of the group and the selectors of each
+    selectors: Vec<(u32, u32)>,
+    // where a scope starts or ends or a value reads it, which can reach anything below
+    whole: bool,
+    used: std::cell::OnceCell<KeyUse>,
 }
 
 // a compound whose match hangs on the siblings of the element: one after a + or ~, or one that
@@ -12046,6 +12094,8 @@ impl Stylesheet {
             None
         };
         Rc::new(StylesheetIndexes {
+            siblings: std::cell::OnceCell::new(),
+            anchors: std::cell::OnceCell::new(),
             index: CascadeIndex::build(rules, parts),
             inherits_paint: std::cell::OnceCell::new(),
             motion_index: RuleIndex::build_subset(rules, &positions(|f| &f.motion)),
@@ -12110,6 +12160,15 @@ impl Stylesheet {
                 *read |= mark;
             }
         }
+        let mut attributes_read = BTreeSet::new();
+        for names in features().map(|found| &found.attributes_read) {
+            attributes_read.extend(names.iter().cloned());
+        }
+        for stop in keyframes.iter().flat_map(|frames| &frames.stops) {
+            for declaration in &stop.declarations {
+                note_attributes_read(&declaration.value, &mut attributes_read);
+            }
+        }
         let identity = next_identity();
         Self {
             parts: RefCell::default(),
@@ -12145,7 +12204,8 @@ impl Stylesheet {
             has_bidi_properties: features().any(|f| f.has_bidi_properties),
             has_generated_content: features().any(|f| !f.content.is_empty()),
             has_css_counters,
-            has_attr_functions: features().any(|f| f.has_attr_functions),
+            has_attr_functions: !attributes_read.is_empty(),
+            attributes_read,
             has_rollback: features().any(|f| f.has_rollback),
             has_variable_rollback: features().any(|f| f.has_variable_rollback),
             has_replacing_content: features().any(|f| f.has_replacing_content),
@@ -14243,10 +14303,10 @@ impl Stylesheet {
                 inherited: inherited.as_ref().map_or(std::ptr::null(), Rc::as_ptr),
                 custom_properties: custom_properties.map_or(std::ptr::null(), std::ptr::from_ref),
                 default_display: default_display(name),
-                default_tag: if own.is_some_and(|node| inside_drawing(context.document, node)) {
-                    9
-                } else {
-                    default_tag_kind(name)
+                default_tag: match element {
+                    _ if own.is_some_and(|node| inside_drawing(context.document, node)) => 9,
+                    Some(element) if name == "input" => input_kind(element),
+                    _ => default_tag_kind(name),
                 },
                 drawn_ratio: element
                     .filter(|element| name == "svg" && element.namespace == Namespace::Svg)
@@ -16630,6 +16690,41 @@ impl Stylesheet {
         &self.font_faces
     }
 
+    // a head is hidden unless a rule shows it
+    pub(crate) fn hides_head(&self, document: &Document, head: NodeId, state: &StyleState) -> bool {
+        let values = self.cascaded_values(document, head, None, state);
+        let shows = |(name, (.., value)): (&String, &(Specificity, usize, String))| match &name[..]
+        {
+            "display" => value != "none",
+            "all" => true,
+            name => name.starts_with("animation"),
+        };
+        !values.iter().any(shows)
+    }
+
+    // whether attr() gives any value something else since, for all that is known
+    pub(crate) fn may_read_written(&self, document: &Document, since: u64) -> bool {
+        let Some(changes) = document.selector_changes_since(since) else {
+            return true;
+        };
+        let shadows = self.shadow_sheets.borrow();
+        let sheets = || std::iter::once(self).chain(shadows.values().map(|sheet| &**sheet));
+        let read = |key: &String| {
+            let name = key.strip_prefix('[').and_then(|key| key.strip_suffix(']'));
+            name.is_some_and(|name| {
+                let name = name.to_ascii_lowercase();
+                let reads = |names: &BTreeSet<String>| names.contains("") || names.contains(&name);
+                sheets().any(|sheet| reads(&sheet.attributes_read))
+            })
+        };
+        let inline = |node| {
+            let style = document.attribute(node, "style");
+            style.is_some_and(|style| contains_ascii_ci(style, b"attr("))
+        };
+        let mut changes = changes.into_iter();
+        changes.any(|(node, changed)| changed.iter().any(read) || inline(node))
+    }
+
     fn has_anchors(&self) -> Option<impl Iterator<Item = &HasAnchor>> {
         self.indexes.keys.first()?;
         Some(
@@ -16793,7 +16888,10 @@ impl Stylesheet {
                     }
                 }
                 let children = document.element_children(node);
-                waiting.extend(children.filter(|&child| document.subtree(child).len() > least));
+                waiting.extend(children.filter(|&child| {
+                    let mut held = std::iter::once(child).chain(document.descendants(child));
+                    held.nth(least).is_some()
+                }));
             }
         });
     }
@@ -16817,6 +16915,26 @@ impl Stylesheet {
         {
             let anchors: Vec<_> = self.has_anchors()?.chain(ua.has_anchors()?).collect();
             if anchors.is_empty() || written.is_empty() {
+                return Some(());
+            }
+            let first_of_ua = self.has_anchors()?.count();
+            let lookups = [(self, 0), (ua, first_of_ua)].map(|(sheet, first)| {
+                let of = || lookup::Lookup::of_anchors(sheet.has_anchors().into_iter().flatten());
+                (sheet.indexes.anchors.get_or_init(of), first)
+            });
+            // in the order of the list, and each once
+            let reading = |changed: &Changed| -> BTreeSet<usize> {
+                let of = |(lookup, first): (&'a lookup::Lookup, usize)| {
+                    let found = lookup.reading(changed).map(move |index| first + index);
+                    found.collect::<Vec<_>>()
+                };
+                lookups.into_iter().flat_map(of).collect()
+            };
+            let unnoted: Vec<usize> = (0..anchors.len())
+                .filter(|&index| anchors[index].unnoted)
+                .collect();
+            let about = about.map(reading);
+            if about.as_ref().is_some_and(BTreeSet::is_empty) {
                 return Some(());
             }
             let attr_only = since.is_some_and(|s| document.structural_stamp() <= s);
@@ -16900,51 +17018,62 @@ impl Stylesheet {
                 }
             };
             let mut fitting: HashMap<NodeId, Vec<usize>> = HashMap::default();
+            let sideways: Vec<usize> = (0..anchors.len())
+                .filter(|&index| anchors[index].relation != HasRelation::Descendant)
+                .collect();
             for &node in written {
-                let is_el = document.element(node).is_some();
-                let node_keys = if key_filter_valid {
-                    changed_by_node.get(&node)
-                } else {
-                    None
+                // the ones to ask, or none for all. an inline style or text write cannot change
+                // selector keys where no structural edit occurred
+                let concerned: Option<BTreeSet<usize>> = match changed_by_node.get(&node) {
+                    _ if about.is_some() => about.clone(),
+                    _ if !key_filter_valid => None,
+                    Some(keys) => Some(reading(keys).into_iter().chain(unnoted.clone()).collect()),
+                    None if document.is_element(node) => Some(unnoted.iter().copied().collect()),
+                    None => None,
                 };
-                // an inline style or text write cannot change selector keys where no structural
-                // edit occurred
-                let untouched = |anchor: &HasAnchor| {
-                    about.is_some_and(|keys| !anchor.keys.overlap(keys))
-                        || key_filter_valid
-                            && !anchor.unnoted
-                            && match node_keys {
-                                Some(keys) => !anchor.keys.overlap(keys),
-                                None => is_el,
-                            }
-                };
+                if concerned.as_ref().is_some_and(BTreeSet::is_empty) {
+                    continue;
+                }
                 let mut above = if attr_only {
                     document.parent(node)
                 } else {
                     Some(node)
                 };
                 while let Some(candidate) = above {
-                    let fitting = fitting.entry(candidate).or_insert_with(|| {
-                        let element = document.element(candidate);
-                        let fits = |anchor: &HasAnchor| {
-                            anchor.relation == HasRelation::Descendant
-                                && element.is_some_and(|element| anchor.matches_element(element))
-                        };
-                        (0..anchors.len())
-                            .filter(|&index| fits(anchors[index]))
-                            .collect()
-                    });
-                    for &index in fitting.iter() {
-                        if !untouched(anchors[index]) {
+                    let element = document.element(candidate);
+                    let fits = |&index: &usize| {
+                        anchors[index].relation == HasRelation::Descendant
+                            && element.is_some_and(|it| anchors[index].matches_element(it))
+                    };
+                    if let Some(concerned) = &concerned {
+                        for index in concerned.iter().copied().filter(fits) {
+                            reach(candidate, index, anchors[index], node);
+                        }
+                    } else {
+                        let fitting = fitting.entry(candidate).or_insert_with(|| {
+                            let mut found = Vec::new();
+                            for (element, (lookup, first)) in element
+                                .into_iter()
+                                .flat_map(|it| lookups.map(|of| (it, of)))
+                            {
+                                lookup.each_for(element, |index| found.push(first + index));
+                            }
+                            found.retain(fits);
+                            found.sort_unstable();
+                            found
+                        });
+                        for &index in fitting.iter() {
                             reach(candidate, index, anchors[index], node);
                         }
                     }
                     above = document.parent(candidate);
                 }
-                for (index, anchor) in anchors.iter().enumerate() {
-                    if untouched(anchor) {
-                        continue;
-                    }
+                let beside: Vec<usize> = match &concerned {
+                    Some(concerned) => concerned.iter().copied().collect(),
+                    None => sideways.clone(),
+                };
+                for index in beside {
+                    let anchor = anchors[index];
                     match anchor.relation {
                         HasRelation::Child => {
                             if !attr_only
@@ -17047,161 +17176,6 @@ impl Stylesheet {
         }
     }
 
-    fn reads_class(&self, key: &str) -> bool {
-        self.indexes.keys.iter().any(|group| {
-            let keys = group
-                .cache
-                .classes
-                .get_or_init(|| self.class_keys_for(group));
-            keys.reads(key)
-        })
-    }
-
-    fn class_keys_for(&self, group: &KeyGroup) -> ClassKeys {
-        let mut keys = ClassKeys::default();
-        for selector in all_rule_selectors(&self.rules[group.rules.clone()], &self.scope_chains) {
-            selector.class_keys(&mut keys);
-        }
-        let reads_class = |decl: &Declaration| {
-            contains_ascii_ci(&decl.value, b"attr(") && contains_ascii_ci(&decl.value, b"class")
-        };
-        if (self.has_attr_functions
-            && self.rules[group.rules.clone()]
-                .iter()
-                .flat_map(|rule| rule.declarations.iter())
-                .any(reads_class))
-            || self.keyframes[group.frames.clone()]
-                .iter()
-                .flat_map(|frames| &frames.stops)
-                .flat_map(|stop| &stop.declarations)
-                .any(reads_class)
-            || self.position_tries[group.tries.clone()]
-                .iter()
-                .flat_map(|rule| rule.declarations.iter())
-                .any(reads_class)
-        {
-            keys.exact.insert("[class]".to_string());
-        }
-        keys
-    }
-
-    pub(crate) fn plain_bg_class_changes_only(
-        &self,
-        document: &Document,
-        since: u64,
-        version: u64,
-    ) -> bool {
-        if document.has_shadow_roots()
-            || self.selector_reach() == SelectorReach::Anywhere
-            || self.indexes.has_motion
-        {
-            return false;
-        }
-        let Some(changes) = document.selector_changes_since(since) else {
-            return false;
-        };
-        let doc_el = document.document_element();
-        let body_el = document.body();
-        with_user_agent_sheet(|ua| {
-            // ua stylesheet only defines animations on ::view-transition-* pseudos
-            let mut accounted = version;
-            for (node, changed) in changes {
-                if changed[0] != "[class]"
-                    || document
-                        .attribute(node, "style")
-                        .is_some_and(|s| contains_ascii_ci(s, b"attr("))
-                {
-                    return false;
-                }
-                let keys = Changed::of(changed);
-                let mut beside = self.sibling_uses().chain(ua.sibling_uses());
-                if beside.any(|used| used.keys.overlap(&keys)) {
-                    return false;
-                }
-                let mut saw_paint = false;
-                for sheet in [self, ua] {
-                    let keys = changed.iter().filter(|key| sheet.reads_class(key));
-                    for used in keys.flat_map(|key| sheet.key_uses(key)) {
-                        if used.whole || used.beyond_paint {
-                            return false;
-                        }
-                        if !used.own.is_empty() || !used.painted.is_empty() {
-                            if let Some(el) = document.element(node) {
-                                let is_canvas = Some(node) == doc_el || Some(node) == body_el;
-                                let refs: Vec<&String> = changed.iter().collect();
-                                let hits = |set: &crate::hashing::HashSet<Asker>| {
-                                    set.iter().any(|asker| asker.fit.could_fit(el, Some(&refs)))
-                                };
-                                if hits(&used.own) {
-                                    return false;
-                                }
-                                if hits(&used.painted) {
-                                    if is_canvas {
-                                        return false;
-                                    }
-                                    saw_paint = true;
-                                }
-                            } else {
-                                return false;
-                            }
-                        }
-                        if !used.below.is_empty() {
-                            for canvas in [doc_el, body_el].into_iter().flatten() {
-                                if let Some(el) = document.element(canvas)
-                                    && used.below.keys().any(|fit| fit.could_fit(el, None))
-                                {
-                                    return false;
-                                }
-                            }
-                            saw_paint = true;
-                        }
-                    }
-                }
-                if !saw_paint
-                    && changed
-                        .iter()
-                        .any(|key| self.reads_class(key) || ua.reads_class(key))
-                {
-                    return false;
-                }
-                accounted += 1;
-            }
-            accounted == document.version() && !self.inherits_paint() && !ua.inherits_paint()
-        })
-    }
-
-    pub(crate) fn ignores_class_changes(
-        &self,
-        document: &Document,
-        since: u64,
-        version: u64,
-    ) -> bool {
-        if document.has_shadow_roots() {
-            return false;
-        }
-        let Some(changes) = document.selector_changes_since(since) else {
-            return false;
-        };
-        with_user_agent_sheet(|ua| {
-            let mut accounted = version;
-            for (node, changed) in changes {
-                if changed[0] != "[class]"
-                    || changed
-                        .iter()
-                        .any(|key| self.reads_class(key) || ua.reads_class(key))
-                    || document
-                        .attribute(node, "style")
-                        .is_some_and(|s| contains_ascii_ci(s, b"attr("))
-                {
-                    return false;
-                }
-                accounted += 1;
-            }
-            // style, text and tree edits advance the version without a selector change
-            accounted == document.version()
-        })
-    }
-
     pub(crate) fn inherits_paint_anywhere(&self) -> bool {
         self.inherits_paint() || with_user_agent_sheet(Self::inherits_paint)
     }
@@ -17225,34 +17199,33 @@ impl Stylesheet {
     // by the change keys selectors and attr() ask for
     fn key_uses<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a KeyUse> {
         self.indexes.keys.iter().filter_map(move |group| {
-            let uses = group.cache.uses.get_or_init(|| self.key_uses_for(group));
-            uses.get(key)
+            let places = group.cache.places.get_or_init(|| self.key_places(group));
+            let places = places.get(&key_hash(key))?;
+            Some(places.used.get_or_init(|| self.key_use(group, key, places)))
         })
     }
 
-    fn key_uses_for(&self, group: &KeyGroup) -> HashMap<String, KeyUse> {
-        let mut uses: HashMap<String, KeyUse> = HashMap::default();
-        for rule in &self.rules[group.rules.clone()] {
-            let paints = only_paints_a_box(rule);
-            let sizes = rule.declarations.iter().all(|decl| {
-                matches!(
-                    decl.property.as_str(),
-                    "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height"
-                )
-            });
-            for selector in rule.selectors.iter() {
-                let element = !selector_contains_pseudo_element(selector);
-                selector.key_uses(&mut uses, paints && element, sizes && element);
+    fn key_places(&self, group: &KeyGroup) -> HashMap<u64, KeyPlaces> {
+        let mut places: HashMap<u64, KeyPlaces> = HashMap::default();
+        for (rule, found) in self.rules[group.rules.clone()].iter().enumerate() {
+            for (index, selector) in found.selectors.iter().enumerate() {
+                let place = (rule as u32, index as u32);
+                for part in &selector.parts {
+                    compound_keys(&part.compound, &mut |key| {
+                        let known = &mut places.entry(key.hash()).or_default().selectors;
+                        if known.last() != Some(&place) {
+                            known.push(place);
+                        }
+                    });
+                }
             }
         }
         let scopes = self.scope_chains[group.scopes.clone()].iter().flatten();
         for selector in scopes.flat_map(|scope| scope.start.iter().chain(&scope.end).flatten()) {
-            let mut keys = std::collections::BTreeSet::new();
             for part in &selector.parts {
-                compound_keys(&part.compound, &mut keys);
-            }
-            for key in keys {
-                uses.entry(key).or_default().whole = true;
+                compound_keys(&part.compound, &mut |key| {
+                    places.entry(key.hash()).or_default().whole = true;
+                });
             }
         }
         let rules = self.rules[group.rules.clone()]
@@ -17268,10 +17241,23 @@ impl Stylesheet {
             .filter(|declaration| declaration.property != "content")
         {
             for name in attr_names(&declaration.value) {
-                uses.entry(format!("[{name}]")).or_default().whole = true;
+                let key = Key::Attribute(&name).hash();
+                places.entry(key).or_default().whole = true;
             }
         }
-        uses
+        places
+    }
+
+    fn key_use(&self, group: &KeyGroup, key: &str, places: &KeyPlaces) -> KeyUse {
+        let mut used = KeyUse {
+            whole: places.whole,
+            ..KeyUse::default()
+        };
+        for &(rule, selector) in &places.selectors {
+            let rule = &self.rules[group.rules.start + rule as usize];
+            rule.selectors[selector as usize].note_key_use(key, &mut used);
+        }
+        used
     }
 
     // whether everything its selectors read moves the document's selector version, with the
@@ -20652,20 +20638,18 @@ const MARK_KEYS: [&str; 9] = [
     TARGET_KEY,
 ];
 
-fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTreeSet<String>) {
-    keys.extend(
-        compound
-            .classes
-            .iter()
-            .map(|class| format!("class:{class}")),
-    );
-    keys.extend(compound.id.iter().map(|id| format!("#{id}")));
+fn compound_keys<'a>(compound: &'a CompoundSelector, found: &mut dyn FnMut(Key<'a>)) {
+    compound
+        .classes
+        .iter()
+        .for_each(|class| found(Key::Class(class)));
+    compound.id.iter().for_each(|id| found(Key::Id(id)));
     if let Some(ShadowPseudo::Slotted(inner)) = &compound.shadow_pseudo {
-        compound_keys(inner, keys);
+        compound_keys(inner, found);
     }
     for attribute in &compound.attributes {
         let (AttributeSelector::Exists(name) | AttributeSelector::Match { name, .. }) = attribute;
-        keys.insert(format!("[{}]", name.to_ascii_lowercase()));
+        found(Key::Attribute(name));
     }
     for class in &compound.pseudo_classes {
         match class {
@@ -20678,7 +20662,7 @@ fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTree
             | PseudoClass::LastOfType
             | PseudoClass::OnlyOfType => {}
             PseudoClass::Host(Some(of)) | PseudoClass::HostContext(of) => {
-                compound_keys(&of.parts[0].compound, keys)
+                compound_keys(&of.parts[0].compound, found)
             }
             PseudoClass::NthChild(_, of)
             | PseudoClass::NthLastChild(_, of)
@@ -20686,12 +20670,18 @@ fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTree
             | PseudoClass::Is(of)
             | PseudoClass::Where(of) => {
                 for part in of.iter().flat_map(|selector| &selector.parts) {
-                    compound_keys(&part.compound, keys);
+                    compound_keys(&part.compound, found);
                 }
             }
             class => {
-                keys.extend(class.mark_key().map(str::to_string));
-                keys.extend(class.read_keys().iter().map(|key| key.to_string()));
+                class
+                    .mark_key()
+                    .into_iter()
+                    .for_each(|key| found(Key::Named(key)));
+                class
+                    .read_keys()
+                    .iter()
+                    .for_each(|key| found(Key::Named(key)));
             }
         }
     }
@@ -20766,48 +20756,6 @@ impl CompoundSelector {
 }
 
 impl Selector {
-    fn class_keys(&self, keys: &mut ClassKeys) {
-        for part in &self.parts {
-            let compound = &part.compound;
-            keys.exact
-                .extend(compound.classes.iter().map(|name| format!("class:{name}")));
-            for attribute in &compound.attributes {
-                let (AttributeSelector::Exists(name) | AttributeSelector::Match { name, .. }) =
-                    attribute;
-                if !name.eq_ignore_ascii_case("class") {
-                    continue;
-                }
-                // a substring without whitespace can only match inside one class token
-                match attribute {
-                    AttributeSelector::Match {
-                        operator: AttributeOperator::Substring,
-                        value,
-                        ignore_case,
-                        ..
-                    } if !value.bytes().any(|b| b.is_ascii_whitespace()) => {
-                        if !value.is_empty() {
-                            keys.substrings.insert((value.clone(), *ignore_case));
-                        }
-                    }
-                    AttributeSelector::Match {
-                        operator: AttributeOperator::Includes,
-                        value,
-                        ignore_case: false,
-                        ..
-                    } => {
-                        keys.exact.insert(format!("class:{value}"));
-                    }
-                    _ => {
-                        keys.exact.insert("[class]".to_string());
-                    }
-                }
-            }
-            for inner in compound.pseudo_classes.iter().flat_map(PseudoClass::inner) {
-                inner.class_keys(keys);
-            }
-        }
-    }
-
     fn sibling_uses(&self, uses: &mut Vec<SiblingUse>) {
         self.sibling_uses_within(None, uses);
     }
@@ -20829,12 +20777,12 @@ impl Selector {
                     found.fit.join(&outer.fit);
                 }
             }
-            let mut keys = std::collections::BTreeSet::new();
+            let mut keys = Keys::default();
             let (mut few, mut any) = (0, false);
             let beside = |&at: &usize| self.parts[at].is_beside();
             for at in (1..=index).rev().take_while(beside) {
                 let before = &self.parts[at - 1].compound;
-                compound_keys(before, &mut keys);
+                compound_keys(before, &mut |key| keys.add(key));
                 found.unversioned |= before.reads_unversioned();
                 few += 1;
                 any |= self.parts[at].combinator != Some(Combinator::NextSibling);
@@ -20850,7 +20798,7 @@ impl Selector {
             for class in &compound.pseudo_classes {
                 if let PseudoClass::NthChild(_, of) | PseudoClass::NthLastChild(_, of) = class {
                     for part in of.iter().flat_map(|selector| &selector.parts) {
-                        compound_keys(&part.compound, &mut keys);
+                        compound_keys(&part.compound, &mut |key| keys.add(key));
                     }
                     found.unversioned |= of.iter().any(Selector::reads_unversioned);
                 }
@@ -20866,55 +20814,37 @@ impl Selector {
                 }
             }
             if !found.asks.is_empty() {
-                found.keys = Keys::of(&keys);
+                found.keys = keys.finish();
                 uses.push(found);
             }
         }
     }
 
-    fn key_uses(&self, uses: &mut HashMap<String, KeyUse>, paints: bool, sizes: bool) {
-        // the keys asked for above, with what asks for them and the first compound below that
-        let mut above: Vec<(String, Asker, usize)> = Vec::new();
+    // what a change of the key can restyle through this selector
+    fn note_key_use(&self, key: &str, used: &mut KeyUse) {
+        // what asks for it above, with the first compound below that
+        let mut above: Vec<(Asker, usize)> = Vec::new();
         for (index, part) in self.parts.iter().enumerate() {
             let compound = &part.compound;
-            let mut keys = std::collections::BTreeSet::new();
-            compound_keys(compound, &mut keys);
-            let asker = Asker::of(&self.parts, index);
+            let mut asks = false;
+            compound_keys(compound, &mut |found| asks |= found.is(key));
             // an argument with a combinator asks for its keys of an element above too
-            if compound.has_complex_argument() {
-                let any = |key: &String| (key.clone(), Asker::default(), index);
-                above.extend(keys.iter().map(any));
+            if asks && compound.has_complex_argument() {
+                above.push((Asker::default(), index));
             }
-            if !above.is_empty() {
-                let fit = Fit::of(compound);
-                for (key, asker, _) in &above {
-                    let used = uses.entry(key.clone()).or_default();
-                    let askers = used.below.entry(fit.clone()).or_default();
-                    askers.insert(asker.clone());
-                    used.beyond_paint |= !paints;
-                }
+            if !asks {
+                continue;
             }
+            let asker = Asker::of(&self.parts, index);
             if index + 1 == self.parts.len() {
-                for key in &keys {
-                    let used = uses.entry(key.clone()).or_default();
-                    let own = if paints {
-                        &mut used.painted
-                    } else if sizes {
-                        &mut used.sized
-                    } else {
-                        &mut used.own
-                    };
-                    own.insert(asker.clone());
-                    used.beyond_paint |= !paints;
-                }
+                used.own.insert(asker.clone());
             }
-            above.extend(keys.into_iter().map(|key| (key, asker.clone(), index + 1)));
+            above.push((asker, index + 1));
         }
-        for (key, asker, first) in above {
+        for (asker, first) in above {
             if first < self.parts.len() {
                 let styled = rematch::Styled::after(&self.parts, first);
-                let below = &mut uses.entry(key).or_default().styled_below;
-                below.entry(styled).or_default().insert(asker);
+                used.below.entry(styled).or_default().insert(asker);
             }
         }
     }
@@ -23161,6 +23091,7 @@ fn split_nth_of_clause(argument: &str) -> Option<(&str, &str)> {
     None
 }
 
+// the argument of :has(): relative selectors that may start with a combinator
 fn selector_contains_pseudo_element(selector: &Selector) -> bool {
     selector.parts.iter().any(|part| {
         part.compound.pseudo_element.is_some()
@@ -23173,7 +23104,6 @@ fn selector_contains_pseudo_element(selector: &Selector) -> bool {
     })
 }
 
-// the argument of :has(): relative selectors that may start with a combinator
 fn parse_relative_list(source: &str) -> Result<Vec<RelativeSelector>, String> {
     split_selector_list(source)?
         .into_iter()
@@ -23736,17 +23666,6 @@ impl Drop for ScopeRootGuard {
 fn scope_proximity_bits(hops: usize) -> usize {
     let rank = 0xffff_usize.saturating_sub(hops.min(0xfffe));
     rank << (usize::BITS - 16)
-}
-
-// whether all a rule sets is how the box itself is painted, beneath and around what is in it
-fn only_paints_a_box(rule: &Rule) -> bool {
-    !rule.declarations.is_empty()
-        && rule.declarations.iter().all(|declaration| {
-            let property = declaration.property.as_str();
-            property == "box-shadow"
-                || property.starts_with("background")
-                || property.starts_with("outline")
-        })
 }
 
 #[inline]
@@ -43245,60 +43164,19 @@ mod tests {
     }
 
     #[test]
-    fn only_paint_candidates_need_to_check_inherited_backgrounds() {
-        let mut document = Document::parse(
-            "<html><body><div class=mid><span class=leaf></span></div></body></html>",
-        )
-        .unwrap();
-        let root = document.document_element().unwrap();
-        let version = document.version();
-        let stamp = document.change_stamp();
-        document.set_attribute(root, "class", "on".to_string());
-        let paint_only =
-            |sheet: &Stylesheet| sheet.plain_bg_class_changes_only(&document, stamp, version);
-        let sized = Stylesheet::parse(".on .mid { height: 3px }").unwrap();
-        assert!(!paint_only(&sized));
-        assert!(sized.indexes.inherits_paint.get().is_none());
-
-        let color = ".on .mid { background-color: red }";
-        assert!(paint_only(&Stylesheet::parse(color).unwrap()));
-        let inherited = ".leaf { background-color: inherit }";
-        let (sheet, _) = Stylesheet::parse_parts([color, inherited].map(Cow::Borrowed));
-        assert!(!paint_only(&sheet));
-    }
-
-    #[test]
-    fn unused_class_changes_check_nested_selectors_and_attribute_reads() {
-        let mut document =
-            Document::parse("<html class='kept removed'><body></body></html>").unwrap();
-        let root = document.document_element().unwrap();
-        let version = document.version();
-        let stamp = document.change_stamp();
-        document.set_attribute(root, "class", "kept added".to_string());
-        let ignored = |css: &str| {
-            Stylesheet::parse(css)
-                .unwrap()
-                .ignores_class_changes(&document, stamp, version)
+    fn a_sheet_knows_which_attributes_its_values_read() {
+        let names = |css: &str| {
+            let sheet = Stylesheet::parse(css).unwrap();
+            sheet.attributes_read.into_iter().collect::<Vec<_>>()
         };
-        assert!(ignored(".kept body { height: 10px }"));
-        assert!(ignored("a::after { content: attr(href) }"));
-        assert!(ignored("[class*='cookie-consent'] { display: none }"));
-        assert!(ignored("[class~='kept'] { display: none }"));
-        for css in [
-            ".removed body { height: 10px }",
-            ":where(:not(.added)) body { height: 10px }",
-            "div:has(.added) { height: 10px }",
-            ":nth-child(1 of .added) { height: 10px }",
-            "@scope (.added) { body { height: 10px } }",
-            "[CLASS] { height: 10px }",
-            "[class*=add] { height: 10px }",
-            "[class*='MOV' i] { height: 10px }",
-            "[class*='kept add'] { height: 10px }",
-            "[class~='removed'] { height: 10px }",
-            "html::before { content: attr(class) }",
-        ] {
-            assert!(!ignored(css), "{css}");
-        }
+        assert!(names("a { content: 'x'; width: calc(1px + 2px) }").is_empty());
+        let several = "a::after { content: ATTR( Data-A , attr(b_c)) } b { --x: attr(href) }";
+        assert_eq!(names(several), ["b_c", "data-a", "href"]);
+        let typed = "a { width: attr(data-w type(<length>), 3px) }";
+        assert_eq!(names(typed), ["data-w"]);
+        let moving = "@keyframes a { to { width: attr(data-to px) } }";
+        assert_eq!(names(moving), ["data-to"]);
+        assert_eq!(names("a { --n: x; width: attr(var(--n)) }"), [""]);
     }
 
     #[test]
@@ -43477,19 +43355,21 @@ mod tests {
         };
         let first = read(".card em { color: blue }");
         let key = "class:card";
-        let paint = first.key_uses(key).find(|u| !u.painted.is_empty()).unwrap();
+        let own = first.key_uses(key).find(|u| !u.own.is_empty()).unwrap();
         assert!(first.key_uses(key).any(|u| !u.below.is_empty()));
 
         let second = read(".card { height: 11px }");
-        assert!(second.key_uses(key).any(|u| std::ptr::eq(paint, u)));
-        assert!(second.key_uses(key).any(|u| !u.sized.is_empty()));
+        assert!(second.key_uses(key).any(|u| std::ptr::eq(own, u)));
+        assert_eq!(
+            second.key_uses(key).filter(|u| !u.own.is_empty()).count(),
+            2
+        );
         assert!(second.key_uses(key).all(|u| u.below.is_empty()));
 
         let last = read("@scope (.frame) { .card { width: 2px } }");
         KEPT_PARTS.with(|parts| *parts.borrow_mut() = KeptParts::default());
         assert!(last.key_uses("class:frame").any(|u| u.whole));
-        assert!(last.key_uses(key).any(|u| !u.painted.is_empty()));
-        assert!(last.key_uses(key).any(|u| !u.sized.is_empty()));
+        assert_eq!(last.key_uses(key).filter(|u| !u.own.is_empty()).count(), 2);
     }
 
     #[test]
@@ -43500,6 +43380,7 @@ mod tests {
             assert!(sheet.indexes.keys.len() <= 32);
             sheet
         };
+        let reads = |sheet: &Stylesheet, key| sheet.key_uses(key).next().is_some();
         for count in [33, 64, 65, 129] {
             let mut parts = vec!["i { color: red }"; count];
             let at = count / 2;
@@ -43507,7 +43388,7 @@ mod tests {
             parts[count - 1] = ".last { height: 11px }";
             let initial = parse(&parts);
             let old = initial.key_uses("class:label").next().unwrap();
-            assert!(initial.reads_class("class:last"));
+            assert!(reads(&initial, "class:last"));
             parts[0] = "@scope (.start) { .box { color: blue } } .early { padding: 2px }";
             parts[count - 1] = ".fresh { height: 12px }";
             let changed = parse(&parts);
@@ -43518,14 +43399,14 @@ mod tests {
             );
             assert!(changed.key_uses("class:middle").any(|u| u.whole));
             assert!(changed.key_uses("class:start").any(|u| u.whole));
-            assert!(changed.reads_class("class:fresh"));
-            assert!(!changed.reads_class("class:last"));
+            assert!(reads(&changed, "class:fresh"));
+            assert!(!reads(&changed, "class:last"));
             assert!(changed.has_custom_properties);
             assert_eq!(changed.key_uses(HOVER_KEY).count(), 1);
             parts[at] = "p { margin: 0 }";
             let removed = parse(&parts);
             assert!(!removed.has_custom_properties);
-            assert!(!removed.reads_class("class:middle"));
+            assert!(!reads(&removed, "class:middle"));
             assert_eq!(removed.key_uses(HOVER_KEY).count(), 0);
         }
     }
@@ -43620,16 +43501,17 @@ mod tests {
             let parts = ["p[class*=hot] { color: red }", tail];
             Stylesheet::parse_parts(parts.map(Cow::Borrowed)).0
         };
+        let reads = |sheet: &Stylesheet, key| sheet.key_uses(key).next().is_some();
         let first = read(".tile { height: 2px }");
-        assert!(first.reads_class("class:hotter"));
+        assert!(reads(&first, "[class]"));
         let keys = Rc::downgrade(&first.indexes.keys[0].cache);
         let second = read(".other { height: 3px }");
         drop(first);
         KEPT_INDEXES.with(|indexes| *indexes.borrow_mut() = KeptIndexes::default());
         assert_eq!(keys.strong_count(), 1);
-        assert!(second.reads_class("class:hotter"));
-        assert!(!second.reads_class("class:tile"));
-        assert!(second.reads_class("class:other"));
+        assert!(reads(&second, "[class]"));
+        assert!(!reads(&second, "class:tile"));
+        assert!(reads(&second, "class:other"));
         drop(second);
         assert!(keys.upgrade().is_none());
     }
