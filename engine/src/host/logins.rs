@@ -72,7 +72,8 @@ pub(super) struct LoginWatch {
     used_on: Option<u64>,
     sent_at: Option<Instant>,
     looked_at: Option<(LoginStamp, Instant)>,
-    fill: Option<LoginFill>,
+    // waits for a form on the document that it came for, and goes with it
+    fill: Option<(LoginFill, Option<u64>)>,
     events: Vec<LoginEvent>,
 }
 
@@ -86,7 +87,7 @@ impl EngineHost {
             return Ok(());
         };
         if fill.on_sight {
-            watch.fill = Some(fill);
+            watch.fill = Some((fill, self.browser.document_id()));
             watch.looked_at = None;
             return Ok(());
         }
@@ -173,16 +174,18 @@ impl EngineHost {
         let Some(mut watch) = self.logins.take() else {
             return Vec::new();
         };
+        let document = self.browser.document_id();
+        watch.fill.take_if(|(_, came_for)| *came_for != document);
         self.follow_focus(&mut watch);
         let changed = self.look_over(&mut watch);
         let events = std::mem::take(&mut watch.events);
         let fill = watch.fill.take_if(|_| changed);
         self.logins = Some(watch);
-        if let Some(fill) = fill
+        if let Some((fill, came_for)) = fill
             && !self.fill_in(&fill).unwrap_or(true)
             && let Some(watch) = &mut self.logins
         {
-            watch.fill = Some(fill);
+            watch.fill = Some((fill, came_for));
         }
         events
     }
@@ -461,6 +464,27 @@ mod tests {
         };
         host.fill_login(elsewhere).expect("fill");
         assert_eq!(host.evaluate(read).as_deref(), Ok("ann:secret"));
+    }
+
+    // the login may be gone by the time the site shows its form again
+    #[test]
+    fn a_login_that_waits_for_a_form_is_not_for_the_next_page() {
+        let mut host = host(FORM);
+        host.navigate("https://app.ceri.invalid/in").expect("page");
+        host.fill_login(fill(true)).expect("fill");
+        host.take_login_events();
+        host.navigate("https://app.ceri.invalid/").expect("page");
+        host.render().expect("frame");
+        host.logins.as_mut().unwrap().looked_at = None;
+        host.take_login_events();
+        assert_eq!(host.evaluate("n.value + ':' + p.value").as_deref(), Ok(":"));
+
+        host.fill_login(fill(true)).expect("fill");
+        host.take_login_events();
+        assert_eq!(
+            host.evaluate("n.value + ':' + p.value").as_deref(),
+            Ok("ann:secret")
+        );
     }
 
     #[test]
