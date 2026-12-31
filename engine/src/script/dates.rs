@@ -568,6 +568,8 @@ pub(super) struct PageTime {
     ahead: f64,
     // the latest time read, which no later read comes before
     read: std::cell::Cell<f64>,
+    // when the last input came, by the host's clock and by this one
+    input: std::cell::Cell<Option<(std::time::Instant, f64)>>,
 }
 
 impl PageTime {
@@ -579,6 +581,7 @@ impl PageTime {
             live: false,
             ahead: 0.0,
             read: std::cell::Cell::new(0.0),
+            input: std::cell::Cell::new(None),
         }
     }
 
@@ -638,7 +641,13 @@ impl ScriptRuntime {
             && let Some(start) = self.page_time.live_origin
             && let Some(at) = crate::host::INPUT_TIME.get()
         {
-            now.min(at.saturating_duration_since(start).as_micros() as f64 / 1000.0)
+            let known = self.page_time.input.get().filter(|(last, _)| *last == at);
+            let (_, time) = known.unwrap_or_else(|| {
+                let since = at.saturating_duration_since(start).as_micros() as f64 / 1000.0;
+                (at, now.min(since))
+            });
+            self.page_time.input.set(Some((at, time)));
+            time
         } else {
             now
         };
