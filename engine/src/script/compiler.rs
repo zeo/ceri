@@ -5434,7 +5434,7 @@ impl Compiler {
                     }
                 } else if let Expr::Identifier(name) = argument
                     && self.resolve(name).is_none()
-                    && &**name != "arguments"
+                    && (&**name != "arguments" || self.lexical_slot(Lexical::Arguments).is_none())
                 {
                     let index = self.name(name);
                     self.emit(Op::TypeofGlobal(index));
@@ -7238,6 +7238,25 @@ pub(super) fn compile_module_cached(source: &str) -> Result<ModuleCode, ScriptEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::script::ScriptRuntime;
+    use std::cell::RefCell;
+
+    #[test]
+    fn typeof_arguments_outside_a_function_reads_the_global() {
+        let document = crate::dom::Document::parse("<p></p>").unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime
+            .execute(
+                r#"
+                const kinds = [typeof arguments, (() => typeof arguments)(), (0, eval)("typeof arguments"),
+                    eval("typeof arguments"), (function () { return (() => typeof arguments)(); })()];
+                globalThis.arguments = 5;
+                kinds.push(typeof arguments);
+                if (kinds.join() !== "undefined,undefined,undefined,undefined,object,number") throw new Error(kinds.join());
+                "#,
+            )
+            .unwrap();
+    }
 
     #[test]
     fn cached_script_copies_have_distinct_code_and_text_pointers() {
