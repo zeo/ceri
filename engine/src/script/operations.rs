@@ -1344,7 +1344,7 @@ impl ScriptRuntime {
                     return Ok(Value::Number(text.utf16_len() as f64));
                 }
                 if let Some(index) = array_index(key) {
-                    return Ok(super::strings::unit_at_js(text, index as usize)
+                    return Ok(super::strings::unit_at(text, index as usize)
                         .unwrap_or(Value::Undefined));
                 }
                 self.host_get(value, key)
@@ -4970,7 +4970,7 @@ pub(super) fn exotic_own(object: &JsObject, key: &str) -> Option<Value> {
                 return Some(Value::Number(text.utf16_len() as f64));
             }
             let index = array_index(key)?;
-            super::strings::unit_at_js(text, index as usize)
+            super::strings::unit_at(text, index as usize)
         }
         ObjectClass::RuleList(array) => {
             let index = array_index(key)?;

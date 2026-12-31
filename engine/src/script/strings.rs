@@ -204,28 +204,8 @@ pub(super) fn unit_at(text: &JsStr, index: usize) -> Option<Value> {
             .get(index..index + 1)
             .map(|unit| Value::String(JsStr::new_ascii(unit)));
     }
-    if let Some(units) = text.surrogate_units() {
-        return units
-            .get(index)
-            .map(|&unit| Value::String(JsStr::from_utf16(&[unit])));
-    }
-    text.encode_utf16()
-        .nth(index)
+    text.unit_at(index)
         .map(|unit| Value::String(JsStr::from_utf16(&[unit])))
-}
-
-// the one-unit string at a UTF-16 index on a cached JsStr
-pub(super) fn unit_at_js(text: &JsStr, index: usize) -> Option<Value> {
-    if text.is_ascii_fast() {
-        return text
-            .get(index..index + 1)
-            .map(|unit| Value::String(JsStr::new_ascii(unit)));
-    }
-    text.with_utf16_units(|code_units| {
-        code_units
-            .get(index)
-            .map(|&unit| Value::String(JsStr::from_utf16(&[unit])))
-    })
 }
 
 pub(super) fn from_units(units: &[u16]) -> String {
@@ -1427,6 +1407,25 @@ mod tests {
     }
 
     #[test]
+    fn units_of_long_and_short_strings_read_alike_at_every_index() {
+        for text in [
+            "plain".repeat(30),
+            "a\u{e9}\u{1f600}".to_string(),
+            "a\u{e9}\u{1f600}".repeat(40),
+        ] {
+            let units = units(&text);
+            let text = JsStr::new(&text);
+            for (index, unit) in units.iter().enumerate() {
+                let Some(Value::String(read)) = unit_at(&text, index) else {
+                    panic!("no unit at {index}");
+                };
+                assert_eq!(read.with_utf16_units(<[u16]>::to_vec), [*unit]);
+            }
+            assert!(unit_at(&text, units.len()).is_none());
+        }
+    }
+
+    #[test]
     fn cached_utf16_length_and_units_handle_large_non_ascii_strings() {
         let ascii = JsStr::new(&"a".repeat(100));
         assert_eq!(ascii.utf16_len(), 100);
@@ -1438,7 +1437,7 @@ mod tests {
         assert_eq!(wide.with_utf16_units(|u| u.len()), 86);
         assert_eq!(utf16_slice_js(&wide, 80, 82).as_str(), "\u{1f600}");
         assert_eq!(
-            unit_at_js(&wide, 82).map(|v| v.string_value()),
+            unit_at(&wide, 82).map(|v| v.string_value()),
             Some("t".to_string())
         );
     }

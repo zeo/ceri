@@ -694,6 +694,16 @@ impl JsStr {
         self.is_ascii_fast()
     }
 
+    pub(crate) fn unit_at(&self, index: usize) -> Option<u16> {
+        if let Some(units) = self.surrogate_units() {
+            return units.get(index).copied();
+        }
+        if self.header().len <= SMALL64_CAP {
+            return self.as_str().encode_utf16().nth(index);
+        }
+        self.utf16_shared().get(index).copied()
+    }
+
     pub(crate) fn with_utf16_units<R>(&self, f: impl FnOnce(&[u16]) -> R) -> R {
         if let Some(units) = self.surrogate_units() {
             return f(units);
