@@ -2,10 +2,11 @@
 // bytes arrive and fired as message events, reconnecting after the server's retry time
 
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
+use super::operations::plain_object;
 use super::realm::{Builder, Native};
 use super::*;
 use crate::navigation::{ExternalEvent, ExternalReport, ExternalRequest};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceMember {
@@ -88,8 +89,12 @@ pub(super) struct SourceState {
     ready_state: u8,
     retry: u64,
     last_event_id: String,
+    // the window that made it, which its requests are for
+    realm: u16,
     // the connection in flight; a new one replaces it when the source reconnects
     events: Option<Receiver<ExternalEvent>>,
+    // whether the fetch behind it has judged who may read the answer
+    judged: bool,
     // a line of the stream not yet ended, and the event its lines are building
     pending: Vec<u8>,
     data: String,
@@ -102,6 +107,15 @@ pub(super) struct SourceState {
 impl SourceState {
     pub(super) fn is_open(&self) -> bool {
         self.ready_state != CLOSED
+    }
+
+    // forgets the half of a line and of an event that a connection left behind
+    fn start_over(&mut self) {
+        self.pending.clear();
+        self.data.clear();
+        self.event_type.clear();
+        self.event_id = None;
+        self.started = false;
     }
 }
 
@@ -147,7 +161,9 @@ impl ScriptRuntime {
                 ready_state: CONNECTING,
                 retry: DEFAULT_RETRY,
                 last_event_id: String::new(),
+                realm: self.active_realm,
                 events: None,
+                judged: false,
                 pending: Vec::new(),
                 data: String::new(),
                 event_type: String::new(),
@@ -170,6 +186,10 @@ impl ScriptRuntime {
         let Some(source) = self.event_sources.get(&id) else {
             return;
         };
+        if self.web_mode && (source.url.starts_with("https:") || source.url.starts_with("http:")) {
+            let realm = source.realm;
+            return self.with_realm(realm, |runtime| runtime.fetch_source(id));
+        }
         let url = (self.content_security_policy().cleartext())
             .upgraded(&source.url)
             .unwrap_or_else(|| source.url.clone());
@@ -228,11 +248,82 @@ impl ScriptRuntime {
         }
         if let Some(source) = self.event_sources.get_mut(&id) {
             source.events = Some(events);
-            source.pending.clear();
-            source.data.clear();
-            source.event_type.clear();
-            source.event_id = None;
-            source.started = false;
+            source.start_over();
+        }
+    }
+
+    // on the open web a source is a fetch whose answer never has to end
+    fn fetch_source(&mut self, id: u32) {
+        let source = self.event_sources.get_mut(&id).expect("the caller has it");
+        let (sender, events) = channel();
+        source.events = Some(events);
+        source.judged = true;
+        source.start_over();
+        let mut headers = vec![
+            ("accept", "text/event-stream".to_string()),
+            ("cache-control", "no-cache".to_string()),
+        ];
+        if !source.last_event_id.is_empty() {
+            headers.push(("last-event-id", source.last_event_id.clone()));
+        }
+        let credentials = match source.with_credentials {
+            true => "include",
+            false => "same-origin",
+        };
+        let url = Value::String(source.url.clone().into());
+        let text = |value: &str| Value::String(value.into());
+        let headers =
+            plain_object((headers.iter()).map(|(name, value)| (name.to_string(), text(value))));
+        let init = plain_object([
+            ("headers".to_string(), headers),
+            ("credentials".to_string(), text(credentials)),
+            ("cache".to_string(), text("no-store")),
+        ]);
+        let asked = self.fetch_for(
+            &[url, init],
+            crate::csp::Directive::Connect,
+            "EventSource",
+            None,
+            Some(super::netfetch::Asker::Source(id, sender.clone())),
+        );
+        // refused before it was sent
+        if matches!(asked.borrow().outcome, PromiseOutcome::Rejected(_)) {
+            let _ = sender.send(ExternalEvent::Failed("Failed to fetch".to_string()));
+            if let Some(wake) = self.socket_waker() {
+                wake();
+            }
+        }
+    }
+
+    // the answer to a source's fetch, whose messages are from where it was found
+    pub(super) fn source_answered(
+        &mut self,
+        id: u32,
+        sender: &Sender<ExternalEvent>,
+        response: &ResponseData,
+    ) {
+        if let Some(source) = self.event_sources.get_mut(&id)
+            && let Some(url) = crate::weburl::Url::parse(&response.url, None)
+        {
+            source.origin = url.origin();
+        }
+        let _ = sender.send(ExternalEvent::Head {
+            status: response.status,
+            mime_type: response.mime_type.clone(),
+            headers: response.headers.borrow().values.clone(),
+        });
+    }
+
+    // the sources of a window that is gone
+    pub(super) fn close_sources_of(&mut self, realm: u16) {
+        let closed: Vec<u32> = (self.event_sources.iter())
+            .filter(|(_, source)| source.realm == realm)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in closed {
+            self.event_sources.remove(&id);
+            self.held_targets.remove(&id);
+            self.forget_source_fetch(id);
         }
     }
 
@@ -264,6 +355,7 @@ impl ScriptRuntime {
                 source.ready_state = CLOSED;
                 source.events = None;
                 self.held_targets.remove(&id);
+                self.forget_source_fetch(id);
                 Value::Undefined
             }
         })
@@ -310,7 +402,8 @@ impl ScriptRuntime {
                         mime_type,
                         headers,
                     } => {
-                        let refused = self.event_sources.get(&id).and_then(|source| {
+                        let source = self.event_sources.get(&id);
+                        let refused = source.filter(|source| !source.judged).and_then(|source| {
                             let page = self.foreign_page(&source.url)?;
                             super::cors::refusal(&headers, &page, source.with_credentials)
                         });
@@ -321,7 +414,8 @@ impl ScriptRuntime {
                             self.fail_source(id)?;
                             break;
                         }
-                        if status != 200 || !mime_type.eq_ignore_ascii_case("text/event-stream") {
+                        let kind = mime_type.split(';').next().unwrap_or_default().trim();
+                        if status != 200 || !kind.eq_ignore_ascii_case("text/event-stream") {
                             self.fail_source(id)?;
                             break;
                         }
@@ -393,6 +487,7 @@ impl ScriptRuntime {
         }
         source.ready_state = CLOSED;
         source.events = None;
+        self.forget_source_fetch(id);
         let event = self.new_event("Event", "error".to_string(), false, false, false, true);
         let fired = self.dispatch(&event, events::ListenerTarget::Object(id));
         self.held_targets.remove(&id);

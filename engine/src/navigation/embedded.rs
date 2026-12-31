@@ -3,9 +3,9 @@
 // carries: messages, focus and where to go. this browser lends it a place, input and time
 
 use super::{
-    AppUrl, Browser, DocumentResponse, ExternalReport, ExternalRequest, FramePage, HistoryCommit,
-    LoadedResource, NavigationError, PageText, Resource, ResourceProvider, ResourceRequest,
-    ResourceResponse, SocketConnector,
+    AppUrl, BodySink, Browser, DocumentResponse, ExternalReport, ExternalRequest, FramePage,
+    HistoryCommit, LoadedResource, NavigationError, PageText, Resource, ResourceProvider,
+    ResourceRequest, ResourceResponse, SocketConnector,
 };
 use crate::dom::NodeId;
 use crate::host::{EngineHost, InputEvent, InputResult, PointerButton};
@@ -207,6 +207,14 @@ impl ResourceProvider for SharedFramed {
         request: &ResourceRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
         self.inner.provide_response(&self.framed(request))
+    }
+
+    fn provide_in_pieces(
+        &self,
+        request: &ResourceRequest,
+        sink: &dyn BodySink,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        self.inner.provide_in_pieces(&self.framed(request), sink)
     }
 }
 

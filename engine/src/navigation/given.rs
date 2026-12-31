@@ -2,7 +2,7 @@
 // with the page. the host knows the page by that and not by what the engine says of it
 
 use super::{
-    AppUrl, ExternalReport, ExternalRequest, NavigationError, PageCookie, Resource,
+    AppUrl, BodySink, ExternalReport, ExternalRequest, NavigationError, PageCookie, Resource,
     ResourceProvider, ResourceRequest, ResourceResponse, SocketConnector,
 };
 use std::rc::Rc;
@@ -63,6 +63,14 @@ impl ResourceProvider for Given<Arc<dyn ResourceProvider + Send + Sync>> {
         request: &ResourceRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
         self.inner.provide_response(&self.request(request))
+    }
+
+    fn provide_in_pieces(
+        &self,
+        request: &ResourceRequest,
+        sink: &dyn BodySink,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        self.inner.provide_in_pieces(&self.request(request), sink)
     }
 
     fn storage_access(&self, framing: &[String], context: u64, ask: bool) -> bool {

@@ -609,6 +609,7 @@ impl Route {
 pub(super) type Preflights = Arc<Mutex<HashMap<String, Instant>>>;
 
 // one fetch from a page on the open web, followed over its redirects
+#[derive(Clone)]
 pub(super) struct WebFetch {
     page: String,
     // what the origin header says, which turns to null once a redirect crosses two origins
@@ -616,7 +617,8 @@ pub(super) struct WebFetch {
     mode: &'static str,
     credentials: &'static str,
     crossed: bool,
-    preflights: Preflights,
+    // none for a request whose headers are the browser's own
+    preflights: Option<Preflights>,
 }
 
 impl WebFetch {
@@ -627,7 +629,14 @@ impl WebFetch {
             mode: policy.mode,
             credentials: policy.credentials,
             crossed: false,
-            preflights,
+            preflights: Some(preflights),
+        }
+    }
+
+    pub(super) fn without_preflight(self) -> Self {
+        Self {
+            preflights: None,
+            ..self
         }
     }
 
@@ -714,6 +723,9 @@ impl WebFetch {
         headers: &BTreeMap<String, String>,
         provider: Option<&dyn ResourceProvider>,
     ) -> Result<(), ScriptError> {
+        let Some(preflights) = &self.preflights else {
+            return Ok(());
+        };
         let names = unsafe_headers(headers);
         let method = request.method();
         if names.is_empty() && is_simple_method(method) {
@@ -727,8 +739,7 @@ impl WebFetch {
             names.join(",")
         );
         let now = Instant::now();
-        if self
-            .preflights
+        if preflights
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
@@ -818,7 +829,7 @@ impl WebFetch {
             .and_then(|age| age.parse::<u64>().ok())
             .unwrap_or(PREFLIGHT_SECONDS)
             .min(MAX_PREFLIGHT_SECONDS);
-        let mut preflights = self.preflights.lock().unwrap_or_else(|e| e.into_inner());
+        let mut preflights = preflights.lock().unwrap_or_else(|e| e.into_inner());
         if preflights.len() >= MAX_PREFLIGHTS {
             preflights.retain(|_, end| *end > now);
         }

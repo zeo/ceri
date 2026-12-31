@@ -140,7 +140,7 @@ pub fn fetch_for_extension_with_files(
         &request,
         options.redirect,
         Some(&mut web),
-        Some(&check),
+        Manner::Granted(&check),
         &mut Route::default(),
     )
     .map_err(|_| "Failed to fetch")?

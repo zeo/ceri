@@ -990,7 +990,11 @@ impl ResourceRequest {
                 *origin = "null".to_string();
             }
         }
-        if self.passed.last().is_none_or(|last| last != self.url.origin()) {
+        if self
+            .passed
+            .last()
+            .is_none_or(|last| last != self.url.origin())
+        {
             self.passed.push(self.url.origin().to_string());
         }
         if let Some(referrer) = self.headers.remove("referer") {
@@ -1166,6 +1170,21 @@ pub enum ExternalEvent {
 }
 
 pub type ExternalReport = Box<dyn Fn(ExternalEvent) + Send>;
+
+/// takes an answer whose body is handed over as it arrives
+pub trait BodySink {
+    /// takes the answer with an empty body. false when nobody wants the rest
+    fn head(&self, head: ResourceResponse) -> bool;
+
+    /// takes the next piece of the body. false when nobody wants more
+    fn piece(&self, bytes: Vec<u8>) -> bool;
+
+    /// for when nothing comes for a while
+    fn is_wanted(&self) -> bool;
+
+    /// has this called once nobody wants more, on whichever thread finds out
+    fn when_unwanted(&self, stop: Box<dyn FnOnce() + Send>);
+}
 
 // a fetch outside the app origin, which the host allows or refuses on its own policy
 #[derive(Clone)]
@@ -1346,6 +1365,16 @@ pub trait ResourceProvider {
     ) -> Result<Option<ResourceResponse>, NavigationError> {
         self.provide_request(request)
             .map(|resource| resource.map(ResourceResponse::from_resource))
+    }
+
+    // answers as provide_response does, or hands an answer that takes its time to the sink, and
+    // returns once all of it came. a redirect never goes to the sink, as nobody reads its body
+    fn provide_in_pieces(
+        &self,
+        request: &ResourceRequest,
+        _sink: &dyn BodySink,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        self.provide_response(request)
     }
 
     // a streaming provider can offer the closed head and its policy headers before the body

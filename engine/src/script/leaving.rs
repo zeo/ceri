@@ -52,6 +52,7 @@ impl ScriptRuntime {
             && !self.left
             && self.workers.is_empty()
             && !self.sockets.has_connections()
+            && !self.apart.iter().any(netfetch::ApartFetch::is_arriving)
             && !self
                 .event_sources
                 .values()

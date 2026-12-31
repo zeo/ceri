@@ -474,17 +474,17 @@ pub use layout::{LayoutDocument, Rect, Size, ThumbDrag, layout};
 #[cfg(feature = "native-http")]
 pub use native_http::{NativeHttpProvider, request_external};
 pub use navigation::{
-    APP_ORIGIN, AppUrl, Browser, ClipboardProvider, ContentScript, ContentScriptChannel,
-    ContentScriptClient, ContentScripts, Departure, Distance, DocumentHead, Entrance, ExtensionFrame,
-    ExternalEvent, ExternalReport, ExternalRequest, FILES_ORIGIN, FilePicker, FilePickerRequest,
-    FileSelection, GamepadReading, Gamepads, HistoryEntry, HistoryPlace, HistoryStep, Landed,
-    LinkOpener, MediaCommand, MediaControls, MediaPanel, MediaReport, MediaStatus, NavigationError,
-    NavigationFailure, NavigationStatus, PageHead, PathPickerKind, PathPickerRequest,
-    PickerFileType, Resource, ResourceBundle, ResourceCacheMode, ResourceDestination,
-    ResourceProvider, ResourceRequest, ResourceResponse, SaveRequest, ScreenWake, ScriptDialogs,
-    ScriptFrame, ScriptInjection, ScriptTiming, SocketConnector, SocketOpening, SocketStream,
-    SocketTransport, UserPreferences, WindowLine, WindowRequest, external_url, mime_type_for,
-    source_text, storage_folder_names, stored_origin,
+    APP_ORIGIN, AppUrl, BodySink, Browser, ClipboardProvider, ContentScript, ContentScriptChannel,
+    ContentScriptClient, ContentScripts, Departure, Distance, DocumentHead, Entrance,
+    ExtensionFrame, ExternalEvent, ExternalReport, ExternalRequest, FILES_ORIGIN, FilePicker,
+    FilePickerRequest, FileSelection, GamepadReading, Gamepads, HistoryEntry, HistoryPlace,
+    HistoryStep, Landed, LinkOpener, MediaCommand, MediaControls, MediaPanel, MediaReport,
+    MediaStatus, NavigationError, NavigationFailure, NavigationStatus, PageHead, PathPickerKind,
+    PathPickerRequest, PickerFileType, Resource, ResourceBundle, ResourceCacheMode,
+    ResourceDestination, ResourceProvider, ResourceRequest, ResourceResponse, SaveRequest,
+    ScreenWake, ScriptDialogs, ScriptFrame, ScriptInjection, ScriptTiming, SocketConnector,
+    SocketOpening, SocketStream, SocketTransport, UserPreferences, WindowLine, WindowRequest,
+    external_url, mime_type_for, source_text, storage_folder_names, stored_origin,
 };
 pub use paint::Canvas;
 #[cfg(all(feature = "windowed", target_os = "windows"))]

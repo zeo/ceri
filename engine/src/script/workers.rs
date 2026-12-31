@@ -686,7 +686,7 @@ impl WorkerStart {
                 &request,
                 FetchRedirectMode::Follow,
                 Some(&mut web),
-                None,
+                Manner::Plain,
                 &mut route,
             )?
             .filter(|reply| (200..300).contains(&reply.response.status()))

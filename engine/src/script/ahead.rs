@@ -4,8 +4,8 @@
 use super::*;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 // what browsers keep open to one origin over http/1.1
 const PER_ORIGIN: usize = 6;
@@ -27,7 +27,7 @@ const QUEUED: u8 = 0;
 const SENT: u8 = 1;
 const CALLED_OFF: u8 = 2;
 
-type Job = Box<dyn FnOnce() + Send>;
+type Job = Box<dyn FnOnce(&Place) + Send>;
 type Answer = Result<Option<ResourceResponse>, NavigationError>;
 
 #[derive(Default)]
@@ -39,6 +39,22 @@ struct Line {
 
 #[derive(Clone, Default)]
 struct Lines(Arc<Mutex<HashMap<String, Line>>>);
+
+// a job's place among those that run for its origin
+struct Place {
+    lines: Lines,
+    origin: String,
+    left: Cell<bool>,
+}
+
+impl Place {
+    // lets the next one go while this job goes on
+    fn leave(&self) {
+        if !self.left.replace(true) {
+            self.lines.hand_on(&self.origin);
+        }
+    }
+}
 
 impl Lines {
     // false when the system gives no thread, and the job is gone
@@ -55,22 +71,43 @@ impl Lines {
             }
             line.running += 1;
         }
-        let lines = self.clone();
-        let own = origin.clone();
-        let spawned = std::thread::Builder::new()
+        let started = self.start(origin.clone(), job);
+        if !started {
+            self.hand_on(&origin);
+        }
+        started
+    }
+
+    // gives a place to the next job in line, on a thread of its own
+    fn hand_on(&self, origin: &str) {
+        while let Some(job) = self.next(origin) {
+            if self.start(origin.to_string(), job) {
+                break;
+            }
+        }
+    }
+
+    // a thread for a job that has its place, and for those that take the place after it
+    fn start(&self, origin: String, job: Job) -> bool {
+        let place = Place {
+            lines: self.clone(),
+            origin,
+            left: Cell::new(false),
+        };
+        std::thread::Builder::new()
             .name("page request".to_string())
             .spawn(move || {
                 let mut next = Some(job);
                 while let Some(job) = next {
                     // whoever waits for a job that panicked sees its answer never come
-                    let _ = catch_unwind(AssertUnwindSafe(job));
-                    next = lines.next(&own);
+                    let _ = catch_unwind(AssertUnwindSafe(|| job(&place)));
+                    if place.left.get() {
+                        break;
+                    }
+                    next = place.lines.next(&place.origin);
                 }
-            });
-        if spawned.is_err() {
-            self.next(&origin);
-        }
-        spawned.is_ok()
+            })
+            .is_ok()
     }
 
     // the job a thread that is done with one goes on to, or none, which ends it
@@ -88,10 +125,72 @@ impl Lines {
     }
 }
 
-// what a thread will answer with. dropping it calls off a request that has not been sent
+// tells work that is under way that nobody waits for it any more
+#[derive(Default)]
+struct CallOff {
+    called: AtomicBool,
+    then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl CallOff {
+    fn call(&self) {
+        self.called.store(true, Ordering::Release);
+        let then = self.then.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(then) = then {
+            then();
+        }
+    }
+
+    fn when_called(&self, then: Box<dyn FnOnce() + Send>) {
+        {
+            let mut waiting = self.then.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.called.load(Ordering::Acquire) {
+                *waiting = Some(then);
+                return;
+            }
+        }
+        then();
+    }
+}
+
+// what work tells the page while it goes on
+pub(super) struct Parts<'a, T> {
+    sender: Sender<T>,
+    waker: Option<crate::bridge::Waker>,
+    off: &'a CallOff,
+    place: &'a Place,
+}
+
+impl<T> Parts<'_, T> {
+    // false once nobody waits
+    pub(super) fn send(&self, part: T) -> bool {
+        let sent = self.is_wanted() && self.sender.send(part).is_ok();
+        if let Some(wake) = &self.waker {
+            wake();
+        }
+        sent
+    }
+
+    pub(super) fn is_wanted(&self) -> bool {
+        !self.off.called.load(Ordering::Acquire)
+    }
+
+    // what is still to come may take for ever, and others of the origin go on meanwhile
+    pub(super) fn leave_line(&self) {
+        self.place.leave();
+    }
+
+    pub(super) fn when_unwanted(&self, stop: Box<dyn FnOnce() + Send>) {
+        self.off.when_called(stop);
+    }
+}
+
+// what a thread will answer with. dropping it calls off a request that has not been sent, and
+// one that is under way where it listens
 pub(super) struct Incoming<T> {
     answer: Receiver<T>,
     stage: Arc<AtomicU8>,
+    off: Arc<CallOff>,
     // sent even when nobody waits for it any more
     pub(super) kept: bool,
 }
@@ -116,8 +215,8 @@ impl<T> Incoming<T> {
 
 impl<T> Drop for Incoming<T> {
     fn drop(&mut self) {
-        if !self.kept {
-            self.call_off();
+        if !self.kept && !self.call_off() {
+            self.off.call();
         }
     }
 }
@@ -176,23 +275,43 @@ impl Ahead {
         urgent: bool,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Option<Incoming<T>> {
+        self.run_in_parts(origin, urgent, move |parts| {
+            parts.send(work());
+        })
+    }
+
+    // does work that has more than one thing to tell, each of which wakes the page
+    pub(super) fn run_in_parts<T: Send + 'static>(
+        &self,
+        origin: &str,
+        urgent: bool,
+        work: impl FnOnce(&Parts<'_, T>) + Send + 'static,
+    ) -> Option<Incoming<T>> {
         let (sender, answer) = channel();
         let stage = Arc::new(AtomicU8::new(QUEUED));
+        let off = Arc::new(CallOff::default());
         let waker = self.waker.borrow().clone();
-        let own = stage.clone();
-        let job = Box::new(move || {
+        let own = (stage.clone(), off.clone());
+        let job = Box::new(move |place: &Place| {
+            let (own, off) = own;
             if own
                 .compare_exchange(QUEUED, SENT, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
                 return;
             }
-            let answer = catch_unwind(AssertUnwindSafe(work));
-            if let Ok(answer) = answer {
-                let _ = sender.send(answer);
-            }
-            drop(sender);
-            if let Some(wake) = waker {
+            let parts = Parts {
+                sender,
+                waker: waker.clone(),
+                off: &off,
+                place,
+            };
+            let finished = catch_unwind(AssertUnwindSafe(|| work(&parts)));
+            drop(parts);
+            // the page finds out that no answer will come
+            if finished.is_err()
+                && let Some(wake) = waker
+            {
                 wake();
             }
         });
@@ -201,6 +320,7 @@ impl Ahead {
             .then_some(Incoming {
                 answer,
                 stage,
+                off,
                 kept: false,
             })
     }

@@ -293,6 +293,7 @@ pub(super) enum Native {
     UrlSearchParamsConstructor,
     // an asynchronous XMLHttpRequest reporting its answer
     XhrDeliver(u32, u64),
+    XhrTimeout(u32, u64),
     // an img reporting the outcome of the request it started in this generation
     ImageDeliver(crate::dom::NodeId, u64),
     // ends the page's loading once what was already under way when its scripts were done
@@ -5745,6 +5746,7 @@ impl ScriptRuntime {
             }
             Native::CustomElements(method) => self.call_registry(*method, &this, arguments),
             Native::XhrDeliver(id, generation) => self.deliver_xhr(*id, *generation),
+            Native::XhrTimeout(id, generation) => self.time_out_xhr(*id, *generation),
             Native::ImageDeliver(node, generation) => self.deliver_image(*node, *generation),
             Native::PageLoad => self.finish_loading(),
             Native::ScriptSupports => {

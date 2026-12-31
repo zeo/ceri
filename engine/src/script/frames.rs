@@ -408,6 +408,8 @@ impl ScriptRuntime {
     // the code of a frame that is gone hears no more timers, events or observers
     fn retire_realm(&mut self, realm: u16) {
         self.content_connections.remove(&realm);
+        self.close_sources_of(realm);
+        self.apart.retain(|fetch| !fetch.goes_with(realm));
         if let Some(extra) = &mut self.extra_realms[realm as usize - 1] {
             extra.retired = true;
             self.retired_since_collection = self.retired_since_collection.saturating_add(1);

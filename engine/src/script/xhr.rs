@@ -180,6 +180,21 @@ struct XhrResponse {
     object: Option<Value>,
 }
 
+// what has come of an answer since the page last heard of it
+#[derive(Default)]
+struct Arriving {
+    head: Option<XhrResponse>,
+    body: Vec<u8>,
+    // whether all of it came
+    end: Option<bool>,
+    // when the page is told next, and when it last was
+    due: Option<u64>,
+    told: u64,
+}
+
+// how far apart a page hears of a body that keeps coming, in milliseconds
+const PROGRESS_INTERVAL: u64 = 50;
+
 #[derive(Default)]
 pub(super) struct XhrState {
     method: String,
@@ -193,9 +208,13 @@ pub(super) struct XhrState {
     timeout: f64,
     with_credentials: bool,
     upload: Option<ObjectHandle>,
-    // the answer waiting for its task, or what the page now sees
+    // the answer waiting for its task, whole or as it comes in, or what the page now sees
     pending: Option<Result<XhrResponse, ()>>,
+    arriving: Arriving,
     response: Option<XhrResponse>,
+    // when the request was sent, and how much of it the page has yet to hear that it arrived
+    sent_at: u64,
+    uploading: Option<u64>,
     // bumped by open() and abort(), so a stale delivery task does nothing
     generation: u64,
 }
@@ -212,6 +231,30 @@ impl XhrState {
         {
             tracer.trace_value(object);
         }
+    }
+}
+
+// the start of a text in utf-8 that ends with a whole character, while the rest is on its way
+fn whole_characters(bytes: &[u8]) -> &[u8] {
+    let tail = bytes.len().saturating_sub(3);
+    let last = (tail..bytes.len())
+        .rev()
+        .find(|&at| bytes[at] & 0xc0 != 0x80);
+    match last {
+        Some(at) => {
+            let wanted = match bytes[at] {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => 1,
+            };
+            &bytes[..if at + wanted > bytes.len() {
+                at
+            } else {
+                bytes.len()
+            }]
+        }
+        None => bytes,
     }
 }
 
@@ -248,12 +291,13 @@ impl ScriptRuntime {
         self.throw_value(dom_exception(name, message))
     }
 
-    // fires readystatechange or a progress event at the request
+    // fires readystatechange or a progress event at the request, with how much is here and how
+    // much there will be where that is known
     fn xhr_event(
         &mut self,
         id: u32,
         event_type: &str,
-        progress: Option<(u64, bool)>,
+        progress: Option<(u64, Option<u64>)>,
     ) -> Result<(), ScriptError> {
         let interface = if progress.is_some() {
             "ProgressEvent"
@@ -261,16 +305,46 @@ impl ScriptRuntime {
             "Event"
         };
         let event = self.new_event(interface, event_type.to_string(), false, false, false, true);
-        if let Some((loaded, computable)) = progress {
+        if let Some((loaded, total)) = progress {
             event.set_field("loaded", Value::Number(loaded as f64));
-            event.set_field(
-                "total",
-                Value::Number(if computable { loaded as f64 } else { 0.0 }),
-            );
-            event.set_field("lengthComputable", Value::Bool(computable));
+            event.set_field("total", Value::Number(total.unwrap_or_default() as f64));
+            event.set_field("lengthComputable", Value::Bool(total.is_some()));
         }
         self.dispatch(&event, events::ListenerTarget::Object(id))?;
         Ok(())
+    }
+
+    // tells the page's upload object how what was sent fared
+    fn upload_events(
+        &mut self,
+        id: u32,
+        kinds: &[&str],
+        progress: (u64, Option<u64>),
+    ) -> Result<(), ScriptError> {
+        let upload = self.xhr.get(&id).and_then(|xhr| xhr.upload.clone());
+        let Some(ObjectClass::EventTarget(target)) = upload.map(|it| it.borrow().class.clone())
+        else {
+            return Ok(());
+        };
+        for kind in kinds {
+            self.xhr_event(target, kind, Some(progress))?;
+        }
+        Ok(())
+    }
+
+    fn upload_ends(&mut self, id: u32, kind: &str) -> Result<(), ScriptError> {
+        let Some(size) = self.xhr.get_mut(&id).and_then(|xhr| xhr.uploading.take()) else {
+            return Ok(());
+        };
+        match kind {
+            "load" => self.upload_events(id, &["progress", "load", "loadend"], (size, Some(size))),
+            kind => self.upload_events(id, &[kind, "loadend"], (0, None)),
+        }
+    }
+
+    // whether a request is still the one it was, which a listener may have changed
+    fn is_same_xhr(&self, id: u32, generation: u64) -> bool {
+        (self.xhr.get(&id)).is_some_and(|xhr| xhr.generation == generation)
     }
 
     fn set_ready_state(&mut self, id: u32, state: u8) -> Result<(), ScriptError> {
@@ -332,9 +406,13 @@ impl ScriptRuntime {
     }
 
     fn xhr_response(answer: Option<Value>) -> Result<XhrResponse, ()> {
-        let Some(Value::Response(response)) = answer else {
-            return Err(());
-        };
+        match answer {
+            Some(Value::Response(response)) => Ok(Self::xhr_answer(&response)),
+            _ => Err(()),
+        }
+    }
+
+    fn xhr_answer(response: &ResponseData) -> XhrResponse {
         let body = response.body.borrow().bytes.clone();
         let mut headers = response.headers.borrow().values.clone();
         // packaged resources carry their type beside the headers rather than in them
@@ -345,7 +423,7 @@ impl ScriptRuntime {
         {
             headers.insert("content-type".to_string(), response.mime_type.clone());
         }
-        Ok(XhrResponse {
+        XhrResponse {
             url: response.url.clone(),
             status: response.status,
             status_text: response.status_text.clone(),
@@ -354,7 +432,7 @@ impl ScriptRuntime {
             held: super::heap::Held::new(body.len()),
             body,
             object: None,
-        })
+        }
     }
 
     // reports a captured answer the way the network would: headers, body, then done
@@ -368,35 +446,71 @@ impl ScriptRuntime {
             return Ok(());
         };
         xhr.sending = false;
+        let generation = xhr.generation;
         match answer {
             Ok(response) => {
                 let length = response.body.len() as u64;
+                let progress = Some((length, Some(length)));
                 xhr.response = Some(response);
                 if asynchronous {
-                    self.set_ready_state(id, 2)?;
-                    self.set_ready_state(id, 3)?;
-                    self.xhr_event(id, "progress", Some((length, true)))?;
+                    self.upload_ends(id, "load")?;
+                    for state in [2, 3] {
+                        if self.is_same_xhr(id, generation) {
+                            self.set_ready_state(id, state)?;
+                        }
+                    }
+                    if self.is_same_xhr(id, generation) {
+                        self.xhr_event(id, "progress", progress)?;
+                    }
                 }
-                self.set_ready_state(id, 4)?;
-                self.xhr_event(id, "load", Some((length, true)))?;
-                self.xhr_event(id, "loadend", Some((length, true)))?;
+                if self.is_same_xhr(id, generation) {
+                    self.set_ready_state(id, 4)?;
+                    self.last_events(id, generation, "load", progress)?;
+                }
             }
+            Err(()) if asynchronous => self.fail_xhr(id, "error")?,
             Err(()) => {
                 xhr.response = None;
-                if !asynchronous {
-                    xhr.ready_state = 4;
-                    self.check_interrupt()?;
-                    return Err(self.xhr_failure(
-                        "NetworkError",
-                        "Failed to execute 'send' on 'XMLHttpRequest'.",
-                    ));
-                }
-                self.set_ready_state(id, 4)?;
-                self.xhr_event(id, "error", Some((0, false)))?;
-                self.xhr_event(id, "loadend", Some((0, false)))?;
+                xhr.ready_state = 4;
+                self.check_interrupt()?;
+                return Err(self.xhr_failure(
+                    "NetworkError",
+                    "Failed to execute 'send' on 'XMLHttpRequest'.",
+                ));
             }
         }
         Ok(())
+    }
+
+    fn last_events(
+        &mut self,
+        id: u32,
+        generation: u64,
+        kind: &str,
+        progress: Option<(u64, Option<u64>)>,
+    ) -> Result<(), ScriptError> {
+        for kind in [kind, "loadend"] {
+            // a listener that sends the request again has the rest of the events to itself
+            if self.is_same_xhr(id, generation) {
+                self.xhr_event(id, kind, progress)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ends a request that gets no answer, for the reason its event is named after
+    fn fail_xhr(&mut self, id: u32, kind: &str) -> Result<(), ScriptError> {
+        let Some(xhr) = self.xhr.get_mut(&id) else {
+            return Ok(());
+        };
+        xhr.sending = false;
+        xhr.response = None;
+        let generation = xhr.generation;
+        self.set_ready_state(id, 4)?;
+        if self.is_same_xhr(id, generation) {
+            self.upload_ends(id, kind)?;
+        }
+        self.last_events(id, generation, kind, Some((0, None)))
     }
 
     // an answer that came while the page went on, reported from a task of its own
@@ -407,15 +521,140 @@ impl ScriptRuntime {
         self.schedule_native_task(Native::XhrDeliver(id, generation));
     }
 
-    // the task an asynchronous send() queued
-    pub(super) fn deliver_xhr(&mut self, id: u32, generation: u64) -> Result<Value, ScriptError> {
-        let answer = match self.xhr.get_mut(&id) {
-            Some(xhr) if xhr.generation == generation => xhr.pending.take(),
-            _ => None,
+    // the head of an answer, with the body still to come
+    pub(super) fn xhr_begins(&mut self, id: u32, generation: u64, response: ResponseHandle) {
+        self.xhr_arrives(id, generation, |arriving| {
+            arriving.head = Some(Self::xhr_answer(&response));
+        });
+    }
+
+    pub(super) fn xhr_grows(&mut self, id: u32, generation: u64, bytes: Vec<u8>) {
+        self.xhr_arrives(id, generation, |arriving| arriving.body.extend(bytes));
+    }
+
+    pub(super) fn xhr_ends(&mut self, id: u32, generation: u64, whole: bool) {
+        self.xhr_arrives(id, generation, |arriving| arriving.end = Some(whole));
+    }
+
+    // notes what came and has a task tell the page, at once for the head and the end, and a
+    // while after the last time for a body that keeps coming
+    fn xhr_arrives(&mut self, id: u32, generation: u64, note: impl FnOnce(&mut Arriving)) {
+        let now = self.clock;
+        let Some(xhr) = (self.xhr.get_mut(&id)).filter(|xhr| xhr.generation == generation) else {
+            return;
         };
-        let reported = answer.map_or(Ok(()), |answer| self.finish_xhr(id, answer, true));
+        let arriving = &mut xhr.arriving;
+        note(arriving);
+        let due = match arriving.head.is_some() || arriving.end.is_some() {
+            true => now,
+            false => now.max(arriving.told + PROGRESS_INTERVAL),
+        };
+        if arriving.due.is_some_and(|told| told <= due) {
+            return;
+        }
+        arriving.due = Some(due);
+        let callback = Value::builtin(Builtin::native(Native::XhrDeliver(id, generation)));
+        self.enqueue_task(due, callback, Vec::new(), TaskKind::Timeout, None);
+    }
+
+    // tells the page what has come of an answer since the last time
+    fn tell_arrived(&mut self, id: u32, generation: u64) -> Result<(), ScriptError> {
+        let now = self.clock;
+        let xhr = self.xhr.get_mut(&id).expect("the caller has it");
+        let Arriving {
+            head, body, end, ..
+        } = std::mem::replace(
+            &mut xhr.arriving,
+            Arriving {
+                told: now,
+                ..Arriving::default()
+            },
+        );
+        if let Some(head) = head {
+            xhr.response = Some(head);
+            self.upload_ends(id, "load")?;
+            if self.is_same_xhr(id, generation) {
+                self.set_ready_state(id, 2)?;
+            }
+        }
+        if !self.is_same_xhr(id, generation) {
+            return Ok(());
+        }
+        let xhr = self.xhr.get_mut(&id).expect("checked by is_same_xhr");
+        let Some(response) = &mut xhr.response else {
+            return Ok(());
+        };
+        let grew = !body.is_empty();
+        response.body.extend(body);
+        response.held = super::heap::Held::new(response.body.len());
+        let loaded = response.body.len() as u64;
+        let total = (response.headers.iter())
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, length)| length.trim().parse::<u64>().ok())
+            .filter(|total| *total >= loaded);
+        let progress = Some((loaded, total));
+        if grew {
+            // fired for every piece, though the state stays what it is
+            self.set_ready_state(id, 3)?;
+            if self.is_same_xhr(id, generation) {
+                self.xhr_event(id, "progress", progress)?;
+            }
+        }
+        if !self.is_same_xhr(id, generation) {
+            return Ok(());
+        }
+        match end {
+            None => Ok(()),
+            Some(true) => {
+                self.xhr.get_mut(&id).expect("checked above").sending = false;
+                self.set_ready_state(id, 4)?;
+                self.last_events(id, generation, "load", progress)
+            }
+            Some(false) => self.fail_xhr(id, "error"),
+        }
+    }
+
+    // the task an asynchronous send() or a part of its answer queued
+    pub(super) fn deliver_xhr(&mut self, id: u32, generation: u64) -> Result<Value, ScriptError> {
+        let mut reported = Ok(());
+        if let Some(xhr) = self.xhr.get_mut(&id)
+            && xhr.generation == generation
+        {
+            if let Some(answer) = xhr.pending.take() {
+                reported = self.finish_xhr(id, answer, true);
+            } else if xhr.arriving.due.is_some_and(|due| due <= self.clock) {
+                reported = self.tell_arrived(id, generation);
+            }
+        }
         self.release_xhr(id);
         reported.map(|()| Value::Undefined)
+    }
+
+    // the time the page gave a request has run out
+    pub(super) fn time_out_xhr(&mut self, id: u32, generation: u64) -> Result<Value, ScriptError> {
+        let over = self.xhr.get(&id).is_some_and(|xhr| {
+            xhr.generation == generation
+                && xhr.sending
+                && xhr.timeout > 0.0
+                && self.clock >= xhr.sent_at + xhr.timeout as u64
+        });
+        if over {
+            self.forget_xhr_fetch(id);
+            let failed = self.fail_xhr(id, "timeout");
+            self.release_xhr(id);
+            failed?;
+        }
+        Ok(Value::Undefined)
+    }
+
+    fn schedule_xhr_timeout(&mut self, id: u32) {
+        let xhr = &self.xhr[&id];
+        if xhr.sending && xhr.timeout > 0.0 {
+            let due = xhr.sent_at.saturating_add(xhr.timeout as u64);
+            let native = Native::XhrTimeout(id, xhr.generation);
+            let callback = Value::builtin(Builtin::native(native));
+            self.enqueue_task(due, callback, Vec::new(), TaskKind::Timeout, None);
+        }
     }
 
     // once nothing is left to report only the page keeps a request alive, unless a listener sent
@@ -454,11 +693,14 @@ impl ScriptRuntime {
             "document" => is_xml_type(kind) || kind.eq_ignore_ascii_case("text/html"),
             _ => false,
         };
-        served
+        let encoding = served
             .or_else(|| says_itself.then(|| declared_encoding(&response.body))?)
-            .unwrap_or_default()
-            .decode(&response.body)
-            .0
+            .unwrap_or_default();
+        let here = match xhr.ready_state {
+            3 if encoding == Encoding::default() => whole_characters(&response.body),
+            _ => &response.body,
+        };
+        encoding.decode(here).0
     }
 
     fn response_document(&mut self, id: u32) -> Value {
@@ -539,6 +781,8 @@ impl ScriptRuntime {
                 xhr.sending = false;
                 xhr.response = None;
                 xhr.pending = None;
+                xhr.arriving = Arriving::default();
+                xhr.uploading = None;
                 xhr.generation += 1;
                 self.forget_xhr_fetch(id);
                 if state(self) != 1 {
@@ -600,10 +844,23 @@ impl ScriptRuntime {
                     xhr.sending = true;
                     let answered = answer.is_some();
                     xhr.pending = answer;
+                    xhr.arriving = Arriving::default();
+                    xhr.sent_at = self.clock;
                     let generation = xhr.generation;
+                    let size = self.xhr_upload_size(id, generation) as u64;
+                    if size > 0 {
+                        self.xhr
+                            .get_mut(&id)
+                            .expect("checked by this_xhr")
+                            .uploading = Some(size);
+                    }
                     // a request in flight keeps its object alive until it reports
                     self.held_targets.insert(id, object);
-                    self.xhr_event(id, "loadstart", Some((0, false)))?;
+                    self.schedule_xhr_timeout(id);
+                    self.xhr_event(id, "loadstart", Some((0, None)))?;
+                    if size > 0 {
+                        self.upload_events(id, &["loadstart"], (0, Some(size)))?;
+                    }
                     if answered {
                         self.schedule_native_task(Native::XhrDeliver(id, generation));
                     }
@@ -618,13 +875,12 @@ impl ScriptRuntime {
                 let xhr = self.xhr.get_mut(&id).expect("checked by this_xhr");
                 xhr.generation += 1;
                 xhr.pending = None;
+                xhr.arriving = Arriving::default();
                 xhr.response = None;
                 xhr.sending = false;
                 self.forget_xhr_fetch(id);
                 if (current == 1 && sending) || current == 2 || current == 3 {
-                    self.set_ready_state(id, 4)?;
-                    self.xhr_event(id, "abort", Some((0, false)))?;
-                    self.xhr_event(id, "loadend", Some((0, false)))?;
+                    self.fail_xhr(id, "abort")?;
                 }
                 if state(self) == 4 {
                     self.xhr
@@ -771,6 +1027,7 @@ impl ScriptRuntime {
                 } else {
                     0.0
                 };
+                self.schedule_xhr_timeout(id);
                 Value::Undefined
             }
             XhrMember::WithCredentials => Value::Bool(self.xhr[&id].with_credentials),

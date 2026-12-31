@@ -2025,7 +2025,7 @@ impl ScriptRuntime {
                 }),
                 kind: "Media",
             };
-            let answered = sending.send(Some(&*pieces.provider));
+            let answered = sending.send(Some(&*pieces.provider), None);
             // one that came by another way may be another site's, for the page to read as its own
             let way = (answered.web.as_ref()).map_or("basic", cors::WebFetch::tainting);
             if way != came {
@@ -4346,7 +4346,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !rt.apart.is_empty() {
             assert!(std::time::Instant::now() < deadline);
-            if rt.pump_apart() == 0 {
+            if rt.pump_apart().unwrap() == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }

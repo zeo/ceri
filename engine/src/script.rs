@@ -2556,7 +2556,7 @@ fn resolve_runtime_request(
             request,
             FetchRedirectMode::Follow,
             web,
-            None,
+            Manner::Plain,
             route,
         );
         crate::netlog::record(sent, request, None, || match &resolved {
@@ -2598,16 +2598,30 @@ fn resolve_runtime_request(
     resolved.map(|found| found.map(|resource| (request.url().clone(), resource)))
 }
 
+// what a request goes by besides the rules for pages
+#[derive(Clone, Copy)]
+enum Manner<'a> {
+    Plain,
+    // the rights of an extension, asked about at each address
+    Granted(&'a extension_fetch::Access<'a>),
+    // a page that takes its answer while it comes
+    InPieces(&'a netfetch::Relay<'a>),
+}
+
 fn resolve_runtime_response_with_redirects(
     resources: &ResourceBundle,
     provider: Option<&dyn ResourceProvider>,
     request: &ResourceRequest,
     redirect_mode: FetchRedirectMode,
     mut web: Option<&mut cors::WebFetch>,
-    access: Option<&extension_fetch::Access<'_>>,
+    manner: Manner<'_>,
     route: &mut Route,
 ) -> Result<Option<ResolvedRuntimeResponse>, ScriptError> {
     let _profile = crate::profile::scope(FETCH_IN_PLACE);
+    let access = match manner {
+        Manner::Granted(access) => Some(access),
+        _ => None,
+    };
     let mut request = request.clone();
     let mut redirected = false;
     for _ in 0..=MAX_FETCH_REDIRECTS {
@@ -2629,6 +2643,12 @@ fn resolve_runtime_response_with_redirects(
             && let Some(resource) = resources.resource_at(request.url()).cloned()
         {
             Some(ResourceResponse::from_resource(resource))
+        } else if let (Some(provider), Manner::InPieces(relay)) = (provider, manner) {
+            let answer = relay.ask(provider, &request, redirected, web.as_deref(), route)?;
+            if relay.handed_over() {
+                return Ok(None);
+            }
+            answer
         } else {
             provider
                 .map(|provider| provider.provide_response(&request))
@@ -9232,7 +9252,7 @@ impl ScriptRuntime {
             + self.pump_audio()?
             + self.pump_sockets()?
             + self.pump_fetches()?
-            + self.pump_apart()
+            + self.pump_apart()?
             + self.pump_awaiting()
             + self.pump_pictures()
             + usize::from(self.settle_web_faces(false))
@@ -15396,6 +15416,10 @@ impl ScriptRuntime {
         };
         if destination != Directive::Connect {
             options.policy = options.policy.for_element(crossorigin);
+            // the page reads what is in a track
+            if kind == "TextTrack" && crossorigin.is_none() {
+                options.policy.mode = "same-origin";
+            }
         }
         // a page opened from disk loads the files it refers to and reads none of them
         if url.is_local() && destination == Directive::Connect {
@@ -15456,8 +15480,13 @@ impl ScriptRuntime {
         }
         let page = self.cors_page();
         let route = Route::new(page.as_deref());
-        let web =
-            page.map(|page| cors::WebFetch::new(page, &options.policy, self.preflights.clone()));
+        let web = page.map(|page| {
+            let web = cors::WebFetch::new(page, &options.policy, self.preflights.clone());
+            match asker {
+                Some(netfetch::Asker::Source(..)) => web.without_preflight(),
+                _ => web,
+            }
+        });
         let resources = self.resources.clone().unwrap_or_default();
         let sending = netfetch::Sending {
             resources,
@@ -15481,7 +15510,7 @@ impl ScriptRuntime {
         {
             return self.fetch_apart(shared, sending, asked, asker, options.signal);
         }
-        let answered = sending.send(provider.as_deref());
+        let answered = sending.send(provider.as_deref(), None);
         match self.conclude_fetch(asked, answered) {
             Ok(response) => self.fulfilled_promise(response),
             Err(reason) => self.rejected_promise(reason),
@@ -15494,6 +15523,16 @@ impl ScriptRuntime {
         asked: netfetch::Asked,
         answered: netfetch::Answered,
     ) -> Result<Value, String> {
+        let (load, answer) = self.judge_answer(asked, answered);
+        self.note_load(load);
+        answer
+    }
+
+    fn judge_answer(
+        &mut self,
+        asked: netfetch::Asked,
+        answered: netfetch::Answered,
+    ) -> (Load, Result<Value, String>) {
         let netfetch::Asked {
             url,
             request,
@@ -15506,6 +15545,7 @@ impl ScriptRuntime {
             route,
             started,
             ended,
+            ..
         } = answered;
         let mut load = Load::begun(started, request.url().to_string(), initiator_of(kind));
         load.answered = ended;
@@ -15521,12 +15561,11 @@ impl ScriptRuntime {
             Err(_) => {}
         }
         route.describe(&mut load, policy.mode == "cors");
-        self.note_load(load);
         let head = request.method() == "HEAD";
         let response = match resolved {
             Ok(Some(response)) => response,
             Ok(None) => {
-                return Ok(Value::Response(Rc::new(response_data(
+                let missing = Value::Response(Rc::new(response_data(
                     url.to_string(),
                     404,
                     String::new(),
@@ -15537,14 +15576,15 @@ impl ScriptRuntime {
                         redirected: false,
                         response_type: "basic".to_string(),
                     },
-                ))));
+                )));
+                return (load, Ok(missing));
             }
             // the page learns only that it failed, and the console says why
             Err(error) if web.is_some() => {
                 self.report(error.message);
-                return Err("Failed to fetch".to_string());
+                return (load, Err("Failed to fetch".to_string()));
             }
-            Err(error) => return Err(error.message),
+            Err(error) => return (load, Err(error.message)),
         };
         let manual = matches!(policy.redirect, FetchRedirectMode::Manual);
         // whether the digest fits would tell the page what is in an answer it can't read
@@ -15554,12 +15594,12 @@ impl ScriptRuntime {
             && (hidden || !cors::integrity_holds(&policy.integrity, response.response.body()))
         {
             self.report(cors::integrity_failure(&response.url));
-            return Err("Failed to fetch".to_string());
+            return (load, Err("Failed to fetch".to_string()));
         }
         if let Some(web) = &web
             && request.destination() == ResourceDestination::Fetch
         {
-            return Ok(web.filter(response, manual).value(head));
+            return (load, Ok(web.filter(response, manual).value(head)));
         }
         // an element shows what it got, and the page learns only through it what is inside
         let tainting = match &web {
@@ -15567,7 +15607,7 @@ impl ScriptRuntime {
             Some(web) => web.tainting(),
             None => "basic",
         };
-        Ok(Value::Response(Rc::new(response_data(
+        let answer = Value::Response(Rc::new(response_data(
             response.url.to_string(),
             response.response.status(),
             String::new(),
@@ -15578,7 +15618,8 @@ impl ScriptRuntime {
                 redirected: response.redirected,
                 response_type: tainting.to_string(),
             },
-        ))))
+        )));
+        (load, Ok(answer))
     }
 
     // what a link with a download attribute saves, none when its address is another site's,

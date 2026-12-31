@@ -1,5 +1,5 @@
 use super::*;
-use crate::navigation::{ExternalReport, ExternalRequest, Referral, SocketConnector};
+use crate::navigation::{BodySink, ExternalReport, ExternalRequest, Referral, SocketConnector};
 
 const LONGEST: usize = 4096;
 
@@ -220,6 +220,40 @@ struct SharedReferring {
     cleartext: crate::csp::Cleartext,
 }
 
+// holds an answer that comes in pieces to what the page may get from there
+struct Judged<'a> {
+    from: &'a SharedReferring,
+    request: &'a ResourceRequest,
+    sink: &'a dyn BodySink,
+    // once its head has come
+    verdict: RefCell<Option<Result<(), NavigationError>>>,
+}
+
+impl BodySink for Judged<'_> {
+    fn head(&self, head: ResourceResponse) -> bool {
+        let policy = &self.from.origin_policy;
+        let judged = policy.check(&self.from.page, self.request, Some(head));
+        let (verdict, wanted) = match judged {
+            Ok(head) => (Ok(()), head.is_some_and(|head| self.sink.head(head))),
+            Err(refused) => (Err(refused), false),
+        };
+        self.verdict.replace(Some(verdict));
+        wanted
+    }
+
+    fn piece(&self, bytes: Vec<u8>) -> bool {
+        self.sink.piece(bytes)
+    }
+
+    fn is_wanted(&self) -> bool {
+        self.sink.is_wanted()
+    }
+
+    fn when_unwanted(&self, stop: Box<dyn FnOnce() + Send>) {
+        self.sink.when_unwanted(stop);
+    }
+}
+
 impl ResourceProvider for SharedReferring {
     fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
         self.provide_request(&ResourceRequest::get(url.clone()))
@@ -257,6 +291,33 @@ impl ResourceProvider for SharedReferring {
         let request = signed.as_ref().unwrap_or(request);
         let reply = self.inner.provide_response(request)?;
         self.origin_policy.check(&self.page, request, reply)
+    }
+
+    fn provide_in_pieces(
+        &self,
+        request: &ResourceRequest,
+        sink: &dyn BodySink,
+    ) -> Result<Option<ResourceResponse>, NavigationError> {
+        let signed = sign(
+            request,
+            &self.page,
+            || self.policy,
+            &self.origin_policy,
+            &self.cleartext,
+        );
+        let request = signed.as_ref().unwrap_or(request);
+        let judged = Judged {
+            from: self,
+            request,
+            sink,
+            verdict: RefCell::default(),
+        };
+        let reply = self.inner.provide_in_pieces(request, &judged);
+        match judged.verdict.into_inner() {
+            Some(Err(refused)) => Err(refused),
+            Some(Ok(())) => reply,
+            None => self.origin_policy.check(&self.page, request, reply?),
+        }
     }
 
     fn storage_access(&self, framing: &[String], context: u64, ask: bool) -> bool {
