@@ -33934,7 +33934,8 @@ pub(crate) struct ScrollAnchorStyle {
     padding: Edges,
     sizes: [Length; 6],
     translate: (Length, Length),
-    transforms: [Option<crate::transform::TransformList>; 4],
+    // held themselves, as a page in motion soon gives the same ones other ids
+    transforms: [Option<Rc<[crate::transform::TransformOp]>>; 4],
     zoom: f32,
     writing_mode: crate::css::WritingMode,
     overflow_anchor_none: bool,
@@ -33960,7 +33961,8 @@ impl ScrollAnchorStyle {
                 s.translate_property,
                 s.rotate_property,
                 s.scale_property,
-            ],
+            ]
+            .map(|list| list.map(crate::transform::TransformList::ops)),
             zoom: s.zoom,
             writing_mode: s.writing_mode,
             overflow_anchor_none: s.overflow_anchor_none,
@@ -43975,6 +43977,21 @@ mod tests {
                 height: 400.0,
             },
         )
+    }
+
+    #[test]
+    fn a_transform_that_stays_reads_as_the_same_after_many_others() {
+        let page = "<style>b { display: block; transform: rotate(9deg) }</style><b></b>";
+        let anchored = || {
+            let page = laid_out_page(page);
+            let found = find_box(&page.root, "b").expect("the box is laid out");
+            found.anchor_style.clone().expect("a block may be an anchor")
+        };
+        let before = anchored();
+        for turn in 0..5000 {
+            crate::transform::TransformList::parse(&format!("rotate({turn}.5deg)"));
+        }
+        assert_eq!(before, anchored());
     }
 
     // the left edges and tops of the boxes with a tag, in page order
