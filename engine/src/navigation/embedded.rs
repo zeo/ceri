@@ -1715,6 +1715,85 @@ mod tests {
     }
 
     #[test]
+    fn only_the_site_in_the_address_bar_asks_the_user() {
+        #[derive(Default)]
+        struct Asked(RefCell<Vec<String>>);
+        impl crate::navigation::ScriptDialogs for Asked {
+            fn alert(&self, _: &str, message: &str) {
+                self.0.borrow_mut().push(format!("alert {message}"));
+            }
+            fn confirm(&self, _: &str, message: &str) -> bool {
+                self.0.borrow_mut().push(format!("confirm {message}"));
+                true
+            }
+            fn prompt(&self, _: &str, message: &str, _: &str) -> Option<String> {
+                self.0.borrow_mut().push(format!("prompt {message}"));
+                Some("secret".into())
+            }
+            fn print(&self) {
+                self.0.borrow_mut().push("print".into());
+            }
+            fn asked_by(&self, origin: &str) {
+                self.0.borrow_mut().push(format!("[{origin}]"));
+            }
+        }
+        let ask = r#"<script>
+            alert(location.host);
+            const told = [confirm(location.host), prompt(location.host)].join();
+            print();
+            parent.postMessage(told, "*");
+        </script>"#;
+        let run = |frame: &str| {
+            let page = format!("{LISTENER}<iframe {frame}></iframe>");
+            let web = Rc::new(Web {
+                pages: [
+                    ("https://page.test/", html(page.leak())),
+                    ("https://page.test/own", html(ask)),
+                    ("https://other.test/", html(ask)),
+                ]
+                .into(),
+                asked: RefCell::default(),
+            });
+            let asked = Rc::new(Asked::default());
+            let browser = Browser::with_resource_provider(ResourceBundle::default(), web)
+                .with_script_dialogs(asked.clone())
+                .with_web_mode(true);
+            let mut host = EngineHost::new(browser, VIEW);
+            host.navigate("https://page.test/").expect("page");
+            settle(&mut host);
+            let heard = read(&mut host, "heard.join()");
+            (asked.0.take().join("|"), heard)
+        };
+        assert_eq!(
+            run("src=/own"),
+            (
+                [
+                    "alert page.test",
+                    "confirm page.test",
+                    "prompt page.test",
+                    "print"
+                ]
+                .map(|asked| format!("[https://page.test]|{asked}"))
+                .join("|"),
+                "true,secret".into()
+            )
+        );
+        assert_eq!(
+            run("src='https://other.test/'"),
+            ("[https://other.test]|print".into(), "false,".into())
+        );
+        for source in ["/own", "https://other.test/"] {
+            assert_eq!(
+                run(&format!(
+                    "sandbox='allow-scripts allow-same-origin' src='{source}'"
+                )),
+                (String::new(), "false,".into()),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn a_press_lets_a_frame_send_the_whole_page_on() {
         let (mut host, _) = open(&[
             ("https://page.test/", html(PLACED)),

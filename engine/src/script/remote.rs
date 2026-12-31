@@ -22,6 +22,7 @@ pub(crate) struct Sandbox {
     pub(crate) scripts: bool,
     pub(crate) forms: bool,
     pub(crate) popups: bool,
+    // alert and its like, printing, and the question before the page is left
     pub(crate) modals: bool,
     pub(crate) downloads: bool,
     pub(crate) pointer_lock: bool,
@@ -337,6 +338,10 @@ impl WindowLink {
 
     pub(crate) fn parent(&self) -> Option<Rc<Self>> {
         self.parent.borrow().as_ref()?.upgrade()
+    }
+
+    pub(super) fn is_embedded_elsewhere(self: &Rc<Self>) -> bool {
+        self.is_framed() && self.top().origin() != self.origin()
     }
 
     pub(crate) fn top(self: &Rc<Self>) -> Rc<Self> {

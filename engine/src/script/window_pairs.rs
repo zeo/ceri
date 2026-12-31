@@ -371,12 +371,25 @@ impl ScriptRuntime {
         Ok(self.window_of(&window))
     }
 
-    // the window that one of the reserved names stands for, seen from the code that runs
-    fn standing_window(&self, name: &str) -> Option<Value> {
-        let own = match self.script_frame() {
+    // the window of the code that runs
+    pub(super) fn running_link(&self) -> Rc<WindowLink> {
+        match self.script_frame() {
             Some(owner) => self.frame_windows[&owner].link.clone(),
             None => self.link.clone(),
-        };
+        }
+    }
+
+    // browsers show alert and its like for the site in the address bar alone, not for what it
+    // embeds from elsewhere
+    pub(super) fn may_ask_the_user(&mut self) -> bool {
+        let sandbox = self.running_link().sandbox();
+        self.unless_sandboxed(sandbox.modals, "a dialog", "allow-modals")
+            && !self.link.is_embedded_elsewhere()
+    }
+
+    // the window that one of the reserved names stands for, seen from the code that runs
+    fn standing_window(&self, name: &str) -> Option<Value> {
+        let own = self.running_link();
         let link = match name.to_ascii_lowercase().as_str() {
             "_self" => own,
             "_parent" => own.parent().unwrap_or(own),

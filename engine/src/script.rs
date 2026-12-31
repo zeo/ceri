@@ -12660,9 +12660,8 @@ impl ScriptRuntime {
                     Some(message) => self.coerce_string(message.clone())?,
                     None => String::new(),
                 };
-                let sandbox = self.sandbox_in(self.script_frame());
-                let shown = self.unless_sandboxed(sandbox.modals, "a dialog", "allow-modals");
-                let Some(dialogs) = self.script_dialogs.clone().filter(|_| shown) else {
+                let dialogs = self.script_dialogs.clone();
+                let Some(dialogs) = dialogs.filter(|_| self.may_ask_the_user()) else {
                     return Ok(match kind {
                         Builtin::WindowConfirm => Value::Bool(false),
                         Builtin::WindowPrompt => Value::Null,
@@ -12673,7 +12672,8 @@ impl ScriptRuntime {
                     let document = self.document.borrow();
                     document.title_of(document.root()).unwrap_or_default()
                 };
-                Ok(match kind {
+                dialogs.asked_by(&self.link.origin());
+                let answer = match kind {
                     Builtin::WindowConfirm => Value::Bool(dialogs.confirm(&title, &message)),
                     Builtin::WindowPrompt => {
                         let default = match arguments.get(1) {
@@ -12688,7 +12688,10 @@ impl ScriptRuntime {
                         dialogs.alert(&title, &message);
                         Value::Undefined
                     }
-                })
+                };
+                // a page that asks over and over does not hold up the user who left it
+                self.check_interrupt()?;
+                Ok(answer)
             }
             Builtin::WindowNoop => Ok(Value::Undefined),
             Builtin::WindowFocus => {
@@ -12701,7 +12704,7 @@ impl ScriptRuntime {
                 if self.worker_sender.is_some() || self.printing {
                     return Ok(Value::Undefined);
                 }
-                let sandbox = self.sandbox_in(self.script_frame());
+                let sandbox = self.running_link().sandbox();
                 if !self.unless_sandboxed(sandbox.modals, "printing", "allow-modals") {
                     return Ok(Value::Undefined);
                 }
@@ -12717,6 +12720,7 @@ impl ScriptRuntime {
                         handler();
                     }
                     if let Some(dialogs) = self.script_dialogs.clone() {
+                        dialogs.asked_by(&self.link.origin());
                         dialogs.print();
                     }
                 }

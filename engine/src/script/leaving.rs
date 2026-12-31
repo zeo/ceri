@@ -12,25 +12,25 @@ impl ScriptRuntime {
         let requested = self.pending_navigation.take();
         // alert and the like stay silent meanwhile
         let dialogs = self.script_dialogs.take();
-        let mut windows = vec![ListenerTarget::Window];
-        windows.extend(
-            self.open_frames()
-                .into_iter()
-                .map(|(_, window, _)| ListenerTarget::Object(window)),
-        );
+        let mut windows = vec![(ListenerTarget::Window, self.link.sandbox())];
+        windows.extend(self.open_frames().into_iter().map(|(owner, window, _)| {
+            let sandbox = self.frame_windows[&owner].link.sandbox();
+            (ListenerTarget::Object(window), sandbox)
+        }));
         let mut objects = false;
-        for window in windows {
+        for (window, sandbox) in windows {
             let event = self.host_event("beforeunload", HostEventFields::default());
             if let Err(error) = self.dispatch(&event, window) {
                 self.report_exception(error);
             }
-            objects |= event.canceled()
-                || matches!(event.field("returnValue"), Some(Value::String(text)) if !text.is_empty());
+            objects |= sandbox.modals
+                && (event.canceled()
+                    || matches!(event.field("returnValue"), Some(Value::String(text)) if !text.is_empty()));
         }
         self.script_dialogs = dialogs;
         // where a listener tried to go instead is ignored
         self.pending_navigation = requested;
-        if !objects || self.activated_at.is_none() || !self.link.sandbox().modals {
+        if !objects || self.activated_at.is_none() {
             return true;
         }
         let Some(dialogs) = self.script_dialogs.clone() else {
@@ -39,6 +39,7 @@ impl ScriptRuntime {
         let document = self.document.borrow();
         let title = document.title_of(document.root()).unwrap_or_default();
         drop(document);
+        dialogs.asked_by(&self.link.origin());
         dialogs.confirm_leave(&title)
     }
 

@@ -1727,6 +1727,10 @@ pub trait ScriptDialogs {
 
     // the page asked to be printed
     fn print(&self) {}
+
+    // told before each of the others: the origin of the page that asks, which may be one that
+    // is embedded in the page on show
+    fn asked_by(&self, _origin: &str) {}
 }
 
 #[derive(Clone, Debug, Default)]
