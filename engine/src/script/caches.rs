@@ -213,7 +213,7 @@ impl CacheStore {
         if let Some(store) = open.get(&directory).and_then(ArcWeak::upgrade) {
             return Ok(store);
         }
-        let state = match fs::read(directory.join(INDEX)) {
+        let state = match disk::read(&directory.join(INDEX)) {
             // what cannot be read is as good as cleared
             Ok(bytes) => decode_index(&bytes).unwrap_or_default(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => State::default(),
@@ -293,10 +293,10 @@ impl CacheStore {
         let mut seed = [0; 16];
         fill_random(&mut seed)?;
         let name = uuid_v4(seed);
-        fs::create_dir_all(directory)?;
+        disk::create_dir_all(directory)?;
         let path = directory.join(&name);
-        if let Err(error) = fs::write(&path, &bytes) {
-            let _ = fs::remove_file(&path);
+        if let Err(error) = disk::write(&path, &bytes) {
+            let _ = disk::remove(&path, Removal::File);
             return Err(error);
         }
         Ok(Arc::new(Body::File {
@@ -308,7 +308,7 @@ impl CacheStore {
     fn read(&self, entry: &Entry) -> Option<Vec<u8>> {
         match (&*entry.body, &self.directory) {
             (Body::Memory(bytes), _) => Some(bytes.clone()),
-            (Body::File { name, length }, Some(directory)) => fs::read(directory.join(name))
+            (Body::File { name, length }, Some(directory)) => disk::read(&directory.join(name))
                 .ok()
                 .filter(|bytes| bytes.len() as u64 == *length),
             (Body::File { .. }, None) => None,
@@ -361,7 +361,7 @@ impl CacheStore {
         }
         state.trash.retain(|(name, body)| {
             body.strong_count() > 0
-                || fs::remove_file(directory.join(name))
+                || disk::remove(&directory.join(name), Removal::File)
                     .is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
         });
         Ok(())
@@ -413,13 +413,11 @@ fn sweep(directory: &Path, state: &State) {
             }
         }
     }
-    for file in fs::read_dir(directory).into_iter().flatten().flatten() {
-        let old = file
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .is_ok_and(|time| time.elapsed().is_ok_and(|age| age > ABANDONED));
-        if old && !named.contains(&*file.file_name().to_string_lossy()) {
-            let _ = fs::remove_file(file.path());
+    for file in disk::read_dir(directory).into_iter().flatten() {
+        let old = (file.metadata.modified())
+            .is_some_and(|time| time.elapsed().is_ok_and(|age| age > ABANDONED));
+        if old && !file.name.is_some_and(|name| named.contains(&name)) {
+            let _ = disk::remove(&file.path, Removal::File);
         }
     }
 }

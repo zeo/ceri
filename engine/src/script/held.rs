@@ -1,10 +1,10 @@
-// the file system as the File System API uses it. what lies under a folder of new_folder is held
+// the files the File System API works with. what lies under a folder of new_folder is held
 // in memory and never reaches a disk, for an origin whose files are not to outlast the browser,
 // however that ends
 
 use super::filesystem::locked;
+use crate::disk::{self, FileOpening, Metadata, Removal};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -45,13 +45,13 @@ pub(super) struct Found {
 }
 
 impl Found {
-    fn on_disk(metadata: &fs::Metadata) -> Self {
+    fn on_disk(metadata: &Metadata) -> Self {
         Self {
             folder: metadata.is_dir(),
             file: metadata.is_file(),
             size: metadata.len(),
-            read_only: metadata.permissions().readonly(),
-            modified: metadata.modified().ok(),
+            read_only: metadata.readonly(),
+            modified: metadata.modified(),
         }
     }
 
@@ -69,7 +69,7 @@ impl Found {
 
 pub(super) fn find(path: &Path) -> io::Result<Found> {
     if !is_held(path) {
-        return fs::metadata(path).map(|metadata| Found::on_disk(&metadata));
+        return disk::metadata(path).map(|metadata| Found::on_disk(&metadata));
     }
     let nodes = locked(&NODES);
     let node = nodes.get(path).ok_or(io::ErrorKind::NotFound)?;
@@ -80,16 +80,19 @@ pub(super) fn is_folder(path: &Path) -> bool {
     find(path).is_ok_and(|found| found.folder)
 }
 
-// the names in a folder, and whether each is a file or a folder, or neither
-pub(super) fn list(path: &Path) -> io::Result<Vec<(OsString, bool, bool)>> {
+// the names in a folder, none for one that is not unicode, and whether each is a file or a
+// folder, or neither
+pub(super) fn list(path: &Path) -> io::Result<Vec<(Option<String>, bool, bool)>> {
     if !is_held(path) {
-        return fs::read_dir(path)?
+        return Ok((disk::read_dir(path)?.into_iter())
             .map(|entry| {
-                let entry = entry?;
-                let kind = entry.file_type()?;
-                Ok((entry.file_name(), kind.is_file(), kind.is_dir()))
+                (
+                    entry.name,
+                    entry.metadata.is_file(),
+                    entry.metadata.is_dir(),
+                )
             })
-            .collect();
+            .collect());
     }
     let nodes = locked(&NODES);
     match nodes.get(path) {
@@ -99,8 +102,8 @@ pub(super) fn list(path: &Path) -> io::Result<Vec<(OsString, bool, bool)>> {
             .iter()
             .filter(|(inside, _)| inside.parent() == Some(path))
             .filter_map(|(inside, node)| {
-                let name = inside.file_name()?.to_os_string();
-                Some((name, node.is_some(), node.is_none()))
+                let name = inside.file_name()?.to_str()?.to_string();
+                Some((Some(name), node.is_some(), node.is_none()))
             })
             .collect()),
     }
@@ -124,13 +127,13 @@ fn add(path: &Path, node: Option<HeldFile>) -> io::Result<()> {
 pub(super) fn create_folder(path: &Path) -> io::Result<()> {
     match is_held(path) {
         true => add(path, None),
-        false => fs::create_dir(path),
+        false => disk::create_dir(path),
     }
 }
 
 pub(super) fn remove_file(path: &Path) -> io::Result<()> {
     if !is_held(path) {
-        return fs::remove_file(path);
+        return disk::remove(path, Removal::File);
     }
     let mut nodes = locked(&NODES);
     match nodes.get(path) {
@@ -145,10 +148,11 @@ pub(super) fn remove_file(path: &Path) -> io::Result<()> {
 
 pub(super) fn remove_folder(path: &Path, with_contents: bool) -> io::Result<()> {
     if !is_held(path) {
-        return match with_contents {
-            true => fs::remove_dir_all(path),
-            false => fs::remove_dir(path),
+        let what = match with_contents {
+            true => Removal::Directory,
+            false => Removal::EmptyDirectory,
         };
+        return disk::remove(path, what);
     }
     let mut nodes = locked(&NODES);
     match nodes.get(path) {
@@ -167,7 +171,7 @@ pub(super) fn remove_folder(path: &Path, with_contents: bool) -> io::Result<()> 
 // puts a file in the place of another or where there was none
 pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     if !is_held(from) && !is_held(to) {
-        return fs::rename(from, to);
+        return disk::rename(from, to);
     }
     let mut nodes = locked(&NODES);
     let parent = to.parent().and_then(|parent| nodes.get(parent));
@@ -193,16 +197,19 @@ pub(super) fn size(path: &Path) -> u64 {
             .map(|(_, node)| Found::held(node.as_ref()).size)
             .sum();
     }
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => metadata.len(),
-        Ok(metadata) if metadata.is_dir() => fs::read_dir(path)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| size(&entry.path()))
-            .sum(),
-        _ => 0,
+    disk::symlink_metadata(path).map_or(0, |metadata| size_on_disk(path, &metadata))
+}
+
+fn size_on_disk(path: &Path, metadata: &Metadata) -> u64 {
+    if metadata.is_file() {
+        return metadata.len();
     }
+    if !metadata.is_dir() {
+        return 0;
+    }
+    (disk::read_dir(path).into_iter().flatten())
+        .map(|entry| size_on_disk(&entry.path, &entry.metadata))
+        .sum()
 }
 
 pub(super) enum File {
@@ -213,11 +220,12 @@ pub(super) enum File {
 impl File {
     pub(super) fn open(path: &Path, write: bool) -> io::Result<Self> {
         if !is_held(path) {
-            return fs::OpenOptions::new()
-                .read(true)
-                .write(write)
-                .open(path)
-                .map(Self::Disk);
+            let opening = FileOpening {
+                read: true,
+                write,
+                ..FileOpening::default()
+            };
+            return disk::open(path, opening).map(Self::Disk);
         }
         match locked(&NODES).get(path) {
             None => Err(io::ErrorKind::NotFound.into()),
@@ -231,12 +239,13 @@ impl File {
 
     pub(super) fn create_new(path: &Path) -> io::Result<Self> {
         if !is_held(path) {
-            return fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map(Self::Disk);
+            let opening = FileOpening {
+                read: true,
+                write: true,
+                create_new: true,
+                ..FileOpening::default()
+            };
+            return disk::open(path, opening).map(Self::Disk);
         }
         let file = Arc::new(Mutex::new(Contents {
             bytes: Vec::new(),
@@ -248,7 +257,7 @@ impl File {
 
     pub(super) fn find(&self) -> io::Result<Found> {
         match self {
-            Self::Disk(file) => file.metadata().map(|metadata| Found::on_disk(&metadata)),
+            Self::Disk(file) => file.metadata().map(|found| Found::on_disk(&found.into())),
             Self::Held { file, .. } => Ok(Found::held(Some(file))),
         }
     }

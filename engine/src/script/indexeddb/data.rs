@@ -720,7 +720,13 @@ struct Saved {
 
 impl Saved {
     fn append(&mut self, path: &Path) -> io::Result<()> {
-        let mut file = fs::OpenOptions::new().append(true).open(path)?;
+        let mut file = disk::open(
+            path,
+            disk::FileOpening {
+                append: true,
+                ..Default::default()
+            },
+        )?;
         if file.metadata()?.len() != self.size as u64 {
             return Err(storage_invalid("the database file changed"));
         }
@@ -1079,17 +1085,14 @@ impl Databases {
     }
 
     pub(in crate::script) fn load(&mut self, directory: &Path) -> io::Result<()> {
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let is_database = name
-                .to_str()
+        for entry in disk::read_dir(directory)? {
+            let is_database = (entry.name.as_deref())
                 .is_some_and(|name| name.starts_with("idb-") && name.ends_with(".bin"));
-            if !is_database || entry.metadata()?.len() > MAX_FILE_BYTES as u64 {
+            if !is_database || entry.metadata.len() > MAX_FILE_BYTES as u64 {
                 continue;
             }
             // one damaged database does not take the others with it
-            if let Ok(database) = decode_database(&fs::read(entry.path())?) {
+            if let Ok(database) = decode_database(&disk::read(&entry.path)?) {
                 let name = database.borrow().name.clone();
                 self.open.insert(name, database);
             }
@@ -1100,7 +1103,7 @@ impl Databases {
     pub(in crate::script) fn persist(&self, directory: &Path) -> io::Result<()> {
         let mut deleted = self.deleted.borrow_mut();
         while let Some(name) = deleted.last() {
-            match fs::remove_file(directory.join(file_name(name))) {
+            match disk::remove(&directory.join(file_name(name)), Removal::File) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => {}
             }

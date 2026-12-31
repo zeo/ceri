@@ -1,6 +1,7 @@
 // the folder each origin's storage has under the browser's own: named by a hash of the whole
 // origin, as a site can choose a host name that a shorter or a weaker one would mix up
 
+use crate::disk;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -35,16 +36,21 @@ fn former_name(origin: &str) -> String {
     format!("{}_{hash:016x}", readable(origin))
 }
 
+/// what an origin's folder is called, and was before
+pub fn storage_folder_names(origin: &str) -> [String; 2] {
+    [name(origin), former_name(origin)]
+}
+
 // makes the folder or finds it, and refuses one that says it is another origin's
 pub(super) fn open(all: &Path, origin: &str) -> io::Result<PathBuf> {
     let folder = all.join(name(origin));
     let former = all.join(former_name(origin));
-    if former.is_dir() && !folder.exists() {
-        fs::rename(&former, &folder)?;
+    if disk::is_dir(&former) && !disk::is_dir(&folder) {
+        disk::rename(&former, &folder)?;
     }
-    fs::create_dir_all(&folder)?;
+    disk::create_dir_all(&folder)?;
     let owner = folder.join(OWNER);
-    match fs::read(&owner) {
+    match disk::read(&owner) {
         Ok(held) if held == origin.as_bytes() => {}
         Ok(_) => {
             return Err(io::Error::new(
@@ -52,7 +58,9 @@ pub(super) fn open(all: &Path, origin: &str) -> io::Result<PathBuf> {
                 "the storage folder is another origin's",
             ));
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::write(&owner, origin)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            disk::write(&owner, origin.as_bytes())?
+        }
         Err(error) => return Err(error),
     }
     Ok(folder)

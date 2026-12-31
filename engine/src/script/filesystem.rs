@@ -2,7 +2,7 @@
 // pickers, and the handles a page reads and writes files through. A page only ever sees names;
 // where a file is on disk stays on this side
 
-use super::disk;
+use super::held;
 use super::object::{
     DataViewRange, JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object,
 };
@@ -84,7 +84,7 @@ impl OriginState {
         let path = &self.path;
         *self
             .used
-            .get_or_insert_with(|| path.as_deref().map_or(0, disk::size))
+            .get_or_insert_with(|| path.as_deref().map_or(0, held::size))
     }
 }
 
@@ -111,16 +111,16 @@ impl OriginFiles {
     fn folder(&self) -> io::Result<PathBuf> {
         let mut state = locked(&self.state);
         match &state.path {
-            Some(path) if disk::is_folder(path) => return Ok(path.clone()),
+            Some(path) if held::is_folder(path) => return Ok(path.clone()),
             Some(path) if !self.temporary => {
-                fs::create_dir_all(path)?;
+                disk::create_dir_all(path)?;
                 return Ok(path.clone());
             }
             _ => {}
         }
         let mut seed = [0; 16];
         fill_random(&mut seed)?;
-        let path = disk::new_folder(&uuid_v4(seed))?;
+        let path = held::new_folder(&uuid_v4(seed))?;
         state.path = Some(path.clone());
         Ok(path)
     }
@@ -155,7 +155,7 @@ impl Drop for OriginFiles {
         if self.temporary
             && let Some(path) = &locked(&self.state).path
         {
-            let _ = disk::remove_folder(path, true);
+            let _ = held::remove_folder(path, true);
         }
     }
 }
@@ -362,11 +362,13 @@ static LOCKS: Mutex<BTreeMap<PathBuf, (LockMode, usize)>> = Mutex::new(BTreeMap:
 struct Lock(PathBuf);
 
 fn lock_key(path: &Path) -> PathBuf {
-    if disk::is_held(path) {
+    if held::is_held(path) {
         return path.to_path_buf();
     }
-    fs::canonicalize(path).unwrap_or_else(|_| {
-        let parent = path.parent().and_then(|parent| parent.canonicalize().ok());
+    disk::canonicalize(path).unwrap_or_else(|_| {
+        let parent = path
+            .parent()
+            .and_then(|parent| disk::canonicalize(parent).ok());
         match (parent, path.file_name()) {
             (Some(parent), Some(name)) => parent.join(name),
             _ => path.to_path_buf(),
@@ -409,7 +411,7 @@ fn in_use(path: &Path) -> bool {
 // the file a writable stream fills, which takes the place of the real one when it closes
 pub(super) struct Swap {
     // none once the stream has closed or failed
-    open: Option<(disk::File, Lock)>,
+    open: Option<(held::File, Lock)>,
     path: PathBuf,
     target: PathBuf,
     position: u64,
@@ -460,11 +462,11 @@ impl Swap {
     fn finish(&mut self) -> Result<(), Refusal> {
         let (file, _lock) = self.open.take().ok_or(NOT_FOUND)?;
         drop(file);
-        let replaced = match disk::find(&self.target) {
+        let replaced = match held::find(&self.target) {
             Ok(found) if found.folder => return Err(WRONG_KIND),
             Ok(found) => {
                 #[cfg(unix)]
-                if !disk::is_held(&self.target) {
+                if !held::is_held(&self.target) {
                     let permissions = fs::metadata(&self.target)?.permissions();
                     fs::set_permissions(&self.path, permissions)?;
                 }
@@ -472,7 +474,7 @@ impl Swap {
             }
             Err(_) => 0,
         };
-        disk::rename(&self.path, &self.target)?;
+        held::rename(&self.path, &self.target)?;
         self.path = PathBuf::new();
         if let Some(origin) = &self.origin {
             origin.release(replaced);
@@ -485,7 +487,7 @@ impl Swap {
         if self.path.as_os_str().is_empty() {
             return;
         }
-        let _ = disk::remove_file(&std::mem::take(&mut self.path));
+        let _ = held::remove_file(&std::mem::take(&mut self.path));
         if let Some(origin) = &self.origin {
             origin.release(self.size);
         }
@@ -509,7 +511,7 @@ enum Command {
 
 pub(super) struct SyncHandle {
     // none once closed
-    open: Option<(disk::File, Lock)>,
+    open: Option<(held::File, Lock)>,
     mode: &'static str,
     position: u64,
     origin: Arc<OriginFiles>,
@@ -790,8 +792,7 @@ pub(super) fn new_handle(entry: Entry) -> Value {
 
 fn list(files: &FileAccess, directory: &Entry) -> Result<Vec<Entry>, Refusal> {
     let mut entries = Vec::new();
-    for (name, is_file, is_folder) in disk::list(&files.locate(directory)?)? {
-        let name = name.into_string().ok();
+    for (name, is_file, is_folder) in held::list(&files.locate(directory)?)? {
         let name = match directory.root {
             Root::Origin => name.and_then(|name| page_name(&name)),
             Root::Picked(_) => name.filter(|name| allowed_name(name, true)),
@@ -807,15 +808,15 @@ fn list(files: &FileAccess, directory: &Entry) -> Result<Vec<Entry>, Refusal> {
 }
 
 // makes the file a stream writes into, next to the one it will replace
-fn new_swap(path: &Path, origin: Option<&OriginFiles>) -> Result<(disk::File, PathBuf), Refusal> {
+fn new_swap(path: &Path, origin: Option<&OriginFiles>) -> Result<(held::File, PathBuf), Refusal> {
     if let Some(origin) = origin {
-        if !path.parent().is_some_and(disk::is_folder) {
+        if !path.parent().is_some_and(held::is_folder) {
             return Err(NOT_FOUND);
         }
         let mut seed = [0; 16];
         fill_random(&mut seed)?;
         let swap = origin.folder()?.join(format!("swap-{}", uuid_v4(seed)));
-        return Ok((disk::File::create_new(&swap)?, swap));
+        return Ok((held::File::create_new(&swap)?, swap));
     }
     let name = path.file_name().ok_or(NOT_FOUND)?;
     for attempt in 0..100 {
@@ -825,7 +826,7 @@ fn new_swap(path: &Path, origin: Option<&OriginFiles>) -> Result<(disk::File, Pa
             _ => swap_name.push(format!(".{attempt}.crswap")),
         }
         let swap = path.with_file_name(swap_name);
-        match disk::File::create_new(&swap) {
+        match held::File::create_new(&swap) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             made => return Ok((made?, swap)),
         }
@@ -852,10 +853,10 @@ fn file_type(name: &str) -> &'static str {
 
 fn read_file(path: &Path, name: String) -> Result<FileData, Refusal> {
     // a folder does not open as a file everywhere, and a pipe would block
-    if !disk::find(path)?.file {
+    if !held::find(path)?.file {
         return Err(WRONG_KIND);
     }
-    let file = disk::File::open(path, false)?;
+    let file = held::File::open(path, false)?;
     let found = file.find()?;
     let too_large = Refusal("NotReadableError", "The file is too large to read.");
     if found.size > MAX_READ_BYTES {
@@ -1164,7 +1165,7 @@ impl ScriptRuntime {
                 child.directory = self
                     .files
                     .locate(&child)
-                    .is_ok_and(|path| disk::is_folder(&path));
+                    .is_ok_and(|path| held::is_folder(&path));
                 self.remove_file_entry(&child, recursive)
             }
             F::GetFileHandle | F::GetDirectoryHandle => {
@@ -1290,16 +1291,16 @@ impl ScriptRuntime {
             Ok(path) => path,
             Err(refusal) => return Err(self.refuse(refusal)),
         };
-        let opened = match disk::find(&path) {
+        let opened = match held::find(&path) {
             Ok(found) if child.directory && found.folder => Ok(()),
             Ok(found) if !child.directory && found.file => Ok(()),
             Ok(_) => Err(WRONG_KIND),
             Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
                 self.require_access(&child, true)?;
                 let made = if child.directory {
-                    disk::create_folder(&path)
+                    held::create_folder(&path)
                 } else {
-                    disk::File::create_new(&path).map(drop)
+                    held::File::create_new(&path).map(drop)
                 };
                 made.map_err(Refusal::from)
             }
@@ -1319,12 +1320,12 @@ impl ScriptRuntime {
                 return Err(LOCKED);
             }
             let size = match entry.root {
-                Root::Origin => disk::size(&path),
+                Root::Origin => held::size(&path),
                 Root::Picked(_) => 0,
             };
             match entry.directory {
-                true => disk::remove_folder(&path, recursive)?,
-                false => disk::remove_file(&path)?,
+                true => held::remove_folder(&path, recursive)?,
+                false => held::remove_file(&path)?,
             }
             files.origin.release(size);
             Ok(())
@@ -1361,7 +1362,7 @@ impl ScriptRuntime {
                 return Err(NOT_MODIFIABLE);
             }
             let (from, to) = (files.locate(entry)?, files.locate(&target)?);
-            if !disk::find(&from)?.file || disk::is_folder(&to) {
+            if !held::find(&from)?.file || held::is_folder(&to) {
                 return Err(WRONG_KIND);
             }
             if from == to {
@@ -1370,8 +1371,8 @@ impl ScriptRuntime {
             if in_use(&from) || in_use(&to) {
                 return Err(LOCKED);
             }
-            let replaced = disk::size(&to);
-            disk::rename(&from, &to)?;
+            let replaced = held::size(&to);
+            held::rename(&from, &to)?;
             if target.root == Root::Origin {
                 files.origin.release(replaced);
             }
@@ -1414,7 +1415,7 @@ impl ScriptRuntime {
         self.require_access(entry, true)?;
         let open = |files: &FileAccess| -> Result<Swap, Refusal> {
             let target = files.locate(entry)?;
-            match disk::find(&target) {
+            match held::find(&target) {
                 Ok(found) if !found.file => return Err(WRONG_KIND),
                 Ok(found) if found.read_only => return Err(LOCKED),
                 _ => {}
@@ -1435,7 +1436,7 @@ impl ScriptRuntime {
                 origin,
             };
             if keep
-                && let Ok(mut existing) = disk::File::open(&swap.target, false)
+                && let Ok(mut existing) = held::File::open(&swap.target, false)
                 && let Some((file, _)) = &mut swap.open
             {
                 let size = existing.find()?.size;
@@ -1598,7 +1599,7 @@ impl ScriptRuntime {
                 _ => LockMode::Sync,
             };
             let lock = Lock::take(&path, lock_mode).ok_or(HANDLE_BUSY)?;
-            let file = disk::File::open(&path, mode != "read-only")?;
+            let file = held::File::open(&path, mode != "read-only")?;
             Ok(SyncHandle {
                 open: Some((file, lock)),
                 mode,
@@ -2208,7 +2209,7 @@ mod tests {
                 "NotFoundError"
             ]
         );
-        assert!(disk::is_held(&runtime.files.origin.folder().unwrap()));
+        assert!(held::is_held(&runtime.files.origin.folder().unwrap()));
         assert_eq!(on_disk(), before);
     }
 
@@ -2223,9 +2224,9 @@ mod tests {
             "#,
         );
         let folder = runtime.files.origin.folder().unwrap();
-        assert!(disk::find(&folder.join("-a")).is_ok_and(|found| found.file));
+        assert!(held::find(&folder.join("-a")).is_ok_and(|found| found.file));
         drop(runtime);
-        assert!(disk::find(&folder).is_err());
+        assert!(held::find(&folder).is_err());
     }
 
     #[test]

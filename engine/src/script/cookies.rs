@@ -127,7 +127,7 @@ impl CookieJar {
     // an unreadable file counts as cleared cookies
     pub(super) fn under(directory: &Path) -> Self {
         let file = directory.join(COOKIES_FILE_NAME);
-        let stored = fs::read(&file).unwrap_or_default();
+        let stored = disk::read(&file).unwrap_or_default();
         Self {
             cookies: decode(&stored).unwrap_or_default(),
             file: Some(file),

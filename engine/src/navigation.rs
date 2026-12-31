@@ -46,10 +46,12 @@ pub use shown::source_text;
 pub(crate) use shown::{PageText, page_encoding, page_text};
 mod opened;
 mod origin_folders;
-pub use origin_folders::stored_origin;
+pub use origin_folders::{storage_folder_names, stored_origin};
 #[cfg(test)]
 mod walls;
 pub use opened::{WindowLine, WindowRequest};
+mod session;
+pub use session::{Departure, Entrance, HistoryEntry, HistoryPlace};
 
 // a drag on a resize grip: the element, where the press was, the width and height it
 // computed to then, and the axes it resizes
@@ -3619,8 +3621,14 @@ impl Browser {
     pub fn with_storage_directory(mut self, directory: impl AsRef<Path>) -> io::Result<Self> {
         let directory = directory.as_ref();
         self.local_storage = Rc::new(RefCell::new(StorageData::load_from_directory(directory)?));
-        self.storage_directory = Some(crate::script::storage_root(directory)?);
+        self.storage_directory = Some(crate::disk::canonicalize(directory)?);
         Ok(self)
+    }
+
+    // for a process whose host lends it the files by lend_storage, once a page has come
+    pub fn with_lent_storage(mut self, root: impl Into<PathBuf>) -> Self {
+        self.storage_directory = Some(root.into());
+        self
     }
 
     pub fn with_site_domain(mut self, site: fn(&str) -> &str) -> Self {

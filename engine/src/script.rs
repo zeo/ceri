@@ -92,7 +92,6 @@ mod traversal;
 #[cfg(feature = "windowed")]
 pub(crate) use json::quote as json_quote;
 mod atomics;
-mod disk;
 mod displaynames;
 mod disposables;
 mod dragging;
@@ -101,6 +100,7 @@ mod editable;
 mod editing;
 mod filesystem;
 mod heap;
+mod held;
 mod highlights;
 pub(crate) mod html_dom;
 #[cfg(all(
@@ -241,6 +241,7 @@ pub(crate) use xml::shown_xml;
 use crate::Color;
 use crate::csp::{Directive, Initiator, Policies};
 use crate::css::{Shared, StyleState};
+use crate::disk::{self, Removal};
 use crate::dom::{Boundary, Document, DomError, Element, LiveRange, NodeId, NodeKind};
 use crate::encoding::{Encoding, encode_query, utf8_text};
 use crate::hashing::{HashMap, HashSet};
@@ -2714,17 +2715,6 @@ struct HistoryData {
     frame: Option<(NodeId, u32)>,
 }
 
-// a storage directory with links in its path followed. windows tells a process in an app container
-// no final name unless it may read every folder above, so there the path stands as it was given
-pub(crate) fn storage_root(directory: &Path) -> io::Result<PathBuf> {
-    match fs::canonicalize(directory) {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            std::path::absolute(directory)
-        }
-        resolved => resolved,
-    }
-}
-
 // starts the localStorage of a storage directory that has none yet with what another browser
 // kept, so the entries are read only once; entries past the limits setItem holds pages to are
 // left behind, and it says whether it seeded
@@ -2787,23 +2777,24 @@ impl StorageData {
 
     pub(crate) fn load_from_directory(directory: impl AsRef<Path>) -> io::Result<Self> {
         let directory = directory.as_ref();
-        fs::create_dir_all(directory)?;
-        let directory = storage_root(directory)?;
-        if !fs::metadata(&directory)?.is_dir() {
+        disk::create_dir_all(directory)?;
+        let directory = disk::canonicalize(directory)?;
+        if !disk::is_dir(&directory) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "storage root is not a directory",
             ));
         }
         let path = directory.join(STORAGE_FILE_NAME);
-        let mut storage = if path.exists() {
-            if !fs::metadata(&path)?.is_file() {
+        let found = disk::metadata(&path).ok();
+        let mut storage = if let Some(found) = found {
+            if !found.is_file() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "storage file path is not a regular file",
                 ));
             }
-            let bytes = fs::read(&path)?;
+            let bytes = disk::read(&path)?;
             let storage = decode_storage(&bytes)?;
             *storage.persisted.borrow_mut() = bytes;
             storage
@@ -18153,7 +18144,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "storage path has no parent"))?;
-    fs::create_dir_all(parent)?;
+    disk::create_dir_all(parent)?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -18165,8 +18156,9 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let suffix = format!("{}-{}", std::process::id(), STORAGE_FORMAT_VERSION);
     let temporary = parent.join(format!(".{file_name}.{suffix}.tmp"));
-    if let Err(error) = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, path)) {
-        let _ = fs::remove_file(&temporary);
+    let written = disk::write(&temporary, bytes).and_then(|()| disk::rename(&temporary, path));
+    if let Err(error) = written {
+        let _ = disk::remove(&temporary, Removal::File);
         return Err(error);
     }
     Ok(())
