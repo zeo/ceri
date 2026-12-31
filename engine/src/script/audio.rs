@@ -5237,6 +5237,7 @@ impl ScriptRuntime {
             provider.as_deref(),
             &ResourceRequest::get(url.clone())
                 .with_destination(ResourceDestination::Script)
+                .meant_for("audioworklet")
                 .guarded(policies.guard(Directive::ScriptElem, Initiator::default())),
             &mut Route::new(self.cors_page().as_deref()),
             "cors",

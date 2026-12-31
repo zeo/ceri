@@ -15,6 +15,7 @@ pub(crate) enum RequestMode {
     #[default]
     NoCors,
     Cors,
+    SameOrigin,
     Frame,
 }
 
@@ -50,7 +51,7 @@ pub(crate) struct PagePolicy {
     pub(crate) isolated: bool,
     pub(crate) cluster: Arc<()>,
     permissions: Permissions,
-    site: fn(&str) -> &str,
+    pub(crate) site: fn(&str) -> &str,
 }
 
 impl Default for PagePolicy {

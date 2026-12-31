@@ -475,7 +475,7 @@ pub use layout::{LayoutDocument, Rect, Size, ThumbDrag, layout};
 pub use native_http::{NativeHttpProvider, request_external};
 pub use navigation::{
     APP_ORIGIN, AppUrl, Browser, ClipboardProvider, ContentScript, ContentScriptChannel,
-    ContentScriptClient, ContentScripts, Departure, DocumentHead, Entrance, ExtensionFrame,
+    ContentScriptClient, ContentScripts, Departure, Distance, DocumentHead, Entrance, ExtensionFrame,
     ExternalEvent, ExternalReport, ExternalRequest, FILES_ORIGIN, FilePicker, FilePickerRequest,
     FileSelection, GamepadReading, Gamepads, HistoryEntry, HistoryPlace, HistoryStep, Landed,
     LinkOpener, MediaCommand, MediaControls, MediaPanel, MediaReport, MediaStatus, NavigationError,

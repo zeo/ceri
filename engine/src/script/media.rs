@@ -380,6 +380,7 @@ impl StreamWindow<'_> {
 struct Pieces {
     provider: Arc<dyn ResourceProvider + Send + Sync>,
     referral: crate::navigation::Referral,
+    purpose: &'static str,
     page: Option<String>,
     policy: cors::RequestPolicy,
     preflights: cors::Preflights,
@@ -1953,6 +1954,10 @@ impl ScriptRuntime {
         Some(Pieces {
             provider: provider.shared()?,
             referral: self.fetch_referral(&policy),
+            purpose: match self.shows_pictures(node) {
+                true => "video",
+                false => "audio",
+            },
             page: self.cors_page(),
             policy,
             preflights: self.preflights.clone(),
@@ -2005,6 +2010,7 @@ impl ScriptRuntime {
             let request = ResourceRequest::new(url.clone(), "GET", headers, Vec::<u8>::new())
                 .ok()?
                 .with_destination(ResourceDestination::Media)
+                .meant_for(pieces.purpose)
                 .referred_by(pieces.referral.clone())
                 .guarded(pieces.guard.clone())
                 .accepting("*/*");

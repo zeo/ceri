@@ -188,10 +188,16 @@ fn sign(
     let upgraded = (cleartext.upgraded_url(request.url())).map(|url| request.clone().at(url));
     let request = upgraded.as_ref().unwrap_or(request);
     let omit = origin_policy.omit_credentials(page, request);
+    let credentials = request.sends_credentials() && !omit;
+    // what an extension asks for is not a site's doing
+    let asks = (page.scheme() != "chrome-extension").then(|| page.origin());
+    let described = |request: ResourceRequest| {
+        request
+            .with_credentials(credentials)
+            .described(asks, origin_policy.site)
+    };
     if request.headers().contains_key("referer") {
-        return omit
-            .then(|| request.clone().with_credentials(false))
-            .or(upgraded);
+        return Some(described(request.clone()));
     }
     let policy = match request.referral().1 {
         "" => fallback(),
@@ -202,12 +208,7 @@ fn sign(
         true => told(policy, from, Some(request.url())),
         false => String::new(),
     };
-    Some(
-        request
-            .clone()
-            .led_from(&referrer)
-            .with_credentials(request.sends_credentials() && !omit),
-    )
+    Some(described(request.clone().led_from(&referrer)))
 }
 
 // the same for other threads, with the page as it was when the request was made

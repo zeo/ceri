@@ -3150,6 +3150,8 @@ pub(crate) enum NavigationRequest {
         state: HistoryState,
         // of a form, the policy that says where it may be sent
         guard: Option<crate::csp::Guard>,
+        // whether the user did something on the page for it
+        by_user: bool,
     },
     Submit {
         request: Box<ResourceRequest>,
@@ -7501,6 +7503,7 @@ impl ScriptRuntime {
             replace_history,
             state,
             guard: None,
+            by_user: self.transiently_active(),
         });
         Ok(())
     }
@@ -12402,12 +12405,24 @@ impl ScriptRuntime {
                 }
                 _ => return Err(runtime_error(format!("unsupported form enctype {enctype}"))),
             };
-            let mut headers = BTreeMap::new();
-            headers.insert("content-type".to_string(), content_type);
+            let referrer = self.referrer_to(Some(node), Some(&url));
+            // servers go by it to turn down forms from elsewhere; it names nobody where the page
+            // does not want to be told of
+            let origin = match referrer.as_str() {
+                "" => "null".to_string(),
+                _ => {
+                    let (page, _) = self.client(self.frame_around(node));
+                    page.origin().to_string()
+                }
+            };
+            let headers = BTreeMap::from([
+                ("content-type".to_string(), content_type),
+                ("origin".to_string(), origin),
+            ]);
             let request = ResourceRequest::new(url.clone(), "POST", headers, body)
                 .map_err(|error| runtime_error(error.to_string()))?
+                .led(None, self.transiently_active())
                 .guarded(guard);
-            let referrer = self.referrer_to(Some(node), Some(&url));
             if let Some(owner) = frame {
                 self.request_frame(owner, frames::FrameLoad::Page(Box::new(request), referrer));
                 return Ok(());
@@ -15396,6 +15411,17 @@ impl ScriptRuntime {
             Ok(request) => request
                 .guarded(policies.guard(destination, Initiator::default()))
                 .with_destination(destination.into())
+                .meant_for(match (kind, &asker) {
+                    ("TextTrack", _) => "track",
+                    (_, Some(netfetch::Asker::Media(node, _))) => {
+                        let document = self.document.borrow();
+                        match document.element(*node) {
+                            Some(element) if element.name == "audio" => "audio",
+                            _ => "",
+                        }
+                    }
+                    _ => "",
+                })
                 .with_cache_mode(options.policy.cache.clone())
                 .referred_by(self.fetch_referral(&options.policy))
                 .accepting(match destination {

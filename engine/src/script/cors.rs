@@ -689,13 +689,14 @@ impl WebFetch {
                     .with_cache_mode(request.cache_mode().clone())
                     .with_credentials(credentials)
                     .for_mode(
-                        if self.mode == "cors" {
-                            RequestMode::Cors
-                        } else {
-                            request.mode
+                        match self.mode {
+                            "cors" => RequestMode::Cors,
+                            "same-origin" => RequestMode::SameOrigin,
+                            _ => request.mode,
                         },
                         self.crossed,
                     )
+                    .along_the_way_of(&request)
                     .referred_by(request.referral().clone())
                     .guarded(request.guards.iter().cloned());
                 if self.crossed && self.page.starts_with("chrome-extension://") {
@@ -754,6 +755,7 @@ impl WebFetch {
             .with_destination(request.destination())
             .with_credentials(false)
             .for_mode(RequestMode::Cors, true)
+            .along_the_way_of(request)
             .referred_by(request.referral().clone());
         let sent = crate::netlog::send();
         let answer = provider

@@ -665,6 +665,7 @@ impl WorkerStart {
     ) -> Result<(AppUrl, Vec<u8>), ScriptError> {
         let request = ResourceRequest::get(self.url.clone())
             .with_destination(ResourceDestination::Script)
+            .meant_for("worker")
             .referred_by(self.referral.clone())
             .guarded(self.guard.take());
         let mut route = Route::new(self.page.as_deref());

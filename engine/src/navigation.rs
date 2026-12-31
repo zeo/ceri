@@ -40,6 +40,8 @@ mod names;
 pub(crate) use logins::{FormPress, LoginStamp};
 pub(crate) use names::KnownNames;
 mod menu;
+mod metadata;
+pub use metadata::Distance;
 pub(crate) mod observe;
 mod shown;
 use shown::is_shown;
@@ -818,6 +820,14 @@ pub struct ResourceRequest {
     // the policies that every address it is redirected to has to pass
     pub(crate) guards: Vec<crate::csp::Guard>,
     step: HistoryStep,
+    // what it is for, where that is more than the destination says
+    purpose: &'static str,
+    // the origins of the addresses that sent it on
+    passed: Vec<String>,
+    // the origin of the page that leads a tab somewhere, none for the user, and whether the user
+    // did something for it
+    led_by: Option<String>,
+    by_user: bool,
 }
 
 // the address a request is made from and the referrer policy it asks for, none and empty for
@@ -856,6 +866,10 @@ impl ResourceRequest {
             frame_context: 0,
             guards: Vec::new(),
             step: HistoryStep::default(),
+            purpose: "",
+            passed: Vec::new(),
+            led_by: None,
+            by_user: false,
         })
     }
 
@@ -876,6 +890,10 @@ impl ResourceRequest {
             frame_context: 0,
             guards: Vec::new(),
             step: HistoryStep::default(),
+            purpose: "",
+            passed: Vec::new(),
+            led_by: None,
+            by_user: false,
         }
     }
 
@@ -957,6 +975,7 @@ impl ResourceRequest {
                 "content-length",
                 "content-location",
                 "content-type",
+                "origin",
             ] {
                 self.headers.remove(header);
             }
@@ -964,6 +983,15 @@ impl ResourceRequest {
         if self.url.origin() != target.origin() {
             self.tainted = true;
             self.headers.remove("authorization");
+            // a form that another site passes on is no longer told to be from its page
+            if let Some(origin) = self.headers.get_mut("origin")
+                && *origin != self.url.origin()
+            {
+                *origin = "null".to_string();
+            }
+        }
+        if self.passed.last().is_none_or(|last| last != self.url.origin()) {
+            self.passed.push(self.url.origin().to_string());
         }
         if let Some(referrer) = self.headers.remove("referer") {
             let referrer = crate::script::redirected_referrer(referrer, &target);
@@ -972,6 +1000,57 @@ impl ResourceRequest {
             }
         }
         self.url = target;
+        self
+    }
+
+    /// the origins of the addresses that sent it on to this one
+    pub fn passed(&self) -> &[String] {
+        &self.passed
+    }
+
+    pub(crate) fn meant_for(mut self, purpose: &'static str) -> Self {
+        self.purpose = purpose;
+        self
+    }
+
+    /// what it is for, as servers are told
+    pub fn purpose(&self) -> &'static str {
+        match self.destination() {
+            _ if !self.purpose.is_empty() => self.purpose,
+            ResourceDestination::Document => "document",
+            ResourceDestination::Frame => "iframe",
+            ResourceDestination::Script => "script",
+            ResourceDestination::Style => "style",
+            ResourceDestination::Image => "image",
+            ResourceDestination::Font => "font",
+            ResourceDestination::Media => "video",
+            ResourceDestination::Fetch | ResourceDestination::Other => "empty",
+        }
+    }
+
+    // where a navigation comes from
+    pub(crate) fn led(mut self, by: Option<String>, by_user: bool) -> Self {
+        self.led_by = by;
+        self.by_user = by_user;
+        self
+    }
+
+    pub(crate) fn led_by(&self) -> Option<&str> {
+        self.led_by.as_deref()
+    }
+
+    pub(crate) fn is_by_user(&self) -> bool {
+        self.by_user
+    }
+
+    pub(crate) fn set_header(&mut self, name: &str, value: &str) {
+        self.headers.insert(name.to_string(), value.to_string());
+    }
+
+    // what is left of a request that is made anew for each address
+    pub(crate) fn along_the_way_of(mut self, other: &Self) -> Self {
+        self.purpose = other.purpose;
+        self.passed.clone_from(&other.passed);
         self
     }
 
@@ -2373,6 +2452,15 @@ fn load_provider_document_at(
     route: &mut Route,
 ) -> Result<Option<LoadedResource>, NavigationError> {
     route.go_to(request.url());
+    // the provider of a page describes what is for its frames
+    let described;
+    let request = if request.is_top_level() {
+        let site = browser.map_or((|host| host) as fn(&str) -> &str, |browser| browser.site);
+        described = request.clone().described(request.led_by(), site);
+        &described
+    } else {
+        request
+    };
     let response = if request.is_top_level()
         && request.method() == "GET"
         && request.url().is_web()
@@ -4708,7 +4796,9 @@ impl Browser {
         redirect_depth: usize,
     ) -> Result<NavigationStatus, NavigationError> {
         self.navigate_request(
-            ResourceRequest::get(url).with_top_level(true),
+            ResourceRequest::get(url)
+                .with_top_level(true)
+                .led(None, true),
             commit,
             redirect_depth,
         )
@@ -8812,6 +8902,7 @@ impl Browser {
                     replace_history: false,
                     state,
                     guard: None,
+                    by_user: false,
                 };
                 self.follow_navigation(request, 0).map(Some)
             }
@@ -8869,6 +8960,7 @@ impl Browser {
                 replace_history,
                 state,
                 guard,
+                by_user,
             } => {
                 let base = self.current_url.clone().ok_or(NavigationError::NoPage)?;
                 // a javascript: link stays on the page, as void(0) and friends ask
@@ -8893,19 +8985,25 @@ impl Browser {
                 } else {
                     HistoryCommit::Push { state }
                 };
+                let page = self.web_origin(&base);
                 self.navigate_request(
                     ResourceRequest::get(url)
                         .with_top_level(true)
+                        .led(page, by_user)
                         .guarded(guard),
                     commit,
                     redirect_depth + 1,
                 )
             }
-            NavigationRequest::Submit { request, state } => self.navigate_request(
-                request.with_top_level(true),
-                HistoryCommit::Push { state },
-                redirect_depth + 1,
-            ),
+            NavigationRequest::Submit { request, state } => {
+                let page = (self.current_url.as_ref()).and_then(|url| self.web_origin(url));
+                let by_user = request.is_by_user();
+                self.navigate_request(
+                    request.with_top_level(true).led(page, by_user),
+                    HistoryCommit::Push { state },
+                    redirect_depth + 1,
+                )
+            }
             NavigationRequest::PushState { url, state } => {
                 self.apply_state_navigation(url, state, false)?;
                 Ok(NavigationStatus::Loaded)
