@@ -23574,11 +23574,16 @@ mod tests {
                 const partway = made.querySelectorAll("p").length;
                 made.writeln("o</p>");
                 made.close();
+                const bare = document.implementation.createHTMLDocument("old");
+                bare.open();
+                const open = bare.childNodes.length;
+                bare.close();
                 const first = [made.title, made.body.children.length, made.body.lastElementChild.textContent.trim()];
                 made.write("<b>again</b>");
                 const ignored = document.write("<i>x</i>");
                 document.close();
                 document.getElementById("out").textContent = [
+                    open, bare.head.childNodes.length, bare.body.childNodes.length,
                     opened === made, emptied, partway, ...first, made.body.innerHTML,
                     made.title, ignored, document.open() === document,
                     document.querySelectorAll("i").length, !!document.getElementById("out"),
@@ -23589,7 +23594,7 @@ mod tests {
         let out = document.borrow().find_element_by_id("out").unwrap();
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
-            Some("true||2|new|2|two|<b>again</b>|||true|0|true")
+            Some("0|0|0|true||2|new|2|two|<b>again</b>|||true|0|true")
         );
     }
 

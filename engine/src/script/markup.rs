@@ -238,7 +238,11 @@ impl ScriptRuntime {
         arguments: &[Value],
     ) -> Result<Value, ScriptError> {
         if name == "close" {
-            if self.document_writes.remove(&root).is_some() {
+            if let Some(source) = self.document_writes.remove(&root) {
+                // the end of the markup makes the html, head and body it did without
+                if self.document.borrow().document_element_of(root).is_none() {
+                    self.rebuild_document(root, &source);
+                }
                 self.frame_document_closed(root)?;
             }
             return Ok(Value::Undefined);
@@ -277,18 +281,13 @@ impl ScriptRuntime {
         }
         let mut source = written.filter(|_| name != "open").unwrap_or_default();
         source.push_str(&text);
-        {
+        if name == "open" {
             let mut document = self.document.borrow_mut();
             for child in document.children(root).to_vec() {
                 document.remove(child);
             }
-            if name != "open" {
-                let parsed = document.parse_document(&source);
-                for child in document.children(parsed).to_vec() {
-                    document.remove(child);
-                    let _ = document.append_child(root, child);
-                }
-            }
+        } else {
+            self.rebuild_document(root, &source);
         }
         let ended = source
             .to_ascii_lowercase()
@@ -302,6 +301,18 @@ impl ScriptRuntime {
             "open" => self.node_value(root),
             _ => Value::Undefined,
         })
+    }
+
+    fn rebuild_document(&mut self, root: NodeId, source: &str) {
+        let mut document = self.document.borrow_mut();
+        for child in document.children(root).to_vec() {
+            document.remove(child);
+        }
+        let parsed = document.parse_document(source);
+        for child in document.children(parsed).to_vec() {
+            document.remove(child);
+            let _ = document.append_child(root, child);
+        }
     }
 
     pub(super) fn dom_implementation_object(&self) -> Value {
