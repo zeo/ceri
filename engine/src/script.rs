@@ -649,6 +649,42 @@ impl ArrayData {
         self.extra.get_or_insert_with(Box::default)
     }
 
+    // gives every index of a sparse array a place once a script begins to fill it, or has set
+    // enough of it: each element kept by name costs a search through all of them
+    fn make_dense_for(&mut self, index: usize) {
+        let length = self.logical_len();
+        let wanted = length.max(index + 1);
+        let Some(extra) = self.extra.as_mut() else {
+            return;
+        };
+        let begun = extra.properties.is_empty() && index < length;
+        if extra.sparse_len.is_none()
+            || wanted > MAX_RUNTIME_ARRAY_LENGTH
+            || !(begun || wanted / 64 <= extra.properties.len())
+        {
+            return;
+        }
+        self.values.resize(wanted, Value::Uninitialized);
+        extra.sparse_len = None;
+        extra.properties.retain_mut(|(name, property)| {
+            let plain = property.enumerable && property.writable && property.configurable;
+            match (object::array_index(name), &mut property.slot) {
+                (Some(index), object::Slot::Data(value)) if plain => {
+                    self.values[index as usize] = std::mem::replace(value, Value::Undefined);
+                    false
+                }
+                _ => true,
+            }
+        });
+        if extra.prototype.is_none()
+            && extra.integrity == Integrity::Open
+            && extra.properties.is_empty()
+            && !extra.fixed_length
+        {
+            self.extra = None;
+        }
+    }
+
     fn own(&self, key: &str) -> Option<&object::Property> {
         self.properties()
             .iter()
@@ -18363,6 +18399,9 @@ fn set_array_element_unchecked(
         ));
     }
     let mut array = array.borrow_mut();
+    if array.is_sparse() && index >= array.values.len() {
+        array.make_dense_for(index);
+    }
     if index < array.values.len() {
         array.values[index] = value;
         return Ok(());

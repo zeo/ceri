@@ -796,6 +796,14 @@ impl ScriptRuntime {
     }
 
     pub(super) fn array_like_list(&mut self, value: &Value) -> Result<Vec<Value>, ScriptError> {
+        if let Value::Object(object) = value
+            && let Some(listed) = object.borrow().listed_arguments()
+        {
+            return Ok(listed
+                .iter()
+                .filter_map(|slot| slot.value().cloned())
+                .collect());
+        }
         let length = self.get_property(value, "length")?;
         let length = self.coerce_number(length)?;
         let length = if length.is_nan() || length <= 0.0 {
@@ -3124,6 +3132,40 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrays_made_with_a_length_hold_their_elements_side_by_side_once_filled() {
+        let document = crate::dom::Document::parse("<p></p>").unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime
+            .execute(
+                r#"
+                filled = new Array(100000);
+                if (filled.length !== 100000 || 5 in filled) throw new Error("holes");
+                for (let i = 99999; i >= 0; i -= 2) filled[i] = i;
+                if (filled.length !== 100000 || 4 in filled || filled[5] !== 5) throw new Error("elements");
+                grown = [];
+                grown[3000000] = "last";
+                Object.defineProperty(grown, 9, { get() { return "nine"; }, configurable: true });
+                grown.name = "named";
+                far = grown.length;
+                for (let i = 0; i < 50000; i++) grown[i * 60 + 1] = i;
+                if (grown.length !== 3000001 || grown[3000000] !== "last" || grown[61] !== 1 || grown[9] !== "nine"
+                    || grown.name !== "named" || Object.keys(grown).length !== 50002) throw new Error("grown");
+                closed = Object.preventExtensions(new Array(100000));
+                closed[5] = 1;
+                if (5 in closed) throw new Error("closed");
+                "#,
+            )
+            .unwrap();
+        let sparse = |name: &str| match runtime.global.borrow().get(name) {
+            Some(Value::Array(array)) => array.borrow().extra.as_ref().map(|e| e.sparse_len),
+            _ => panic!("{name} is no array"),
+        };
+        assert_eq!(sparse("filled"), None);
+        assert_eq!(sparse("grown"), Some(None));
+        assert_eq!(sparse("closed"), Some(Some(100000)));
+    }
 
     #[test]
     fn arrays_take_subclass_prototypes_and_close_when_frozen() {
