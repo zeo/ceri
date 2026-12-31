@@ -407,6 +407,111 @@ mod tests {
     }
 
     #[test]
+    fn classic_scripts_run_under_most_types_and_modules_under_few() {
+        let nosniff = |kind| {
+            vec![
+                ("content-type", kind),
+                ("x-content-type-options", "NoSniff"),
+            ]
+        };
+        let script = |text: &str| text.as_bytes().to_vec();
+        let logs = say(vec![
+            (
+                "/",
+                typed("text/html"),
+                script(
+                    "<script>onerror = null; const lost = (it) => console.log('lost', it.id)</script>\
+                     <script src=/plain></script><script src=/html></script><script src=/json></script>\
+                     <script src=/image id=image onerror=lost(this)></script>\
+                     <script src=/csv id=csv onerror=lost(this)></script>\
+                     <script src=/strict id=strict onerror=lost(this)></script>\
+                     <script src=/strictjs></script>\
+                     <script type=module src=/plain id=module onerror=lost(this)></script><script>\
+                     const late = document.createElement('script'); late.src = '/late';\
+                     document.head.append(late)</script>",
+                ),
+            ),
+            (
+                "/plain",
+                typed("text/plain"),
+                script("console.log('plain')"),
+            ),
+            ("/html", typed("text/html"), script("console.log('html')")),
+            (
+                "/json",
+                typed("application/json"),
+                script("console.log('json')"),
+            ),
+            ("/image", typed("image/gif"), script("console.log('no')")),
+            ("/csv", typed("text/csv"), script("console.log('no')")),
+            (
+                "/strict",
+                nosniff("text/plain"),
+                script("console.log('no')"),
+            ),
+            (
+                "/strictjs",
+                nosniff("text/javascript"),
+                script("console.log('js')"),
+            ),
+            ("/late", typed("text/plain"), script("console.log('late')")),
+        ]);
+        let mut said: Vec<&str> = (logs.iter())
+            .map(String::as_str)
+            .filter(|log| !log.contains("unsupported"))
+            .collect();
+        said.sort_unstable();
+        assert_eq!(
+            said,
+            [
+                "html",
+                "js",
+                "json",
+                "late",
+                "lost csv",
+                "lost image",
+                "lost module",
+                "lost strict",
+                "plain"
+            ]
+        );
+    }
+
+    #[test]
+    fn only_old_pages_take_sheets_of_other_types() {
+        let page = |doctype: &str| {
+            format!(
+                "{doctype}<link rel=stylesheet href=/own><link rel=stylesheet href=/strict>\
+                 <link rel=stylesheet href=https://b.example/far>\
+                 <link rel=stylesheet href='data:text/css,b{{width:14px}}'>\
+                 <link rel=stylesheet href='data:text/css;base64,dXtoZWlnaHQ6MTVweH0='>\
+                 <style>b {{ display: block }}</style><b></b><script>addEventListener('load', () =>\
+                 console.log(['height', 'minHeight', 'maxHeight', 'width'].map((it) =>\
+                 getComputedStyle(document.querySelector('b'))[it]).join()))</script>"
+            )
+        };
+        for (doctype, wanted) in [
+            ("", "11px,0px,none,14px"),
+            ("<!doctype html>", "0px,0px,none,14px"),
+        ] {
+            let logs = say(vec![
+                ("/", typed("text/html"), page(doctype).into()),
+                ("/own", typed("text/plain"), "b { height: 11px }".into()),
+                (
+                    "/strict",
+                    vec![
+                        ("content-type", "text/plain"),
+                        ("x-content-type-options", "nosniff"),
+                    ],
+                    "b { min-height: 12px }".into(),
+                ),
+                ("/far", typed("text/plain"), "b { max-height: 13px }".into()),
+            ]);
+            assert_eq!(logs.last().map(String::as_str), Some(wanted), "{logs:?}");
+        }
+    }
+
+    #[test]
     fn answers_that_are_not_html_are_shown() {
         let png = crate::png::encode_png(30, 20, 3, &[9; 30 * 20 * 3]);
         let read = "const page = frames[0].document; const at = page.querySelector('img');\

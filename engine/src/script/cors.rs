@@ -402,10 +402,17 @@ pub(crate) struct ElementLoad {
     referral: Referral,
     // whether drawing the page waits for it
     blocking: bool,
-    // the encoding of the page, or of the sheet, that asks for it
-    encoding: Encoding,
+    surroundings: Surroundings,
     // the encoding a script element says its script is in
     charset: Option<Encoding>,
+}
+
+// what a load inherits of the page, or of the sheet, that asks for it
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Surroundings {
+    encoding: Encoding,
+    // an old page takes a sheet of its own site whatever type that is served with
+    quirks: bool,
 }
 
 impl ElementLoad {
@@ -433,8 +440,12 @@ impl ElementLoad {
 
     // what an inline sheet hands on to the sheets it imports
     pub(crate) fn in_page(document: &Document, node: NodeId) -> Self {
+        let page = document.document_of(node);
         Self {
-            encoding: document.encoding(document.document_of(node)),
+            surroundings: Surroundings {
+                encoding: document.encoding(page),
+                quirks: document.is_quirky(page),
+            },
             ..Self::default()
         }
     }
@@ -442,18 +453,32 @@ impl ElementLoad {
     // the load of what a sheet that is in an encoding asks for
     pub(crate) fn within(&self, encoding: Encoding) -> Self {
         Self {
-            encoding,
+            surroundings: Surroundings {
+                encoding,
+                ..self.surroundings
+            },
             ..Self::default()
         }
     }
 
     // the encoding of what asks
     pub(crate) fn encoding(&self) -> Encoding {
-        self.encoding
+        self.surroundings.encoding
     }
 
     pub(crate) fn script_charset(&self) -> Encoding {
-        self.charset.unwrap_or(self.encoding)
+        self.charset.unwrap_or(self.surroundings.encoding)
+    }
+
+    // whether a page of an origin may read an answer from an address as a style sheet
+    pub(crate) fn takes_sheet(
+        &self,
+        page: Option<&str>,
+        url: &AppUrl,
+        resource: &Resource,
+    ) -> bool {
+        crate::navigation::is_css(resource)
+            || self.surroundings.quirks && !resource.nosniff() && page == Some(url.origin())
     }
 
     pub(crate) fn blocking(&self) -> bool {

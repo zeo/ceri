@@ -3280,6 +3280,10 @@ impl Document {
         self.sources.get(&document)?.1.as_deref()
     }
 
+    pub(crate) fn is_quirky(&self, document: NodeId) -> bool {
+        self.quirks_documents.contains(&document)
+    }
+
     // connected through any number of shadow roots to their hosts, as the DOM's
     // shadow-including root defines it
     pub(crate) fn in_flat_tree(&self, mut node: NodeId) -> bool {

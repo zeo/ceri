@@ -524,6 +524,8 @@ pub struct Resource {
     mime_type: String,
     body: Vec<u8>,
     charset: Option<Encoding>,
+    // whether its server says to take the type it gives at its word
+    nosniff: bool,
 }
 
 impl From<ResourceResponse> for Resource {
@@ -539,6 +541,7 @@ impl Resource {
             charset: Encoding::of_type(&mime_type),
             mime_type,
             body: body.into(),
+            nosniff: false,
         }
     }
 
@@ -552,6 +555,10 @@ impl Resource {
 
     pub fn mime_type(&self) -> &str {
         &self.mime_type
+    }
+
+    pub(crate) fn nosniff(&self) -> bool {
+        self.nosniff
     }
 
     // the encoding its server says it is in
@@ -619,7 +626,7 @@ impl ResourceResponse {
     }
 
     pub(crate) fn from_resource(resource: Resource) -> Self {
-        let headers = match (resource.mime_type.as_str(), resource.charset) {
+        let mut headers = match (resource.mime_type.as_str(), resource.charset) {
             ("", _) => BTreeMap::new(),
             (named, Some(charset)) if !named.contains(';') => BTreeMap::from([(
                 "content-type".to_string(),
@@ -627,6 +634,9 @@ impl ResourceResponse {
             )]),
             (named, _) => BTreeMap::from([("content-type".to_string(), named.to_string())]),
         };
+        if resource.nosniff {
+            headers.insert("x-content-type-options".to_string(), "nosniff".to_string());
+        }
         Self {
             status: 200,
             extension_target: None,
@@ -640,13 +650,17 @@ impl ResourceResponse {
 
     // what the answer holds, with what its headers say of how to read it
     fn take_resource(&mut self) -> Resource {
-        let named = self.headers.get("content-type");
-        let charset = named.and_then(|named| Encoding::of_type(named));
+        let header = |name: &str| self.headers.get(name).map(String::as_str);
+        let charset = header("content-type").and_then(Encoding::of_type);
+        let nosniff = header("x-content-type-options").is_some_and(|value| {
+            (value.split(',').next()).is_some_and(|it| it.trim().eq_ignore_ascii_case("nosniff"))
+        });
         let mut resource = Resource::new(
             std::mem::take(&mut self.mime_type),
             std::mem::take(&mut self.body),
         );
         resource.charset = charset.or(resource.charset);
+        resource.nosniff = nosniff;
         resource
     }
 
@@ -9045,7 +9059,7 @@ impl Browser {
                             ScriptBase::external(response, opaque),
                         )
                     };
-                if !is_javascript(&resource) {
+                if !runs_as_classic(&resource) {
                     return Err(NavigationError::UnsupportedMimeType {
                         path: label,
                         mime_type: resource.mime_type,
@@ -9609,7 +9623,11 @@ impl SheetLoader<'_> {
         asks: &ElementLoad,
     ) -> Result<(AppUrl, String, Encoding), NavigationError> {
         let (url, resource) = self.fetch(url, asks)?;
-        if !is_css(&resource) {
+        let page = match self {
+            Self::Page { origin, .. } => *origin,
+            Self::Sealed => None,
+        };
+        if !asks.takes_sheet(page, &url, &resource) {
             return Err(NavigationError::UnsupportedMimeType {
                 path: url.path().to_string(),
                 mime_type: resource.mime_type,
@@ -10162,7 +10180,7 @@ impl SheetImports {
         }
         let mut expanded = String::new();
         self.append(&mut expanded);
-        sealed_sheet(expanded)
+        expanded
     }
 
     fn append(self, text: &mut String) {
@@ -10172,7 +10190,8 @@ impl SheetImports {
             child.append(text);
             text.push_str(&import.close);
         }
-        text.push_str(&self.rest);
+        // what a sheet leaves open ends with it, not in the sheet after it
+        text.push_str(&sealed_sheet(self.rest));
     }
 }
 
@@ -10430,6 +10449,19 @@ pub(crate) fn refresh_stylesheet(
 
 pub(crate) fn is_css(resource: &Resource) -> bool {
     mime_essence(&resource.mime_type) == "text/css"
+}
+
+// whether a script that is no module runs under the type it is served with: any but those that
+// are plainly something else, unless its server wants the type taken at its word
+pub(crate) fn runs_as_classic(resource: &Resource) -> bool {
+    if resource.nosniff {
+        return is_javascript(resource);
+    }
+    let mime = mime_essence(&resource.mime_type);
+    mime != "text/csv"
+        && !["audio/", "image/", "video/"]
+            .iter()
+            .any(|kind| mime.starts_with(kind))
 }
 
 pub(crate) fn is_javascript(resource: &Resource) -> bool {

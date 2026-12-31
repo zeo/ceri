@@ -405,7 +405,11 @@ impl ScriptRuntime {
                     return None;
                 }
             };
-            if !is_javascript(&resource) {
+            let runs = match module {
+                true => is_javascript(&resource),
+                false => crate::navigation::runs_as_classic(&resource),
+            };
+            if !runs {
                 runtime.report(format!(
                     "script {} has unsupported MIME type {}",
                     url.path(),
@@ -667,9 +671,9 @@ impl ScriptRuntime {
             directive.into(),
             "link",
         ) {
-            Ok((_, resource, _)) => {
+            Ok((url, resource, _)) => {
                 directive != crate::csp::Directive::StyleElem
-                    || crate::navigation::is_css(&resource)
+                    || asks.takes_sheet(self.cors_page().as_deref(), &url, &resource)
             }
             Err(error @ NavigationError::Refused(_)) => {
                 self.report(format!("{href} failed to load: {error}"));
