@@ -1659,8 +1659,11 @@ const GENERIC_FAMILIES: [&str; 13] = [
     "ui-rounded",
 ];
 
-// the next character of a name, with a css escape read as the character it stands for
-fn unescaped(first: char, rest: &mut std::iter::Peekable<std::str::Chars>) -> Option<char> {
+// the next character of a name or string, with a css escape read as the character it stands for
+pub(crate) fn unescaped(
+    first: char,
+    rest: &mut std::iter::Peekable<std::str::Chars>,
+) -> Option<char> {
     if first != '\\' {
         return Some(first);
     }

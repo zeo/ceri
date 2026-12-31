@@ -30456,12 +30456,13 @@ pub(crate) fn descriptor_declarations(text: &str) -> Vec<Declaration> {
 }
 
 // a value as cssom gives it back: one space between words and after a comma, none inside
-// brackets, and a zero before a bare decimal point; strings, url() bodies and custom
-// properties stay as written
+// brackets, a zero before a bare decimal point and strings in double quotes; custom properties
+// stay as written, as do the strings of a value that others are put into later
 pub(crate) fn specified_text(property: &str, value: &str) -> String {
     if property.starts_with("--") {
         return value.to_string();
     }
+    let substituted = find_var_function(value).is_some() || find_attr_function(value).is_some();
     let mut text = String::with_capacity(value.len() + 4);
     let mut chars = value.trim().chars().peekable();
     let mut space = false;
@@ -30483,6 +30484,16 @@ pub(crate) fn specified_text(property: &str, value: &str) -> String {
         }
         space = false;
         match c {
+            '"' | '\'' if !substituted => {
+                let mut string = String::new();
+                while let Some(inner) = chars.next().filter(|&inner| inner != c) {
+                    // an escaped line break continues the string on the next line
+                    if inner != '\\' || chars.next_if_eq(&'\n').is_none() {
+                        string.extend(crate::font::unescaped(inner, &mut chars));
+                    }
+                }
+                text.push_str(&quote_css_string(&string));
+            }
             '"' | '\'' => {
                 text.push(c);
                 while let Some(inner) = chars.next() {
@@ -42076,6 +42087,14 @@ mod tests {
             "url(\"A.cur\") 1 2, pointer"
         );
         assert_eq!(declared("background-image", "url(a.png)"), "url(\"a.png\")");
+        for (value, written) in [
+            ("'open'", r#""open""#),
+            (r#"'it\'s "x"' counter(a)"#, r#""it's \"x\"" counter(a)"#),
+            (r#""\201C \\""#, "\"\u{201c}\\\\\""),
+            ("'a' attr(title)", "'a' attr(title)"),
+        ] {
+            assert_eq!(declared("content", value), written);
+        }
         assert_eq!(
             declared(
                 "font-family",
