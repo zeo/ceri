@@ -1745,9 +1745,11 @@ impl ArrayHandle {
         left.0 == right.0
     }
 
+    // the slots of arrays and of objects are counted alike, so the number of an array is turned
+    // around: one list of visited values can then hold both
     #[inline(always)]
     pub(super) fn id(&self) -> usize {
-        self.0.get() as usize
+        !self.0.get() as usize
     }
 }
 

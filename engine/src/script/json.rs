@@ -1587,6 +1587,28 @@ mod tests {
     }
 
     #[test]
+    fn arrays_and_objects_of_one_number_are_no_cycle() {
+        let document = crate::dom::Document::parse("<p></p>").unwrap();
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime
+            .execute(
+                r#"
+                const all = [];
+                for (let i = 0; i < 3000; i++) all.push([{ id: i, list: [i] }]);
+                const text = JSON.stringify(all);
+                if (JSON.stringify(JSON.parse(text)) !== text) throw new Error("changed");
+                const list = [];
+                for (let i = 0; i < 3000; i++) list[i] = { id: i };
+                if (JSON.parse(JSON.stringify(list)).length !== 3000) throw new Error("length");
+                list[7].list = list;
+                try { JSON.stringify(list); } catch (error) { list.error = error.name; }
+                if (list.error !== "TypeError") throw new Error("a cycle passed");
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn predicted_keys_handle_escapes_duplicates_controls_and_large_arrays() {
         // escaped key matching predicted shape stays valid and preserves values
         let Value::Array(arr) =
