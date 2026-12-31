@@ -44,6 +44,10 @@ use shown::is_shown;
 pub use shown::source_text;
 pub(crate) use shown::{PageText, page_encoding, page_text};
 mod opened;
+mod origin_folders;
+pub use origin_folders::stored_origin;
+#[cfg(test)]
+mod walls;
 pub use opened::{WindowLine, WindowRequest};
 
 // a drag on a resize grip: the element, where the press was, the width and height it
@@ -3190,11 +3194,9 @@ impl Browser {
                 .entry(origin.to_string())
                 .or_insert_with(|| {
                     let data = match &self.storage_directory {
-                        Some(root) => {
-                            let dir = root.join("origins").join(origin_storage_key(origin));
-                            StorageData::load_from_directory(&dir)
-                                .unwrap_or_else(|_| StorageData::new())
-                        }
+                        Some(root) => origin_folders::open(&root.join("origins"), origin)
+                            .and_then(StorageData::load_from_directory)
+                            .unwrap_or_else(|_| StorageData::new()),
                         None => StorageData::new(),
                     };
                     Rc::new(RefCell::new(data))
@@ -10036,34 +10038,17 @@ fn under_media<'a>(
     })
 }
 
-fn origin_storage_key(origin: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in origin.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    let slug: String = origin
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(40)
-        .collect();
-    format!("{slug}_{hash:016x}")
-}
-
 #[derive(Default)]
 struct SheetImports {
     url: Option<AppUrl>,
     asks: ElementLoad,
     statements: String,
     pending: Vec<(crate::css::StyleImport, AppUrl)>,
-    children: Vec<(crate::css::StyleImport, SheetImports)>,
+    // with the address each was asked for at
+    children: Vec<(crate::css::StyleImport, String, SheetImports)>,
     rest: String,
+    own: Option<String>,
+    closed: bool,
 }
 
 impl SheetImports {

@@ -472,7 +472,7 @@ pub use navigation::{
     ResourceDestination, ResourceProvider, ResourceRequest, ResourceResponse, SaveRequest,
     ScreenWake, ScriptDialogs, ScriptFrame, ScriptInjection, ScriptTiming, SocketConnector,
     SocketStream, SocketTransport, UserPreferences, WindowLine, WindowRequest, external_url,
-    mime_type_for, source_text,
+    mime_type_for, source_text, stored_origin,
 };
 pub use paint::Canvas;
 #[cfg(all(feature = "windowed", target_os = "windows"))]
