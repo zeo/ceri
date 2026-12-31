@@ -61,6 +61,11 @@ impl<'a> Reader<'a> {
     }
 }
 
+// a frame may be larger than the screen it is part of, and may be empty
+fn check_frame(width: u32, height: u32) -> Result<(), ImageError> {
+    check_dimensions(width.max(1), height.max(1))
+}
+
 pub(crate) fn decode_gif(bytes: &[u8]) -> Result<Image, ImageError> {
     if !is_gif(bytes) {
         return Err(error("missing signature"));
@@ -91,6 +96,7 @@ pub(crate) fn decode_gif(bytes: &[u8]) -> Result<Image, ImageError> {
                 let top = usize::from(reader.u16()?);
                 let frame_width = usize::from(reader.u16()?);
                 let frame_height = usize::from(reader.u16()?);
+                check_frame(frame_width as u32, frame_height as u32)?;
                 let frame_flags = reader.byte()?;
                 let local = if frame_flags & 0x80 != 0 {
                     Some(reader.palette(frame_flags)?)
@@ -215,6 +221,7 @@ pub(crate) fn gif_frames(
                 let top = u32::from(reader.u16()?);
                 let frame_width = u32::from(reader.u16()?);
                 let frame_height = u32::from(reader.u16()?);
+                check_frame(frame_width, frame_height)?;
                 let frame_flags = reader.byte()?;
                 let palette = if frame_flags & 0x80 != 0 {
                     reader.palette(frame_flags)?
@@ -372,6 +379,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_frame_larger_than_any_picture_is_refused_before_it_takes_memory() {
+        let mut bytes = fixture("frame.gif");
+        let at = 13 + 3 * (2 << (bytes[10] & 7));
+        let frame = at + bytes[at..].iter().position(|&byte| byte == 0x2c).unwrap();
+        bytes[frame + 5..frame + 9].fill(0xff);
+        assert!(decode_gif(&bytes).is_err());
+        assert!(gif_frames(&bytes).is_err());
     }
 
     #[test]

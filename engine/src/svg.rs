@@ -15,6 +15,9 @@ pub(crate) const IDENTITY: Affine = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 // elements drawn or expanded for one scene, so nested use references stay bounded
 const MAX_SCENE_ELEMENTS: usize = 20_000;
 const MAX_DEPTH: usize = 64;
+// far more than a picture needs, and few enough that a small file cannot take all the memory
+const MAX_FILTER_PRIMITIVES: usize = 1024;
+const MAX_FILTER_RESULTS: usize = 512 * 1024 * 1024;
 // group opacity deeper than this fades each shape instead of compositing a layer
 const MAX_LAYERS: usize = 4;
 const MAX_CURVE_STEPS: f32 = 256.0;
@@ -2551,6 +2554,18 @@ struct FilterPrimitive {
     color_interpolation: ColorInterpolation,
     subregion: Option<(Extent, Affine)>,
     op: FilterOp,
+}
+
+impl FilterPrimitive {
+    fn reads(&self, name: &str) -> bool {
+        let named = |input: &Option<String>| input.as_deref() == Some(name);
+        named(&self.input)
+            || match &self.op {
+                FilterOp::Composite { in2, .. } | FilterOp::Blend { in2, .. } => named(in2),
+                FilterOp::Merge(nodes) => nodes.iter().any(named),
+                _ => false,
+            }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -6157,6 +6172,9 @@ fn build_filter(
     let region = parse_box_region(filter_el, "filterUnits", frame, local_bbox, filter_font);
     let mut primitives = Vec::new();
     for child in walk.document.element_children(filter_node) {
+        if primitives.len() == MAX_FILTER_PRIMITIVES {
+            break;
+        }
         let Some(el) = walk
             .document
             .element(child)
@@ -7097,6 +7115,22 @@ fn region_pixel_bounds(
     (x0, y0, x1, y1)
 }
 
+// the last step that reads the result of the one at an index by name, until a step after it
+// gives that name to its own
+fn last_reader(primitives: &[FilterPrimitive], at: usize) -> Option<usize> {
+    let name = primitives[at].result.as_deref()?;
+    let mut last = None;
+    for (index, later) in primitives.iter().enumerate().skip(at + 1) {
+        if later.reads(name) {
+            last = Some(index);
+        }
+        if later.result.as_deref() == Some(name) {
+            break;
+        }
+    }
+    last
+}
+
 #[cfg_attr(debug_assertions, inline(never))]
 fn run_svg_filter(
     primitives: &[FilterPrimitive],
@@ -7110,6 +7144,7 @@ fn run_svg_filter(
     let total_bytes = width * height * 4;
     let source_graphic = image_to_premul(source);
     let mut named: HashMap<String, Vec<u8>> = HashMap::default();
+    let mut readers: HashMap<String, usize> = HashMap::default();
     let mut last = source_graphic.clone();
     let resolve_input =
         |name: Option<&str>, last: &[u8], named: &HashMap<String, Vec<u8>>| -> Vec<u8> {
@@ -7120,7 +7155,7 @@ fn run_svg_filter(
                 Some(key) => named.get(key).cloned().unwrap_or_else(|| last.to_vec()),
             }
         };
-    for primitive in primitives {
+    for (at, primitive) in primitives.iter().enumerate() {
         let use_linear = primitive.color_interpolation == ColorInterpolation::LinearRgb;
         let prim_region_inv = primitive.subregion.and_then(|(ext, xform)| {
             invert(multiply(scene_transform, xform)).map(|inv| (ext, inv))
@@ -7397,8 +7432,23 @@ fn run_svg_filter(
         if let Some(region) = region_inv {
             clip_buffer_to_region(&mut out, width, height, region);
         }
+        readers.retain(|name, reader| {
+            let wanted = *reader > at;
+            if !wanted {
+                named.remove(name);
+            }
+            wanted
+        });
         if let Some(name) = &primitive.result {
-            named.insert(name.clone(), out.clone());
+            named.remove(name);
+            readers.remove(name);
+            // each result is as large as the picture, so only those that are read again are kept
+            if let Some(reader) = last_reader(primitives, at)
+                && (named.len() + 1) * total_bytes <= MAX_FILTER_RESULTS
+            {
+                named.insert(name.clone(), out.clone());
+                readers.insert(name.clone(), reader);
+            }
         }
         last = out;
     }
@@ -8383,6 +8433,45 @@ mod tests {
         let label = |id| svg_text_content(&doc, doc.find_element_by_id(id).unwrap(), false, true);
         assert_eq!(label("t"), "\u{a0}");
         assert_eq!(label("n"), "a b\u{2003}");
+    }
+
+    #[test]
+    fn a_filter_keeps_only_the_results_that_are_read_again() {
+        let step = |input: Option<&str>, result: Option<&str>| FilterPrimitive {
+            input: input.map(str::to_string),
+            result: result.map(str::to_string),
+            color_interpolation: ColorInterpolation::SRgb,
+            subregion: None,
+            op: FilterOp::Offset { dx: 0.0, dy: 0.0 },
+        };
+        let steps = [
+            step(None, Some("a")),
+            step(None, Some("b")),
+            step(Some("a"), Some("a")),
+            step(Some("a"), None),
+            step(None, Some("c")),
+        ];
+        let last: Vec<_> = (0..steps.len()).map(|at| last_reader(&steps, at)).collect();
+        assert_eq!(last, [Some(2), None, Some(3), None, None]);
+
+        let picture = |steps: &str| {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'>\
+                 <filter id='f' x='0' y='0' width='1' height='1'>{steps}</filter>\
+                 <rect width='4' height='4' filter='url(#f)'/></svg>"
+            );
+            let (_, _, rgba) = crate::decode_rgba(svg.as_bytes()).expect("picture");
+            <[u8; 4]>::try_from(&rgba[..4]).unwrap()
+        };
+        let red = "<feFlood flood-color='red' result='kept'/>";
+        let blue = "<feFlood flood-color='blue' result='unread'/>";
+        assert_eq!(
+            picture(&format!("{red}{blue}<feOffset in='kept'/>")),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(picture(&format!("{red}{blue}")), [0, 0, 255, 255]);
+        let many = red.repeat(MAX_FILTER_PRIMITIVES);
+        assert_eq!(picture(&format!("{many}{blue}")), [255, 0, 0, 255]);
     }
 
     #[test]
