@@ -117,7 +117,13 @@ pub(super) fn define_sync_reads(build: &Builder, prototype: &ObjectHandle) {
 
 fn read_as(format: Format, bytes: Vec<u8>, mime_type: &str, label: Option<&str>) -> Value {
     match format {
-        Format::Text => Value::String(decode(&bytes, label).into()),
+        Format::Text => {
+            let encoding = label
+                .and_then(Encoding::for_label)
+                .or_else(|| Encoding::of_type(mime_type))
+                .unwrap_or_default();
+            Value::String(encoding.decode(&bytes).0.into())
+        }
         Format::BinaryString => Value::String(
             bytes
                 .iter()
@@ -162,44 +168,6 @@ impl Readers {
                 tracer.trace_value(value);
             }
         }
-    }
-}
-
-// the text of bytes under an encoding label: a byte order mark wins, then the label, then utf-8
-fn decode(bytes: &[u8], label: Option<&str>) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
-        return String::from_utf8_lossy(rest).into_owned();
-    }
-    let utf16 = |rest: &[u8], big: bool| {
-        let units: Vec<u16> = rest
-            .chunks(2)
-            .map(|pair| {
-                let pair = [pair[0], pair.get(1).copied().unwrap_or(0)];
-                if big {
-                    u16::from_be_bytes(pair)
-                } else {
-                    u16::from_le_bytes(pair)
-                }
-            })
-            .collect();
-        String::from_utf16_lossy(&units)
-    };
-    if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
-        return utf16(rest, false);
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
-        return utf16(rest, true);
-    }
-    match label
-        .map(|label| label.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("utf-16le" | "utf-16") => utf16(bytes, false),
-        Some("utf-16be") => utf16(bytes, true),
-        Some("iso-8859-1" | "latin1" | "windows-1252" | "ascii" | "us-ascii") => {
-            bytes.iter().map(|&byte| char::from(byte)).collect()
-        }
-        _ => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
 
@@ -458,7 +426,15 @@ mod tests {
                 "1||2|[object FileReader]|InvalidStateError|TypeError|start|1|h\u{e9}|2|data:application/octet-stream;base64,AQID|104,195,169|104,195,169|aborted||2"
             )
         );
-        assert_eq!(decode(&[0xff, 0xfe, 0x41, 0x00], None), "A");
-        assert_eq!(decode(&[0xe9], Some("latin1")), "\u{e9}");
+        let text = |bytes: &[u8], mime_type, label| {
+            read_as(Format::Text, bytes.to_vec(), mime_type, label).string_value()
+        };
+        assert_eq!(text(&[0xff, 0xfe, 0x41, 0x00], "", None), "A");
+        assert_eq!(text(&[0x80], "", Some("latin1")), "€");
+        assert_eq!(
+            text(&[0x8a, 0xbf], "text/plain;charset=shift_jis", None),
+            "漢"
+        );
+        assert_eq!(text(&[0xff], "text/plain", Some("nonsense")), "\u{fffd}");
     }
 }

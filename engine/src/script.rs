@@ -231,6 +231,7 @@ use crate::Color;
 use crate::csp::{Directive, Initiator, Policies};
 use crate::css::{Shared, StyleState};
 use crate::dom::{Boundary, Document, DomError, Element, LiveRange, NodeId, NodeKind};
+use crate::encoding::Encoding;
 use crate::hashing::{HashMap, HashSet};
 use crate::navigation::isolation::{PagePolicy, RequestMode};
 use crate::navigation::{

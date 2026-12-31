@@ -342,6 +342,7 @@ mod devtools;
 mod dom;
 #[cfg(windows)]
 mod dwrite;
+mod encoding;
 #[rustfmt::skip]
 mod entities;
 mod filter;
