@@ -241,7 +241,7 @@ pub(crate) fn reach(filters: &[Filter]) -> f32 {
         .sum()
 }
 
-// a layer that a blur went over, as it was painted and as it came out
+// a layer that a filter went over, as it was painted and as it came out
 #[derive(Default)]
 struct FilteredLayer {
     filters: Vec<Filter>,
@@ -276,7 +276,7 @@ pub(crate) fn forget_filtered() {
 }
 
 // the same for a layer of a page, which frame after frame can paint alike while something else
-// in the page moves: telling that takes a fraction of the time a blur does
+// in the page moves: telling that takes a fraction of the time a filter does
 pub(crate) fn apply_to_layer(
     filters: &[Filter],
     pixels: &mut [u8],
@@ -288,10 +288,7 @@ pub(crate) fn apply_to_layer(
     const LEAST_BYTES: usize = 16 * 1024;
     const WASTED: u32 = 8;
     const SKIPPED: u32 = 40;
-    let quick = filters
-        .iter()
-        .all(|filter| matches!(filter, Filter::Matrix(_)));
-    if quick || pixels.len() < LEAST_BYTES || pixels.len() * 2 > MOST_BYTES {
+    if filters.is_empty() || pixels.len() < LEAST_BYTES || pixels.len() * 2 > MOST_BYTES {
         return apply(filters, pixels, size, scale, mirrored);
     }
     FILTERED.with_borrow_mut(|kept| {
@@ -905,6 +902,10 @@ impl ThreeBox {
                     value.copy_from_slice(&pixels[at..at + 4]);
                 }
             }
+            // much of a layer is the room around what it shows, which stays as it is
+            if line.iter().all(|values| *values == [0; LANES]) {
+                continue;
+            }
             self.sweep(&mut line, &mut trailing);
             for (index, values) in line.iter().enumerate() {
                 for (nth, value) in values.as_chunks::<4>().0[..taken].iter().enumerate() {
@@ -925,9 +926,12 @@ impl ThreeBox {
         let mut cursors = [0_usize; 3];
         let mut sums = [[0_u32; LANES], [0; LANES], [self.half; LANES]];
         for step in 0..line.len() + self.border {
-            let edge = line
-                .get(step)
-                .map_or([0; LANES], |value| value.map(u32::from));
+            let mut edge = [0_u32; LANES];
+            if let Some(read) = line.get(step) {
+                for lane in 0..LANES {
+                    edge[lane] = u32::from(read[lane]);
+                }
+            }
             let [one, two, three] = &mut sums;
             for lane in 0..LANES {
                 one[lane] += edge[lane];
@@ -975,6 +979,9 @@ mod tests {
             (0..size.0 * size.1 * 4).map(pixel).collect()
         };
         let blurred = [Filter::Blur(3.0)];
+        let gray = [Filter::Matrix(
+            color_matrix("saturate", 0.3).expect("saturate is a colour filter"),
+        )];
         let shadow = Filter::DropShadow {
             offset: (2.0, 3.0),
             blur: 2.0,
@@ -988,6 +995,7 @@ mod tests {
                 (&blurred[..], 1.0, true),
                 (&blurred[..], 1.5, false),
                 (&[Filter::Blur(3.0), shadow][..], 1.0, false),
+                (&gray[..], 1.0, false),
             ] {
                 let (mut kept, mut fresh) = (painted(shade), painted(shade));
                 apply_to_layer(filters, &mut kept, size, scale, mirrored);
