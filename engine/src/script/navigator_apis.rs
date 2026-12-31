@@ -556,10 +556,7 @@ fn media_error_slot(name: &str) -> String {
 }
 
 // what a permission nobody is asked about answers: what ceri grants, and what it cannot give
-fn permission_state(
-    name: &str,
-    wake_lock: &'static str,
-) -> Option<&'static str> {
+fn permission_state(name: &str, wake_lock: &'static str) -> Option<&'static str> {
     Some(match name {
         "screen-wake-lock" => wake_lock,
         "clipboard-read" | "clipboard-write" | "persistent-storage" => "granted",

@@ -113,18 +113,10 @@ pub trait PageAccess: Send + Sync {
     fn ask(&self, features: &[PageFeature], origin: &str) -> bool;
 
     // reports positions until what this returns is dropped
-    fn locate(
-        &self,
-        precise: bool,
-        origin: &str,
-        report: PositionReport,
-    ) -> Box<dyn std::any::Any>;
+    fn locate(&self, precise: bool, origin: &str, report: PositionReport)
+    -> Box<dyn std::any::Any>;
 
     // the notice stays when what this returns is dropped
-    fn notify(
-        &self,
-        notice: PageNotice,
-        origin: &str,
-        report: NoticeReport,
-    ) -> Box<dyn OpenNotice>;
+    fn notify(&self, notice: PageNotice, origin: &str, report: NoticeReport)
+    -> Box<dyn OpenNotice>;
 }

@@ -162,8 +162,16 @@ impl ScriptRuntime {
             None
         };
         let standings = [
-            (sound.is_some(), self.microphone_standing(), PageFeature::Microphone),
-            (pictures.is_some(), self.camera_standing(), PageFeature::Camera),
+            (
+                sound.is_some(),
+                self.microphone_standing(),
+                PageFeature::Microphone,
+            ),
+            (
+                pictures.is_some(),
+                self.camera_standing(),
+                PageFeature::Camera,
+            ),
         ];
         let wanted = || standings.iter().filter(|(wanted, ..)| *wanted);
         // a page that may record learns that there is no camera to go with it
@@ -203,9 +211,7 @@ impl ScriptRuntime {
             }
             Ok(Opened {
                 microphone: (microphone.as_ref())
-                    .map(|(wanted, host)| {
-                        microphone::open(&**host, wanted, &origin, lost.clone())
-                    })
+                    .map(|(wanted, host)| microphone::open(&**host, wanted, &origin, lost.clone()))
                     .transpose()?,
                 camera: (camera.as_ref())
                     .map(|(wanted, host)| camera::open(&**host, wanted, &origin, lost.clone()))
@@ -313,15 +319,16 @@ impl ScriptRuntime {
                 Ok(Err(Refusal::Device(DeviceError::Denied))) => {
                     refused("NotAllowedError", "Permission denied by system")
                 }
-                Ok(Err(Refusal::Device(DeviceError::Failed)))
-                | Err(TryRecvError::Disconnected) => refused(
-                    "NotReadableError",
-                    if opening.constraints[1].is_empty() {
-                        "Could not start audio source"
-                    } else {
-                        "Could not start video source"
-                    },
-                ),
+                Ok(Err(Refusal::Device(DeviceError::Failed))) | Err(TryRecvError::Disconnected) => {
+                    refused(
+                        "NotReadableError",
+                        if opening.constraints[1].is_empty() {
+                            "Could not start audio source"
+                        } else {
+                            "Could not start video source"
+                        },
+                    )
+                }
             };
             self.settle_promise(&opening.promise, outcome);
         }
@@ -344,7 +351,14 @@ impl ScriptRuntime {
     fn device_infos(&mut self, found: &Found) -> Value {
         let origin = self.device_origin();
         let mut devices = Vec::new();
-        let unnamed = |kind: &str| [String::new(), kind.to_string(), String::new(), String::new()];
+        let unnamed = |kind: &str| {
+            [
+                String::new(),
+                kind.to_string(),
+                String::new(),
+                String::new(),
+            ]
+        };
         if self.microphone_standing() == Standing::Granted {
             let default = found.microphones.first().map(|info| {
                 (

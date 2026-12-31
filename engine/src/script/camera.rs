@@ -133,7 +133,8 @@ impl Wanted {
                 return Err(name);
             }
         }
-        let far = |value: f64, ideal: Option<f64>| ideal.map_or(0.0, |ideal| distance(value, ideal));
+        let far =
+            |value: f64, ideal: Option<f64>| ideal.map_or(0.0, |ideal| distance(value, ideal));
         let mut off = far(width, self.width.1)
             + far(height, self.height.1)
             + far(shape.rate, rate)

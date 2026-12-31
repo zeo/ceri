@@ -1,7 +1,7 @@
 // w3c mediarecorder, mediastream, mediastreamtrack, and blobevent over crate::video::MediaRecorderHost
 
-use super::canvas::Bitmap;
 use super::camera::Camera;
+use super::canvas::Bitmap;
 use super::events::{EventRecord, ListenerTarget};
 use super::microphone::Microphone;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
@@ -1126,7 +1126,10 @@ impl ScriptRuntime {
         })
     }
 
-    pub(super) fn new_media_stream_with_tracks(&mut self, tracks: Vec<(u32, ObjectHandle)>) -> ObjectHandle {
+    pub(super) fn new_media_stream_with_tracks(
+        &mut self,
+        tracks: Vec<(u32, ObjectHandle)>,
+    ) -> ObjectHandle {
         let proto = self.intrinsics.media_recorder.media_stream.clone();
         let stream_obj = self.new_event_target(proto);
         let id = target_id(&Value::Object(stream_obj.clone())).expect("stream id");
@@ -1178,8 +1181,7 @@ impl ScriptRuntime {
                     sources.pictures = true;
                     if !track.ended {
                         let pictures = track.source.pictures();
-                        sources.shown =
-                            sources.shown.or_else(|| Some((pictures?, track.enabled)));
+                        sources.shown = sources.shown.or_else(|| Some((pictures?, track.enabled)));
                     }
                 }
                 TrackSource::Audio {
@@ -1958,7 +1960,8 @@ impl ScriptRuntime {
                         return Ok(Value::Promise(self.rejected_promise_value(error)));
                     }
                 };
-                let source = (self.media_recorder.tracks.get_mut(&id)).map(|track| &mut track.source);
+                let source =
+                    (self.media_recorder.tracks.get_mut(&id)).map(|track| &mut track.source);
                 match (source, constrained) {
                     (Some(TrackSource::Audio { microphone, .. }), Constrained::Microphone(now)) => {
                         *microphone = Some(now);

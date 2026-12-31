@@ -156,7 +156,10 @@ fn optional(number: Option<f64>) -> Value {
     number.map_or(Value::Null, Value::Number)
 }
 
-fn holder(prototype: &ObjectHandle, fields: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
+fn holder(
+    prototype: &ObjectHandle,
+    fields: impl IntoIterator<Item = (&'static str, Value)>,
+) -> Value {
     let object = super::wake_lock::instance(prototype);
     for (name, value) in fields {
         (object.borrow_mut()).define(slot(name), Property::hidden(value));
@@ -341,7 +344,11 @@ impl ScriptRuntime {
                 return Ok(());
             }
             Standing::Prompt => {
-                let host = self.access.host.clone().expect("only a host leaves it open");
+                let host = self
+                    .access
+                    .host
+                    .clone()
+                    .expect("only a host leaves it open");
                 let origin = self.access.origin.clone();
                 let waker = self.socket_waker();
                 self.places.asking = Some(page_access::ask(waker, move || {

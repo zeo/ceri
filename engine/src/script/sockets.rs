@@ -236,7 +236,8 @@ impl ScriptRuntime {
         let policies = self.content_security_policy();
         let asked = policies.cleartext().upgraded(&href);
         let asked = asked.as_deref().unwrap_or(&href);
-        if let Some(Mixed::Refused(message)) = policies.cleartext().mixes(Directive::Connect, asked) {
+        if let Some(Mixed::Refused(message)) = policies.cleartext().mixes(Directive::Connect, asked)
+        {
             self.report(message);
             return Err(self.socket_failure(
                 "SecurityError",

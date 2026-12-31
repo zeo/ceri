@@ -333,8 +333,9 @@ impl ScriptRuntime {
             super::json::quote(&body)
         );
         let by_grant = (self.bridge.as_ref()).is_some_and(|state| state.permits(SHOW));
-        let host = (self.access.host.clone())
-            .filter(|_| !by_grant && self.standing(PageFeature::Notifications) == Standing::Granted);
+        let host = (self.access.host.clone()).filter(|_| {
+            !by_grant && self.standing(PageFeature::Notifications) == Standing::Granted
+        });
         let open = host.map(|host| {
             let notice = PageNotice {
                 title: title.clone(),

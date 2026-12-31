@@ -150,9 +150,9 @@ mod object;
 mod observers;
 mod offscreen;
 mod operations;
+mod page_access;
 mod parser;
 mod path2d;
-mod page_access;
 mod pattern;
 mod pattern_binary;
 mod pattern_unicode;
@@ -5902,11 +5902,7 @@ impl ScriptRuntime {
         let text = message.into();
         let noted = text.starts_with("dropped CSS rule:")
             || text.starts_with("Mixed Content:") && text.ends_with("upgraded to HTTPS.");
-        let level = if noted {
-            "warn"
-        } else {
-            "error"
-        };
+        let level = if noted { "warn" } else { "error" };
         self.push_console_entry(level, text.clone());
         self.push_log(text);
     }

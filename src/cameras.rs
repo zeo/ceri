@@ -1,13 +1,15 @@
 // the cameras Windows lists, each opened on a thread of its own as pictures of four bytes a pixel
 
 use crate::microphones::Com;
-use ceri_engine::{CameraFacing, CameraInfo, CameraInput, CameraPictures, CameraShape, Cameras, DeviceError};
+use ceri_engine::{
+    CameraFacing, CameraInfo, CameraInput, CameraPictures, CameraShape, Cameras, DeviceError,
+};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, OnceLock};
 use windows::Devices::Enumeration::{DeviceInformation, Panel};
-use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, E_NOTFOUND};
+use windows::Win32::Foundation::{E_ACCESSDENIED, E_FAIL, ERROR_NOT_FOUND};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader,
     MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
@@ -24,9 +26,11 @@ use windows::core::{Error, GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, PWS
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const TICKS: f64 = 10_000_000.0;
+const NO_SUCH_CAMERA: HRESULT = ERROR_NOT_FOUND.to_hresult();
 
 pub(crate) struct DesktopCameras;
 
+type Export = unsafe extern "system" fn() -> isize;
 type StartupFn = unsafe extern "system" fn(u32, u32) -> HRESULT;
 type CreateFn = unsafe extern "system" fn(*mut *mut c_void, u32) -> HRESULT;
 type CreateTypeFn = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
@@ -41,7 +45,7 @@ struct MediaFoundation {
     create_reader: ReaderFn,
 }
 
-fn export(library: PCWSTR, name: PCSTR) -> Result<unsafe extern "system" fn() -> isize> {
+fn export(library: PCWSTR, name: PCSTR) -> Result<Export> {
     // SAFETY: both names are literals, and a system library loaded once is never unloaded
     unsafe { GetProcAddress(LoadLibraryW(library)?, name) }.ok_or_else(Error::from_thread)
 }
@@ -51,23 +55,25 @@ fn media_foundation() -> Result<&'static MediaFoundation> {
     let load = || {
         // SAFETY: each export has the signature Windows documents for its name
         unsafe {
-            let startup: StartupFn =
-                std::mem::transmute(export(w!("mfplat.dll"), s!("MFStartup"))?);
+            let startup = std::mem::transmute::<Export, StartupFn>(export(
+                w!("mfplat.dll"),
+                s!("MFStartup"),
+            )?);
             startup(MF_VERSION, MFSTARTUP_LITE).ok()?;
             Ok(MediaFoundation {
-                create_attributes: std::mem::transmute::<_, CreateFn>(export(
+                create_attributes: std::mem::transmute::<Export, CreateFn>(export(
                     w!("mfplat.dll"),
                     s!("MFCreateAttributes"),
                 )?),
-                create_media_type: std::mem::transmute::<_, CreateTypeFn>(export(
+                create_media_type: std::mem::transmute::<Export, CreateTypeFn>(export(
                     w!("mfplat.dll"),
                     s!("MFCreateMediaType"),
                 )?),
-                list_devices: std::mem::transmute::<_, EnumFn>(export(
+                list_devices: std::mem::transmute::<Export, EnumFn>(export(
                     w!("mf.dll"),
                     s!("MFEnumDeviceSources"),
                 )?),
-                create_reader: std::mem::transmute::<_, ReaderFn>(export(
+                create_reader: std::mem::transmute::<Export, ReaderFn>(export(
                     w!("mfreadwrite.dll"),
                     s!("MFCreateSourceReaderFromMediaSource"),
                 )?),
@@ -130,7 +136,10 @@ fn text(device: &IMFActivate, key: &GUID) -> Result<String> {
 }
 
 fn id_of(device: &IMFActivate) -> Result<String> {
-    text(device, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK)
+    text(
+        device,
+        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+    )
 }
 
 // which way a camera built into the computer looks
@@ -175,7 +184,7 @@ fn activate(id: &str) -> Result<Source> {
             return unsafe { device.ActivateObject() }.map(Source);
         }
     }
-    Err(E_NOTFOUND.into())
+    Err(NO_SUCH_CAMERA.into())
 }
 
 fn reader(source: &Source) -> Result<IMFSourceReader> {
@@ -210,7 +219,12 @@ fn shape_of(kind: &IMFMediaType) -> Result<CameraShape> {
 fn native_shapes(reader: &IMFSourceReader) -> Vec<(u32, CameraShape)> {
     (0..)
         // SAFETY: an index past the last answers with an error
-        .map_while(|index| Some((index, unsafe { reader.GetNativeMediaType(VIDEO, index) }.ok()?)))
+        .map_while(|index| {
+            Some((
+                index,
+                unsafe { reader.GetNativeMediaType(VIDEO, index) }.ok()?,
+            ))
+        })
         .filter_map(|(index, kind)| Some((index, shape_of(&kind).ok()?)))
         .collect()
 }
@@ -230,7 +244,7 @@ pub(crate) fn shapes(id: &str) -> Result<Vec<CameraShape>> {
 pub(crate) fn device_error(error: &Error) -> DeviceError {
     match error.code() {
         E_ACCESSDENIED => DeviceError::Denied,
-        E_NOTFOUND => DeviceError::Missing,
+        NO_SUCH_CAMERA => DeviceError::Missing,
         _ => DeviceError::Failed,
     }
 }
@@ -324,7 +338,7 @@ fn take(
         })
         .min_by(|(_, one), (_, other)| one.rate.total_cmp(&other.rate))
         .map(|(index, _)| index)
-        .ok_or(E_NOTFOUND)?;
+        .ok_or(NO_SUCH_CAMERA)?;
     let api = media_foundation()?;
     // SAFETY: the calls set a native type and then the one to convert it to, as documented
     unsafe {
@@ -400,7 +414,11 @@ fn copy_rows(bytes: &[u8], rows: &Rows, picture: &mut Vec<u8>) {
         return;
     }
     for row in 0..height {
-        let at = if rows.stride < 0 { height - 1 - row } else { row } * step;
+        let at = if rows.stride < 0 {
+            height - 1 - row
+        } else {
+            row
+        } * step;
         picture.extend_from_slice(&bytes[at..at + width]);
     }
 }
@@ -448,8 +466,14 @@ mod tests {
             copy_rows(&bytes, &rows, &mut picture);
             picture
         };
-        assert_eq!(copied(12, 2), [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19]);
-        assert_eq!(copied(-8, 3), [&bytes[16..], &bytes[8..16], &bytes[..8]].concat());
+        assert_eq!(
+            copied(12, 2),
+            [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19]
+        );
+        assert_eq!(
+            copied(-8, 3),
+            [&bytes[16..], &bytes[8..16], &bytes[..8]].concat()
+        );
         assert!(copied(8, 4).is_empty());
         assert!(copied(4, 2).is_empty());
     }

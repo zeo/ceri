@@ -1516,7 +1516,8 @@ mod tests {
             (Directive::Worker, "worker script"),
         ] {
             assert_eq!(
-                csp.url(directive, "http://cdn.test:8080/x", PAGE).unwrap_err(),
+                csp.url(directive, "http://cdn.test:8080/x", PAGE)
+                    .unwrap_err(),
                 format!(
                     "Mixed Content: The page at 'https://bank.test/a?b' was loaded over HTTPS, but requested an insecure {kind} 'http://cdn.test:8080/x'. This request has been blocked; the content must be served over HTTPS."
                 )
@@ -1524,7 +1525,10 @@ mod tests {
         }
         assert!(csp.url(Directive::Connect, "ws://cdn.test/", PAGE).is_err());
         // there is no certificate for an address, so a picture there stays behind too
-        assert!(csp.url(Directive::Img, "http://203.0.113.5/a.png", PAGE).is_err());
+        assert!(
+            csp.url(Directive::Img, "http://203.0.113.5/a.png", PAGE)
+                .is_err()
+        );
         for fine in [
             "https://cdn.test/x",
             "http://localhost:3000/x",
@@ -1538,7 +1542,10 @@ mod tests {
         }
         assert!(csp.take_refused().is_empty());
         for _ in 0..2 {
-            assert!(csp.url(Directive::Img, "http://cdn.test/a.png", PAGE).is_ok());
+            assert!(
+                csp.url(Directive::Img, "http://cdn.test/a.png", PAGE)
+                    .is_ok()
+            );
         }
         let told = csp.take_refused();
         assert_eq!(told.len(), 1);
@@ -1548,19 +1555,37 @@ mod tests {
         let page = crate::navigation::AppUrl::parse_web("http://old.test/").unwrap();
         assert!(!Cleartext::of_page(&page, None).is_set());
         let framed = Cleartext::of_page(&page, Some(csp.cleartext().clone()));
-        assert!(framed.mixes(Directive::ScriptElem, "http://cdn.test/x").is_some());
+        assert!(
+            framed
+                .mixes(Directive::ScriptElem, "http://cdn.test/x")
+                .is_some()
+        );
     }
 
     #[test]
     fn a_page_can_have_its_old_addresses_asked_for_encrypted() {
         let csp = checked("upgrade-insecure-requests; script-src https://cdn.test");
-        assert!(csp.url(Directive::ScriptElem, "http://cdn.test/x.js", PAGE).is_ok());
-        assert!(csp.url(Directive::ScriptElem, "http://other.test/x.js", PAGE).is_err());
+        assert!(
+            csp.url(Directive::ScriptElem, "http://cdn.test/x.js", PAGE)
+                .is_ok()
+        );
+        assert!(
+            csp.url(Directive::ScriptElem, "http://other.test/x.js", PAGE)
+                .is_err()
+        );
         let to = |url| csp.cleartext().upgraded(url);
-        assert_eq!(to("http://a.test:81/x?y").as_deref(), Some("https://a.test:81/x?y"));
+        assert_eq!(
+            to("http://a.test:81/x?y").as_deref(),
+            Some("https://a.test:81/x?y")
+        );
         assert_eq!(to("ws://a.test/").as_deref(), Some("wss://a.test/"));
         assert_eq!(to("https://a.test/"), None);
         assert_eq!(to("http://localhost/"), None);
-        assert_eq!(checked("default-src *").cleartext().upgraded("http://a.test/"), None);
+        assert_eq!(
+            checked("default-src *")
+                .cleartext()
+                .upgraded("http://a.test/"),
+            None
+        );
     }
 }

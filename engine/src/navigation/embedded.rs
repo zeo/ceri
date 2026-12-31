@@ -292,7 +292,8 @@ impl Browser {
             .filter(|feature| match feature {
                 PageFeature::Notifications => site == origin,
                 feature => {
-                    self.lends(feature.name(), origin) && runtime.policy_leaves(feature.name(), origin)
+                    self.lends(feature.name(), origin)
+                        && runtime.policy_leaves(feature.name(), origin)
                 }
             })
             .collect();
@@ -1735,7 +1736,10 @@ mod tests {
             ("http://plain.test/data", html("read")),
         ]);
         assert_eq!(asked(&web), [""; 0]);
-        assert_eq!(read(&mut host, "heard.sort().join() + typeof ran"), "SecurityError,refusedundefined");
+        assert_eq!(
+            read(&mut host, "heard.sort().join() + typeof ran"),
+            "SecurityError,refusedundefined"
+        );
         let logs = logs(&mut host).join("\n");
         for kind in ["stylesheet", "script", "resource"] {
             let line = format!("but requested an insecure {kind} '");
@@ -1769,7 +1773,8 @@ mod tests {
         ]);
         assert_eq!(
             asked(&web),
-            ["a.css", "a.js", "data", "frame", "inner"].map(|name| format!("https://plain.test/{name}"))
+            ["a.css", "a.js", "data", "frame", "inner"]
+                .map(|name| format!("https://plain.test/{name}"))
         );
         assert_eq!(read(&mut host, "heard.sort().join()"), "inner,read,socket");
         assert!(!logs(&mut host).join("\n").contains("Mixed Content"));

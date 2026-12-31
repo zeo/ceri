@@ -279,13 +279,16 @@ mod tests {
 
     impl Cameras for Room {
         fn list(&self) -> Vec<CameraInfo> {
-            [("front", CameraFacing::User), ("back", CameraFacing::Environment)]
-                .map(|(name, facing)| CameraInfo {
-                    id: name.to_string(),
-                    name: format!("The {name}"),
-                    facing: Some(facing),
-                })
-                .into()
+            [
+                ("front", CameraFacing::User),
+                ("back", CameraFacing::Environment),
+            ]
+            .map(|(name, facing)| CameraInfo {
+                id: name.to_string(),
+                name: format!("The {name}"),
+                facing: Some(facing),
+            })
+            .into()
         }
 
         fn shapes(&self, _id: &str) -> Result<Vec<CameraShape>, DeviceError> {
@@ -310,7 +313,14 @@ mod tests {
         }
     }
 
-    struct Web(Vec<(&'static str, Vec<(&'static str, &'static str)>, &'static str)>);
+    // an address, headers and a page
+    type Served = (
+        &'static str,
+        Vec<(&'static str, &'static str)>,
+        &'static str,
+    );
+
+    struct Web(Vec<Served>);
 
     impl ResourceProvider for Web {
         fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
@@ -339,10 +349,7 @@ mod tests {
     }
 
     impl Visit {
-        fn to(
-            url: &str,
-            pages: Vec<(&'static str, Vec<(&'static str, &'static str)>, &'static str)>,
-        ) -> Self {
+        fn to(url: &str, pages: Vec<Served>) -> Self {
             let room = Arc::new(Room::default());
             let browser =
                 Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Web(pages)))
@@ -447,7 +454,11 @@ mod tests {
         let mut visit = Visit::to(
             SITE,
             vec![
-                (SITE, vec![("permissions-policy", "geolocation=(self), usb=()")], outer),
+                (
+                    SITE,
+                    vec![("permissions-policy", "geolocation=(self), usb=()")],
+                    outer,
+                ),
                 ("https://other.test/plain", Vec::new(), INNER),
                 ("https://other.test/allowed", Vec::new(), INNER),
             ],
@@ -461,7 +472,11 @@ mod tests {
         assert_eq!(visit.asked(), ["https://page.test camera"]);
         let mut visit = Visit::to(
             SITE,
-            vec![(SITE, vec![("permissions-policy", "camera=(), geolocation=*")], "")],
+            vec![(
+                SITE,
+                vec![("permissions-policy", "camera=(), geolocation=*")],
+                "",
+            )],
         );
         visit.read(STATES);
         visit.until("states", "denied denied prompt prompt default");
@@ -512,7 +527,10 @@ mod tests {
         assert_eq!(visit.read("v.readyState + ' ' + v.videoWidth"), "0 0");
         let pictures = visit.room.pictures.lock().unwrap().clone().unwrap();
         pictures.show(2, 1, &[255, 0, 0, 0, 255, 0, 0, 0]);
-        visit.until("v.readyState + ' ' + v.videoWidth + 'x' + v.videoHeight", "4 2x1");
+        visit.until(
+            "v.readyState + ' ' + v.videoWidth + 'x' + v.videoHeight",
+            "4 2x1",
+        );
         visit.read(
             "var pixel = () => {
                 const c = new OffscreenCanvas(1, 1).getContext('2d');
@@ -582,14 +600,17 @@ mod tests {
         visit.room.found(52.5);
         visit.until("said.join()", "51.5,51.5,52.5");
         // a known one will do where the page says so
-        visit.read("navigator.geolocation.getCurrentPosition(tell, tell, { maximumAge: Infinity })");
+        visit
+            .read("navigator.geolocation.getCurrentPosition(tell, tell, { maximumAge: Infinity })");
         visit.until("said.join()", "51.5,51.5,52.5,52.5");
         (visit.room.places.lock().unwrap().as_ref().unwrap()).1(Err(PositionError::Unavailable));
         visit.until("said.join()", "51.5,51.5,52.5,52.5,2");
         assert_eq!(locating.load(Ordering::SeqCst), 1);
         visit.read("navigator.geolocation.clearWatch(id)");
         assert_eq!(locating.load(Ordering::SeqCst), 0);
-        visit.read("said = []; navigator.geolocation.getCurrentPosition(tell, tell, { timeout: 20 })");
+        visit.read(
+            "said = []; navigator.geolocation.getCurrentPosition(tell, tell, { timeout: 20 })",
+        );
         visit.until("said.join()", "3");
         assert_eq!(locating.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -618,7 +639,9 @@ mod tests {
         visit.until("said.join()", "default");
         assert_eq!(visit.asked(), Vec::<String>::new());
         visit.press();
-        visit.read("Notification.requestPermission(p => said.push('called ' + p)).then(p => said.push(p))");
+        visit.read(
+            "Notification.requestPermission(p => said.push('called ' + p)).then(p => said.push(p))",
+        );
         visit.until("said.join()", "default,called granted,granted");
         visit.read(
             "said = [];
@@ -634,20 +657,28 @@ mod tests {
         {
             let notices = visit.room.notices.lock().unwrap();
             let (notice, _) = &notices[0];
-            assert_eq!((notice.title.as_str(), notice.body.as_str()), ("one", "text"));
+            assert_eq!(
+                (notice.title.as_str(), notice.body.as_str()),
+                ("one", "text")
+            );
             assert!(notice.silent && notice.stays && !notice.renotify);
         }
         visit.read("show('two', { tag: 't' })");
         visit.until("said.sort().join()", "one close,one show,two show");
         visit.room.notices.lock().unwrap()[1].1(NoticeEvent::Clicked);
         visit.room.notices.lock().unwrap()[1].1(NoticeEvent::Closed);
-        visit.until("said.sort().join()", "one close,one show,two click,two close,two show");
+        visit.until(
+            "said.sort().join()",
+            "one close,one show,two click,two close,two show",
+        );
         visit.read("said = []; first = show('three')");
         visit.until("said.join()", "three show");
         visit.read("first.close()");
         visit.until("said.join()", "three show,three close");
         assert_eq!(visit.room.closed.load(Ordering::SeqCst), 1);
-        visit.room.settle(PageFeature::Notifications, Standing::Denied);
+        visit
+            .room
+            .settle(PageFeature::Notifications, Standing::Denied);
         visit.read("said = []; show('four')");
         visit.until("said.join()", "four error");
         assert_eq!(visit.room.notices.lock().unwrap().len(), 3);
