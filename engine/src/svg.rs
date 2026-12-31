@@ -930,11 +930,14 @@ fn parse_paint(value: &str, current: Color) -> Option<Paint> {
     }
     let lower = trimmed.to_ascii_lowercase();
     let lower = match lower.strip_prefix("url(") {
-        Some(rest) => rest.split_once(')')?.1.trim(),
+        Some(rest) => match rest.split_once(')')?.1.trim() {
+            "" => "none",
+            fallback => fallback,
+        },
         None => lower.as_str(),
     };
     match lower {
-        "none" | "" => Some(Paint::None),
+        "none" => Some(Paint::None),
         "currentcolor" => Some(Paint::CurrentColor),
         _ => crate::css::parse_color_with_current(lower, current).map(Paint::Color),
     }

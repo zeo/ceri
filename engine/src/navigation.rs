@@ -24479,6 +24479,16 @@ b</code></pre>
     }
 
     #[test]
+    fn an_empty_paint_attribute_says_nothing() {
+        let source = r##"<style>*{margin:0}svg{display:block;fill:#f00}</style>
+            <svg width=20 height=20><rect width=20 height=20 fill=""></rect></svg>
+            <svg width=20 height=20><rect width=20 height=20 fill="url(#none)"></rect></svg>"##;
+        let (_, _, canvas) = image_page(source, 20.0, 40.0);
+        assert_eq!(pixel_at(&canvas, 10, 10), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&canvas, 10, 30), [255; 4]);
+    }
+
+    #[test]
     fn an_svg_keeps_the_natural_size_its_attributes_give_it() {
         let source = r##"<style>*{margin:0}div{width:200px}svg{display:block}</style><body><script>
             const say = (style, attributes) => { const div = document.createElement('div');
