@@ -331,6 +331,8 @@ mod autohint;
 mod bidi;
 mod border;
 mod bridge;
+#[cfg(feature = "media")]
+mod camera;
 mod cff;
 mod clip_path;
 mod color_glyph;
@@ -369,6 +371,7 @@ mod motion;
 mod native_http;
 mod navigation;
 mod netlog;
+mod page_access;
 mod paint;
 mod png;
 #[cfg(all(feature = "windowed", target_os = "windows"))]
@@ -421,6 +424,10 @@ pub use bridge::{
     Capabilities, CommandCall, CommandError, CommandReply, CommandResult, CommandRouter, Grant,
 };
 pub use csp::extension_allows_wasm;
+#[cfg(feature = "media")]
+pub use camera::{
+    CameraFacing, CameraInfo, CameraInput, CameraPictures, CameraShape, Cameras,
+};
 pub use css::{Color, ColorScheme, Cursor, Display, Stylesheet};
 pub use deflate::{gzip, zlib_compress, zlib_compress_thorough};
 pub use devtools::{devtools_serving, serve_devtools};
@@ -452,7 +459,11 @@ pub use host::{
 pub use image::{decode_base64, decode_rgba, icon_png, rasterize_icon};
 #[cfg(feature = "media")]
 pub use microphone::{
-    MicrophoneError, MicrophoneInfo, MicrophoneInput, MicrophoneSound, Microphones,
+    DeviceError, MicrophoneInfo, MicrophoneInput, MicrophoneSound, Microphones,
+};
+pub use page_access::{
+    NoticeEvent, NoticeReport, OpenNotice, PageAccess, PageFeature, PageNotice, PagePosition,
+    PositionError, PositionReport, Standing,
 };
 
 // eight bit RGBA pixels, row after row, as a PNG file

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::audio::AudioOutput;
-use crate::script::mediarecorder::StreamSources;
+use crate::script::mediarecorder::{Pictures, StreamSources};
 use crate::web_audio::Heard;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -200,20 +200,27 @@ impl ScriptRuntime {
     fn next_live_picture(
         &self,
         node: NodeId,
-        canvas: NodeId,
+        pictures: &Pictures,
         enabled: bool,
     ) -> Option<(Arc<Image>, bool)> {
         let element = &self.media.elements[&node];
         let held = element.frame.as_ref().map(Picture::image);
-        let shown = (enabled && !self.taints_canvas(canvas))
-            .then(|| self.present_canvas(canvas))
-            .flatten();
+        let shown = match pictures {
+            _ if !enabled => None,
+            Pictures::Canvas(canvas) => (!self.taints_canvas(*canvas))
+                .then(|| self.present_canvas(*canvas))
+                .flatten(),
+            Pictures::Camera { pictures, .. } => pictures.latest(),
+        };
         if let Some(image) = shown {
             return held
                 .is_none_or(|held| !Arc::ptr_eq(&held, &image))
                 .then_some((image, false));
         }
-        let (width, height) = canvas::canvas_size(&self.document.borrow(), canvas);
+        let (width, height) = match pictures {
+            Pictures::Canvas(canvas) => canvas::canvas_size(&self.document.borrow(), *canvas),
+            Pictures::Camera { size, .. } => *size,
+        };
         let same = element.live.as_ref().is_some_and(|live| live.blank)
             && held.is_some_and(|held| (held.width, held.height) == (width, height));
         (!same).then(|| (black(width, height), true))
@@ -245,15 +252,17 @@ impl ScriptRuntime {
             tracks,
             pictures,
             going,
-            canvas,
+            shown,
             sounds,
         } = self.stream_sources(&stream);
-        if first && !tracks {
+        // a camera takes a while to send its first picture
+        let dark = matches!(&shown, Some((Pictures::Camera { pictures, .. }, true)) if pictures.latest().is_none());
+        if first && (!tracks || is_video && dark) {
             return step;
         }
-        let picture = canvas
+        let picture = shown
             .filter(|_| is_video && (first || !paused))
-            .and_then(|(canvas, enabled)| self.next_live_picture(node, canvas, enabled));
+            .and_then(|(pictures, enabled)| self.next_live_picture(node, &pictures, enabled));
         let element = self.media.elements.get_mut(&node).expect("a live element");
         let live = element.live.as_mut().expect("a live element");
         live.sounds = sounds;

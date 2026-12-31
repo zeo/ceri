@@ -488,6 +488,7 @@ const NAVIGATOR_GETTERS: &[&str] = &[
     "connection",
     #[cfg(feature = "webgpu")]
     "gpu",
+    "geolocation",
     "locks",
     "mediaCapabilities",
     "mediaDevices",

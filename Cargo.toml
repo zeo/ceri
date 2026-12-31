@@ -38,6 +38,7 @@ serde_json = "=1.0.157"
 ceri-build = { path = "build" }
 windows = { version = "=0.62.2", features = [
     "Data_Xml_Dom",
+    "Devices_Enumeration",
     "Foundation",
     "Globalization",
     "Media_Playback",

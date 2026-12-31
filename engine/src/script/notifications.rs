@@ -1,11 +1,13 @@
 // the Notification interface: a notice goes to the host as notification:show when the app's
-// capabilities grant it to the page, and the host's answer fires show or error on it
+// capabilities grant it to the page, or through PageAccess when the user does, and what the
+// host tells of it fires show, click, close or error on it
 
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::realm::{Builder, Native};
 use super::*;
 use crate::bridge::{CommandError, CommandReply, CommandResult};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use crate::{NoticeEvent, OpenNotice, PageFeature, PageNotice, Standing};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NoticeMember {
@@ -122,12 +124,17 @@ struct NoticeState {
     require_interaction: bool,
     data: CloneValue,
     shown: bool,
+    // the one the user's own leave put up
+    open: Option<Box<dyn OpenNotice>>,
 }
 
 pub(super) struct Notices {
     states: HashMap<u32, NoticeState>,
     replies: Sender<CommandResult>,
     answers: Receiver<CommandResult>,
+    tell: Sender<(u32, NoticeEvent)>,
+    told: Receiver<(u32, NoticeEvent)>,
+    asking: Vec<(Receiver<bool>, PromiseHandle, Value)>,
     // close events waiting for the next pump, as the spec queues them
     closing: Vec<u32>,
 }
@@ -135,10 +142,14 @@ pub(super) struct Notices {
 impl Default for Notices {
     fn default() -> Self {
         let (replies, answers) = channel();
+        let (tell, told) = channel();
         Self {
             states: HashMap::default(),
             replies,
             answers,
+            tell,
+            told,
+            asking: Vec::new(),
             closing: Vec::new(),
         }
     }
@@ -148,15 +159,65 @@ impl Notices {
     pub(super) fn retain(&mut self, live: impl Fn(&u32) -> bool) {
         self.states.retain(|id, _| live(id));
     }
+
+    pub(super) fn trace(&self, tracer: &mut heap::Tracer) {
+        for (_, promise, callback) in &self.asking {
+            tracer.trace_promise(promise);
+            tracer.trace_value(callback);
+        }
+    }
 }
 
 impl ScriptRuntime {
-    // pages get no prompt: the app's capabilities decide, as tauri's do on desktop
     pub(super) fn notice_permission(&self) -> &'static str {
-        match &self.bridge {
-            Some(state) if state.permits(SHOW) => "granted",
-            _ => "denied",
+        match self.standing_or_grant(PageFeature::Notifications, SHOW) {
+            Standing::Granted => "granted",
+            Standing::Denied => "denied",
+            Standing::Prompt => "default",
         }
+    }
+
+    // the user is asked only once they did something on the page, so that no page greets
+    // them with the question
+    fn request_notices(&mut self, callback: Option<Value>) -> Result<PromiseHandle, ScriptError> {
+        let callback = callback.filter(is_callable);
+        let permission = self.notice_permission();
+        if permission == "default"
+            && self.transiently_active()
+            && let Some(host) = self.access.host.clone()
+        {
+            let origin = self.access.origin.clone();
+            let answer = page_access::ask(self.socket_waker(), move || {
+                host.ask(&[PageFeature::Notifications], &origin)
+            });
+            let promise = Self::pending_promise();
+            let callback = callback.unwrap_or(Value::Undefined);
+            (self.notices.asking).push((answer, promise.clone(), callback));
+            return Ok(promise);
+        }
+        let permission = Value::String(permission.into());
+        if let Some(callback) = callback {
+            self.call_function(callback, Value::Undefined, vec![permission.clone()])?;
+        }
+        Ok(self.fulfilled_promise(permission))
+    }
+
+    fn notice_icon(&mut self, address: &str) -> Option<(u32, u32, Vec<u8>)> {
+        if address.is_empty() {
+            return None;
+        }
+        let root = self.document.borrow().root();
+        let image = self.decoded_image(root, address)?;
+        // no notice shows one larger, and a mip is as good as the picture
+        let mut level = 0;
+        while image.width.max(image.height) >> level > 512 {
+            level += 1;
+        }
+        let image = image.level(level);
+        let pixels = (image.pixels.iter())
+            .flat_map(|color| [color.red, color.green, color.blue, color.alpha])
+            .collect();
+        Some((image.width, image.height, pixels))
     }
 
     fn notice_url(&mut self, options: &Value, key: &str) -> Result<String, ScriptError> {
@@ -271,6 +332,33 @@ impl ScriptRuntime {
             super::json::quote(&title),
             super::json::quote(&body)
         );
+        let by_grant = (self.bridge.as_ref()).is_some_and(|state| state.permits(SHOW));
+        let host = (self.access.host.clone())
+            .filter(|_| !by_grant && self.standing(PageFeature::Notifications) == Standing::Granted);
+        let open = host.map(|host| {
+            let notice = PageNotice {
+                title: title.clone(),
+                body: body.clone(),
+                lang: lang.clone(),
+                tag: tag.clone(),
+                icon: self.notice_icon(&icon),
+                silent: silent == Some(true),
+                stays: require_interaction,
+                renotify,
+            };
+            let tell = std::sync::Mutex::new(self.notices.tell.clone());
+            let waker = self.socket_waker();
+            let report = Box::new(move |event| {
+                let tell = tell.lock().unwrap_or_else(|held| held.into_inner());
+                if tell.send((id, event)).is_ok()
+                    && let Some(waker) = &waker
+                {
+                    waker();
+                }
+            });
+            host.notify(notice, &self.access.origin, report)
+        });
+        let by_user = open.is_some();
         self.notices.states.insert(
             id,
             NoticeState {
@@ -288,8 +376,12 @@ impl ScriptRuntime {
                 require_interaction,
                 data,
                 shown: false,
+                open,
             },
         );
+        if by_user {
+            return Ok(Value::Object(object));
+        }
         let reply = CommandReply::new(u64::from(id), self.notices.replies.clone());
         match &self.bridge {
             Some(state) if state.permits(SHOW) => state.send(SHOW, payload, reply),
@@ -313,15 +405,8 @@ impl ScriptRuntime {
             }
             NoticeMember::MaxActions => return Ok(Value::Number(0.0)),
             NoticeMember::RequestPermission => {
-                let permission = Value::String(self.notice_permission().into());
-                if let Some(callback) = arguments.first().filter(|value| is_callable(value)) {
-                    self.call_function(
-                        callback.clone(),
-                        Value::Undefined,
-                        vec![permission.clone()],
-                    )?;
-                }
-                return Ok(Value::Promise(self.fulfilled_promise(permission)));
+                let asked = self.request_notices(arguments.first().cloned())?;
+                return Ok(Value::Promise(asked));
             }
             _ => {}
         }
@@ -338,6 +423,9 @@ impl ScriptRuntime {
         let notice = &self.notices.states[&id];
         Ok(match member {
             NoticeMember::Close => {
+                if let Some(open) = &notice.open {
+                    open.close();
+                }
                 self.close_notice(id);
                 Value::Undefined
             }
@@ -371,38 +459,76 @@ impl ScriptRuntime {
         }
     }
 
-    pub(super) fn pump_notices(&mut self) -> Result<usize, ScriptError> {
-        let mut fired = 0;
-        while let Ok((id, answer)) = self.notices.answers.try_recv() {
-            let id = id as u32;
-            let Some(notice) = self.notices.states.get(&id) else {
+    // a notice went up, or could not
+    fn settle_notice(&mut self, id: u32, shown: bool) -> Result<(), ScriptError> {
+        let Some(notice) = self.notices.states.get(&id) else {
+            return Ok(());
+        };
+        // a shown notice stays alive until it closes, for its close listeners
+        let _held = (!shown).then(|| self.held_targets.remove(&id));
+        if shown {
+            // a newer notice under the same tag takes the older one's place
+            let tag = notice.tag.clone();
+            let replaced: Vec<u32> = self
+                .notices
+                .states
+                .iter()
+                .filter(|(other, state)| {
+                    **other != id && state.shown && !tag.is_empty() && state.tag == tag
+                })
+                .map(|(other, _)| *other)
+                .collect();
+            for other in replaced {
+                self.close_notice(other);
+            }
+            if let Some(notice) = self.notices.states.get_mut(&id) {
+                notice.shown = true;
+            }
+        }
+        let name = if shown { "show" } else { "error" };
+        let event = self.new_event("Event", name.to_string(), false, false, false, true);
+        self.dispatch(&event, events::ListenerTarget::Object(id))?;
+        Ok(())
+    }
+
+    fn pump_notice_answers(&mut self) -> usize {
+        let mut settled = 0;
+        for (answer, promise, callback) in std::mem::take(&mut self.notices.asking) {
+            if matches!(answer.try_recv(), Err(TryRecvError::Empty)) {
+                self.notices.asking.push((answer, promise, callback));
                 continue;
-            };
-            let shown = answer.is_ok();
-            // a shown notice stays alive until it closes, for its close listeners
-            let _held = (!shown).then(|| self.held_targets.remove(&id));
-            if shown {
-                // a newer notice under the same tag takes the older one's place
-                let tag = notice.tag.clone();
-                let replaced: Vec<u32> = self
-                    .notices
-                    .states
-                    .iter()
-                    .filter(|(other, state)| {
-                        **other != id && state.shown && !tag.is_empty() && state.tag == tag
-                    })
-                    .map(|(other, _)| *other)
-                    .collect();
-                for other in replaced {
-                    self.close_notice(other);
-                }
-                if let Some(notice) = self.notices.states.get_mut(&id) {
-                    notice.shown = true;
+            }
+            let permission = Value::String(self.notice_permission().into());
+            if is_callable(&callback)
+                && let Err(error) =
+                    self.call_function(callback, Value::Undefined, vec![permission.clone()])
+            {
+                self.report_exception(error);
+            }
+            self.settle_promise(&promise, PromiseOutcome::Fulfilled(permission));
+            settled += 1;
+        }
+        settled
+    }
+
+    pub(super) fn pump_notices(&mut self) -> Result<usize, ScriptError> {
+        let mut fired = self.pump_notice_answers();
+        while let Ok((id, answer)) = self.notices.answers.try_recv() {
+            self.settle_notice(id as u32, answer.is_ok())?;
+            fired += 1;
+        }
+        while let Ok((id, told)) = self.notices.told.try_recv() {
+            match told {
+                NoticeEvent::Shown => self.settle_notice(id, true)?,
+                NoticeEvent::Failed => self.settle_notice(id, false)?,
+                NoticeEvent::Closed => self.close_notice(id),
+                NoticeEvent::Clicked => {
+                    self.note_activation();
+                    let event =
+                        self.new_event("Event", "click".to_string(), false, true, false, true);
+                    self.dispatch(&event, events::ListenerTarget::Object(id))?;
                 }
             }
-            let name = if shown { "show" } else { "error" };
-            let event = self.new_event("Event", name.to_string(), false, false, false, true);
-            self.dispatch(&event, events::ListenerTarget::Object(id))?;
             fired += 1;
         }
         for id in std::mem::take(&mut self.notices.closing) {

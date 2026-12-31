@@ -16,6 +16,10 @@ pub mod nsaccessibility;
 
 #[cfg(feature = "media")]
 mod audio;
+#[cfg(all(windows, feature = "media"))]
+mod cameras;
+#[cfg(all(windows, feature = "media"))]
+pub mod capture;
 mod chromium;
 mod commands;
 pub mod crash;

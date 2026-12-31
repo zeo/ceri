@@ -2855,6 +2855,9 @@ pub struct Browser {
     audio_device: Option<Rc<dyn crate::AudioDevice>>,
     #[cfg(feature = "media")]
     microphones: Option<Arc<dyn crate::Microphones>>,
+    #[cfg(feature = "media")]
+    cameras: Option<Arc<dyn crate::Cameras>>,
+    page_access: Option<Arc<dyn crate::PageAccess>>,
     media_decoder: Option<Arc<dyn crate::MediaDecoder>>,
     media_encoder: Option<Arc<dyn crate::MediaEncoder>>,
     time_zone: Option<Rc<dyn crate::TimeZone>>,
@@ -3364,8 +3367,9 @@ impl Browser {
         runtime.set_script_dialogs(self.script_dialogs.clone());
         runtime.set_audio(self.audio_device.clone(), self.waker.clone());
         #[cfg(feature = "media")]
-        runtime.set_microphones(
+        runtime.set_capture_devices(
             (self.microphones.clone()).filter(|_| self.lends("microphone", origin)),
+            (self.cameras.clone()).filter(|_| self.lends("camera", origin)),
         );
         runtime.set_host_muted(self.muted);
         runtime.allow_pointer_lock(self.pointer_lock);
@@ -3378,6 +3382,10 @@ impl Browser {
         runtime.set_media_decoder(self.media_decoder.clone(), self.waker.clone());
         runtime.set_media_encoder(self.media_encoder.clone());
         runtime.set_socket_waker(self.waker.clone());
+        if let Some(host) = &self.page_access {
+            let (asker, features) = self.asks_for(runtime, origin);
+            runtime.set_page_access(Some(host.clone()), asker, features);
+        }
         if attach_bridge
             && !self.web_mode
             && let Some(bridge) = &self.host_bridge
@@ -3468,6 +3476,9 @@ impl Browser {
             audio_device: None,
             #[cfg(feature = "media")]
             microphones: None,
+            #[cfg(feature = "media")]
+            cameras: None,
+            page_access: None,
             media_decoder: None,
             media_encoder: None,
             time_zone: None,
@@ -3711,10 +3722,23 @@ impl Browser {
         self
     }
 
+    // what a page granted microphone:capture records from, or one the user lets record
     #[cfg(feature = "media")]
-    // what a page granted microphone:capture records from
     pub fn with_microphones(mut self, microphones: Arc<dyn crate::Microphones>) -> Self {
         self.microphones = Some(microphones);
+        self
+    }
+
+    // what a page granted camera:capture films with, or one the user lets film
+    #[cfg(feature = "media")]
+    pub fn with_cameras(mut self, cameras: Arc<dyn crate::Cameras>) -> Self {
+        self.cameras = Some(cameras);
+        self
+    }
+
+    // asks the user what a web page may do; without one it gets nothing that takes their leave
+    pub fn with_page_access(mut self, access: Arc<dyn crate::PageAccess>) -> Self {
+        self.page_access = Some(access);
         self
     }
 

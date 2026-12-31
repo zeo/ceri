@@ -26,6 +26,8 @@ mod bigint;
 mod bridge;
 mod broadcast;
 mod caches;
+#[cfg(feature = "media")]
+mod camera;
 mod canvas;
 mod casing;
 mod clipboard;
@@ -58,6 +60,7 @@ mod fontfaces;
 mod frame_views;
 mod frames;
 mod from_async;
+mod geolocation;
 mod geometry;
 mod geometry_values;
 mod handlers;
@@ -138,9 +141,6 @@ mod mediarecorder;
 mod mediarecorder;
 #[cfg(feature = "media")]
 mod microphone;
-#[cfg(not(feature = "media"))]
-#[path = "script/off/microphone.rs"]
-mod microphone;
 mod modules;
 pub(crate) use modules::ModuleDownloads;
 mod nist_curves;
@@ -152,6 +152,7 @@ mod offscreen;
 mod operations;
 mod parser;
 mod path2d;
+mod page_access;
 mod pattern;
 mod pattern_binary;
 mod pattern_unicode;
@@ -186,6 +187,11 @@ mod typed_om;
 mod tz;
 mod urlpattern;
 mod urls;
+#[cfg(feature = "media")]
+mod user_media;
+#[cfg(not(feature = "media"))]
+#[path = "script/off/user_media.rs"]
+mod user_media;
 mod viewtransitions;
 mod vm;
 mod wake_lock;
@@ -2270,7 +2276,9 @@ pub struct ScriptRuntime {
     media_session: media_session::MediaSession,
     // what the running task, or the task that began the running reaction, was posted with
     posting: Option<Rc<scheduler::Posting>>,
-    microphones: microphone::MicrophoneState,
+    access: page_access::Access,
+    places: geolocation::Places,
+    user_media: user_media::UserMedia,
     gamepads: gamepad::PageGamepads,
     // document.fonts and the faces it holds
     font_set: RefCell<Option<object::ObjectHandle>>,
@@ -3892,7 +3900,9 @@ impl ScriptRuntime {
             wake_locks: wake_lock::WakeLocks::default(),
             media_session: media_session::MediaSession::default(),
             posting: None,
-            microphones: microphone::MicrophoneState::default(),
+            access: page_access::Access::default(),
+            places: geolocation::Places::default(),
+            user_media: user_media::UserMedia::default(),
             gamepads: gamepad::PageGamepads::default(),
             font_set: RefCell::new(None),
             font_set_faces: RefCell::new(Vec::new()),
@@ -5221,6 +5231,10 @@ impl ScriptRuntime {
     pub(crate) fn isolated(&self) -> bool {
         self.active_extra_realm()
             .map_or(self.policy.isolated, |realm| realm.isolated)
+    }
+
+    pub(crate) fn policy_leaves(&self, feature: &str, origin: &str) -> bool {
+        self.policy.permits(feature, origin, origin)
     }
 
     fn worker_policy(&self) -> PagePolicy {
@@ -7675,7 +7689,9 @@ impl ScriptRuntime {
         self.pump_view_transition()?;
         self.pump_gamepads()?;
         self.pump_media_session()?;
-        self.pump_microphones()?;
+        self.pump_page_access()?;
+        self.pump_user_media()?;
+        self.pump_places()?;
         {
             let _profile = crate::profile::scope("script: cycles");
             // retired frames can hold megabytes of built-ins well below the allocation threshold
@@ -8003,6 +8019,9 @@ impl ScriptRuntime {
             "permissions" => Value::Object(self.intrinsics.navigator_apis.permissions.clone()),
             "storage" => Value::Object(self.intrinsics.navigator_apis.storage.clone()),
             "locks" => Value::Object(self.intrinsics.navigator_apis.locks.clone()),
+            "geolocation" => {
+                Value::Object(self.intrinsics.navigator_apis.places.geolocation.clone())
+            }
             "mediaDevices" => Value::Object(self.media_devices.clone()?),
             "connection" => Value::Object(self.connection.clone()?),
             "serviceWorker" => Value::Object(self.service_workers.clone()?),
@@ -20740,7 +20759,9 @@ impl ScriptRuntime {
             wake_locks: _,
             media_session: _,
             posting: _,
-            microphones: _,
+            access: _,
+            places: _,
+            user_media: _,
             gamepads: _,
             font_set: _,
             font_set_faces: _,
@@ -21094,7 +21115,10 @@ impl ScriptRuntime {
         self.wake_locks.trace(tracer);
         self.picture_in_picture.trace(tracer);
         self.media_session.trace(tracer);
-        self.microphones.trace(tracer);
+        self.access.trace(tracer);
+        self.notices.trace(tracer);
+        self.places.trace(tracer);
+        self.user_media.trace(tracer);
         self.gamepads.trace(tracer);
         for req in self.lock_queue.borrow().iter() {
             req.trace(tracer);

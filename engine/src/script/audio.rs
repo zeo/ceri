@@ -4597,7 +4597,8 @@ impl ScriptRuntime {
         let rate = self.audio.context(context).rate;
         let heard = Heard::default();
         let label = "AudioContext Destination".to_string();
-        let stream = self.new_audio_media_stream(heard.clone(), rate, label, None);
+        let track = self.new_audio_track(heard.clone(), rate, label, None);
+        let stream = self.new_media_stream_with_tracks(vec![track]);
         let mut unit = Unit::new(Dsp::Capture(heard), Vec::new());
         unit.mixing.mode = CountMode::Explicit;
         self.add_node(

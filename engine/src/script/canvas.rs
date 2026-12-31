@@ -2126,7 +2126,7 @@ impl Bitmap {
         }
     }
 
-    fn from_image(image: &Image) -> Self {
+    pub(super) fn from_image(image: &Image) -> Self {
         let pixels = image
             .pixels
             .iter()

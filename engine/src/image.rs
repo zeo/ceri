@@ -144,6 +144,17 @@ impl Image {
         }
     }
 
+    #[cfg(feature = "media")]
+    pub(crate) fn from_pixels(width: u32, height: u32, pixels: Vec<Color>) -> Self {
+        Self {
+            width,
+            height,
+            pixels,
+            levels: Levels::default(),
+            vector: None,
+        }
+    }
+
     // level 0 is the picture itself, and each one after it half the one before, every pixel
     // the mean of a two by two block in premultiplied alpha, as skia builds its mipmaps
     pub(crate) fn level(&self, index: usize) -> &Image {

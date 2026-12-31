@@ -15,7 +15,7 @@ pub struct MicrophoneInfo {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MicrophoneError {
+pub enum DeviceError {
     // no such device
     Missing,
     // the system keeps programs from recording
@@ -32,7 +32,7 @@ pub trait Microphones: Send + Sync {
         &self,
         id: &str,
         sound: MicrophoneSound,
-    ) -> Result<Box<dyn MicrophoneInput>, MicrophoneError>;
+    ) -> Result<Box<dyn MicrophoneInput>, DeviceError>;
 }
 
 // an open microphone, closed when dropped

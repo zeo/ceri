@@ -839,6 +839,9 @@ impl ScriptRuntime {
                     origins: None,
                 });
             }
+            // the page's own policy may keep a feature from the frame's
+            let target = page.url.origin();
+            allow.retain(|it| self.policy.permits(&it.feature, &own, target));
             allow
         };
         let sandbox = source.sandbox;

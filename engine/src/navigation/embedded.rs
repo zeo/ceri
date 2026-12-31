@@ -13,6 +13,7 @@ use crate::image::Image;
 use crate::layout::Size;
 use crate::script::remote::WindowLink;
 use crate::script::{Delegation, ForeignLoad, HistoryState};
+use crate::{PageFeature, ScriptRuntime};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -280,6 +281,24 @@ impl Browser {
         })
     }
 
+    // in whose name a page asks the user, and which features it may ask for at all
+    pub(super) fn asks_for(
+        &self,
+        runtime: &ScriptRuntime,
+        origin: &str,
+    ) -> (String, Vec<PageFeature>) {
+        let site = (self.embedding.as_ref()).map_or(origin, |embedding| &embedding.site);
+        let features = (PageFeature::ALL.into_iter())
+            .filter(|feature| match feature {
+                PageFeature::Notifications => site == origin,
+                feature => {
+                    self.lends(feature.name(), origin) && runtime.policy_leaves(feature.name(), origin)
+                }
+            })
+            .collect();
+        (site.to_string(), features)
+    }
+
     fn lends_here(&self, feature: &str) -> bool {
         (self.current_url()).is_some_and(|url| self.lends(feature, url.origin()))
     }
@@ -403,7 +422,9 @@ impl Browser {
             #[cfg(feature = "media")]
             {
                 child.microphones = self.microphones.clone();
+                child.cameras = self.cameras.clone();
             }
+            child.page_access = self.page_access.clone();
             child.gamepads = self.gamepads.clone();
             child.screen_wake = self.screen_wake.clone();
             if link.sandbox().popups {

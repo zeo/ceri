@@ -485,7 +485,8 @@ const WINDOW_INTERFACES: &str = "\
     CSSAnimation CSSTransition ConstantSourceNode ConvolverNode CustomElementRegistry CustomStateSet DOMImplementation DOMParser DOMRectList \
     DOMStringMap DOMTokenList DataTransfer DataTransferItem DataTransferItemList DelayNode Document DocumentFragment \
     DocumentTimeline DocumentType DragEvent DynamicsCompressorNode Element ElementInternals \
-    FocusEvent FormDataEvent GainNode HashChangeEvent Highlight HighlightRegistry History \
+    FocusEvent FormDataEvent GainNode Geolocation GeolocationCoordinates GeolocationPosition \
+    GeolocationPositionError HashChangeEvent Highlight HighlightRegistry History \
     IIRFilterNode IdleDeadline Image InputEvent IntersectionObserver IntersectionObserverEntry \
     KeyboardEvent KeyframeEffect Location MediaDevices MediaElementAudioSourceNode MediaError \
     MediaQueryList MediaQueryListEvent MediaRecorder MediaStream MimeTypeArray PluginArray \

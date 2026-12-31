@@ -5,6 +5,7 @@
 use super::cookies::CookieMember;
 use super::custom::RegistryMethod;
 use super::gamepad::GamepadMember;
+use super::geolocation::{PlaceInterfaces, PlaceMember};
 use super::media_session::SessionMember;
 use super::object::{
     JsObject, ObjectClass, ObjectHandle, PRIVATE_PREFIX, Property, Slot, new_object,
@@ -14,6 +15,7 @@ use super::realm::{Builder, Native, fixed};
 use super::scheduler::PostedTask;
 use super::wake_lock::WakeLockMember;
 use super::*;
+use crate::PageFeature;
 
 // how long a press or key keeps the page transiently activated, as in Chromium
 const ACTIVATION_MILLISECONDS: u64 = 5000;
@@ -51,9 +53,9 @@ pub(super) enum NavFunction {
     Yield,
     SetPriority,
     AnyTaskSignal,
-    // ceri reaches no camera or screen capture, as the permissions answer
     EnumerateDevices,
     GetUserMedia,
+    // ceri captures no screen, as the permissions answer
     GetDisplayMedia,
     SupportedConstraints,
     // nor does it run service workers
@@ -72,6 +74,7 @@ pub(super) enum NavFunction {
     Gamepad(GamepadMember),
     CryptoKey(&'static str),
     MediaSession(SessionMember),
+    Place(PlaceMember),
     Cookies(CookieMember),
     // the signal a posted task or lock request was given aborted
     Aborted(Rc<PostedTask>),
@@ -137,6 +140,7 @@ pub(super) struct NavigatorInterfaces {
     pub(super) gamepad: ObjectHandle,
     pub(super) gamepad_button: ObjectHandle,
     pub(super) gamepad_haptics: ObjectHandle,
+    pub(super) places: PlaceInterfaces,
 }
 
 use std::cell::Cell;
@@ -511,6 +515,7 @@ pub(super) fn create(
         }
         globals.push((name, Value::Object(constructor)));
     }
+    let places = super::geolocation::create(build, object_prototype, globals);
     NavigatorInterfaces {
         permissions: super::wake_lock::instance(&permissions),
         storage: super::wake_lock::instance(&storage),
@@ -540,6 +545,7 @@ pub(super) fn create(
         gamepad,
         gamepad_button,
         gamepad_haptics,
+        places,
     }
 }
 
@@ -549,25 +555,15 @@ fn media_error_slot(name: &str) -> String {
     format!("{PRIVATE_PREFIX}{name}")
 }
 
-// what a permission name answers in ceri: what it grants, and what it has no way to give
+// what a permission nobody is asked about answers: what ceri grants, and what it cannot give
 fn permission_state(
     name: &str,
-    notifications: &str,
     wake_lock: &'static str,
-    microphone: &'static str,
 ) -> Option<&'static str> {
     Some(match name {
-        "notifications" | "push" => match notifications {
-            "granted" => "granted",
-            "denied" => "denied",
-            _ => "prompt",
-        },
         "screen-wake-lock" => wake_lock,
-        "microphone" => microphone,
         "clipboard-read" | "clipboard-write" | "persistent-storage" => "granted",
-        "geolocation"
-        | "camera"
-        | "midi"
+        "midi"
         | "background-sync"
         | "background-fetch"
         | "local-fonts"
@@ -631,17 +627,7 @@ impl ScriptRuntime {
                 "{FAILED}At least one of audio and video must be requested"
             )));
         }
-        let refusal = if !video.truthy() {
-            if let Some(opening) = self.open_microphone(&audio)? {
-                return Ok(opening);
-            }
-            dom_exception("NotAllowedError", "Permission denied")
-        } else if self.microphone_permission() == "granted" {
-            dom_exception("NotFoundError", "Requested device not found")
-        } else {
-            dom_exception("NotAllowedError", "Permission denied")
-        };
-        Ok(self.rejected_promise_value(refusal))
+        self.open_devices(&audio, &video)
     }
 
     fn device_field(&mut self, this: &Value, name: &str) -> Result<Value, ScriptError> {
@@ -979,12 +965,15 @@ impl ScriptRuntime {
                 }
                 let name = self.get_property(&first, "name")?;
                 let name = self.coerce_string(name)?;
-                let Some(state) = permission_state(
-                    &name,
-                    self.notice_permission(),
-                    self.wake_lock_permission(),
-                    self.microphone_permission(),
-                ) else {
+                let feature = match name.as_str() {
+                    "push" => Some(PageFeature::Notifications),
+                    name => PageFeature::from_name(name),
+                };
+                let state = match feature {
+                    Some(feature) => Some(self.feature_state(feature)),
+                    None => permission_state(&name, self.wake_lock_permission()),
+                };
+                let Some(state) = state else {
                     return Ok(Value::Promise(self.rejected_promise(format!("Failed to execute 'query' on 'Permissions': The provided value '{name}' is not a valid enum value of type PermissionName."))));
                 };
                 let prototype = self.intrinsics.navigator_apis.permission_status.clone();
@@ -993,6 +982,9 @@ impl ScriptRuntime {
                     let mut status = status.borrow_mut();
                     status.insert("name".to_string(), Value::String(name.into()));
                     status.insert("state".to_string(), Value::String(state.into()));
+                }
+                if let Some(feature) = feature {
+                    self.follow_status(&status, feature, state);
                 }
                 Ok(Value::Promise(
                     self.fulfilled_promise(Value::Object(status)),
@@ -1025,7 +1017,7 @@ impl ScriptRuntime {
             }
             NavFunction::LocksRequest => self.request_lock(arguments),
             NavFunction::EnumerateDevices => {
-                let listed = self.list_microphones();
+                let listed = self.list_devices();
                 Ok(Value::Promise(listed.unwrap_or_else(|| {
                     self.fulfilled_promise(Self::new_array(Vec::new()))
                 })))
@@ -1059,9 +1051,9 @@ impl ScriptRuntime {
                 Ok(plain_object(fields))
             }
             NavFunction::SupportedConstraints => Ok(plain_object(
-                super::microphone::CONSTRAINTS
-                    .iter()
-                    .map(|name| ((*name).to_string(), Value::Bool(true))),
+                super::user_media::constraints()
+                    .into_iter()
+                    .map(|name| (name.to_string(), Value::Bool(true))),
             )),
             NavFunction::RegisterWorker => {
                 Ok(Value::Promise(self.rejected_promise_value(dom_exception(
@@ -1224,6 +1216,7 @@ impl ScriptRuntime {
             NavFunction::CryptoKey(member) => self.crypto_key_member(member, &this),
             NavFunction::Gamepad(member) => self.call_gamepad(member, &this, &arguments),
             NavFunction::MediaSession(member) => self.call_media_session(member, &this, &arguments),
+            NavFunction::Place(member) => self.call_places(member, &this, &arguments),
         }
     }
 }

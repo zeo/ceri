@@ -59,6 +59,8 @@ impl ScriptRuntime {
             && !self.indexed_db.is_busy()
             && self.lock_queue.borrow().is_empty()
             && self.wake_locks.is_idle()
+            && self.places.is_idle()
+            && self.user_media.is_idle()
             && self.media_recorder.is_idle()
             && self.fullscreen_element.is_none()
             && !self.plays_on()

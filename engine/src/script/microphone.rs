@@ -1,12 +1,10 @@
-// getUserMedia and enumerateDevices over the host's microphones, for a page whose app grants
-// it microphone:capture
+// what a page may ask of a microphone, and what a track says of the one it came from
 
 use super::operations::{is_primitive, plain_object};
+use super::user_media::{Refusal, Span, group, hashed};
 use super::*;
 use crate::bridge::Waker;
-use crate::{MicrophoneError, MicrophoneInfo, MicrophoneInput, MicrophoneSound, Microphones};
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use crate::{DeviceError, MicrophoneInfo, MicrophoneInput, MicrophoneSound, Microphones};
 
 pub(super) const CONSTRAINTS: &[&str] = &[
     "autoGainControl",
@@ -16,36 +14,11 @@ pub(super) const CONSTRAINTS: &[&str] = &[
     "noiseSuppression",
     "sampleRate",
 ];
-const CAPTURE: &str = "microphone:capture";
+pub(super) const CAPTURE: &str = "microphone:capture";
 // what the system's own processing would do, which ceri never asks of it
 const PROCESSING: [&str; 3] = ["autoGainControl", "echoCancellation", "noiseSuppression"];
 
-#[derive(Default)]
-pub(super) struct MicrophoneState {
-    host: Option<Arc<dyn Microphones>>,
-    listing: Vec<(Receiver<Vec<MicrophoneInfo>>, PromiseHandle)>,
-    opening: Vec<(Receiver<Opening>, PromiseHandle, String)>,
-}
-
-impl MicrophoneState {
-    pub(super) fn trace(&self, tracer: &mut heap::Tracer) {
-        for (_, promise) in &self.listing {
-            tracer.trace_promise(promise);
-        }
-        for (_, promise, _) in &self.opening {
-            tracer.trace_promise(promise);
-        }
-    }
-}
-
-enum Refusal {
-    Device(MicrophoneError),
-    Constraint(&'static str),
-}
-
-type Opening = Result<Opened, Refusal>;
-
-struct Opened {
+pub(super) struct Opened {
     info: MicrophoneInfo,
     // the page named the default device rather than this one
     default: bool,
@@ -77,26 +50,13 @@ impl Microphone {
 }
 
 #[derive(Default)]
-struct Wanted {
+pub(super) struct Wanted {
     devices: Vec<String>,
     exact_device: bool,
     rate: Span,
     channels: Span,
     mono: bool,
     processing: Option<&'static str>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Span {
-    least: Option<f64>,
-    most: Option<f64>,
-}
-
-impl Span {
-    fn holds(self, value: u32) -> bool {
-        let value = f64::from(value);
-        self.least.is_none_or(|least| value >= least) && self.most.is_none_or(|most| value <= most)
-    }
 }
 
 impl Wanted {
@@ -118,7 +78,7 @@ impl Wanted {
             }
         }
         if found.is_empty() {
-            return Err(Refusal::Device(MicrophoneError::Missing));
+            return Err(Refusal::Device(DeviceError::Missing));
         }
         if self.exact_device && !self.devices.iter().any(|wanted| wanted == "default") {
             return Err(Refusal::Constraint("deviceId"));
@@ -137,15 +97,7 @@ impl Wanted {
     }
 }
 
-// a device's id as one origin sees it, so two sites cannot match a user by it
-fn hashed(origin: &str, id: &str) -> String {
-    sha256_digest(format!("{origin}\n{id}").as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-fn open(
+pub(super) fn open(
     host: &dyn Microphones,
     wanted: &Wanted,
     origin: &str,
@@ -174,132 +126,13 @@ fn open(
     })
 }
 
-// runs on a thread of its own and wakes the page for the answer
-fn ask<T: Send + 'static>(
-    waker: Option<Waker>,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Receiver<T> {
-    let (answer, answered) = channel();
-    // a thread that cannot start drops the sender, which reads as a failure
-    let _ = std::thread::Builder::new()
-        .name("ceri-microphone".to_string())
-        .spawn(move || {
-            let _ = answer.send(work());
-            if let Some(waker) = waker {
-                waker();
-            }
-        });
-    answered
-}
-
 impl ScriptRuntime {
-    pub(crate) fn set_microphones(&mut self, host: Option<Arc<dyn Microphones>>) {
-        self.microphones.host = host;
-    }
-
-    // as for notices, the app's capabilities decide rather than a prompt
-    pub(super) fn microphone_permission(&self) -> &'static str {
-        match &self.bridge {
-            Some(state) if self.microphones.host.is_some() && state.permits(CAPTURE) => "granted",
-            _ => "denied",
-        }
-    }
-
-    fn allowed_microphones(&self) -> Option<Arc<dyn Microphones>> {
-        (self.microphone_permission() == "granted")
-            .then(|| self.microphones.host.clone())
-            .flatten()
-    }
-
-    pub(super) fn list_microphones(&mut self) -> Option<PromiseHandle> {
-        let host = self.allowed_microphones()?;
-        let promise = Self::pending_promise();
-        let answered = ask(self.socket_waker(), move || host.list());
-        self.microphones.listing.push((answered, promise.clone()));
-        Some(promise)
-    }
-
-    // None where the page may not record
-    pub(super) fn open_microphone(
-        &mut self,
-        audio: &Value,
-    ) -> Result<Option<PromiseHandle>, ScriptError> {
-        let wanted = self.read_wanted(audio)?;
-        let constraints = self.constraint_text(audio)?;
-        let Some(host) = self.allowed_microphones() else {
-            return Ok(None);
-        };
-        let promise = Self::pending_promise();
-        let waker = self.socket_waker();
-        let lost = waker.clone();
-        let origin = self.microphone_origin();
-        let answered = ask(waker, move || open(&*host, &wanted, &origin, lost));
-        self.microphones
-            .opening
-            .push((answered, promise.clone(), constraints));
-        Ok(Some(promise))
-    }
-
-    fn microphone_origin(&self) -> String {
-        self.location.borrow().origin().to_string()
-    }
-
-    fn constraint_text(&mut self, constraints: &Value) -> Result<String, ScriptError> {
-        if is_primitive(constraints) {
-            return Ok("{}".to_string());
-        }
-        self.json_text(constraints)
-    }
-
-    fn read_span(
-        &mut self,
-        constraints: &Value,
-        name: &str,
-    ) -> Result<(Span, Option<f64>), ScriptError> {
-        let mut span = Span::default();
-        let value = self.get_property(constraints, name)?;
-        if matches!(value, Value::Undefined) {
-            return Ok((span, None));
-        }
-        if is_primitive(&value) {
-            return Ok((span, Some(self.coerce_number(value)?)));
-        }
-        let mut read = |key| match self.get_property(&value, key)? {
-            Value::Undefined => Ok(None),
-            number => self.coerce_number(number).map(Some),
-        };
-        let (exact, least, most, ideal) =
-            (read("exact")?, read("min")?, read("max")?, read("ideal")?);
-        span.least = exact.or(least);
-        span.most = exact.or(most);
-        Ok((span, exact.or(ideal)))
-    }
-
-    fn read_wanted(&mut self, constraints: &Value) -> Result<Wanted, ScriptError> {
+    pub(super) fn wanted_microphone(&mut self, constraints: &Value) -> Result<Wanted, ScriptError> {
         let mut wanted = Wanted::default();
         if is_primitive(constraints) {
             return Ok(wanted);
         }
-        let mut device = self.get_property(constraints, "deviceId")?;
-        if matches!(device, Value::Object(_)) {
-            let exact = self.get_property(&device, "exact")?;
-            wanted.exact_device = !matches!(exact, Value::Undefined);
-            device = if wanted.exact_device {
-                exact
-            } else {
-                self.get_property(&device, "ideal")?
-            };
-        }
-        if is_primitive(&device) {
-            if !matches!(device, Value::Undefined) {
-                wanted.devices.push(self.coerce_string(device)?);
-            }
-        } else {
-            for id in self.iterate_to_vec(device)? {
-                let id = self.coerce_string(id)?;
-                wanted.devices.push(id);
-            }
-        }
+        (wanted.devices, wanted.exact_device) = self.read_names(constraints, "deviceId")?;
         (wanted.rate, _) = self.read_span(constraints, "sampleRate")?;
         let ideal;
         (wanted.channels, ideal) = self.read_span(constraints, "channelCount")?;
@@ -313,77 +146,18 @@ impl ScriptRuntime {
         Ok(wanted)
     }
 
-    pub(super) fn pump_microphones(&mut self) -> Result<(), ScriptError> {
-        for (answered, promise) in std::mem::take(&mut self.microphones.listing) {
-            match answered.try_recv() {
-                Err(TryRecvError::Empty) => self.microphones.listing.push((answered, promise)),
-                found => {
-                    let devices = self.device_infos(&found.unwrap_or_default());
-                    self.settle_promise(&promise, PromiseOutcome::Fulfilled(devices));
-                }
-            }
-        }
-        for (answered, promise, constraints) in std::mem::take(&mut self.microphones.opening) {
-            let outcome = match answered.try_recv() {
-                Err(TryRecvError::Empty) => {
-                    self.microphones
-                        .opening
-                        .push((answered, promise, constraints));
-                    continue;
-                }
-                Ok(Ok(opened)) => {
-                    PromiseOutcome::Fulfilled(self.microphone_stream(opened, constraints))
-                }
-                Ok(Err(Refusal::Constraint(name))) => {
-                    PromiseOutcome::Rejected(self.overconstrained(name, ""))
-                }
-                Ok(Err(Refusal::Device(MicrophoneError::Missing))) => PromiseOutcome::Rejected(
-                    dom_exception("NotFoundError", "Requested device not found"),
-                ),
-                Ok(Err(Refusal::Device(MicrophoneError::Denied))) => PromiseOutcome::Rejected(
-                    dom_exception("NotAllowedError", "Permission denied by system"),
-                ),
-                Ok(Err(Refusal::Device(MicrophoneError::Failed)))
-                | Err(TryRecvError::Disconnected) => PromiseOutcome::Rejected(dom_exception(
-                    "NotReadableError",
-                    "Could not start audio source",
-                )),
-            };
-            self.settle_promise(&promise, outcome);
-        }
-        self.end_lost_tracks()
-    }
-
-    fn device_infos(&mut self, found: &[MicrophoneInfo]) -> Value {
-        let origin = self.microphone_origin();
-        let default = found.first().map(|info| {
-            (
-                "default".to_string(),
-                format!("Default - {}", info.name),
-                info,
-            )
-        });
-        let each = found
-            .iter()
-            .map(|info| (hashed(&origin, &info.id), info.name.clone(), info));
-        let devices = default
-            .into_iter()
-            .chain(each)
-            .map(|(id, label, info)| {
-                self.device_info([id, "audioinput".to_string(), label, group(&origin, info)])
-            })
-            .collect();
-        Self::new_array(devices)
-    }
-
-    fn microphone_stream(&mut self, opened: Opened, constraints: String) -> Value {
+    pub(super) fn microphone_track(
+        &mut self,
+        opened: Opened,
+        constraints: String,
+    ) -> (u32, ObjectHandle) {
         let Opened {
             info,
             default,
             input,
             sound,
         } = opened;
-        let origin = self.microphone_origin();
+        let origin = self.device_origin();
         let (device, label) = if default {
             ("default".to_string(), format!("Default - {}", info.name))
         } else {
@@ -391,7 +165,7 @@ impl ScriptRuntime {
         };
         let microphone = Microphone {
             device,
-            group: group(&origin, &info),
+            group: group(&origin, &info.id, &info.name),
             rate: input.sample_rate(),
             channels: if sound.mono { 1 } else { 2 },
             input: Some(Rc::from(input)),
@@ -399,7 +173,7 @@ impl ScriptRuntime {
             constraints,
         };
         let rate = microphone.rate;
-        Value::Object(self.new_audio_media_stream(sound.heard, rate, label, Some(microphone)))
+        self.new_audio_track(sound.heard, rate, label, Some(microphone))
     }
 
     pub(super) fn microphone_settings(microphone: &Microphone) -> Value {
@@ -463,7 +237,7 @@ impl ScriptRuntime {
         microphone: &Microphone,
         constraints: &Value,
     ) -> Result<Result<Microphone, &'static str>, ScriptError> {
-        let wanted = self.read_wanted(constraints)?;
+        let wanted = self.wanted_microphone(constraints)?;
         if wanted.exact_device && !wanted.devices.contains(&microphone.device) {
             return Ok(Err("deviceId"));
         }
@@ -475,10 +249,6 @@ impl ScriptRuntime {
             ..microphone.clone()
         }))
     }
-}
-
-fn group(origin: &str, info: &MicrophoneInfo) -> String {
-    hashed(origin, &format!("{}\n{}", info.name, info.id))
 }
 
 #[cfg(test)]
@@ -529,9 +299,9 @@ mod tests {
             &self,
             id: &str,
             sound: MicrophoneSound,
-        ) -> Result<Box<dyn MicrophoneInput>, MicrophoneError> {
+        ) -> Result<Box<dyn MicrophoneInput>, DeviceError> {
             if id == "headset" {
-                return Err(MicrophoneError::Denied);
+                return Err(DeviceError::Denied);
             }
             *self.sound.lock().unwrap() = Some(sound);
             self.open.fetch_add(1, Ordering::SeqCst);

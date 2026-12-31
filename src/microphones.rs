@@ -1,6 +1,6 @@
 // the microphones Windows lists, each opened on a thread of its own as float stereo
 
-use ceri_engine::{MicrophoneError, MicrophoneInfo, MicrophoneInput, MicrophoneSound, Microphones};
+use ceri_engine::{DeviceError, MicrophoneInfo, MicrophoneInput, MicrophoneSound, Microphones};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -28,19 +28,20 @@ const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
 
 pub(crate) struct DesktopMicrophones;
 
-struct Capture {
+// a microphone that records until this is dropped
+pub struct Recording {
     rate: u32,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
-impl MicrophoneInput for Capture {
+impl MicrophoneInput for Recording {
     fn sample_rate(&self) -> u32 {
         self.rate
     }
 }
 
-impl Drop for Capture {
+impl Drop for Recording {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
@@ -49,10 +50,10 @@ impl Drop for Capture {
     }
 }
 
-struct Com;
+pub(crate) struct Com;
 
 impl Com {
-    fn start() -> Result<Self> {
+    pub(crate) fn start() -> Result<Self> {
         // SAFETY: balanced by the drop below on the same thread
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
         Ok(Self)
@@ -94,7 +95,7 @@ fn describe(device: &IMMDevice) -> Result<MicrophoneInfo> {
     }
 }
 
-fn found() -> Result<Vec<MicrophoneInfo>> {
+pub(crate) fn found() -> Result<Vec<MicrophoneInfo>> {
     let _com = Com::start()?;
     let devices = devices()?;
     let mut found = Vec::new();
@@ -116,6 +117,41 @@ fn found() -> Result<Vec<MicrophoneInfo>> {
     Ok(found)
 }
 
+// what heard gets is interleaved left and right samples from -1 to 1
+pub(crate) fn listen(
+    id: &str,
+    mut heard: impl FnMut(&[f32]) + Send + 'static,
+    lost: impl FnOnce() + Send + 'static,
+) -> std::result::Result<Recording, DeviceError> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (opened, answer) = channel();
+    let thread = std::thread::Builder::new()
+        .name("ceri-microphone-in".to_string())
+        .spawn({
+            let (id, stop) = (HSTRING::from(id), stop.clone());
+            move || {
+                if let Err(error) = record(&id, &mut heard, &stop, &opened) {
+                    let _ = opened.send(Err(error));
+                    lost();
+                }
+            }
+        })
+        .map_err(|_| DeviceError::Failed)?;
+    let mut recording = Recording {
+        rate: 0,
+        stop,
+        thread: Some(thread),
+    };
+    match answer.recv() {
+        Ok(Ok(rate)) => {
+            recording.rate = rate;
+            Ok(recording)
+        }
+        Ok(Err(error)) if error.code() == E_ACCESSDENIED => Err(DeviceError::Denied),
+        _ => Err(DeviceError::Failed),
+    }
+}
+
 impl Microphones for DesktopMicrophones {
     fn list(&self) -> Vec<MicrophoneInfo> {
         found().unwrap_or_default()
@@ -125,41 +161,17 @@ impl Microphones for DesktopMicrophones {
         &self,
         id: &str,
         sound: MicrophoneSound,
-    ) -> std::result::Result<Box<dyn MicrophoneInput>, MicrophoneError> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (opened, answer) = channel();
-        let thread = std::thread::Builder::new()
-            .name("ceri-microphone-in".to_string())
-            .spawn({
-                let (id, stop) = (HSTRING::from(id), stop.clone());
-                move || {
-                    if let Err(error) = record(&id, &sound, &stop, &opened) {
-                        let _ = opened.send(Err(error));
-                        sound.lose();
-                    }
-                }
-            })
-            .map_err(|_| MicrophoneError::Failed)?;
-        let mut capture = Capture {
-            rate: 0,
-            stop,
-            thread: Some(thread),
-        };
-        match answer.recv() {
-            Ok(Ok(rate)) => {
-                capture.rate = rate;
-                Ok(Box::new(capture))
-            }
-            Ok(Err(error)) if error.code() == E_ACCESSDENIED => Err(MicrophoneError::Denied),
-            _ => Err(MicrophoneError::Failed),
-        }
+    ) -> std::result::Result<Box<dyn MicrophoneInput>, DeviceError> {
+        let lost = sound.clone();
+        let recording = listen(id, move |samples| sound.write(samples), move || lost.lose())?;
+        Ok(Box::new(recording))
     }
 }
 
 // runs until stopped, or fails when the device does
 fn record(
     id: &HSTRING,
-    sound: &MicrophoneSound,
+    heard: &mut dyn FnMut(&[f32]),
     stop: &AtomicBool,
     opened: &Sender<Result<u32>>,
 ) -> Result<()> {
@@ -201,14 +213,14 @@ fn record(
     while read.is_ok() && !stop.load(Ordering::Acquire) {
         // SAFETY: the event outlives the wait
         unsafe { WaitForSingleObject(event.0, 200) };
-        read = take(&input, sound);
+        read = take(&input, heard);
     }
     // SAFETY: stopping a started client has no preconditions
     let _ = unsafe { client.Stop() };
     read
 }
 
-fn take(input: &IAudioCaptureClient, sound: &MicrophoneSound) -> Result<()> {
+fn take(input: &IAudioCaptureClient, heard: &mut dyn FnMut(&[f32])) -> Result<()> {
     // SAFETY: GetBuffer lends frames of 8 bytes each until ReleaseBuffer takes them back
     unsafe {
         while input.GetNextPacketSize()? > 0 {
@@ -216,9 +228,9 @@ fn take(input: &IAudioCaptureClient, sound: &MicrophoneSound) -> Result<()> {
             input.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
             let samples = 2 * frames as usize;
             if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                sound.write(&vec![0.0; samples]);
+                heard(&vec![0.0; samples]);
             } else {
-                sound.write(std::slice::from_raw_parts(data.cast::<f32>(), samples));
+                heard(std::slice::from_raw_parts(data.cast::<f32>(), samples));
             }
             input.ReleaseBuffer(frames)?;
         }

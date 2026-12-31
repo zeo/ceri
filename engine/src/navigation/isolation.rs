@@ -27,11 +27,21 @@ enum ResourcePolicy {
     CrossOrigin,
 }
 
+// the features the engine holds a page to, each with the origins its Permissions-Policy names
+type Permissions = Arc<[(&'static str, Vec<String>)]>;
+
+const HELD_TO: [&str; 4] = [
+    "camera",
+    "cross-origin-isolated",
+    "geolocation",
+    "microphone",
+];
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ResponsePolicy {
     pub(crate) embedder: Embedder,
     resource: ResourcePolicy,
-    permissions: Option<Arc<[String]>>,
+    permissions: Permissions,
 }
 
 #[derive(Clone, Debug)]
@@ -39,7 +49,7 @@ pub(crate) struct PagePolicy {
     pub(crate) embedder: Embedder,
     pub(crate) isolated: bool,
     pub(crate) cluster: Arc<()>,
-    permissions: Option<Arc<[String]>>,
+    permissions: Permissions,
     site: fn(&str) -> &str,
 }
 
@@ -49,7 +59,7 @@ impl Default for PagePolicy {
             embedder: Embedder::None,
             isolated: false,
             cluster: Arc::new(()),
-            permissions: None,
+            permissions: Permissions::default(),
             site: |host| host,
         }
     }
@@ -140,10 +150,11 @@ pub(crate) fn policy_token(header: &str) -> Option<&str> {
 }
 
 // a comma inside a string belongs to the item, never to the next directive
-fn isolation_permissions(mut field: &str) -> Option<Arc<[String]>> {
-    let mut permission = None;
+fn read_permissions(mut field: &str) -> Option<Permissions> {
+    let mut permissions: Vec<(&'static str, Vec<String>)> = Vec::new();
     loop {
         let (name, rest) = key(field.trim_start_matches([' ', '\t']))?;
+        let held_to = HELD_TO.into_iter().find(|feature| *feature == name);
         let mut origins = Vec::new();
         if let Some(value) = rest.strip_prefix('=') {
             let list = value.starts_with('(');
@@ -157,7 +168,7 @@ fn isolation_permissions(mut field: &str) -> Option<Arc<[String]>> {
                     }
                 }
                 let (item, tail) = bare_item(field)?;
-                if name == "cross-origin-isolated" {
+                if held_to.is_some() {
                     match item {
                         "*" | "self" => origins.push(item.to_owned()),
                         r#""*""# => origins.push("*".to_string()),
@@ -183,19 +194,22 @@ fn isolation_permissions(mut field: &str) -> Option<Arc<[String]>> {
         } else {
             field = rest;
         }
-        if name == "cross-origin-isolated" {
-            permission = Some(Arc::from(origins));
+        // the last of a name counts, as in any structured header
+        if let Some(feature) = held_to {
+            permissions.retain(|(earlier, _)| *earlier != feature);
+            permissions.push((feature, origins));
         }
         field = parameters(field)?.trim_start_matches([' ', '\t']);
         if field.is_empty() {
-            return permission;
+            return Some(permissions.into());
         }
         field = field.strip_prefix(',')?;
     }
 }
 
-fn permits(list: Option<&[String]>, own: &str, target: &str) -> bool {
-    list.is_none_or(|origins| {
+fn permits(permissions: &Permissions, feature: &str, own: &str, target: &str) -> bool {
+    let list = permissions.iter().find(|(name, _)| *name == feature);
+    list.is_none_or(|(_, origins)| {
         origins.iter().any(|entry| {
             if entry == "*" || entry == target || (entry == "self" && target == own) {
                 return true;
@@ -259,7 +273,8 @@ impl ResponsePolicy {
     pub(crate) fn from_headers(headers: &BTreeMap<String, String>) -> Self {
         let permissions = headers
             .get("permissions-policy")
-            .and_then(|value| isolation_permissions(value));
+            .and_then(|value| read_permissions(value))
+            .unwrap_or_default();
         Self {
             embedder: Embedder::from_headers(headers),
             resource: ResourcePolicy::from_headers(headers),
@@ -274,7 +289,12 @@ impl ResponsePolicy {
             isolated: isolated
                 && secure
                 && self.embedder != Embedder::None
-                && permits(self.permissions.as_deref(), url.origin(), url.origin()),
+                && permits(
+                    &self.permissions,
+                    "cross-origin-isolated",
+                    url.origin(),
+                    url.origin(),
+                ),
             embedder: if secure {
                 self.embedder
             } else {
@@ -321,7 +341,12 @@ impl PagePolicy {
     }
 
     pub(crate) fn delegates_to(&self, own: &str, target: &str) -> bool {
-        self.isolated && permits(self.permissions.as_deref(), own, target)
+        self.isolated && self.permits("cross-origin-isolated", own, target)
+    }
+
+    // whether the page's own policy leaves a feature to pages of the target origin
+    pub(crate) fn permits(&self, feature: &str, own: &str, target: &str) -> bool {
+        permits(&self.permissions, feature, own, target)
     }
 
     pub(crate) fn omit_credentials(&self, page: &AppUrl, request: &ResourceRequest) -> bool {
