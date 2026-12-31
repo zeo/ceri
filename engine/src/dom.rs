@@ -3022,6 +3022,17 @@ impl Document {
         (self.frame_policies.get(&self.root.get())).unwrap_or(&self.content_security_policy)
     }
 
+    // the policy of the document whose root this is, the page's own or a frame's
+    pub(crate) fn policies_at(&self, root: NodeId) -> &Rc<crate::csp::Policies> {
+        (self.frame_policies.get(&root)).unwrap_or(&self.content_security_policy)
+    }
+
+    // whether a base element may move the references of a document to this address
+    pub(crate) fn permits_base(&self, root: NodeId, url: &str) -> bool {
+        let policies = self.policies_at(root);
+        policies.permits(policies.url(crate::csp::Directive::BaseUri, url, Default::default()))
+    }
+
     // the policy for a freshly parsed document, which drops the style attributes it refuses
     pub(crate) fn set_content_security_policy(&mut self, policies: Rc<crate::csp::Policies>) {
         self.blocked_styles.clear();

@@ -142,7 +142,7 @@ pub(super) struct FrameWindow {
     // made when something first needs it, as it costs the page its compiled code
     pub(super) realm: Option<u16>,
     scripts: bool,
-    parent: Option<NodeId>,
+    pub(super) parent: Option<NodeId>,
     progress: FrameProgress,
     firing_load: bool,
     mute_load: bool,
@@ -475,26 +475,14 @@ impl ScriptRuntime {
 
     fn frame_source(&self, owner: NodeId) -> FrameSource {
         let document = self.document.borrow();
-        let inherited = self
-            .frame_of_node(owner)
-            .map(|parent| self.frame_windows[&parent].link.sandbox())
-            .unwrap_or_default();
-        let allows = |flag: &str| {
-            document.attribute(owner, "sandbox").is_none_or(|tokens| {
-                tokens
-                    .split_ascii_whitespace()
-                    .any(|token| token.eq_ignore_ascii_case(flag))
-            })
-        };
-        let sandboxed = !allows("allow-same-origin");
-        let scripts = inherited.scripts && allows("allow-scripts");
-        let sandbox = Sandbox {
-            scripts,
-            forms: inherited.forms && allows("allow-forms"),
-            popups: inherited.popups && allows("allow-popups"),
-            top: inherited.top && allows("allow-top-navigation"),
-            top_by_user: inherited.top_by_user && allows("allow-top-navigation-by-user-activation"),
-        };
+        let inherited = self.frame_of_node(owner).map_or_else(
+            || self.link.sandbox(),
+            |parent| self.frame_windows[&parent].link.sandbox(),
+        );
+        let sandbox = (document.attribute(owner, "sandbox"))
+            .map_or_else(Sandbox::default, Sandbox::of)
+            .within(inherited);
+        let sandboxed = !sandbox.origin;
         let srcdoc = document
             .element(owner)
             .filter(|el| el.name == "iframe")
@@ -546,7 +534,7 @@ impl ScriptRuntime {
             request,
             sandboxed,
             opaque: sandboxed || foreign,
-            scripts,
+            scripts: sandbox.scripts,
             sandbox,
             referrer: Referrer::new(referrer, None),
         }
@@ -701,9 +689,11 @@ impl ScriptRuntime {
                 } else {
                     self.load_frame_page(owner, &(*request).led_from(&referrer))
                 };
-                if let Some(page) =
-                    page.take_if(|page| page.url.origin() != self.location.borrow().origin())
-                {
+                let own = page.as_ref().map(FramePage::sandbox).unwrap_or_default();
+                if let Some(page) = page.take_if(|page| {
+                    page.url.origin() != self.location.borrow().origin()
+                        || self.web_mode && !own.origin
+                }) {
                     let referrer = if page.url.origin() == asked {
                         referrer
                     } else {
@@ -711,6 +701,8 @@ impl ScriptRuntime {
                     };
                     return self.install_foreign(owner, source, page, referrer, observation);
                 }
+                source.sandbox = own.within(source.sandbox);
+                source.scripts = source.sandbox.runs_scripts();
                 source.opaque = page.is_none();
                 if source.opaque
                     && let Some(mut pending) = observation.take()
@@ -787,12 +779,14 @@ impl ScriptRuntime {
             true => around,
             false => Encoding::of_locale(&self.locale),
         };
+        let guard = policies.guard(Directive::Frame, Initiator::default());
         let loaded = crate::navigation::load_frame_page(
             &resources,
             self.resource_provider.clone().as_deref(),
-            self.web_mode,
+            self.cors_page().as_deref(),
             &request
                 .clone()
+                .guarded(guard.clone())
                 .framed_by(link.origins())
                 .with_frame_context(link.frame_context()),
             &fallback,
@@ -805,9 +799,10 @@ impl ScriptRuntime {
             }
         };
         let within = page.url.origin() == parent.origin() || self.web_mode && page.url.is_web();
-        if !within || !self.permits(allowed(&page.url)) {
+        if !within {
             return None;
         }
+        self.frame_windows[&owner].link.hold_to(guard);
         if let Err(refused) = link.admits(&page) {
             self.report(refused);
             return None;
@@ -945,6 +940,8 @@ impl ScriptRuntime {
         let mut source = self.frame_source(owner);
         source.srcdoc = None;
         source.opaque = source.sandboxed;
+        source.sandbox = page.sandbox().within(source.sandbox);
+        source.scripts = source.sandbox.runs_scripts();
         source.referrer = Referrer::new(referrer, page.referrer_policy.as_deref());
         let page = (!source.opaque).then_some(page);
         self.install_frame(owner, source, page, true, observation)
@@ -1143,6 +1140,7 @@ impl ScriptRuntime {
             self.schedule_native_task(Native::Frame(FrameMethod::Load(owner, id)));
         }
         self.document.borrow_mut().frame_hosts.insert(owner);
+        let root = document.as_ref().map(|root| root.id);
         let markup_scripts = document
             .as_ref()
             .map(|root| self.markup_scripts(root.id))
@@ -1198,6 +1196,10 @@ impl ScriptRuntime {
                 .object
                 .borrow_mut()
                 .set_prototype(Some(prototype));
+        }
+        // its scripts are held to it from the first, before anything lays the frame out
+        if let Some(root) = root {
+            self.settle_frame_policy(owner, root, &mut Some(vec![String::new()]));
         }
         if !retained {
             self.name_frames(parent);
@@ -1968,12 +1970,23 @@ impl ScriptRuntime {
         };
         let document = self.document.borrow();
         let root = document.shadow_including_root(node);
-        let served = self.frame_policy(owner).map(String::from);
-        let written = document.meta_policies_of(root);
-        for policy in served.into_iter().chain(written) {
-            Rc::make_mut(&mut policies).add(&policy);
+        if let Some(served) = self.frame_policy(owner) {
+            Rc::make_mut(&mut policies).add(served);
+        }
+        for policy in document.meta_policies_of(root) {
+            Rc::make_mut(&mut policies).add_written(&policy);
         }
         policies
+    }
+
+    // the policies what a frame's elements load has to pass, or the page's own
+    pub(super) fn policies_in(&self, frame: Option<NodeId>) -> Rc<crate::csp::Policies> {
+        let root = (frame.and_then(|owner| self.frame_windows.get(&owner)))
+            .and_then(|frame| Some(frame.document.as_ref()?.id));
+        match root {
+            Some(root) => self.script_policies(root),
+            None => self.content_security_policy(),
+        }
     }
 
     pub(super) fn frame_target_of_root(&self, root: NodeId) -> Option<u32> {

@@ -82,6 +82,11 @@ impl Browser {
         Ok(done)
     }
 
+    // whether the page is of the origin its address names, which a sandbox can take from it
+    pub fn has_own_origin(&self) -> bool {
+        (self.page.as_ref()).is_some_and(|page| page.runtime.window_link().sandbox().origin)
+    }
+
     // changes whenever the fields of a page, or the one in use, may be others
     pub(crate) fn login_stamp(&self) -> Option<LoginStamp> {
         let page = self.page.as_ref()?;

@@ -6,6 +6,7 @@ use super::{
     UserPreferences,
 };
 use crate::font::{WebFaces, WebFontFetcher, WebFontSender};
+use crate::script::remote::Sandbox;
 use crate::script::window_pairs::OpenerPolicy;
 use std::time::{Duration, Instant};
 
@@ -170,6 +171,11 @@ impl Browser {
         self.fonts.set_web_font_sender(around.font_sender);
         if let Some(url) = &around.url {
             self.show_to_windows(url, around.opener_policy);
+        }
+        if let Some(page) = &self.page {
+            let document = page.document.borrow();
+            let sandbox = Sandbox::asked_by(document.content_security_policy());
+            page.runtime.window_link().narrow(sandbox);
         }
         self.current_url = around.url;
         self.current_document_id = Some(document_id);

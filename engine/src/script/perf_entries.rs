@@ -592,7 +592,7 @@ impl ScriptRuntime {
                 when(load.timed && load.status != 0, *answered)
             }
             "transferSize" => when(load.timed && load.status != 0, size + HEADER_BYTES),
-            "encodedBodySize" | "decodedBodySize" => when(load.readable, size),
+            "encodedBodySize" | "decodedBodySize" => when(load.readable || load.timed, size),
             "responseStatus" => when(load.readable, f64::from(load.status)),
             _ => Value::Number(0.0),
         }

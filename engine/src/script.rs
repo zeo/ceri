@@ -41,6 +41,7 @@ mod crypto_keys;
 mod extension_fetch;
 pub(crate) use ast::ImportKind;
 pub(crate) mod cors;
+pub(crate) use cors::Route;
 mod cssom;
 mod curve25519;
 mod custom;
@@ -2179,8 +2180,8 @@ pub struct ScriptRuntime {
     // the documents and nodes an XML parser or an XML document's methods made
     xml_documents: xml::XmlDocuments,
     xml_nodes: xml::XmlNodes,
-    // image URLs loaded for a crossorigin element, and whether the response let this origin in
-    cors_images: HashMap<String, bool>,
+    // the addresses of held pictures whose pixels the page may read
+    readable_images: RefCell<HashSet<String>>,
     // what has been written to each document a script made and opened, until it is closed
     document_writes: HashMap<NodeId, String>,
     frame_script: Option<frames::FrameScript>,
@@ -2401,11 +2402,11 @@ pub(crate) fn load_as_page(
     resources: &ResourceBundle,
     provider: Option<&dyn ResourceProvider>,
     request: &ResourceRequest,
-    page: Option<&str>,
+    route: &mut Route,
     mode: &'static str,
     credentials: &'static str,
 ) -> Result<Option<(AppUrl, Resource)>, ScriptError> {
-    let mut web = page.map(|page| {
+    let mut web = route.page().map(|page| {
         cors::WebFetch::new(
             page.to_string(),
             &cors::RequestPolicy {
@@ -2416,7 +2417,7 @@ pub(crate) fn load_as_page(
             cors::Preflights::default(),
         )
     });
-    resolve_runtime_request(resources, provider, request, web.as_mut())
+    resolve_runtime_request(resources, provider, request, web.as_mut(), route)
 }
 
 // the request load_as_page makes first, to send for its answer early
@@ -2447,6 +2448,7 @@ fn resolve_runtime_resource(
         provider,
         &ResourceRequest::get(url.clone()).with_destination(destination),
         None,
+        &mut Route::default(),
     )
     .map(|found| found.map(|(_, resource)| resource))
 }
@@ -2459,6 +2461,7 @@ fn resolve_runtime_request(
     provider: Option<&dyn ResourceProvider>,
     request: &ResourceRequest,
     web: Option<&mut cors::WebFetch>,
+    route: &mut Route,
 ) -> Result<Option<(AppUrl, Resource)>, ScriptError> {
     if request.url().is_custom_origin() {
         let sent = crate::netlog::send();
@@ -2469,6 +2472,7 @@ fn resolve_runtime_request(
             FetchRedirectMode::Follow,
             web,
             None,
+            route,
         );
         crate::netlog::record(sent, request, None, || match &resolved {
             Ok(Some(resolved)) => Ok(crate::netlog::Reply::resource(
@@ -2516,6 +2520,7 @@ fn resolve_runtime_response_with_redirects(
     redirect_mode: FetchRedirectMode,
     mut web: Option<&mut cors::WebFetch>,
     access: Option<&extension_fetch::Access<'_>>,
+    route: &mut Route,
 ) -> Result<Option<ResolvedRuntimeResponse>, ScriptError> {
     let _profile = crate::profile::scope(FETCH_IN_PLACE);
     let mut request = request.clone();
@@ -2525,6 +2530,7 @@ fn resolve_runtime_response_with_redirects(
             Some(check) => check(request.url()).map_err(runtime_error)?,
             None => false,
         };
+        route.go_to(request.url());
         if let Some(web) = web.as_deref_mut() {
             request = web.prepare(request, provider, permitted)?;
         }
@@ -2557,6 +2563,10 @@ fn resolve_runtime_response_with_redirects(
         let Some(response) = response else {
             return Ok(None);
         };
+        if let Some(target) = response.extension_target() {
+            route.go_to(target);
+        }
+        route.answered(response.headers());
         if let Some(target) = response.extension_target() {
             if !request.accepts_extension_target() {
                 return Err(runtime_error("Invalid extension redirect"));
@@ -2621,6 +2631,7 @@ fn resolve_runtime_response_with_redirects(
             .url()
             .resolve(location)
             .map_err(|error| runtime_error(error.to_string()))?;
+        request.may_go_on_to(&target).map_err(runtime_error)?;
         if let Some(web) = web.as_deref_mut() {
             web.redirect(request.url(), &target);
         }
@@ -3062,6 +3073,8 @@ pub(crate) enum NavigationRequest {
         reference: String,
         replace_history: bool,
         state: HistoryState,
+        // of a form, the policy that says where it may be sent
+        guard: Option<crate::csp::Guard>,
     },
     Submit {
         request: Box<ResourceRequest>,
@@ -3816,7 +3829,7 @@ impl ScriptRuntime {
             nonces: HashMap::default(),
             xml_documents: HashMap::default(),
             xml_nodes: HashMap::default(),
-            cors_images: HashMap::default(),
+            readable_images: RefCell::default(),
             document_writes: HashMap::default(),
             frame_script: None,
             written_scripts: Vec::new(),
@@ -5461,22 +5474,23 @@ impl ScriptRuntime {
         }
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
-        let page = self.cors_page();
+        let mut route = Route::new(self.cors_page().as_deref());
         let started = Instant::now();
         let loaded = load_as_page(
             &resources,
             provider.as_deref(),
             &ResourceRequest::get(url.clone())
                 .with_destination(ResourceDestination::Script)
-                .referred_by((Some(Box::new(base_url)), "")),
-            page.as_deref(),
+                .referred_by((Some(Box::new(base_url)), ""))
+                .guarded(policies.guard(Directive::ScriptElem, Initiator::default())),
+            &mut route,
             "cors",
             "same-origin",
         );
         let found = loaded
             .as_ref()
             .map(|found| found.as_ref().map(|(_, found)| found));
-        resources.note_found(started, page.as_deref(), &url, "script", found);
+        resources.note_found(started, (&route, true), &url, "script", found);
         let (response_url, resource) =
             loaded?.ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
         if response_url.is_local() && import_type.is_some() {
@@ -7356,6 +7370,7 @@ impl ScriptRuntime {
             reference,
             replace_history,
             state,
+            guard: None,
         });
         Ok(())
     }
@@ -7476,6 +7491,9 @@ impl ScriptRuntime {
     }
 
     fn open_in_tab(&mut self, reference: String, background: bool, frame: Option<NodeId>) {
+        if !self.may_open_windows(frame) {
+            return;
+        }
         self.queue_navigation(NavigationRequest::Open {
             reference,
             background,
@@ -9440,16 +9458,17 @@ impl ScriptRuntime {
         let address = crate::weburl::Url::parse(&self.location.borrow().to_string(), None)?;
         let base = {
             let document = self.document.borrow();
-            document.descendants(document.root()).find_map(|node| {
-                let element = document
-                    .element(node)
-                    .filter(|element| element.name == "base")?;
-                element.attr("href").map(String::from)
-            })
+            (document.descendants(document.root()))
+                .find_map(|node| {
+                    let element = document
+                        .element(node)
+                        .filter(|element| element.name == "base")?;
+                    element.attr("href").map(String::from)
+                })
+                .and_then(|href| crate::weburl::Url::parse(&href, Some(&address)))
+                .filter(|base| document.permits_base(document.root(), &base.to_string()))
         };
-        let base = base
-            .and_then(|href| crate::weburl::Url::parse(&href, Some(&address)))
-            .unwrap_or(address);
+        let base = base.unwrap_or(address);
         let encoding = {
             let document = self.document.borrow();
             document.encoding(document.root())
@@ -11976,6 +11995,9 @@ impl ScriptRuntime {
     }
 
     fn submit_form(&mut self, node: NodeId, submitter: Option<NodeId>) -> Result<(), ScriptError> {
+        if !self.may_submit(node) {
+            return Ok(());
+        }
         // the button that submits the form can speak for it
         let (method, enctype, action) = {
             let document = self.document.borrow();
@@ -12039,6 +12061,16 @@ impl ScriptRuntime {
             .written_in(written_in)
             .resolve(&action)
             .map_err(|error| runtime_error(error.to_string()))?;
+        let policies = self.script_policies(node);
+        let check = policies.url(
+            Directive::FormAction,
+            &url.to_string(),
+            Initiator::default(),
+        );
+        if !self.permits(check) || apart.is_none() && !self.may_leave_frame(node, frame) {
+            return Ok(());
+        }
+        let guard = policies.guard(Directive::FormAction, Initiator::default());
         let pairs = form_data
             .borrow()
             .pairs
@@ -12061,18 +12093,26 @@ impl ScriptRuntime {
                 url.with_query_fragment(query, url.fragment().to_string())
             };
             if let Some(link) = apart {
-                return self.navigate_link(&link, &url.to_string());
+                return self.navigate_link(&link, &url.to_string(), self.frame_around(node));
             }
             if let Some(owner) = frame {
                 let referrer = self.referrer_to(Some(node), Some(&url));
                 self.request_frame(
                     owner,
-                    frames::FrameLoad::Page(Box::new(ResourceRequest::get(url)), referrer),
+                    frames::FrameLoad::Page(
+                        Box::new(ResourceRequest::get(url).guarded(guard)),
+                        referrer,
+                    ),
                 );
                 return Ok(());
             }
             self.navigation.next.source = Some(submitter.unwrap_or(node));
             self.request_location_navigation(url.to_string(), false)?;
+            if let Some(NavigationRequest::Navigate { guard: held, .. }) =
+                &mut self.pending_navigation
+            {
+                *held = guard;
+            }
         } else {
             let (body, content_type) = match enctype.as_str() {
                 "application/x-www-form-urlencoded" => (
@@ -12088,7 +12128,8 @@ impl ScriptRuntime {
             let mut headers = BTreeMap::new();
             headers.insert("content-type".to_string(), content_type);
             let request = ResourceRequest::new(url.clone(), "POST", headers, body)
-                .map_err(|error| runtime_error(error.to_string()))?;
+                .map_err(|error| runtime_error(error.to_string()))?
+                .guarded(guard);
             let referrer = self.referrer_to(Some(node), Some(&url));
             if let Some(owner) = frame {
                 self.request_frame(owner, frames::FrameLoad::Page(Box::new(request), referrer));
@@ -12618,7 +12659,9 @@ impl ScriptRuntime {
                     Some(message) => self.coerce_string(message.clone())?,
                     None => String::new(),
                 };
-                let Some(dialogs) = self.script_dialogs.clone() else {
+                let sandbox = self.sandbox_in(self.script_frame());
+                let shown = self.unless_sandboxed(sandbox.modals, "a dialog", "allow-modals");
+                let Some(dialogs) = self.script_dialogs.clone().filter(|_| shown) else {
                     return Ok(match kind {
                         Builtin::WindowConfirm => Value::Bool(false),
                         Builtin::WindowPrompt => Value::Null,
@@ -12655,6 +12698,10 @@ impl ScriptRuntime {
             }
             Builtin::WindowPrint => {
                 if self.worker_sender.is_some() || self.printing {
+                    return Ok(Value::Undefined);
+                }
+                let sandbox = self.sandbox_in(self.script_frame());
+                if !self.unless_sandboxed(sandbox.modals, "printing", "allow-modals") {
                     return Ok(Value::Undefined);
                 }
                 self.printing = true;
@@ -13486,7 +13533,7 @@ impl ScriptRuntime {
                 &arguments,
                 Directive::Connect,
                 "Fetch",
-                false,
+                None,
                 Some(netfetch::Asker::Page),
             ))),
             Builtin::CryptoGetRandomValues => {
@@ -14832,10 +14879,9 @@ impl ScriptRuntime {
         arguments: &[Value],
         destination: Directive,
         kind: &'static str,
-        // sends the page's origin to another origin, as a cors request does
-        cors: bool,
+        crossorigin: Option<&'static str>,
     ) -> PromiseHandle {
-        self.fetch_for(arguments, destination, kind, cors, None)
+        self.fetch_for(arguments, destination, kind, crossorigin, None)
     }
 
     // with someone to answer, a page on the open web goes on while the request is out and the
@@ -14845,7 +14891,8 @@ impl ScriptRuntime {
         arguments: &[Value],
         destination: Directive,
         kind: &'static str,
-        cors: bool,
+        // for what an element shows, the credentials mode it asks for with cors
+        crossorigin: Option<&'static str>,
         asker: Option<netfetch::Asker>,
     ) -> PromiseHandle {
         let input = arguments
@@ -14909,7 +14956,7 @@ impl ScriptRuntime {
                 return self.rejected_promise("Failed to fetch");
             }
         }
-        let options = match parse_fetch_options(
+        let mut options = match parse_fetch_options(
             arguments.get(1),
             request_input.as_ref(),
             self.script_base().as_ref(),
@@ -14946,18 +14993,22 @@ impl ScriptRuntime {
         } else {
             url
         };
+        if destination != Directive::Connect {
+            options.policy = options.policy.for_element(crossorigin);
+        }
         // a page opened from disk loads the files it refers to and reads none of them
         if url.is_local() && destination == Directive::Connect {
             return self.rejected_promise("Failed to fetch");
         }
-        let mut headers = options.headers;
-        let origin = self.location.borrow().origin().to_string();
-        if cors && self.web_mode && url.origin() != origin {
-            headers.insert("origin".to_string(), origin);
-        }
-        let request = match ResourceRequest::new(url.clone(), options.method, headers, options.body)
-        {
+        let policies = self.content_security_policy();
+        let request = match ResourceRequest::new(
+            url.clone(),
+            options.method,
+            options.headers,
+            options.body,
+        ) {
             Ok(request) => request
+                .guarded(policies.guard(destination, Initiator::default()))
                 .with_destination(destination.into())
                 .with_cache_mode(options.policy.cache.clone())
                 .referred_by(self.fetch_referral(&options.policy))
@@ -14991,16 +15042,17 @@ impl ScriptRuntime {
         if self.resources.is_none() && self.resource_provider.is_none() {
             return self.rejected_promise("fetch is unavailable without a resource bundle");
         }
-        let mut web = self
-            .cors_page()
-            .filter(|_| destination == Directive::Connect)
-            .map(|page| cors::WebFetch::new(page, &options.policy, self.preflights.clone()));
+        let page = self.cors_page();
+        let route = Route::new(page.as_deref());
+        let web =
+            page.map(|page| cors::WebFetch::new(page, &options.policy, self.preflights.clone()));
         let resources = self.resources.clone().unwrap_or_default();
         let sending = netfetch::Sending {
             resources,
             request: request.clone(),
             redirect: options.policy.redirect,
-            web: web.take(),
+            web,
+            route,
             kind,
         };
         let asked = netfetch::Asked {
@@ -15039,32 +15091,24 @@ impl ScriptRuntime {
         let netfetch::Answered {
             resolved,
             web,
+            route,
             started,
             ended,
         } = answered;
         let mut load = Load::begun(started, request.url().to_string(), initiator_of(kind));
         load.answered = ended;
         load.ended = ended;
-        let shared = match &resolved {
+        match &resolved {
             Ok(Some(found)) => {
                 let response = &found.response;
                 load.status = response.status();
                 load.mime_type = response.mime_type().to_string();
                 load.size = response.body().len();
-                response.headers().get("timing-allow-origin").cloned()
             }
-            Ok(None) => {
-                load.status = 404;
-                None
-            }
-            Err(_) => None,
-        };
-        let page = self.cors_page();
-        let own = page
-            .as_deref()
-            .is_none_or(|page| page == request.url().origin());
-        load.readable = own || policy.mode != "no-cors";
-        load.timed = own || timing_allowed(shared.as_deref(), page.as_deref());
+            Ok(None) => load.status = 404,
+            Err(_) => {}
+        }
+        route.describe(&mut load, policy.mode == "cors");
         self.note_load(load);
         let head = request.method() == "HEAD";
         let response = match resolved {
@@ -15090,21 +15134,27 @@ impl ScriptRuntime {
             }
             Err(error) => return Err(error.message),
         };
+        let manual = matches!(policy.redirect, FetchRedirectMode::Manual);
+        // whether the digest fits would tell the page what is in an answer it can't read
+        let hidden =
+            (web.as_ref()).is_some_and(|web| web.hides(response.response.status(), manual));
         if !policy.integrity.is_empty()
-            && !cors::integrity_holds(&policy.integrity, response.response.body())
+            && (hidden || !cors::integrity_holds(&policy.integrity, response.response.body()))
         {
             self.report(cors::integrity_failure(&response.url));
             return Err("Failed to fetch".to_string());
         }
-        if let Some(web) = &web {
-            let manual = matches!(policy.redirect, FetchRedirectMode::Manual);
+        if let Some(web) = &web
+            && request.destination() == ResourceDestination::Fetch
+        {
             return Ok(web.filter(response, manual).value(head));
         }
-        let cross_origin = self.web_mode
-            && self
-                .base_url
-                .as_ref()
-                .is_some_and(|base| response.url.origin() != base.origin());
+        // an element shows what it got, and the page learns only through it what is inside
+        let tainting = match &web {
+            Some(_) if policy.mode == "no-cors" && response.url.is_local() => "opaque",
+            Some(web) => web.tainting(),
+            None => "basic",
+        };
         Ok(Value::Response(Rc::new(response_data(
             response.url.to_string(),
             response.response.status(),
@@ -15114,7 +15164,7 @@ impl ScriptRuntime {
             (!head).then(|| response.response.into_body()),
             ResponseMetadata {
                 redirected: response.redirected,
-                response_type: if cross_origin { "cors" } else { "basic" }.to_string(),
+                response_type: tainting.to_string(),
             },
         ))))
     }
@@ -20611,7 +20661,7 @@ impl ScriptRuntime {
             nonces: _,
             xml_documents: _,
             xml_nodes: _,
-            cors_images: _,
+            readable_images: _,
             document_writes: _,
             frame_script: _,
             written_scripts: _,

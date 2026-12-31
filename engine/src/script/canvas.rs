@@ -4436,9 +4436,9 @@ impl ScriptRuntime {
         }
     }
 
-    // whether drawing the element leaves a canvas unreadable: a tainted canvas does, and so
-    // does an image or a video of another origin that was not asked for with cors, which
-    // only the app's own files answer
+    // whether drawing the element leaves a canvas unreadable: a tainted canvas does, and so does
+    // an image or a video that came by way of another origin without cors. in an app the address
+    // tells, as only its own files answer with cors
     pub(super) fn taints_canvas(&self, node: NodeId) -> bool {
         if let Some(context) = self.canvas_contexts.get(&node) {
             return context.borrow().tainted;
@@ -4449,6 +4449,9 @@ impl ScriptRuntime {
         // its pictures are black while the canvas behind them is unreadable
         if self.plays_stream(node) {
             return false;
+        }
+        if self.web_mode {
+            return self.image_unreadable(node) || self.media_unreadable(node);
         }
         let document = self.document.borrow();
         let chosen = self
@@ -4481,10 +4484,9 @@ impl ScriptRuntime {
             return false;
         };
         let origin = url.origin();
-        let cors_allowed = self.image_passed_cors(node);
         origin != location.origin()
             && !(document.attribute(node, "crossorigin").is_some()
-                && (origin == crate::navigation::FILES_ORIGIN || cors_allowed))
+                && origin == crate::navigation::FILES_ORIGIN)
     }
 
     // the WebIDL long conversion getImageData and putImageData take their coordinates through

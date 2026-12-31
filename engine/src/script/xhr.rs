@@ -320,7 +320,7 @@ impl ScriptRuntime {
             &[url, plain_object(init)],
             crate::csp::Directive::Connect,
             "XHR",
-            false,
+            None,
             asker,
         );
         let answer = match &promise.borrow().outcome {

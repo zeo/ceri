@@ -457,6 +457,36 @@ impl ScriptRuntime {
     // page may not read; a link that asks with crossorigin only loads what its server lets the
     // page read, and so does the app's own files origin
     fn loads_across_origins(&self, node: NodeId) -> bool {
+        self.asks_across_origins(node)
+            || self.document.borrow().cssom_rules(node).is_none()
+                && self
+                    .loaded_sheet(node, |sheet| sheet.closed)
+                    .unwrap_or(false)
+    }
+
+    // reads what the sheet of a link loaded as
+    fn loaded_sheet<T>(
+        &self,
+        node: NodeId,
+        read: impl FnOnce(&crate::navigation::SheetText) -> T,
+    ) -> Option<T> {
+        self.refresh_stylesheet();
+        let document = self.document.borrow();
+        let href = document.attribute(node, "href")?;
+        let asks = cors::ElementLoad::of(&document, node);
+        let inputs = self.layout_inputs.as_ref()?.borrow();
+        let (_, sheet) = inputs
+            .sheets
+            .iter()
+            .find(|((_, source, _, _, asked, _), _)| {
+                *asked == asks
+                    && matches!(source, crate::dom::StylesheetSource::External(reference)
+                    if reference == href)
+            })?;
+        Some(read(sheet))
+    }
+
+    fn asks_across_origins(&self, node: NodeId) -> bool {
         let document = self.document.borrow();
         let Some(element) = document.element(node).filter(|el| el.name == "link") else {
             return false;
@@ -533,26 +563,14 @@ impl ScriptRuntime {
                 if let Some(rules) = self.document.borrow().cssom_rules(node) {
                     return read(rules);
                 }
-                let href = {
+                {
                     let document = self.document.borrow();
-                    match document.element(node) {
-                        Some(element) if element.name == "link" => element.attr("href"),
-                        _ => return read(&split_rules(&document.text_content(node))),
+                    if document.element(node).is_none_or(|el| el.name != "link") {
+                        return read(&split_rules(&document.text_content(node)));
                     }
-                    .map(str::to_string)
-                };
-                // a link's rules are the text its stylesheet loaded as
-                self.refresh_stylesheet();
-                let asks = cors::ElementLoad::of(&self.document.borrow(), node);
-                let inputs = self.layout_inputs.as_ref().map(|inputs| inputs.borrow());
-                let loaded = inputs.iter().flat_map(|inputs| &inputs.sheets).find(
-                    |((_, source, _, _, asked, _), _)| {
-                        *asked == asks
-                            && matches!(source, crate::dom::StylesheetSource::External(reference)
-                                if Some(reference) == href.as_ref())
-                    },
-                );
-                read(&loaded.map_or_else(Vec::new, |(_, text)| split_rules(text)))
+                }
+                let rules = self.loaded_sheet(node, |sheet| split_rules(sheet.rules()));
+                read(&rules.unwrap_or_default())
             }
             None => read(&state.rules.borrow()),
         }

@@ -376,7 +376,15 @@ impl StreamWindow<'_> {
     }
 }
 
-type Pieces = (Arc<dyn ResourceProvider + Send + Sync>, crate::navigation::Referral);
+// what the pieces of a file are asked for with, as its first one was
+struct Pieces {
+    provider: Arc<dyn ResourceProvider + Send + Sync>,
+    referral: crate::navigation::Referral,
+    page: Option<String>,
+    policy: cors::RequestPolicy,
+    preflights: cors::Preflights,
+    guard: Option<crate::csp::Guard>,
+}
 
 struct MediaElement {
     // runs of the load algorithm; a task queued for an older one does nothing
@@ -1883,7 +1891,7 @@ impl ScriptRuntime {
             Some(url) => match self.held_media(url, None) {
                 Some(held) => held,
                 None => {
-                    let pieces = self.pieces_of(url);
+                    let pieces = self.pieces_of(node, url);
                     let first = pieces.is_some().then_some(0..remote::PIECE);
                     self.media.elements.get_mut(&node).expect("loading").pieces = pieces;
                     let answer = self.fetch_media(node, url, first.as_ref(), false);
@@ -1935,10 +1943,24 @@ impl ScriptRuntime {
     }
 
     // what sends for the pieces of a file, where the page's requests run on other threads
-    fn pieces_of(&self, url: &str) -> Option<Pieces> {
+    fn pieces_of(&self, node: NodeId, url: &str) -> Option<Pieces> {
         let web = url.starts_with("https://") || url.starts_with("http://");
-        let provider = self.provider_in(self.script_frame()).filter(|_| web && self.web_mode)?;
-        Some((provider.shared()?, self.fetch_referral(&cors::RequestPolicy::default())))
+        let provider = self
+            .provider_in(self.script_frame())
+            .filter(|_| web && self.web_mode)?;
+        let crossorigin = cors::crossorigin(&self.document.borrow(), node);
+        let policy = cors::RequestPolicy::default().for_element(crossorigin);
+        Some(Pieces {
+            provider: provider.shared()?,
+            referral: self.fetch_referral(&policy),
+            page: self.cors_page(),
+            policy,
+            preflights: self.preflights.clone(),
+            guard: (self.content_security_policy()).guard(
+                crate::csp::Directive::Media,
+                crate::csp::Initiator::default(),
+            ),
+        })
     }
 
     // the source behind the answer to a request for a file's first piece, or none where the
@@ -1946,7 +1968,7 @@ impl ScriptRuntime {
     fn first_piece(
         &self,
         outcome: &PromiseOutcome,
-        (provider, referral): Pieces,
+        pieces: Pieces,
     ) -> Option<(String, MediaSource)> {
         use crate::video::HttpContentRange::Satisfied;
         let PromiseOutcome::Fulfilled(Value::Response(response)) = outcome else {
@@ -1955,8 +1977,16 @@ impl ScriptRuntime {
         if response.status != 206 {
             return media_answer(outcome, None);
         }
-        let range = response.headers.borrow().values.get("content-range").cloned()?;
-        let Ok(Satisfied { start: 0, total, .. }) = MediaSource::parse_content_range(&range) else {
+        let range = response
+            .headers
+            .borrow()
+            .values
+            .get("content-range")
+            .cloned()?;
+        let Ok(Satisfied {
+            start: 0, total, ..
+        }) = MediaSource::parse_content_range(&range)
+        else {
             return None;
         };
         let total = usize::try_from(total?).ok()?;
@@ -1968,29 +1998,40 @@ impl ScriptRuntime {
             return None;
         }
         let url = AppUrl::parse_web(&response.url).ok()?;
+        let came = response.response_type.clone();
         let fetch = move |range: std::ops::Range<usize>| {
             let bytes = format!("bytes={}-{}", range.start, range.end - 1);
             let headers = BTreeMap::from([("range".to_string(), bytes)]);
             let request = ResourceRequest::new(url.clone(), "GET", headers, Vec::<u8>::new())
                 .ok()?
                 .with_destination(ResourceDestination::Media)
-                .referred_by(referral.clone())
+                .referred_by(pieces.referral.clone())
+                .guarded(pieces.guard.clone())
                 .accepting("*/*");
+            let page = pieces.page.clone();
             let sending = netfetch::Sending {
                 resources: ResourceBundle::default(),
                 request,
                 redirect: FetchRedirectMode::Follow,
-                web: None,
+                route: Route::new(page.as_deref()),
+                web: page.map(|page| {
+                    cors::WebFetch::new(page, &pieces.policy, pieces.preflights.clone())
+                }),
                 kind: "Media",
             };
-            let answer = sending.send(Some(&*provider)).resolved.ok()??;
-            // a piece of another origin's file is not to pass for one of this
-            if answer.url.origin() != url.origin() {
+            let answered = sending.send(Some(&*pieces.provider));
+            // one that came by another way may be another site's, for the page to read as its own
+            let way = (answered.web.as_ref()).map_or("basic", cors::WebFetch::tainting);
+            if way != came {
                 return None;
             }
-            let response = answer.response;
+            let response = answered.resolved.ok()??.response;
             let sent = response.headers().get("content-range")?;
-            let Ok(Satisfied { start, total: Some(size), .. }) = MediaSource::parse_content_range(sent)
+            let Ok(Satisfied {
+                start,
+                total: Some(size),
+                ..
+            }) = MediaSource::parse_content_range(sent)
             else {
                 return None;
             };
@@ -2015,18 +2056,16 @@ impl ScriptRuntime {
         let PromiseOutcome::Fulfilled(Value::Response(response)) = outcome else {
             return;
         };
-        if !self.web_mode || response.response_type == "basic" {
-            return;
-        }
-        let credentials = (self.document.borrow().attribute(node, "crossorigin"))
-            .map(|mode| mode.eq_ignore_ascii_case("use-credentials"));
-        let readable =
-            credentials.is_some_and(|credentials| self.cors_allows(response, credentials));
         if let Some(element) = self.media.elements.get_mut(&node)
             && element.generation == generation
         {
-            element.unreadable |= !readable;
+            element.unreadable |= response.response_type == "opaque";
         }
+    }
+
+    // whether an element plays what the page may not read
+    pub(super) fn media_unreadable(&self, node: NodeId) -> bool {
+        (self.media.elements.get(&node)).is_some_and(|element| element.unreadable)
     }
 
     fn open_media(&mut self, node: NodeId, generation: u64, source: Option<(String, MediaSource)>) {
@@ -2279,11 +2318,12 @@ impl ScriptRuntime {
             );
         }
         let asker = netfetch::Asker::Media(node, self.media.elements[&node].generation);
+        let crossorigin = cors::crossorigin(&self.document.borrow(), node);
         self.fetch_for(
             &args,
             crate::csp::Directive::Media,
             "Media",
-            false,
+            crossorigin,
             Some(asker),
         )
     }
@@ -3028,30 +3068,24 @@ impl ScriptRuntime {
             let (_, bytes) = crate::image::decode_data_url(url).or_else(|| self.object_url(url))?;
             return Some(bytes);
         }
-        let credentials = {
+        let crossorigin = {
             let document = self.document.borrow();
-            document
-                .parent(track_node)
-                .and_then(|media| document.attribute(media, "crossorigin"))
-                .map(|mode| mode.eq_ignore_ascii_case("use-credentials"))
+            (document.parent(track_node)).and_then(|media| cors::crossorigin(&document, media))
         };
         let promise = self.fetch(
             &[Value::String(url.to_string().into())],
             crate::csp::Directive::Media,
             "TextTrack",
-            credentials.is_some(),
+            crossorigin,
         );
-        let response = match &promise.borrow().outcome {
+        match &promise.borrow().outcome {
             PromiseOutcome::Fulfilled(Value::Response(response))
-                if (200..300).contains(&response.status) =>
+                if (200..300).contains(&response.status) && response.response_type != "opaque" =>
             {
-                response.clone()
+                Some(response.body.borrow().bytes.clone())
             }
-            _ => return None,
-        };
-        let readable = response.response_type == "basic"
-            || credentials.is_some_and(|credentials| self.cors_allows(&response, credentials));
-        readable.then(|| response.body.borrow().bytes.clone())
+            _ => None,
+        }
     }
 
     fn vtt_cue_object(&mut self, cue: vtt::Cue) -> ObjectHandle {
@@ -3904,7 +3938,11 @@ mod tests {
 
         fn pass(&self) {
             let waiting = self.0.0.lock().unwrap();
-            let mut left = self.0.1.wait_while(waiting, |left| *left == Some(0)).unwrap();
+            let mut left = self
+                .0
+                .1
+                .wait_while(waiting, |left| *left == Some(0))
+                .unwrap();
             *left = left.map(|left| left - 1);
         }
     }
@@ -4056,7 +4094,8 @@ mod tests {
         run_ahead(&mut rt);
         assert_eq!(seen(&mut rt), "loadeddata");
         gate.allow(Some(1));
-        rt.execute("buffer.appendBuffer(bytes.subarray(1857))").unwrap();
+        rt.execute("buffer.appendBuffer(bytes.subarray(1857))")
+            .unwrap();
         run_ahead(&mut rt);
         assert_eq!(seen(&mut rt), "loadeddata");
         gate.allow(None);
@@ -4159,12 +4198,20 @@ mod tests {
                 .and_then(|span| span.split_once('-'))
                 .filter(|_| self.ranges);
             let Some((start, end)) = span else {
-                return ResourceResponse::new(200, "audio/wav", BTreeMap::new(), self.body.to_vec())
-                    .map(Some);
+                return ResourceResponse::new(
+                    200,
+                    "audio/wav",
+                    BTreeMap::new(),
+                    self.body.to_vec(),
+                )
+                .map(Some);
             };
             let start: usize = start.parse().unwrap();
             let end = (end.parse::<usize>().unwrap() + 1).min(self.body.len());
-            if let Some(rest) = self.rest.filter(|rest| start > 0 && request.url().to_string() != *rest) {
+            if let Some(rest) = self
+                .rest
+                .filter(|rest| start > 0 && request.url().to_string() != *rest)
+            {
                 let headers = BTreeMap::from([("location".to_string(), rest.to_string())]);
                 return ResourceResponse::new(302, "text/plain", headers, Vec::new()).map(Some);
             }
@@ -4193,7 +4240,8 @@ mod tests {
 
     fn long_page(ranges: bool, rest: Option<&'static str>) -> (ScriptRuntime, LongFile) {
         let mut wave = MediaSource::wav_muxer(48_000, 8, false).unwrap();
-        wave.write_interleaved_i16(&vec![0; 48_000 * 8 * 4]).unwrap();
+        wave.write_interleaved_i16(&vec![0; 48_000 * 8 * 4])
+            .unwrap();
         let file = LongFile {
             body: Arc::new(wave.finish().unwrap()),
             asked: Arc::default(),
@@ -4202,7 +4250,9 @@ mod tests {
             rest,
         };
         let mut rt = audio_page("<audio id=a muted preload=auto></audio>");
-        rt.base_url = Some(AppUrl::parse_web("https://media.test/").unwrap());
+        let page = AppUrl::parse_web("https://media.test/").unwrap();
+        *rt.location.borrow_mut() = page.clone();
+        rt.base_url = Some(page);
         rt.set_web_policy(crate::navigation::isolation::PagePolicy::default(), true);
         rt.resource_provider = Some(Rc::new(file.clone()));
         rt.execute("const a = document.getElementById('a'); a.src = '/long.wav'; a.play()")
@@ -4229,7 +4279,11 @@ mod tests {
     fn a_file_whose_part_does_not_come_holds_the_clock() {
         let (mut rt, file) = long_page(true, None);
         play_until(&mut rt, "a.readyState === 2 && !a.paused");
-        let at: f64 = rt.evaluate_script("a.currentTime").unwrap().parse().unwrap();
+        let at: f64 = rt
+            .evaluate_script("a.currentTime")
+            .unwrap()
+            .parse()
+            .unwrap();
         // two pieces hold just under 1.4 seconds
         assert!((1.1..1.4).contains(&at), "{at}");
         rt.execute("var then = performance.now()").unwrap();
@@ -4241,8 +4295,11 @@ mod tests {
     }
 
     #[test]
-    fn a_piece_may_come_from_another_address_of_the_same_origin_only() {
-        for (rest, plays) in [("https://media.test/2.wav", true), ("https://other.test/2.wav", false)] {
+    fn a_piece_that_came_by_way_of_another_site_does_not_pass_for_the_pages_own() {
+        for (rest, plays) in [
+            ("https://media.test/2.wav", true),
+            ("https://other.test/2.wav", false),
+        ] {
             let (mut rt, file) = long_page(true, Some(rest));
             file.open_to.store(usize::MAX, Ordering::Relaxed);
             play_until(&mut rt, "a.currentTime > 0.8 || !!a.error");
@@ -4262,7 +4319,9 @@ mod tests {
 
     fn playlist_page() -> (ScriptRuntime, NodeId, PlaylistProvider) {
         let mut rt = stream_page();
-        rt.base_url = Some(AppUrl::parse_web("https://media.test/").unwrap());
+        let page = AppUrl::parse_web("https://media.test/").unwrap();
+        *rt.location.borrow_mut() = page.clone();
+        rt.base_url = Some(page);
         rt.set_web_policy(crate::navigation::isolation::PagePolicy::default(), true);
         let provider = PlaylistProvider {
             page: std::thread::current().id(),

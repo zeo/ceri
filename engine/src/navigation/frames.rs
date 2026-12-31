@@ -405,8 +405,9 @@ impl Browser {
                 let mut document = Document::parse(markup).ok()?;
                 let mut policies = parent.content_security_policy().clone();
                 let served = page.runtime.frame_policy(node).map(String::from);
-                for policy in served.into_iter().chain(document.meta_policies()) {
-                    Rc::make_mut(&mut policies).add(&policy);
+                Rc::make_mut(&mut policies).add(served.as_deref().unwrap_or_default());
+                for policy in document.meta_policies() {
+                    Rc::make_mut(&mut policies).add_written(&policy);
                 }
                 document.set_content_security_policy(policies);
                 let inputs = LayoutInputs::for_frame(&page.layout_inputs.borrow());

@@ -33,12 +33,14 @@ pub(super) struct Sending {
     pub(super) request: ResourceRequest,
     pub(super) redirect: FetchRedirectMode,
     pub(super) web: Option<cors::WebFetch>,
+    pub(super) route: Route,
     pub(super) kind: &'static str,
 }
 
 pub(super) struct Answered {
     pub(super) resolved: Result<Option<ResolvedRuntimeResponse>, ScriptError>,
     pub(super) web: Option<cors::WebFetch>,
+    pub(super) route: Route,
     pub(super) started: Instant,
     pub(super) ended: Instant,
 }
@@ -55,6 +57,7 @@ impl Sending {
             self.redirect,
             self.web.as_mut(),
             None,
+            &mut self.route,
         );
         let ended = Instant::now();
         crate::netlog::record(sent, &self.request, Some(self.kind), || match &resolved {
@@ -68,6 +71,7 @@ impl Sending {
         Answered {
             resolved,
             web: self.web,
+            route: self.route,
             started,
             ended,
         }

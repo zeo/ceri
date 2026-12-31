@@ -130,7 +130,7 @@ impl ScriptRuntime {
         let decoded = self
             .extension_resource(url)
             .and_then(|resource| Decoded::new(resource.body(), resource.mime_type()));
-        Some(self.keep_picture(url, decoded))
+        Some(self.keep_picture(url, decoded, true))
     }
 
     pub(crate) fn image_cache(&self) -> &ImageCache {
@@ -138,8 +138,19 @@ impl ScriptRuntime {
     }
 
     // keeps a decoded picture, dropping others nothing uses once they take too much memory
-    pub(crate) fn cache_image(&self, key: String, image: Option<Arc<Image>>) {
+    pub(crate) fn cache_image(&self, key: String, image: Option<Arc<Image>>, readable: bool) {
         let mut cache = self.images.borrow_mut();
+        let mut open = self.readable_images.borrow_mut();
+        if readable {
+            open.insert(key.clone());
+        } else if image.is_some()
+            && open.contains(&key)
+            && cache.get(&key).is_some_and(Option::is_some)
+        {
+            return;
+        } else {
+            open.remove(&key);
+        }
         cache.insert(key, image);
         let total = cache
             .iter()
@@ -149,6 +160,15 @@ impl ScriptRuntime {
         if over > 0 {
             self.drop_unused_images(&mut cache, over);
         }
+    }
+
+    pub(super) fn holds_picture(&self, url: &str) -> bool {
+        self.images.borrow().get(url).is_some_and(Option::is_some)
+    }
+
+    // whether the page may have the pixels of the picture held under an address
+    fn may_read_picture(&self, url: &str) -> bool {
+        self.readable_images.borrow().contains(url)
     }
 
     pub(super) fn trim_images(&mut self) {
@@ -305,9 +325,11 @@ impl ScriptRuntime {
             })
         });
         let package = url.as_deref().is_some_and(is_extension_url);
+        let cors = self.asks_with_cors(node);
         let cached = url
             .as_ref()
             .filter(|url| !package || !self.stale_extension_image(url, None))
+            .filter(|url| !cors || self.may_read_picture(url))
             .and_then(|url| self.images.borrow().get(url).cloned().flatten());
         let lazy = is_lazy(&self.document.borrow(), node);
         let load = self.image_loads.entry(node).or_default();
@@ -399,14 +421,11 @@ impl ScriptRuntime {
             if let Some(url) = current.url.as_ref()
                 && image.is_some()
             {
-                match self.cors_images.get(url) {
-                    Some(&allowed) => {
-                        runtime.cors_images.insert(url.clone(), allowed);
-                    }
-                    None => {
-                        runtime.cors_images.remove(url);
-                    }
-                }
+                let mut open = runtime.readable_images.borrow_mut();
+                match self.readable_images.borrow().contains(url) {
+                    true => open.insert(url.clone()),
+                    false => open.remove(url),
+                };
             }
             if previous.is_some() {
                 runtime.release_picture_waiters();
@@ -674,19 +693,14 @@ impl ScriptRuntime {
         if waits {
             return Ok(Value::Undefined);
         }
-        let cors = self
-            .document
-            .borrow()
-            .attribute(node, "crossorigin")
-            .is_some();
+        let cors = self.asks_with_cors(node);
         let image = match url {
-            Some(url) if answered && (!cors || self.cors_images.contains_key(&url)) => {
-                self.images.borrow().get(&url).cloned().flatten()
-            }
+            Some(url) if answered => (self.images.borrow().get(&url).cloned().flatten())
+                .filter(|_| !cors || self.may_read_picture(&url)),
             Some(url) => match self.held_picture(&url, cors) {
                 None if self.image_sent(node) => return Ok(Value::Undefined),
                 Some(image) => Some(image),
-                None => self.decoded_image(node, &url, cors),
+                None => self.decoded_image(node, &url),
             },
             None => None,
         };
@@ -717,23 +731,20 @@ impl ScriptRuntime {
         if self.stale_extension_image(url, None) {
             return None;
         }
-        let checked = !cors || is_extension_url(url) || self.cors_images.contains_key(url);
+        let checked = !cors || is_extension_url(url) || self.may_read_picture(url);
         let image = self.images.borrow().get(url)?.clone()?;
         checked.then_some(image)
     }
 
     // decodes once per document; a failure is tried again on the next request for it, and a
     // cors load fetches again when the picture was only fetched without one
-    pub(super) fn decoded_image(
-        &mut self,
-        node: NodeId,
-        url: &str,
-        cors: bool,
-    ) -> Option<Arc<Image>> {
+    pub(super) fn decoded_image(&mut self, node: NodeId, url: &str) -> Option<Arc<Image>> {
+        let crossorigin = super::cors::crossorigin(&self.document.borrow(), node);
+        let mut readable = true;
         if is_extension_url(url) && self.frame_around(node).is_some() {
             return None;
         }
-        if let Some(image) = self.held_picture(url, cors) {
+        if let Some(image) = self.held_picture(url, crossorigin.is_some()) {
             return Some(image);
         }
         if self.stale_extension_image(url, None) {
@@ -761,7 +772,7 @@ impl ScriptRuntime {
                     &[Value::String(url.to_string().into()), init],
                     crate::csp::Directive::Img,
                     "Image",
-                    cors,
+                    crossorigin,
                 );
                 let response = match &promise.borrow().outcome {
                     PromiseOutcome::Fulfilled(Value::Response(response))
@@ -771,28 +782,20 @@ impl ScriptRuntime {
                     }
                     _ => None,
                 };
-                if let (true, Some(response)) = (cors, &response) {
-                    let allowed = self.cors_allows(response, false);
-                    self.cors_images.insert(url.to_string(), allowed);
+                readable = (response.as_ref()).is_some_and(|it| it.response_type != "opaque");
+                if response.is_none() && crossorigin.is_some() && self.holds_picture(url) {
+                    return None;
                 }
                 response.and_then(|response| {
                     Decoded::new(&response.body.borrow().bytes, &response.mime_type)
                 })
             }
         };
-        self.keep_picture(url, decoded)
+        self.keep_picture(url, decoded, readable)
     }
 
-    // whether a cors response's headers let this origin read it; with credentials the server
-    // must name the origin and allow credentials
-    pub(super) fn cors_allows(&self, response: &super::ResponseData, credentials: bool) -> bool {
-        let location = self.location.borrow();
-        super::cors::refusal(
-            &response.headers.borrow().values,
-            location.origin(),
-            credentials,
-        )
-        .is_none()
+    fn asks_with_cors(&self, node: NodeId) -> bool {
+        (self.document.borrow().attribute(node, "crossorigin")).is_some()
     }
 
     pub(super) fn loaded_package_image(&self, node: NodeId) -> bool {
@@ -801,12 +804,11 @@ impl ScriptRuntime {
             .is_some_and(|load| load.natural.is_some() && load.url().is_some_and(is_extension_url))
     }
 
-    // whether the image an element shows came from a cors load its server let this origin read
-    pub(super) fn image_passed_cors(&self, node: NodeId) -> bool {
-        self.image_loads
-            .get(&node)
-            .and_then(|load| load.url.as_ref())
-            .is_some_and(|url| self.cors_images.get(url) == Some(&true))
+    // whether an element shows a picture whose pixels the page may not have
+    pub(super) fn image_unreadable(&self, node: NodeId) -> bool {
+        (self.image_loads.get(&node))
+            .and_then(|load| load.url.as_deref())
+            .is_some_and(|url| !is_extension_url(url) && !self.may_read_picture(url))
     }
 
     // the decoded picture drawImage reads; Err when the load it made failed, which leaves
@@ -1362,10 +1364,10 @@ mod tests {
             })
         };
         let shown = [picture(), picture(), picture()];
-        runtime.cache_image("broken".to_string(), None);
-        runtime.cache_image("unused".to_string(), Some(picture()));
+        runtime.cache_image("broken".to_string(), None, false);
+        runtime.cache_image("unused".to_string(), Some(picture()), true);
         for (at, image) in shown.iter().enumerate() {
-            runtime.cache_image(at.to_string(), Some(image.clone()));
+            runtime.cache_image(at.to_string(), Some(image.clone()), true);
         }
         let cache = runtime.image_cache().borrow();
         assert!(!cache.contains_key("unused"));
@@ -1380,13 +1382,13 @@ mod tests {
     fn pictures_that_failed_do_not_keep_their_data_urls() {
         let document = Document::parse_markup("<p>x</p>").expect("document should parse");
         let runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
-        runtime.cache_image("https://site.test/broken.png".to_string(), None);
+        runtime.cache_image("https://site.test/broken.png".to_string(), None, false);
         for index in 0..5 {
             let url = format!(
                 "data:image/png,{index}{}",
                 "x".repeat(MAX_IMAGE_CACHE_BYTES / 4)
             );
-            runtime.cache_image(url, None);
+            runtime.cache_image(url, None, false);
         }
         let cache = runtime.image_cache().borrow();
         assert!(cache.contains_key("https://site.test/broken.png"));

@@ -590,7 +590,7 @@ impl ScriptRuntime {
             return picture.clone();
         }
         let root = self.document.borrow().root();
-        let picture = self.decoded_image(root, &address, false).map(|image| {
+        let picture = self.decoded_image(root, &address).map(|image| {
             let pixels: Vec<u8> = image
                 .pixels
                 .iter()

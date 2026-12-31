@@ -319,7 +319,7 @@ impl ScriptRuntime {
                 .cloned();
             if let Some(known) = known {
                 if !blank {
-                    self.navigate_link(&known, &reference)?;
+                    self.navigate_link(&known, &reference, self.script_frame())?;
                 }
                 return Ok(self.window_of(&known));
             }
@@ -330,6 +330,9 @@ impl ScriptRuntime {
             Ok(url) if url.is_web() => url.to_string(),
             _ => return Ok(Value::Null),
         };
+        if !self.may_open_windows(self.script_frame()) {
+            return Ok(Value::Null);
+        }
         let from = match self.script_frame() {
             Some(owner) => self.frame_windows[&owner].link.clone(),
             None => self.link.clone(),

@@ -941,7 +941,7 @@ impl ScriptRuntime {
             result: Self::pending_promise(),
         });
         for (index, input) in inputs.into_iter().enumerate() {
-            let answer = self.fetch(&[input], Directive::Connect, "Fetch", false);
+            let answer = self.fetch(&[input], Directive::Connect, "Fetch", None);
             self.await_step(&batch, index, answer, Stage::Answered, Stage::Unanswered)?;
         }
         Ok(Value::Promise(batch.result.clone()))

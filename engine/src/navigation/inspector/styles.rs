@@ -6,7 +6,7 @@ use crate::css::{
     self, FORCEABLE_PSEUDO_CLASSES, MatchedRule, PseudoElement, Stylesheet, USER_AGENT_CSS,
 };
 use crate::dom::{NodeId, StylesheetSource};
-use crate::navigation::{AppUrl, Browser, Page, joined_sheets, load_web_fonts};
+use crate::navigation::{AppUrl, Browser, Page, SheetText, joined_sheets, load_web_fonts};
 use crate::script::NodeArgument;
 use serde_json::{Value as Json, json};
 use std::collections::BTreeSet;
@@ -176,7 +176,7 @@ impl Browser {
                     owner,
                     inline,
                     url,
-                    text: text.clone(),
+                    text: text.whole.clone(),
                 }
             })
             .collect()
@@ -408,7 +408,7 @@ impl Browser {
                 .borrow()
                 .sheets
                 .get(index)
-                .map(|(_, text)| text.clone())
+                .map(|(_, text)| text.whole.clone())
                 .unwrap_or_default(),
             Target::Attribute(node) => page
                 .document
@@ -436,7 +436,11 @@ impl Browser {
         let Some(sheet) = inputs.sheets.get_mut(index) else {
             return Err((-32000, "No style sheet with given id found".into()));
         };
-        sheet.1 = text;
+        sheet.1 = SheetText {
+            whole: text,
+            closed: sheet.1.closed,
+            ..SheetText::default()
+        };
         let (stylesheet, _) = Stylesheet::parse_recovering(&joined_sheets(&inputs.sheets));
         if stylesheet.font_faces() != inputs.stylesheet.font_faces()
             && let Some(base) = &self.current_url
@@ -447,7 +451,7 @@ impl Browser {
             load_web_fonts(&load, &inputs.fonts, base, &stylesheet, &policies);
         }
         inputs.stylesheet = Rc::new(stylesheet);
-        let text = inputs.sheets[index].1.clone();
+        let text = inputs.sheets[index].1.whole.clone();
         let active = inputs.sheets[index].0.5;
         drop(inputs);
         if let Some(sheet) = self

@@ -41,6 +41,11 @@ impl ScriptRuntime {
                 "WrongDocumentError",
                 "Failed to execute 'requestPointerLock' on 'Element': Target Element removed from DOM",
             ))
+        } else if !self.sandbox_around(node).pointer_lock {
+            Some((
+                "SecurityError",
+                "Blocked pointer lock on an element because the element's frame is sandboxed and the 'allow-pointer-lock' permission is not set.",
+            ))
         } else if !self.pointer_lock.allowed || !self.visible {
             Some((
                 "WrongDocumentError",

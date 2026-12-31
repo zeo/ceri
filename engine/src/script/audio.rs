@@ -5201,10 +5201,16 @@ impl ScriptRuntime {
     #[cfg_attr(debug_assertions, inline(never))]
     fn resolve_worklet_module_source(&mut self, reference: &str) -> Result<String, String> {
         let trimmed = reference.trim();
-        if let Some((_, bytes)) = crate::image::decode_data_url(trimmed) {
-            return Ok(crate::encoding::utf8_text(bytes));
-        }
-        if let Some((_, bytes)) = self.object_url(trimmed) {
+        let held = crate::image::decode_data_url(trimmed).or_else(|| self.object_url(trimmed));
+        if let Some((_, bytes)) = held {
+            let check = self.content_security_policy().url(
+                Directive::ScriptElem,
+                trimmed,
+                Initiator::default(),
+            );
+            if !self.permits(check) {
+                return Err("worklet module was refused by the content security policy".to_string());
+            }
             return Ok(crate::encoding::utf8_text(bytes));
         }
         let base_url = self
@@ -5212,13 +5218,26 @@ impl ScriptRuntime {
             .clone()
             .unwrap_or_else(|| self.location.borrow().clone());
         let url = base_url.resolve(trimmed).map_err(|e| e.to_string())?;
+        let policies = self.content_security_policy();
+        let check = policies.url(
+            Directive::ScriptElem,
+            &url.to_string(),
+            Initiator::default(),
+        );
+        if !self.permits(check) {
+            return Err(format!(
+                "worklet module {url} was refused by the content security policy"
+            ));
+        }
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
         let (_, resource) = super::load_as_page(
             &resources,
             provider.as_deref(),
-            &ResourceRequest::get(url.clone()).with_destination(ResourceDestination::Script),
-            self.cors_page().as_deref(),
+            &ResourceRequest::get(url.clone())
+                .with_destination(ResourceDestination::Script)
+                .guarded(policies.guard(Directive::ScriptElem, Initiator::default())),
+            &mut Route::new(self.cors_page().as_deref()),
             "cors",
             "same-origin",
         )

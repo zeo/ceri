@@ -272,9 +272,15 @@ impl ScriptRuntime {
     }
 
     // the policies a frame adds to the page's hold for its document
-    fn settle_frame_policy(&self, owner: NodeId, root: NodeId, known: &mut Option<Vec<String>>) {
+    pub(super) fn settle_frame_policy(
+        &self,
+        owner: NodeId,
+        root: NodeId,
+        known: &mut Option<Vec<String>>,
+    ) {
         let document = self.document.borrow();
-        let policies = (self.frame_policy(owner).map(String::from).into_iter())
+        let served = self.frame_policy(owner).unwrap_or_default().to_string();
+        let policies = std::iter::once(served)
             .chain(document.meta_policies_of(root))
             .collect::<Vec<_>>();
         if known.as_ref() == Some(&policies) {
@@ -282,8 +288,12 @@ impl ScriptRuntime {
         }
         let mut held = document.content_security_policy().clone();
         drop(document);
-        for policy in &policies {
-            Rc::make_mut(&mut held).add(policy);
+        for (index, policy) in policies.iter().enumerate() {
+            let held = Rc::make_mut(&mut held);
+            match index {
+                0 => held.add(policy),
+                _ => held.add_written(policy),
+            }
         }
         if !held.is_empty() {
             self.document.borrow_mut().set_frame_policy(root, held);

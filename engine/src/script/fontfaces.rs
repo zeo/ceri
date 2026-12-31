@@ -506,25 +506,32 @@ impl ScriptRuntime {
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
         let page = self.cors_page();
+        let document = Rc::downgrade(&self.document);
         Rc::new(move |url| {
+            let document = document.upgrade()?;
             let url = if page.is_some() {
                 AppUrl::parse_web(url).ok()?
             } else {
                 AppUrl::parse(url).ok()?
             };
             let started = Instant::now();
+            let mut route = Route::new(page.as_deref());
+            let guard = (document.borrow().content_security_policy())
+                .guard(Directive::Font, Initiator::default());
             let found = load_as_page(
                 &resources,
                 provider.as_deref(),
-                &ResourceRequest::get(url.clone()).with_destination(ResourceDestination::Font),
-                page.as_deref(),
+                &ResourceRequest::get(url.clone())
+                    .with_destination(ResourceDestination::Font)
+                    .guarded(guard),
+                &mut route,
                 "cors",
                 "same-origin",
             )
             .map(|found| found.map(|(_, resource)| resource));
             resources.note_found(
                 started,
-                page.as_deref(),
+                (&route, true),
                 &url,
                 "css",
                 found.as_ref().map(Option::as_ref),

@@ -361,6 +361,14 @@ impl ScriptRuntime {
         let page = self.cors_page();
         let asks = cors::ElementLoad::of(&self.document.borrow(), node).added_later();
         let module = matches!(source, ScriptSource::ExternalModule(_));
+        let nonce = self.element_nonce(node);
+        let guard = policies.guard(
+            crate::csp::Directive::ScriptElem,
+            crate::csp::Initiator {
+                nonce: nonce.as_deref(),
+                parser_inserted: self.is_frame_markup_script(node),
+            },
+        );
         let load = |reference: &str,
                     asks: &cors::ElementLoad,
                     runtime: &mut Self|
@@ -394,8 +402,8 @@ impl ScriptRuntime {
                     page.as_deref(),
                     &url,
                     asks,
-                    ResourceDestination::Script,
-                    "script",
+                    (ResourceDestination::Script, "script"),
+                    guard.clone(),
                 ),
             };
             let (url, resource, opaque) = match loaded {
@@ -668,8 +676,8 @@ impl ScriptRuntime {
             self.cors_page().as_deref(),
             &url,
             &asks,
-            directive.into(),
-            "link",
+            (directive.into(), "link"),
+            policies.guard(directive, initiator),
         ) {
             Ok((url, resource, _)) => {
                 directive != crate::csp::Directive::StyleElem

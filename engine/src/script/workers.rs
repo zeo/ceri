@@ -637,6 +637,9 @@ struct WorkerStart {
     web_mode: bool,
     secure_context: bool,
     policy: PagePolicy,
+    // those of the page for a script it held, and else what the answer brings
+    policies: Policies,
+    guard: Option<crate::csp::Guard>,
     resources: ResourceBundle,
     provider: Option<WorkerResourceProvider>,
     files: filesystem::FileAccess,
@@ -655,7 +658,9 @@ impl WorkerStart {
     ) -> Result<(AppUrl, Vec<u8>), ScriptError> {
         let request = ResourceRequest::get(self.url.clone())
             .with_destination(ResourceDestination::Script)
-            .referred_by(self.referral.clone());
+            .referred_by(self.referral.clone())
+            .guarded(self.guard.take());
+        let mut route = Route::new(self.page.as_deref());
         let missing = || runtime_error(format!("worker script {} was not found", self.url.path()));
         let (url, resource) = if let Some(page) = &self.page {
             let mut web = cors::WebFetch::new(
@@ -674,6 +679,7 @@ impl WorkerStart {
                 FetchRedirectMode::Follow,
                 Some(&mut web),
                 None,
+                &mut route,
             )?
             .filter(|reply| (200..300).contains(&reply.response.status()))
             .ok_or_else(missing)?;
@@ -685,9 +691,15 @@ impl WorkerStart {
                 ));
             }
             self.policy.embedder = embedder;
+            self.policies = Policies::default();
+            self.policies.set_self_origin(reply.url.origin());
+            if let Some(policy) = reply.response.headers().get("content-security-policy") {
+                self.policies.add(policy);
+            }
             (reply.url, Resource::from(reply.response))
         } else {
-            resolve_runtime_request(&self.resources, provider, &request, None)?
+            self.policies = Policies::default();
+            resolve_runtime_request(&self.resources, provider, &request, None, &mut route)?
                 .ok_or_else(missing)?
         };
         if !is_javascript(&resource) {
@@ -721,8 +733,9 @@ impl WorkerStart {
             Rc::new(provider) as Rc<dyn ResourceProvider>
         });
         let source = worker_source(body, &self.address)?;
-        let document = Document::parse("<html><body></body></html>")
+        let mut document = Document::parse("<html><body></body></html>")
             .map_err(|error| runtime_error(error.to_string()))?;
+        document.set_content_security_policy(Rc::new(self.policies));
         let mut runtime = ScriptRuntime::with_context(
             Rc::new(RefCell::new(document)),
             Some(self.resources),
@@ -766,11 +779,11 @@ impl WorkerStart {
             WorkerScriptType::Module => {
                 let resources = runtime.resources.clone().unwrap_or_default();
                 let provider = runtime.resource_provider.clone();
-                // a worker script arrives without a policy header, so it runs under none
+                let policies = runtime.content_security_policy();
                 let mut loader = ModuleLoader {
                     resources: &resources,
                     provider: provider.as_deref(),
-                    policies: &Policies::default(),
+                    policies: &policies,
                     page: runtime.cors_page(),
                     failed: false,
                 };
@@ -845,9 +858,8 @@ impl ScriptRuntime {
                 "Script at '{url}' cannot be accessed from origin '{page}'."
             )));
         }
-        let check =
-            self.content_security_policy()
-                .url(Directive::Worker, &address, Initiator::default());
+        let policies = self.content_security_policy();
+        let check = policies.url(Directive::Worker, &address, Initiator::default());
         if !self.permits(check) {
             return Err(self.worker_refusal(format!(
                 "Access to the script at '{address}' is denied by the document's Content \
@@ -902,6 +914,8 @@ impl ScriptRuntime {
                     web_mode: self.web_mode,
                     secure_context: self.secure_context,
                     policy: self.worker_policy(),
+                    guard: policies.guard(Directive::Worker, Initiator::default()),
+                    policies: Rc::unwrap_or_clone(policies),
                     resources: self
                         .resources
                         .clone()
@@ -1069,7 +1083,21 @@ impl ScriptRuntime {
                 self.run_imported(source, &url.to_string())?;
                 continue;
             }
+            let policies = self.content_security_policy();
+            let admit = |runtime: &mut Self, address: &str| {
+                let check = policies.url(Directive::ScriptElem, address, Initiator::default());
+                match runtime.permits(check) {
+                    true => Ok(()),
+                    false => Err(runtime.throw_value(dom_exception(
+                        "NetworkError",
+                        &format!(
+                            "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '{address}' failed to load."
+                        ),
+                    ))),
+                }
+            };
             if let Some(body) = self.held_script(&reference) {
+                admit(self, &reference)?;
                 let body = body.ok_or_else(|| {
                     self.throw_value(dom_exception(
                         "NetworkError",
@@ -1085,17 +1113,24 @@ impl ScriptRuntime {
             let url = base_url
                 .resolve(&reference)
                 .map_err(|error| runtime_error(error.to_string()))?;
+            admit(self, &url.to_string())?;
             let resources = self.resources.clone().unwrap_or_default();
             let provider = self.resource_provider.clone();
             let started = Instant::now();
-            let found = resolve_runtime_resource(
+            let request = ResourceRequest::get(url.clone())
+                .with_destination(ResourceDestination::Script)
+                .guarded(policies.guard(Directive::ScriptElem, Initiator::default()));
+            let mut route = Route::new(self.cors_page().as_deref());
+            let found = resolve_runtime_request(
                 &resources,
                 provider.as_deref(),
-                &url,
-                ResourceDestination::Script,
-            );
+                &request,
+                None,
+                &mut route,
+            )
+            .map(|found| found.map(|(_, resource)| resource));
             let seen = found.as_ref().map(Option::as_ref);
-            resources.note_found(started, self.cors_page().as_deref(), &url, "script", seen);
+            resources.note_found(started, (&route, false), &url, "script", seen);
             let resource = found?.ok_or_else(|| {
                 runtime_error(format!(
                     "imported worker script {} was not found",

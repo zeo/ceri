@@ -96,7 +96,7 @@ impl EngineHost {
 
     fn fill_in(&mut self, fill: &LoginFill) -> Result<bool, NavigationError> {
         let at = self.browser.current_url();
-        if at.is_none_or(|url| url.origin() != fill.origin) {
+        if at.is_none_or(|url| url.origin() != fill.origin) || !self.browser.has_own_origin() {
             return Ok(false);
         }
         let filled = match fill.on_sight {

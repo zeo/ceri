@@ -30,7 +30,7 @@ impl ScriptRuntime {
         self.script_dialogs = dialogs;
         // where a listener tried to go instead is ignored
         self.pending_navigation = requested;
-        if !objects || self.activated_at.is_none() {
+        if !objects || self.activated_at.is_none() || !self.link.sandbox().modals {
             return true;
         }
         let Some(dialogs) = self.script_dialogs.clone() else {

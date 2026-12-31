@@ -141,6 +141,7 @@ pub fn fetch_for_extension_with_files(
         options.redirect,
         Some(&mut web),
         Some(&check),
+        &mut Route::default(),
     )
     .map_err(|_| "Failed to fetch")?
     .ok_or("Failed to fetch")?;

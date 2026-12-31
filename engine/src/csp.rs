@@ -3,6 +3,7 @@
 
 use crate::hashing::HashSet;
 use std::cell::RefCell;
+use std::sync::Arc;
 
 // the protected document's origin; documents only ever load from the app origin
 const SELF_SCHEME: &str = "https";
@@ -22,6 +23,9 @@ pub(crate) enum Directive {
     Frame,
     // who may frame the document that carries the policy
     FrameAncestors,
+    // where a base element may move the page's references, and where its forms may be sent
+    BaseUri,
+    FormAction,
     // eval, new Function and string timers
     Eval,
 }
@@ -37,6 +41,8 @@ impl Directive {
             Self::Worker => &["worker-src", "child-src", "script-src", "default-src"],
             Self::Frame => &["frame-src", "child-src", "default-src"],
             Self::FrameAncestors => &["frame-ancestors"],
+            Self::BaseUri => &["base-uri"],
+            Self::FormAction => &["form-action"],
             Self::Img => &["img-src", "default-src"],
             Self::Media => &["media-src", "default-src"],
             Self::Font => &["font-src", "default-src"],
@@ -64,11 +70,13 @@ impl Directive {
             Self::Connect => "connect to",
             Self::Worker => "create a worker from",
             Self::Frame | Self::FrameAncestors => "frame",
+            Self::BaseUri => "set the document's base URI to",
+            Self::FormAction => "send form data to",
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Source {
     None,
     Self_,
@@ -288,7 +296,9 @@ fn percent_decode(text: &str) -> Vec<u8> {
 }
 
 impl Source {
-    fn matches_url(&self, target: &Target<'_>, origin: &SelfOrigin) -> bool {
+    // the path a policy names counts for the first address alone, as it would tell the page where
+    // another site sends its visitors on to
+    fn matches_url(&self, target: &Target<'_>, origin: &SelfOrigin, redirected: bool) -> bool {
         match self {
             Self::Star => {
                 matches!(target.scheme.as_str(), "http" | "https") || target.scheme == origin.scheme
@@ -334,14 +344,14 @@ impl Source {
                     }
                     None => target.port.is_none() || target.port == default_port(&target.scheme),
                 };
-                host_matches && port_matches && path_matches(path, target.path)
+                host_matches && port_matches && (redirected || path_matches(path, target.path))
             }
             _ => false,
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Policy {
     text: String,
     directives: Vec<(String, Vec<Source>)>,
@@ -369,6 +379,14 @@ impl Policy {
             text: text.trim().to_string(),
             directives,
             bundled: HashSet::default(),
+        })
+    }
+
+    // a directive as the policy writes it, its name included
+    fn written(&self, name: &str) -> Option<&str> {
+        self.text.split(';').map(str::trim).find(|part| {
+            (part.split_ascii_whitespace().next())
+                .is_some_and(|first| first.eq_ignore_ascii_case(name))
         })
     }
 
@@ -427,7 +445,7 @@ impl Default for SelfOrigin {
 // the policies a document enforces; a load must pass every one
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Policies {
-    list: Vec<Policy>,
+    list: Arc<Vec<Policy>>,
     self_origin: SelfOrigin,
     // refusals found where no console was at hand, each once, until the page logs them
     refused: RefCell<Vec<String>>,
@@ -439,6 +457,33 @@ pub(crate) struct Policies {
 pub(crate) struct Initiator<'a> {
     pub(crate) nonce: Option<&'a str>,
     pub(crate) parser_inserted: bool,
+}
+
+// the rules a load keeps to wherever redirects lead it, on whichever thread follows them
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Guard {
+    list: Arc<Vec<Policy>>,
+    self_origin: SelfOrigin,
+    directive: Directive,
+    nonce: Option<String>,
+    parser_inserted: bool,
+}
+
+impl Guard {
+    pub(crate) fn admits(&self, url: &str) -> Result<(), String> {
+        let policies = Policies {
+            list: self.list.clone(),
+            self_origin: self.self_origin.clone(),
+            ..Policies::default()
+        };
+        let element = Initiator {
+            nonce: self.nonce.as_deref(),
+            parser_inserted: self.parser_inserted,
+        };
+        (policies.allows_url(self.directive, url, element, true)).map_err(|violation| {
+            violation.message(&format!("{} '{url}'", self.directive.refusal()), "")
+        })
+    }
 }
 
 /// whether an mv3 extension explicitly requests webassembly in its script policy
@@ -492,7 +537,26 @@ impl Policies {
     }
 
     pub(crate) fn add(&mut self, text: &str) {
-        self.list.extend(text.split(',').filter_map(Policy::parse));
+        Arc::make_mut(&mut self.list).extend(text.split(',').filter_map(Policy::parse));
+    }
+
+    // a policy the document itself holds in a meta element, where these have no say
+    pub(crate) fn add_written(&mut self, text: &str) {
+        let list = Arc::make_mut(&mut self.list);
+        for mut policy in text.split(',').filter_map(Policy::parse) {
+            (policy.directives).retain(|(name, _)| {
+                !matches!(name.as_str(), "sandbox" | "frame-ancestors" | "report-uri")
+            });
+            list.push(policy);
+        }
+    }
+
+    // what each sandbox directive leaves the document
+    pub(crate) fn sandboxes(&self) -> impl Iterator<Item = &str> {
+        (self.list.iter())
+            .filter(|policy| policy.directives.iter().any(|(name, _)| name == "sandbox"))
+            .filter_map(|policy| policy.written("sandbox"))
+            .map(|written| &written["sandbox".len()..])
     }
 
     // a policy the app configured, whose bundled inline blocks count as the app's own code
@@ -507,7 +571,7 @@ impl Policies {
             .into_iter()
             .map(|text| sha256(text.as_bytes()))
             .collect();
-        for policy in &mut self.list[start..] {
+        for policy in &mut Arc::make_mut(&mut self.list)[start..] {
             policy.bundled.clone_from(&digests);
         }
     }
@@ -524,8 +588,19 @@ impl Policies {
         url: &str,
         element: Initiator<'_>,
     ) -> Result<(), String> {
-        self.allows_url(directive, url, element)
+        self.allows_url(directive, url, element, false)
             .map_err(|violation| violation.message(&format!("{} '{url}'", directive.refusal()), ""))
+    }
+
+    // what a load that passed goes by from there on, none when nothing here governs it
+    pub(crate) fn guard(&self, directive: Directive, element: Initiator<'_>) -> Option<Guard> {
+        self.governs(directive).then(|| Guard {
+            list: self.list.clone(),
+            self_origin: self.self_origin.clone(),
+            directive,
+            nonce: element.nonce.map(str::to_string),
+            parser_inserted: element.parser_inserted,
+        })
     }
 
     pub(crate) fn inline(
@@ -601,22 +676,12 @@ impl Policies {
         directive: Directive,
         mut allowed: impl FnMut(&Policy, &[Source]) -> bool,
     ) -> Result<(), Violation> {
-        for policy in &self.list {
+        for policy in self.list.iter() {
             if let Some((name, sources)) = policy.governing(directive)
                 && !allowed(policy, sources)
             {
                 let effective = directive.fallback()[0];
-                let violated = policy
-                    .text
-                    .split(';')
-                    .map(str::trim)
-                    .find(|part| {
-                        part.split_ascii_whitespace()
-                            .next()
-                            .is_some_and(|first| first.eq_ignore_ascii_case(name))
-                    })
-                    .unwrap_or(name)
-                    .to_string();
+                let violated = policy.written(name).unwrap_or(name).to_string();
                 return Err(Violation {
                     effective,
                     violated,
@@ -632,6 +697,7 @@ impl Policies {
         directive: Directive,
         url: &str,
         element: Initiator<'_>,
+        redirected: bool,
     ) -> Result<(), Violation> {
         let target = Target::parse(url);
         self.check(directive, |_, sources| {
@@ -644,7 +710,7 @@ impl Policies {
             target.as_ref().is_some_and(|target| {
                 sources
                     .iter()
-                    .any(|source| source.matches_url(target, &self.self_origin))
+                    .any(|source| source.matches_url(target, &self.self_origin, redirected))
             })
         })
     }
@@ -863,7 +929,7 @@ fn padded(data: &[u8], block: usize, length_bytes: usize) -> Vec<u8> {
     message
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let mut state: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
@@ -1041,19 +1107,19 @@ mod tests {
         let csp = policies(
             "default-src 'self'; img-src 'self' data: https://files.ceri.invalid; connect-src https://*.example.com:*/api/",
         );
-        let img = |url| csp.allows_url(Directive::Img, url, PAGE).is_ok();
+        let img = |url| csp.allows_url(Directive::Img, url, PAGE, false).is_ok();
         assert!(img("https://app.ceri.invalid/a.png"));
         assert!(img("data:image/png;base64,AAAA"));
         assert!(img("https://files.ceri.invalid/x/y.png"));
         assert!(!img("blob:https://app.ceri.invalid/1"));
         assert!(!img("https://other.example/a.png"));
-        let media = |url| csp.allows_url(Directive::Media, url, PAGE).is_ok();
+        let media = |url| csp.allows_url(Directive::Media, url, PAGE, false).is_ok();
         assert!(media("https://app.ceri.invalid/v.mp4"));
         assert!(
             !media("https://files.ceri.invalid/v.mp4"),
             "default-src applies"
         );
-        let connect = |url| csp.allows_url(Directive::Connect, url, PAGE).is_ok();
+        let connect = |url| csp.allows_url(Directive::Connect, url, PAGE, false).is_ok();
         assert!(connect("https://a.b.example.com:8443/api/x"));
         assert!(
             !connect("https://example.com/api/x"),
@@ -1073,7 +1139,7 @@ mod tests {
         );
         assert!(
             policies("font-src 'self'")
-                .allows_url(Directive::Img, "https://x.test/", PAGE)
+                .allows_url(Directive::Img, "https://x.test/", PAGE, false)
                 .is_ok()
         );
     }
@@ -1083,21 +1149,25 @@ mod tests {
         let csp =
             policies("img-src *; script-src https://app.ceri.invalid/js/app.js http://cdn.test");
         assert!(
-            csp.allows_url(Directive::Img, "https://any.test/a", PAGE)
+            csp.allows_url(Directive::Img, "https://any.test/a", PAGE, false)
                 .is_ok()
         );
         assert!(
-            csp.allows_url(Directive::Img, "data:,x", PAGE).is_err(),
+            csp.allows_url(Directive::Img, "data:,x", PAGE, false)
+                .is_err(),
             "* leaves out data:"
         );
-        let script = |url| csp.allows_url(Directive::ScriptElem, url, PAGE).is_ok();
+        let script = |url| {
+            csp.allows_url(Directive::ScriptElem, url, PAGE, false)
+                .is_ok()
+        };
         assert!(script("https://app.ceri.invalid/js/app.js?v=2"));
         assert!(!script("https://app.ceri.invalid/js/app.js/more"));
         assert!(script("https://cdn.test/lib.js"), "http upgrades to https");
         assert!(!script("https://cdn.test:8443/lib.js"));
         assert!(
             policies("img-src 'none'")
-                .allows_url(Directive::Img, "https://app.ceri.invalid/", PAGE)
+                .allows_url(Directive::Img, "https://app.ceri.invalid/", PAGE, false)
                 .is_err()
         );
     }
@@ -1205,20 +1275,27 @@ mod tests {
         let csp = policies("script-src 'strict-dynamic' 'nonce-n' 'self'");
         let url = "https://app.ceri.invalid/a.js";
         assert!(
-            csp.allows_url(Directive::ScriptElem, url, PAGE).is_err(),
+            csp.allows_url(Directive::ScriptElem, url, PAGE, false)
+                .is_err(),
             "'self' is ignored"
         );
         let nonced = Initiator {
             nonce: Some("n"),
             parser_inserted: true,
         };
-        assert!(csp.allows_url(Directive::ScriptElem, url, nonced).is_ok());
+        assert!(
+            csp.allows_url(Directive::ScriptElem, url, nonced, false)
+                .is_ok()
+        );
         let inserted = Initiator {
             nonce: None,
             parser_inserted: false,
         };
-        assert!(csp.allows_url(Directive::ScriptElem, url, inserted).is_ok());
-        assert!(csp.allows_url(Directive::Img, url, PAGE).is_ok());
+        assert!(
+            csp.allows_url(Directive::ScriptElem, url, inserted, false)
+                .is_ok()
+        );
+        assert!(csp.allows_url(Directive::Img, url, PAGE, false).is_ok());
     }
 
     #[test]
@@ -1227,24 +1304,40 @@ mod tests {
         csp.set_self_origin("https://crates.io");
         csp.add("style-src 'self'; script-src 'self'");
         assert!(
-            csp.allows_url(Directive::StyleElem, "https://crates.io/app.css", PAGE)
-                .is_ok()
+            csp.allows_url(
+                Directive::StyleElem,
+                "https://crates.io/app.css",
+                PAGE,
+                false
+            )
+            .is_ok()
         );
         assert!(
-            csp.allows_url(Directive::ScriptElem, "https://crates.io/app.js", PAGE)
-                .is_ok()
+            csp.allows_url(
+                Directive::ScriptElem,
+                "https://crates.io/app.js",
+                PAGE,
+                false
+            )
+            .is_ok()
         );
         assert!(
             csp.allows_url(
                 Directive::ScriptElem,
                 "https://app.ceri.invalid/app.js",
-                PAGE
+                PAGE,
+                false
             )
             .is_err()
         );
         assert!(
-            csp.allows_url(Directive::ScriptElem, "https://evil.example/a.js", PAGE)
-                .is_err()
+            csp.allows_url(
+                Directive::ScriptElem,
+                "https://evil.example/a.js",
+                PAGE,
+                false
+            )
+            .is_err()
         );
     }
 }

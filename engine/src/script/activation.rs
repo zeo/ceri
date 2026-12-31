@@ -347,6 +347,7 @@ impl ScriptRuntime {
             && self.editing_host(node).is_none()
             && let Some((mut reference, target, download)) = link
         {
+            let sandbox = self.sandbox_around(node);
             let new_tab = trusted
                 && self.web_mode
                 && matches!(event.field("ctrlKey"), Some(Value::Bool(true)));
@@ -365,7 +366,9 @@ impl ScriptRuntime {
                 .filter(|_| self.web_mode)
                 .and_then(|name| self.saved_by_link(node, &reference, name));
             if let Some(save) = saved {
-                self.queue_navigation(NavigationRequest::Save(save));
+                if self.unless_sandboxed(sandbox.downloads, "a download", "allow-downloads") {
+                    self.queue_navigation(NavigationRequest::Save(save));
+                }
             } else if new_tab {
                 self.open_in_tab(
                     reference,
@@ -375,12 +378,15 @@ impl ScriptRuntime {
             } else if let Some(link) = self.target_link(node, &target) {
                 let url = (self.resolve_node_url(node, &reference))
                     .map_or(reference, |url| url.to_string());
-                self.navigate_link(&link, &url)?;
+                self.navigate_link(&link, &url, self.frame_around(node))?;
             } else if let Some(owner) = self.target_frame(node, &target) {
+                if !self.may_leave_frame(node, Some(owner)) {
+                    return Ok(false);
+                }
                 self.navigate_frame_address(owner, &reference, Some(node))?;
             } else if target.trim().eq_ignore_ascii_case("_blank") && self.web_mode {
                 self.open_in_tab(reference, false, self.frame_of_node(node));
-            } else {
+            } else if self.may_leave_frame(node, None) {
                 self.navigation.next.source = Some(node);
                 self.navigation.next.download = download;
                 self.navigation.by_user = trusted;
@@ -478,6 +484,9 @@ impl ScriptRuntime {
         form: NodeId,
         submitter: Option<NodeId>,
     ) -> Result<(), ScriptError> {
+        if !self.may_submit(form) {
+            return Ok(());
+        }
         let bypass_validation = {
             let document = self.document.borrow();
             document.attribute(form, "novalidate").is_some()

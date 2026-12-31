@@ -76,6 +76,16 @@ fn enum_member(
 }
 
 impl RequestPolicy {
+    // how an element asks for what it shows: with the credentials mode its crossorigin names, or
+    // without cors, when the answer may be another site's that the page can't read
+    pub(super) fn for_element(mut self, crossorigin: Option<&'static str>) -> Self {
+        (self.mode, self.credentials) = match crossorigin {
+            Some(credentials) => ("cors", credentials),
+            None => ("no-cors", "include"),
+        };
+        self
+    }
+
     // lays an init object's members over what the request already had
     pub(super) fn read(
         mut self,
@@ -393,6 +403,16 @@ fn holds_up_drawing(document: &Document, node: NodeId) -> bool {
             .any(|at| named(&at))
 }
 
+// the credentials mode an element's crossorigin attribute names
+pub(super) fn crossorigin(document: &Document, node: NodeId) -> Option<&'static str> {
+    (document.attribute(node, "crossorigin")).map(|value| {
+        match value.trim().eq_ignore_ascii_case("use-credentials") {
+            true => "include",
+            false => "same-origin",
+        }
+    })
+}
+
 // what an element asks of the answer to its load: that the server lets the page read it, with
 // the credentials mode its crossorigin names, and that it has a digest its integrity lists
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -418,12 +438,7 @@ struct Surroundings {
 impl ElementLoad {
     pub(crate) fn of(document: &Document, node: NodeId) -> Self {
         Self {
-            credentials: document.attribute(node, "crossorigin").map(|value| {
-                match value.eq_ignore_ascii_case("use-credentials") {
-                    true => "include",
-                    false => "same-origin",
-                }
-            }),
+            credentials: crossorigin(document, node),
             integrity: document
                 .attribute(node, "integrity")
                 .unwrap_or_default()
@@ -543,6 +558,53 @@ pub(super) fn integrity_failure(url: &AppUrl) -> String {
     )
 }
 
+// where a load has been on its way to an answer, which decides what the page may learn of it. what
+// one hop to another origin closes, a later one back home does not open again
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Route {
+    // the origin of a page on the open web
+    page: Option<String>,
+    crossed: bool,
+    untimed: bool,
+}
+
+impl Route {
+    pub(crate) fn new(page: Option<&str>) -> Self {
+        Self {
+            page: page.map(str::to_string),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn page(&self) -> Option<&str> {
+        self.page.as_deref()
+    }
+
+    pub(crate) fn crossed(&self) -> bool {
+        self.crossed
+    }
+
+    // files on a disk are each of an origin of their own, whatever page they stand in
+    pub(crate) fn go_to(&mut self, url: &AppUrl) {
+        self.crossed |=
+            (self.page.as_deref()).is_some_and(|page| page != url.origin() || url.is_local());
+    }
+
+    pub(crate) fn answered(&mut self, headers: &BTreeMap<String, String>) {
+        self.untimed |= self.crossed
+            && !super::perf_entries::timing_allowed(
+                header(headers, "timing-allow-origin"),
+                self.page.as_deref(),
+            );
+    }
+
+    // shared is whether the servers let the page read what crossed
+    pub(crate) fn describe(&self, load: &mut super::perf_entries::Load, shared: bool) {
+        load.readable = !self.crossed || shared;
+        load.timed = !self.untimed;
+    }
+}
+
 // shared with the threads that fetch for the page
 pub(super) type Preflights = Arc<Mutex<HashMap<String, Instant>>>;
 
@@ -634,7 +696,8 @@ impl WebFetch {
                         },
                         self.crossed,
                     )
-                    .referred_by(request.referral().clone());
+                    .referred_by(request.referral().clone())
+                    .guarded(request.guards.iter().cloned());
                 if self.crossed && self.page.starts_with("chrome-extension://") {
                     sent.framed_by(vec![self.page.clone()])
                 } else {
@@ -783,6 +846,20 @@ impl WebFetch {
         Ok(())
     }
 
+    // what the page is told of how an answer came to it
+    pub(super) fn tainting(&self) -> &'static str {
+        match self.mode {
+            _ if !self.crossed => "basic",
+            "no-cors" => "opaque",
+            _ => "cors",
+        }
+    }
+
+    // whether the page learns nothing of an answer but that it came
+    pub(super) fn hides(&self, status: u16, manual: bool) -> bool {
+        self.tainting() == "opaque" || manual && crate::navigation::is_http_redirect(status)
+    }
+
     pub(super) fn accepts_extension_redirect(&self) -> bool {
         self.mode != "same-origin"
     }
@@ -796,7 +873,7 @@ impl WebFetch {
     pub(super) fn filter(&self, resolved: ResolvedRuntimeResponse, manual: bool) -> Filtered {
         let response = resolved.response;
         let redirect = manual && crate::navigation::is_http_redirect(response.status());
-        if redirect || (self.crossed && self.mode == "no-cors") {
+        if self.hides(response.status(), manual) {
             return Filtered {
                 url: if redirect {
                     resolved.url.to_string()
@@ -839,7 +916,7 @@ impl WebFetch {
             headers,
             body: response.into_body(),
             redirected: resolved.redirected,
-            kind: if self.crossed { "cors" } else { "basic" }.into(),
+            kind: self.tainting().into(),
         }
     }
 }

@@ -21,7 +21,7 @@ pub(crate) struct LayoutInputs {
     pub(crate) stylesheet: Rc<Stylesheet>,
     // each style element and stylesheet link the sheet was built from with the text it gave,
     // and the document version they were last compared at
-    pub(crate) sheets: Vec<(crate::navigation::SheetSource, String)>,
+    pub(crate) sheets: Vec<(crate::navigation::SheetSource, crate::navigation::SheetText)>,
     pub(crate) sheets_version: u64,
     // while the page's scripts run, the sheets known before the parser got to them
     pub(crate) unparsed_sheets: Option<crate::navigation::ParserSheets>,

@@ -15,7 +15,7 @@ enum Stage {
 }
 
 enum Arrival {
-    Answer(Option<(Answered, Exchanges)>),
+    Answer(Option<Box<(Answered, Exchanges)>>),
     Picture(Option<Decoded>),
 }
 
@@ -23,7 +23,7 @@ impl Stage {
     // what has come of it, none while it is on its way
     fn poll(&self) -> Option<Arrival> {
         Some(match self {
-            Self::Fetching(incoming) => Arrival::Answer(incoming.poll()?.ok()),
+            Self::Fetching(incoming) => Arrival::Answer(incoming.poll()?.ok().map(Box::new)),
             Self::Decoding(incoming) => Arrival::Picture(incoming.poll()?.ok().flatten()),
         })
     }
@@ -49,16 +49,21 @@ struct Coming {
     order: u64,
     asked: Asked,
     stage: Stage,
-    cors: bool,
     // the elements it loads for, as they were then, and whether the page's load waits for them
     elements: BTreeMap<u64, (NodeId, u64, bool)>,
     // layout draws it as a background or a marker
     drawn: bool,
+    // whether the page may have its pixels, once its answer has come
+    readable: bool,
 }
+
+// a picture's address and the credentials mode it is asked for with cors, as what comes without
+// may be shown where the page can't read it
+type Wanted = (String, Option<&'static str>);
 
 #[derive(Default)]
 pub(super) struct Pictures {
-    coming: RefCell<HashMap<String, Coming>>,
+    coming: RefCell<HashMap<Wanted, Coming>>,
     sent: Cell<u64>,
     // moving ones that came since the page last drew
     moving: RefCell<Vec<Animation>>,
@@ -74,7 +79,7 @@ impl Pictures {
     }
 
     pub(super) fn is_coming(&self, url: &str) -> bool {
-        self.coming.borrow().contains_key(url)
+        self.coming.borrow().keys().any(|(coming, _)| coming == url)
     }
 
     pub(super) fn hold_page(&self) -> bool {
@@ -91,14 +96,12 @@ impl Pictures {
 
     // an element that loads something else now; what nobody waits for is not sent any more
     pub(super) fn forget(&self, url: &str, ticket: u64) {
-        let mut requests = self.coming.borrow_mut();
-        if let Some(coming) = requests.get_mut(url)
-            && coming.elements.remove(&ticket).is_some()
-            && !coming.drawn
-            && coming.elements.is_empty()
-        {
-            requests.remove(url);
-        }
+        self.coming.borrow_mut().retain(|(wanted, _), coming| {
+            wanted != url
+                || coming.elements.remove(&ticket).is_none()
+                || coming.drawn
+                || !coming.elements.is_empty()
+        });
     }
 }
 
@@ -109,10 +112,11 @@ impl ScriptRuntime {
         &self,
         frame: Option<NodeId>,
         url: &str,
-        cors: bool,
+        crossorigin: Option<&'static str>,
         referral: Referral,
     ) -> bool {
-        if (self.pictures.coming.borrow().get(url)).is_some_and(|coming| coming.cors || !cors) {
+        let wanted = (url.to_string(), crossorigin);
+        if self.pictures.coming.borrow().contains_key(&wanted) {
             return true;
         }
         if !self.web_mode {
@@ -124,51 +128,42 @@ impl ScriptRuntime {
         let Some(address) = AppUrl::parse_web(url).ok().filter(AppUrl::is_web) else {
             return false;
         };
-        let policies = self.content_security_policy();
+        let policies = self.policies_in(frame);
         if (policies.url(Directive::Img, url, Initiator::default())).is_err() {
             return false;
         }
-        let mut headers = BTreeMap::new();
-        let origin = self.location.borrow().origin().to_string();
-        if cors && address.origin() != origin {
-            headers.insert("origin".to_string(), origin);
-        }
-        let Ok(request) =
-            ResourceRequest::new(address.clone(), "GET".to_string(), headers, Vec::new())
-        else {
-            return false;
-        };
-        let request = request
+        let request = ResourceRequest::get(address.clone())
             .with_destination(ResourceDestination::Image)
             .referred_by(referral)
+            .guarded(policies.guard(Directive::Img, Initiator::default()))
             .accepting(crate::image::ACCEPTED);
         let asked = Asked {
             url: address,
             request: request.clone(),
-            policy: cors::RequestPolicy::default(),
+            policy: cors::RequestPolicy::default().for_element(crossorigin),
             kind: "Image",
         };
+        let page = self.cors_page();
         let sending = Sending {
             resources: self.resources.clone().unwrap_or_default(),
             request,
             redirect: FetchRedirectMode::Follow,
-            web: None,
+            route: Route::new(page.as_deref()),
+            web: page.map(|page| cors::WebFetch::new(page, &asked.policy, self.preflights.clone())),
             kind: "Image",
         };
         let Some(incoming) = self.send_apart(provider, sending, false) else {
             return false;
         };
-        let mut coming = self.pictures.coming.borrow_mut();
-        let replaced = coming.remove(url);
-        coming.insert(
-            url.to_string(),
+        self.pictures.coming.borrow_mut().insert(
+            wanted,
             Coming {
                 order: self.pictures.next_order(),
                 asked,
                 stage: Stage::Fetching(incoming),
-                cors,
-                drawn: replaced.as_ref().is_some_and(|coming| coming.drawn),
-                elements: replaced.map_or_else(BTreeMap::new, |coming| coming.elements),
+                drawn: false,
+                readable: false,
+                elements: BTreeMap::new(),
             },
         );
         true
@@ -183,19 +178,22 @@ impl ScriptRuntime {
         holds_page: bool,
         previous: Option<u64>,
     ) -> Option<u64> {
-        let (cors, policy) = {
+        let (crossorigin, policy) = {
             let document = self.document.borrow();
-            let cors = document.attribute(node, "crossorigin").is_some();
-            (cors, super::referrer::asked_policy(&document, node))
+            (
+                cors::crossorigin(&document, node),
+                super::referrer::asked_policy(&document, node),
+            )
         };
         let frame = self.frame_around(node);
         let (client, own) = self.client(frame);
         let policy = if policy.is_empty() { own } else { policy };
-        if !self.send_for_picture(frame, url, cors, (Some(Box::new(client)), policy)) {
+        if !self.send_for_picture(frame, url, crossorigin, (Some(Box::new(client)), policy)) {
             return None;
         }
         let mut coming = self.pictures.coming.borrow_mut();
-        let elements = &mut coming.get_mut(url).expect("sent for above").elements;
+        let wanted = (url.to_string(), crossorigin);
+        let elements = &mut coming.get_mut(&wanted).expect("sent for above").elements;
         if let Some(previous) = previous {
             elements.remove(&previous);
         }
@@ -206,8 +204,9 @@ impl ScriptRuntime {
 
     // whether a picture layout draws is on its way, sent for now if need be
     pub(crate) fn send_for_drawn(&self, url: &str, policy: &'static str) -> bool {
-        let sent = self.send_for_picture(None, url, false, (None, policy));
-        if sent && let Some(coming) = self.pictures.coming.borrow_mut().get_mut(url) {
+        let sent = self.send_for_picture(None, url, None, (None, policy));
+        let wanted = (url.to_string(), None);
+        if sent && let Some(coming) = self.pictures.coming.borrow_mut().get_mut(&wanted) {
             coming.drawn = true;
         }
         sent
@@ -228,7 +227,13 @@ impl ScriptRuntime {
         std::mem::take(&mut *self.pictures.moving.borrow_mut())
     }
 
-    pub(super) fn keep_picture(&self, url: &str, decoded: Option<Decoded>) -> Option<Arc<Image>> {
+    // readable is whether the page may have its pixels
+    pub(super) fn keep_picture(
+        &self,
+        url: &str,
+        decoded: Option<Decoded>,
+        readable: bool,
+    ) -> Option<Arc<Image>> {
         let image = decoded.map(|decoded| {
             if let Some(mut animation) = decoded.animation {
                 animation.start(self.now());
@@ -236,7 +241,7 @@ impl ScriptRuntime {
             }
             decoded.image
         });
-        self.cache_image(url.to_string(), image.clone());
+        self.cache_image(url.to_string(), image.clone(), readable);
         image
     }
 
@@ -248,31 +253,37 @@ impl ScriptRuntime {
     // takes up what the threads did since the last turn; the count is of pictures that came
     pub(super) fn pump_pictures(&mut self) -> usize {
         let mut arrived: Vec<_> = (self.pictures.coming.borrow().iter())
-            .filter_map(|(url, coming)| Some((coming.order, url.clone(), coming.stage.poll()?)))
+            .filter_map(|(wanted, coming)| {
+                Some((coming.order, wanted.clone(), coming.stage.poll()?))
+            })
             .collect();
         arrived.sort_unstable_by_key(|&(order, ..)| order);
         let mut came = 0;
         let mut drawn = false;
-        for (_, url, arrival) in arrived {
+        for (_, wanted, arrival) in arrived {
             let decoded = match arrival {
                 Arrival::Picture(decoded) => decoded,
-                Arrival::Answer(answer) => match self.decode_answer(&url, answer) {
+                Arrival::Answer(answer) => match self.decode_answer(&wanted, answer) {
                     Ok(decoded) => decoded,
                     Err(incoming) => {
                         let mut coming = self.pictures.coming.borrow_mut();
-                        if let Some(coming) = coming.get_mut(&url) {
+                        if let Some(coming) = coming.get_mut(&wanted) {
                             coming.stage = Stage::Decoding(incoming);
                         }
                         continue;
                     }
                 },
             };
-            let Some(coming) = self.pictures.coming.borrow_mut().remove(&url) else {
+            let Some(coming) = self.pictures.coming.borrow_mut().remove(&wanted) else {
                 continue;
             };
             came += 1;
             drawn |= coming.drawn;
-            self.keep_picture(&url, decoded);
+            let (url, _) = wanted;
+            // a server can refuse with cors what others show without
+            if decoded.is_some() || !self.holds_picture(&url) {
+                self.keep_picture(&url, decoded, coming.readable);
+            }
             for (node, generation, _) in coming.elements.into_values() {
                 self.image_answered(node, generation);
             }
@@ -299,14 +310,14 @@ impl ScriptRuntime {
     // the picture an answer holds, or what will bring it from the thread that decodes it
     fn decode_answer(
         &mut self,
-        url: &str,
-        answer: Option<(Answered, Exchanges)>,
+        wanted: &Wanted,
+        answer: Option<Box<(Answered, Exchanges)>>,
     ) -> Result<Option<Decoded>, ahead::Incoming<Option<Decoded>>> {
-        let sent = (self.pictures.coming.borrow().get(url))
-            .map(|coming| (coming.asked.clone(), coming.cors));
-        let (Some((answered, exchanges)), Some((asked, cors))) = (answer, sent) else {
+        let sent = (self.pictures.coming.borrow().get(wanted)).map(|coming| coming.asked.clone());
+        let (Some(answer), Some(asked)) = (answer, sent) else {
             return Ok(None);
         };
+        let (answered, exchanges) = *answer;
         crate::netlog::adopt(exchanges);
         let Ok(Value::Response(response)) = self.conclude_fetch(asked, answered) else {
             return Ok(None);
@@ -314,9 +325,8 @@ impl ScriptRuntime {
         if !(200..300).contains(&response.status) {
             return Ok(None);
         }
-        if cors {
-            let allowed = self.cors_allows(&response, false);
-            self.cors_images.insert(url.to_string(), allowed);
+        if let Some(coming) = self.pictures.coming.borrow_mut().get_mut(wanted) {
+            coming.readable = response.response_type != "opaque";
         }
         let bytes = std::mem::take(&mut response.body.borrow_mut().bytes);
         let mime_type = response.mime_type.clone();

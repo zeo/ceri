@@ -250,6 +250,13 @@ impl ResourceProvider for Framed {
     }
 }
 
+impl Embedding {
+    // whether the page it was made for has yet to show, which the page around it let in
+    pub(super) fn is_opening(&self) -> bool {
+        self.first.is_some()
+    }
+}
+
 impl Browser {
     // the origin storage is kept apart by, for a page in a frame of another origin
     pub(super) fn storage_key(&self, origin: &str) -> String {
@@ -313,7 +320,8 @@ impl Browser {
         };
         around.admits(&page)?;
         embedding.link.set_frame_context(page.frame_context);
-        if around.origin() != page.url.origin() || text.is_none() {
+        // one that is of no origin the page around it could share stays apart
+        if around.origin() != page.url.origin() || text.is_none() || !page.sandbox().origin {
             return Ok(true);
         }
         page.text = text.take().unwrap_or_default();

@@ -6,7 +6,7 @@ use super::object::{Property, Slot};
 use super::reflect::ProxyData;
 use super::window_pairs::{FarPlace, FarSide};
 use super::*;
-use crate::csp::{Directive, Initiator, Policies};
+use crate::csp::{Directive, Guard, Initiator, Policies};
 use crate::navigation::FramePage;
 use std::rc::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,12 +14,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // how many pages may stand one inside another
 const MAX_DEPTH: usize = 8;
 
-// what the sandbox attribute of an iframe leaves its page
+// what the sandbox attribute of an iframe, or that directive of its own policy, leaves a page
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Sandbox {
+    // whether it is of the origin its address names, and not of one that nothing else is of
+    pub(crate) origin: bool,
     pub(crate) scripts: bool,
     pub(crate) forms: bool,
     pub(crate) popups: bool,
+    pub(crate) modals: bool,
+    pub(crate) downloads: bool,
+    pub(crate) pointer_lock: bool,
     // whether it may send the outermost page elsewhere, at any time or once the user has acted
     pub(crate) top: bool,
     pub(crate) top_by_user: bool,
@@ -28,12 +33,58 @@ pub(crate) struct Sandbox {
 impl Default for Sandbox {
     fn default() -> Self {
         Self {
+            origin: true,
             scripts: true,
             forms: true,
             popups: true,
+            modals: true,
+            downloads: true,
+            pointer_lock: true,
             top: true,
             top_by_user: true,
         }
+    }
+}
+
+impl Sandbox {
+    pub(super) fn of(keywords: &str) -> Self {
+        let allows = |wanted: &str| {
+            (keywords.split_ascii_whitespace()).any(|word| word.eq_ignore_ascii_case(wanted))
+        };
+        Self {
+            origin: allows("allow-same-origin"),
+            scripts: allows("allow-scripts"),
+            forms: allows("allow-forms"),
+            popups: allows("allow-popups"),
+            modals: allows("allow-modals"),
+            downloads: allows("allow-downloads"),
+            pointer_lock: allows("allow-pointer-lock"),
+            top: allows("allow-top-navigation"),
+            top_by_user: allows("allow-top-navigation-by-user-activation"),
+        }
+    }
+
+    pub(crate) fn asked_by(policies: &Policies) -> Self {
+        (policies.sandboxes()).fold(Self::default(), |all, words| Self::of(words).within(all))
+    }
+
+    pub(crate) fn within(self, outer: Self) -> Self {
+        Self {
+            origin: self.origin && outer.origin,
+            scripts: self.scripts && outer.scripts,
+            forms: self.forms && outer.forms,
+            popups: self.popups && outer.popups,
+            modals: self.modals && outer.modals,
+            downloads: self.downloads && outer.downloads,
+            pointer_lock: self.pointer_lock && outer.pointer_lock,
+            top: self.top && outer.top,
+            top_by_user: self.top_by_user && outer.top_by_user,
+        }
+    }
+
+    // a script finds its page's origin by the address, so without that origin it does not run
+    pub(crate) fn runs_scripts(self) -> bool {
+        self.scripts && self.origin
     }
 }
 
@@ -74,6 +125,10 @@ pub(crate) struct WindowLink {
     // where another window sent it, and the referrer to tell there
     sent_to: RefCell<Option<(String, String)>>,
     sandbox: Cell<Sandbox>,
+    // which pages the policy of the page around it lets it go on to
+    guard: RefCell<Option<Guard>>,
+    // what the policy of the page it shows takes from that
+    narrowed: Cell<Sandbox>,
     closed: Cell<bool>,
     // tab ran out of things to stop at in the page, and whether it went backwards
     tabbed_out: Cell<Option<bool>>,
@@ -235,7 +290,9 @@ impl WindowLink {
     }
 
     pub(crate) fn origin(&self) -> String {
-        (self.page.borrow().as_ref()).map_or_else(|| "null".into(), |url| url.origin().into())
+        (self.page.borrow().as_ref())
+            .filter(|_| self.sandbox().origin)
+            .map_or_else(|| "null".into(), |url| url.origin().into())
     }
 
     pub(super) fn set_frames(&self, frames: Vec<Rc<Self>>) {
@@ -244,9 +301,27 @@ impl WindowLink {
 
     pub(super) fn set_sandbox(&self, sandbox: Sandbox) {
         self.sandbox.set(sandbox);
+        self.narrowed.take();
+    }
+
+    pub(super) fn hold_to(&self, guard: Option<Guard>) {
+        self.guard.replace(guard);
+    }
+
+    pub(crate) fn guard(&self) -> Option<Guard> {
+        self.guard.borrow().clone()
+    }
+
+    pub(crate) fn narrow(&self, sandbox: Sandbox) {
+        self.narrowed.set(sandbox);
     }
 
     pub(crate) fn sandbox(&self) -> Sandbox {
+        self.narrowed.get().within(self.sandbox.get())
+    }
+
+    // what the frame it stands in leaves any page
+    pub(crate) fn frame_sandbox(&self) -> Sandbox {
         self.sandbox.get()
     }
 
@@ -362,7 +437,7 @@ impl WindowLink {
             ));
         }
         let mut own = Policies::default();
-        own.set_self_origin(&page.url.to_string());
+        own.set_self_origin(page.url.origin());
         own.add(page.policy.as_deref().unwrap_or_default());
         let mut around = Vec::new();
         for link in self.with_ancestors() {
@@ -446,6 +521,55 @@ const MEMBERS: [&str; 14] = [
 ];
 
 impl ScriptRuntime {
+    // what the frame a node stands in, or the page, may do
+    pub(super) fn sandbox_around(&self, node: NodeId) -> Sandbox {
+        self.sandbox_in(self.frame_around(node))
+    }
+
+    pub(super) fn sandbox_in(&self, frame: Option<NodeId>) -> Sandbox {
+        match frame.and_then(|owner| self.frame_windows.get(&owner)) {
+            Some(frame) => frame.link.sandbox(),
+            None => self.link.sandbox(),
+        }
+    }
+
+    pub(super) fn may_submit(&mut self, form: NodeId) -> bool {
+        let sandbox = self.sandbox_around(form);
+        self.unless_sandboxed(sandbox.forms, "a form submission", "allow-forms")
+    }
+
+    pub(super) fn may_open_windows(&mut self, frame: Option<NodeId>) -> bool {
+        let sandbox = self.sandbox_in(frame);
+        self.unless_sandboxed(sandbox.popups, "opening a new window", "allow-popups")
+    }
+
+    // whether a link or a form of a frame that shares this page may send another frame, or the
+    // page with none, elsewhere
+    pub(super) fn may_leave_frame(&mut self, node: NodeId, target: Option<NodeId>) -> bool {
+        let Some(own) = self.frame_of_node(node) else {
+            return true;
+        };
+        let parent = |owner: &NodeId| self.frame_windows.get(owner)?.parent;
+        let sandbox = self.sandbox_in(Some(own));
+        let allowed = match target {
+            _ if sandbox == Sandbox::default() => true,
+            Some(target) => std::iter::successors(Some(target), parent).any(|at| at == own),
+            None => sandbox.top || sandbox.top_by_user && self.transiently_active(),
+        };
+        self.unless_sandboxed(allowed, "a navigation", "allow-top-navigation")
+    }
+
+    // reports what a sandbox keeps a page from doing, and says whether it may
+    pub(super) fn unless_sandboxed(&mut self, allowed: bool, what: &str, keyword: &str) -> bool {
+        if !allowed {
+            self.report(format!(
+                "Blocked {what} because the document's frame or policy is sandboxed and the \
+                 '{keyword}' permission is not set."
+            ));
+        }
+        allowed
+    }
+
     // stands this page in a frame of one that runs apart
     pub(crate) fn set_link(&mut self, link: Rc<WindowLink>) {
         self.has_proxies |= link.is_framed() || link.opener().is_some();
@@ -662,7 +786,7 @@ impl ScriptRuntime {
             RemoteMethod::Set(_) if key == "location" => {
                 let reference =
                     self.coerce_string(arguments.get(2).cloned().unwrap_or(Value::Undefined))?;
-                self.navigate_link(&link, &reference)?;
+                self.navigate_link(&link, &reference, self.script_frame())?;
                 Ok(Value::Bool(true))
             }
             RemoteMethod::Set(_) => Err(self.closed_to_this_origin()),
@@ -688,7 +812,7 @@ impl ScriptRuntime {
             _ => {
                 let reference =
                     self.coerce_string(arguments.first().cloned().unwrap_or(Value::Undefined))?;
-                self.navigate_link(&link, &reference)?;
+                self.navigate_link(&link, &reference, self.script_frame())?;
                 Ok(Value::Undefined)
             }
         }
@@ -696,9 +820,7 @@ impl ScriptRuntime {
 
     // reads a part of the address of a window that runs apart, which only its own origin may
     fn read_address(&mut self, link: &Rc<WindowLink>, part: &str) -> Result<Value, ScriptError> {
-        let page = link
-            .page()
-            .filter(|page| page.origin() == self.link.origin());
+        let page = link.page().filter(|_| link.origin() == self.link.origin());
         let Some(page) = page else {
             return Err(self.closed_to_this_origin());
         };
@@ -732,6 +854,8 @@ impl ScriptRuntime {
         &mut self,
         link: &Rc<WindowLink>,
         reference: &str,
+        // the frame whose document asks
+        source: Option<NodeId>,
     ) -> Result<(), ScriptError> {
         let owner = (self.frame_windows.iter())
             .find(|(_, frame)| Rc::ptr_eq(&frame.link, link))
@@ -740,7 +864,7 @@ impl ScriptRuntime {
             return self.navigate_frame_address(owner, reference, None);
         }
         // a frame moves the pages inside it, and the outermost one once the user has acted
-        let sandbox = self.link.sandbox();
+        let sandbox = self.sandbox_in(source);
         let far = link.far_side();
         let allowed = if let Some((_, place)) = &far {
             // of the windows elsewhere, only the pair's own one

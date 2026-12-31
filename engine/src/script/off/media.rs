@@ -90,6 +90,10 @@ impl ScriptRuntime {
         false
     }
 
+    pub(super) fn media_unreadable(&self, _node: NodeId) -> bool {
+        false
+    }
+
     pub(super) fn is_media_element(&self, _node: NodeId) -> bool {
         false
     }
