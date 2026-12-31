@@ -2,18 +2,11 @@
 
 use super::operations::is_primitive;
 use super::*;
+pub(super) use crate::dom::ShadowOptions;
 use crate::dom::{Document, Mutation, MutationEntry};
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct ShadowOptions {
-    pub(super) delegates_focus: bool,
-    pub(super) clonable: bool,
-    pub(super) serializable: bool,
-}
 
 #[derive(Default)]
 pub(super) struct Slots {
-    // a root without an entry came from the page's own markup
     options: HashMap<NodeId, ShadowOptions>,
     // set by the first slotchange listener; no slot is followed before it
     listening: bool,
@@ -361,39 +354,17 @@ impl ScriptRuntime {
 
     // turns the templates of parsed markup into shadow roots with the options they name
     pub(super) fn attach_declared_shadows(&mut self, fragment: NodeId) {
-        let mut declared: HashMap<NodeId, ShadowOptions> = HashMap::default();
-        {
-            let document = self.document.borrow();
-            let mut trees = vec![fragment];
-            while let Some(tree) = trees.pop() {
-                for template in document.descendants(tree) {
-                    let Some(element) = document.element(template) else {
-                        continue;
-                    };
-                    if element.name != "template" || element.attr("shadowrootmode").is_none() {
-                        continue;
-                    }
-                    trees.extend(document.template_content(template));
-                    if let Some(host) = document.parent(template) {
-                        // the first template of a host is the one that becomes its root
-                        declared.entry(host).or_insert(ShadowOptions {
-                            delegates_focus: element.attr("shadowrootdelegatesfocus").is_some(),
-                            clonable: element.attr("shadowrootclonable").is_some(),
-                            serializable: element.attr("shadowrootserializable").is_some(),
-                        });
-                    }
-                }
-            }
+        (self.document.borrow_mut()).attach_declarative_shadows(fragment);
+        if self.take_declared_shadows() {
+            self.journal_mutations();
         }
-        self.document
-            .borrow_mut()
-            .attach_declarative_shadows(fragment);
-        for (host, options) in declared {
-            let root = self.document.borrow().shadow_root(host);
-            if let Some(root) = root {
-                self.set_shadow_options(root, options);
-            }
-        }
+    }
+
+    pub(super) fn take_declared_shadows(&mut self) -> bool {
+        let declared = self.document.borrow_mut().take_declared_shadows();
+        let any = !declared.is_empty();
+        self.slots.options.extend(declared);
+        any
     }
 
     // gives a copied host a copy of its shadow tree where the root allows that
@@ -680,6 +651,33 @@ mod tests {
                 "TypeError",
                 "TypeError",
                 "NotSupportedError",
+            ]
+        );
+    }
+
+    #[test]
+    fn shadow_roots_in_the_markup_of_the_page_have_the_options_they_name() {
+        let inner =
+            "<x-b><template shadowrootmode=closed shadowrootclonable><b>x</b></template>y</x-b>";
+        let page = format!(
+            "<body><x-a><template shadowrootmode=open shadowrootdelegatesfocus \
+             shadowrootserializable>{inner}</template>z</x-a>{inner}</body>"
+        );
+        let document = Document::parse(&page).expect("the page parses");
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime
+            .evaluate_script(
+                "const root = document.querySelector('x-a').shadowRoot;
+                console.log(root.delegatesFocus, root.serializable, root.clonable);
+                console.log(document.body.getHTML({ serializableShadowRoots: true }));",
+            )
+            .expect("script should run");
+        assert_eq!(
+            runtime.logs(),
+            [
+                "true true false",
+                "<x-a><template shadowrootmode=\"open\" shadowrootdelegatesfocus=\"\" \
+                 shadowrootserializable=\"\"><x-b>y</x-b></template>z</x-a><x-b>y</x-b>"
             ]
         );
     }

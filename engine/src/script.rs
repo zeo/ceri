@@ -3815,6 +3815,7 @@ impl ScriptRuntime {
             node_ceiling: NODE_HEADROOM,
         };
         runtime.init_runtime_hosts(heap_id);
+        runtime.take_declared_shadows();
         let factory = runtime.indexed_db_factory(&local_storage);
         runtime
             .global

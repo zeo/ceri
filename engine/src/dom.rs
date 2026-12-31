@@ -889,6 +889,14 @@ struct ShadowSlots {
     roots: HashMap<NodeId, SlotIndex>,
 }
 
+// what a shadow root was made with, by script or by the template of it in markup
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ShadowOptions {
+    pub(crate) delegates_focus: bool,
+    pub(crate) clonable: bool,
+    pub(crate) serializable: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     slots: Vec<Slot>,
@@ -955,6 +963,9 @@ pub struct Document {
     pub(crate) has_images_or_media: bool,
     pub(crate) has_select: bool,
     shadow_hosts: HashMap<NodeId, (NodeId, bool)>,
+    // the options that templates in markup named for the roots made of them, until a runtime takes
+    // them
+    declared_shadows: Vec<(NodeId, ShadowOptions)>,
     live_ranges: LiveReferences<LiveRange>,
     // mutations since the observers last looked, recorded only while something observes
     mutations: Option<MutationJournal>,
@@ -1230,6 +1241,7 @@ impl Document {
             has_images_or_media: false,
             has_select: false,
             shadow_hosts: HashMap::default(),
+            declared_shadows: Vec::new(),
             live_ranges: LiveReferences(Vec::new()),
             mutations: None,
             content_journals: LiveReferences(Vec::new()),
@@ -1317,6 +1329,13 @@ impl Document {
             let Some(shadow) = self.attach_shadow(host, open) else {
                 continue;
             };
+            let named = |name: &str| self.attribute(template, name).is_some();
+            let options = ShadowOptions {
+                delegates_focus: named("shadowrootdelegatesfocus"),
+                clonable: named("shadowrootclonable"),
+                serializable: named("shadowrootserializable"),
+            };
+            self.declared_shadows.push((shadow, options));
             if let Some(content) = self.template_content(template) {
                 for child in self.children(content).to_vec() {
                     self.append_child(shadow, child)
@@ -1325,6 +1344,10 @@ impl Document {
             }
             self.remove(template);
         }
+    }
+
+    pub(crate) fn take_declared_shadows(&mut self) -> Vec<(NodeId, ShadowOptions)> {
+        std::mem::take(&mut self.declared_shadows)
     }
 
     // markup with no implied html, head or body, as an svg image or a bare fragment of markup
