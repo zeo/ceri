@@ -1902,6 +1902,7 @@ impl Value {
             Value::FormData(held) => ("FormData", held.clone()),
             Value::Blob(held) => ("Blob", held.clone()),
             Value::File(held) => ("File", held.clone()),
+            Value::Error(held) => ("DOMException", held.clone()),
             Value::AbortController(held) => {
                 let tasks = held.borrow().signal.borrow().priority.is_some();
                 let name = if tasks {
@@ -3746,6 +3747,54 @@ mod tests {
                 "own true 1".to_string(),
                 "error 200 error,json,length,name,prototype,redirect".to_string(),
                 "kept in form mine".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn exceptions_of_the_platform_take_properties_and_know_where_they_were_thrown() {
+        let document = Document::parse("<input id=i>").expect("document");
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime
+            .execute(
+                r##"
+                "use strict";
+                var kept;
+                function fails() { document.querySelector("!!"); }
+                try { fails(); } catch (error) { kept = error; }
+                kept.type = "error";
+                kept.deep = { note: "kept" };
+                Object.defineProperty(kept, "hidden", { value: 1 });
+                console.log(kept.name, kept.code, kept.type, kept.hidden, Object.keys(kept).join());
+                console.log(kept instanceof DOMException, kept instanceof Error, Object.getPrototypeOf(kept) === DOMException.prototype);
+                const [header, first] = kept.stack.split("\n");
+                console.log(header === `SyntaxError: ${kept.message}`, first.includes("fails"));
+                const reason = AbortSignal.abort().reason;
+                console.log(reason.stack.startsWith("AbortError: "), "type" in reason);
+                const validity = document.getElementById("i").validity;
+                validity.own = 2;
+                console.log(validity.own, validity.valid, document.getElementById("i").validity.own);
+                const headers = new Headers();
+                headers.append({ toString: () => "a" }, { toString: () => "b" });
+                console.log(headers.get({ toString: () => "A" }));
+                kept.self = kept;
+                "##,
+            )
+            .expect("script");
+        runtime.collect_garbage();
+        runtime
+            .execute("console.log(kept.deep.note, kept.self === kept, typeof kept.stack)")
+            .expect("script");
+        assert_eq!(
+            runtime.logs(),
+            [
+                "SyntaxError 12 error 1 type,deep",
+                "true true true",
+                "true true",
+                "true false",
+                "2 true 2",
+                "b",
+                "kept true string",
             ]
         );
     }

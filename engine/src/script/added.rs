@@ -4,14 +4,16 @@
 use super::object::{Property, Slot, is_symbol_key};
 use super::*;
 
-// the hidden properties of an element that hold what was added to its style and its dataset
+// the hidden properties of an element that hold what was added to its style and other parts
 const STYLE_ADDED: &str = "\u{10ffff}#style";
 const DATASET_ADDED: &str = "\u{10ffff}#dataset";
+const VALIDITY_ADDED: &str = "\u{10ffff}#validity";
 
 fn added_slot(value: &Value) -> Option<(ObjectHandle, &'static str)> {
     match value {
         Value::Style(handle) => Some((handle.object.clone(), STYLE_ADDED)),
         Value::Dataset(handle) => Some((handle.object.clone(), DATASET_ADDED)),
+        Value::Validity(handle) => Some((handle.object.clone(), VALIDITY_ADDED)),
         Value::ClassList(handle) => Some((handle.object.clone(), TokenAttr::Class.own_key())),
         Value::TokenList(list) => Some((list.0.object.clone(), list.1.own_key())),
         _ => None,
@@ -130,6 +132,7 @@ impl ScriptRuntime {
             Value::Location(_) => is_symbol_key(key) || !self.has_property(target, key)?,
             Value::NodeList(_) if key == "length" || object::array_index(key).is_some() => false,
             Value::NodeList(_)
+            | Value::Validity(_)
             | Value::History(_)
             | Value::Navigator
             | Value::Crypto

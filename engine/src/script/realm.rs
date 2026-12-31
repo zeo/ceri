@@ -6960,6 +6960,11 @@ impl ScriptRuntime {
                     );
                 }
                 match &this {
+                    Value::Error(error) => Ok(Value::String(
+                        (self.wrapper_object(&this))
+                            .and_then(|object| super::heap::get_error_stack(&object))
+                            .unwrap_or_else(|| error.header().into()),
+                    )),
                     Value::Object(object)
                         if matches!(object.borrow().class, ObjectClass::Error) =>
                     {
@@ -8269,7 +8274,9 @@ impl ScriptRuntime {
                     value => self.coerce_string(value)?,
                 };
                 if !subclass {
-                    return Ok(super::dom_exception(&name, &message));
+                    let exception = super::dom_exception(&name, &message);
+                    self.note_stack(&exception);
+                    return Ok(exception);
                 }
                 let prototype =
                     prototype_for(self, self.intrinsics.dom_exception_prototype.clone())?;

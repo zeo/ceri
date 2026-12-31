@@ -3071,11 +3071,22 @@ struct IteratorData {
     index: usize,
 }
 
+// an exception of the platform, which script knows as a DOMException
 struct ErrorData {
     name: String,
     message: String,
     code: Option<String>,
     class_name: String,
+}
+
+impl ErrorData {
+    // how its stack begins
+    fn header(&self) -> String {
+        match self.message.as_str() {
+            "" => self.name.clone(),
+            message => format!("{}: {message}", self.name),
+        }
+    }
 }
 
 struct AbortSignalData {
@@ -14011,7 +14022,7 @@ impl ScriptRuntime {
         &mut self,
         member: HeadersMember,
         this: Value,
-        arguments: Vec<Value>,
+        mut arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         let Value::Headers(headers) = this.resolve() else {
             return Err(self.type_error("Illegal invocation"));
@@ -14028,6 +14039,11 @@ impl ScriptRuntime {
         if arguments.len() < needs {
             let failed = format!("Failed to execute '{name}' on 'Headers'");
             return Err(self.too_few_arguments(&failed, needs, arguments.len()));
+        }
+        if !matches!(member, HeadersMember::ForEach) {
+            for text in &mut arguments[..needs] {
+                *text = Value::String(self.coerce_string(text.clone())?.into());
+            }
         }
         match member {
             HeadersMember::Append => {

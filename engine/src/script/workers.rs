@@ -1089,7 +1089,7 @@ impl ScriptRuntime {
             .clone()
             .unwrap_or_else(|| self.location.borrow().clone());
         for argument in arguments {
-            let reference = argument.string_value();
+            let reference = self.coerce_string(argument.clone())?;
             if let Some(scripts) = self.extension_scripts.clone() {
                 let (url, source) = scripts.resolve(&base_url, &reference)?;
                 self.run_imported(source, &url.to_string())?;
@@ -1920,7 +1920,7 @@ mod tests {
             const inner = held("postMessage('nested')");
             const part = held("self.part = 'imported'");
             const source = `
-                const attempt = (url) => { try { importScripts(url); return self.part; } catch (e) { return e.name; } };
+                const attempt = (url) => { try { importScripts({ toString: () => url }); return self.part; } catch (e) { return e.name; } };
                 const seen = [attempt("${part}"), attempt("data:text/javascript,self.part='data'"), attempt("blob:null/none")];
                 new Worker("${inner}").onmessage = ({ data }) =>
                     postMessage([...seen, data, URL.createObjectURL(new Blob(["made"]))]);

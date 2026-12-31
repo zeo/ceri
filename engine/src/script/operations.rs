@@ -366,7 +366,20 @@ impl ScriptRuntime {
         ctor_name.unwrap_or_default()
     }
 
+    // an exception of the platform keeps the stack it was first thrown with
+    pub(super) fn note_stack(&self, value: &Value) {
+        if let Value::Error(error) = value
+            && let Some(object) = self.wrapper_object(value)
+            && super::heap::get_error_stack(&object).is_none()
+        {
+            let mut stack = error.header();
+            self.write_stack(&mut stack);
+            super::heap::set_error_stack(&object, stack.into());
+        }
+    }
+
     pub(super) fn throw_value(&mut self, value: Value) -> ScriptError {
+        self.note_stack(&value);
         let message = self.thrown_message(&value);
         let name = self.thrown_name(&value);
         self.pending_exception = Some((value, message.clone()));
@@ -1256,10 +1269,6 @@ impl ScriptRuntime {
                 None => self.array_prototype_in(array.borrow().realm),
                 Some(prototype) => return prototype.clone(),
             },
-            Value::Error(error) if error.class_name == "DOMException" => {
-                intrinsics.dom_exception_prototype.clone()
-            }
-            Value::Error(error) => self.error_prototype(&error.name),
             Value::Iterator(_) => intrinsics.iterator_prototype.clone(),
             Value::TypedArray(array) if array.borrow().object.is_some() => {
                 return super::typed_object(array)
@@ -1855,6 +1864,7 @@ impl ScriptRuntime {
             | Value::FormData(_)
             | Value::Blob(_)
             | Value::File(_)
+            | Value::Error(_)
             | Value::AbortController(_)
             | Value::AbortSignal(_)
             | Value::Bytes(_) => {
