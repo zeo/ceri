@@ -8,6 +8,8 @@ use crate::image::Image;
 use crate::layout::ImageLayer;
 use crate::video::{MediaDecoder, MediaEncoder, VideoSurface};
 
+pub(super) type Codecs = (Option<Arc<dyn MediaDecoder>>, Option<Arc<dyn MediaEncoder>>);
+
 #[derive(Default)]
 pub(super) struct MediaState {}
 
@@ -70,6 +72,10 @@ impl ScriptRuntime {
     }
 
     pub fn set_media_encoder(&mut self, _encoder: Option<Arc<dyn MediaEncoder>>) {}
+
+    pub(super) fn media_codecs(&self) -> Codecs {
+        (None, None)
+    }
 
     pub(super) fn construct_audio_element(
         &mut self,

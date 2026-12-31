@@ -33,9 +33,13 @@ const HAVE_METADATA: u8 = 1;
 const HAVE_CURRENT_DATA: u8 = 2;
 const HAVE_FUTURE_DATA: u8 = 3;
 const HAVE_ENOUGH_DATA: u8 = 4;
+const MEDIA_ERR_NETWORK: u16 = 2;
 const MEDIA_ERR_SRC_NOT_SUPPORTED: u16 = 4;
 // how often a playing element reports its time, as Chromium does
 const TIME_UPDATE_INTERVAL: u64 = 250;
+const PROGRESS_INTERVAL: u64 = 350;
+
+pub(super) type Codecs = (Option<Arc<dyn MediaDecoder>>, Option<Arc<dyn MediaEncoder>>);
 
 #[derive(Default)]
 pub(super) struct MediaState {
@@ -997,6 +1001,11 @@ impl ScriptRuntime {
 
     pub fn set_media_encoder(&mut self, encoder: Option<Arc<dyn MediaEncoder>>) {
         self.media.encoder = encoder;
+    }
+
+    // what a worker is asked about and works with as its page does
+    pub(super) fn media_codecs(&self) -> Codecs {
+        (self.media.decoder.clone(), self.media.encoder.clone())
     }
 
     // new Audio(src): an audio element that preloads, loading src when one is given

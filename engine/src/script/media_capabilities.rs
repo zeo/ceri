@@ -304,4 +304,43 @@ mod tests {
         };
         assert_eq!(logs[4..], [info(cfg!(feature = "media")), info(false)]);
     }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn a_worker_is_told_of_the_formats_its_page_plays() {
+        struct Plays;
+        impl crate::MediaDecoder for Plays {
+            fn open(&self, _: &crate::MediaSource) -> Result<Box<dyn crate::VideoReader>, String> {
+                Err("nothing to open".to_string())
+            }
+
+            fn can_play(&self, _: &str) -> &'static str {
+                "probably"
+            }
+        }
+        let mut resources = ResourceBundle::default();
+        let script = br#"navigator.mediaCapabilities.decodingInfo({ type: "media-source", video: {
+            contentType: 'video/mp4; codecs="avc1.4D401F"', width: 1280, height: 720, bitrate: 1e6, framerate: 30,
+        } }).then((info) => postMessage(info.supported))"#;
+        resources
+            .insert("/w.js", "text/javascript", script.to_vec())
+            .unwrap();
+        let mut runtime = ScriptRuntime::with_resources(
+            Rc::new(RefCell::new(Document::new())),
+            resources,
+            AppUrl::parse("https://app.ceri.invalid/").unwrap(),
+        );
+        runtime.set_media_decoder(Some(Arc::new(Plays)), None);
+        runtime.follow_real_time();
+        runtime
+            .execute("new Worker('/w.js').onmessage = (event) => console.log(event.data)")
+            .unwrap();
+        let start = std::time::Instant::now();
+        while runtime.logs().is_empty() && start.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            runtime.advance_tick(1).unwrap();
+            runtime.pump().unwrap();
+        }
+        assert_eq!(runtime.logs(), ["true"]);
+    }
 }

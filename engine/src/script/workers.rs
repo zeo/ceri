@@ -642,6 +642,7 @@ struct WorkerStart {
     files: filesystem::FileAccess,
     caches: Arc<caches::CacheStore>,
     object_urls: Arc<urls::ObjectUrls>,
+    media: media::Codecs,
     parent: ParentLink,
     stop: Arc<AtomicBool>,
     waker: Waker,
@@ -750,7 +751,9 @@ impl WorkerStart {
         }
         runtime.object_urls = self.object_urls;
         runtime.set_audio(None, Some(self.waker.clone()));
-        runtime.set_media_decoder(None, Some(self.waker.clone()));
+        let (decoder, encoder) = self.media;
+        runtime.set_media_decoder(decoder, Some(self.waker.clone()));
+        runtime.set_media_encoder(encoder);
         runtime.set_socket_waker(Some(self.waker));
         runtime.follow_real_time();
         runtime.enter_worker_globals(self.name);
@@ -908,6 +911,7 @@ impl ScriptRuntime {
                     files: self.files.clone(),
                     caches: self.caches.clone(),
                     object_urls: self.object_urls.clone(),
+                    media: self.media_codecs(),
                     parent: parent.clone(),
                     stop: stop.clone(),
                     waker,
