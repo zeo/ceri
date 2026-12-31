@@ -17929,6 +17929,36 @@ return r.join(' | ');
 
     #[cfg(feature = "media")]
     #[test]
+    fn a_page_shows_no_scroll_bar_beside_what_fills_the_screen() {
+        for doctype in ["<!doctype html>", ""] {
+            let mut browser = Browser::new(bundle(&format!(
+                "{doctype}<div id=v style='width: 300px; height: 150px'></div><div style='height: 2000px'></div>
+                <script>v.onclick = () => v.requestFullscreen()</script>"
+            )));
+            let viewport = Size {
+                width: 480.0,
+                height: 360.0,
+            };
+            browser.set_viewport(viewport, 1.0);
+            browser.navigate("https://app.ceri.invalid/").unwrap();
+            let read = |browser: &mut Browser| {
+                browser
+                    .evaluate_script(
+                        "[document.documentElement.clientWidth, v.offsetWidth, v.offsetHeight,
+                          getComputedStyle(document.documentElement).overflow].join()",
+                    )
+                    .unwrap()
+            };
+            assert_eq!(read(&mut browser), "465,300,150,visible");
+            browser.click_at(viewport, 100.0, 100.0).unwrap();
+            assert!(browser.fullscreen());
+            assert_eq!(read(&mut browser), "480,480,360,hidden");
+            browser.exit_fullscreen().unwrap();
+            assert_eq!(read(&mut browser), "465,300,150,visible");
+        }
+    }
+
+    #[test]
     fn native_video_fullscreen_keeps_the_picture_centered_and_respects_controlslist() {
         let mut resources = bundle(
             r#"<video id="v" src="/reel.mp4" controls muted style="display:block;width:300px;height:150px"></video>

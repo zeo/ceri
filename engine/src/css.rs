@@ -20343,6 +20343,8 @@ enum PseudoClass {
     Defined,
     Modal,
     Fullscreen,
+    // the root of the document that something in it fills the screen of
+    AroundFullscreen,
     // the lowercased language of :lang(), which a longer tag matches by its leading subtags
     Lang(String),
     State(String),
@@ -21444,9 +21446,12 @@ impl PseudoClass {
                 &[]
             }
             Self::Hover => &[HOVER_KEY],
-            Self::PopoverOpen | Self::Modal | Self::Fullscreen | Self::Visited | Self::State(_) => {
-                &[STATE_KEY]
-            }
+            Self::PopoverOpen
+            | Self::Modal
+            | Self::Fullscreen
+            | Self::AroundFullscreen
+            | Self::Visited
+            | Self::State(_) => &[STATE_KEY],
             _ => &["*"],
         }
     }
@@ -21777,6 +21782,12 @@ impl PseudoClass {
                     && state.fullscreen != Some(node)
             }
             Self::Fullscreen => state.fullscreen == Some(node),
+            Self::AroundFullscreen => state.fullscreen.is_some_and(|shown| {
+                shown != node
+                    && document
+                        .composed_ancestors(shown)
+                        .any(|above| above == node)
+            }),
             Self::Is(selectors) | Self::Where(selectors) => selectors
                 .iter()
                 .any(|selector| selector.matches(document, node, None, state)),
@@ -23215,6 +23226,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         "defined" => PseudoClass::Defined,
                         "modal" => PseudoClass::Modal,
                         "fullscreen" | "-webkit-full-screen" => PseudoClass::Fullscreen,
+                        "-ceri-around-fullscreen" => PseudoClass::AroundFullscreen,
                         "active-view-transition" => PseudoClass::ActiveViewTransition,
                         _ => return Err(format!("unsupported pseudo-class: :{name}")),
                     }
@@ -30948,10 +30960,11 @@ thead, tbody, tfoot, table > tr { vertical-align: middle }
 hr { margin: 0.5em auto; border-style: inset; border-width: 1px; color: gray; overflow: hidden }
 fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #f0f0f0 }
 legend { padding-left: 2px; padding-right: 2px }
-iframe { display: inline-block; width: 300px; height: 150px; border: 2px inset }
+iframe { display: inline-block; border: 2px inset }
 video { object-fit: contain }
 :not(:root):fullscreen { position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important; transform: none !important; object-fit: contain }
 iframe:fullscreen { border: none !important; padding: 0 !important }
+:root:-ceri-around-fullscreen { overflow: hidden !important }
 :not(:root):fullscreen::backdrop { display: block; position: fixed; inset: 0; background-color: black }
 audio:not([controls]) { display: none !important }
 dialog:not([open]), input[type="hidden" i], datalist, template, [hidden]:not([hidden="until-found" i]):not(embed) { display: none }
