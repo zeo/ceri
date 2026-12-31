@@ -585,6 +585,33 @@ mod tests {
     }
 
     #[test]
+    fn modules_import_from_addresses_that_hold_them() {
+        let logs = say(vec![(
+            "/",
+            typed("text/html"),
+            b"<script type=importmap>{\"imports\": {\"x\": \"data:text/javascript,export default 1\"}}</script>\
+              <script type=module>import one from 'x';\
+              import two from 'data:text/javascript,export default 2';\
+              import data from 'data:application/json,[3]' with { type: 'json' };\
+              const held = (text) => URL.createObjectURL(new Blob([text], { type: 'text/javascript' }));\
+              const inner = held('export const four = 4');\
+              const outer = await import(held(`export * from '${inner}'`));\
+              const again = await import('data:application/json,[5]', { with: { type: 'json' } });\
+              console.log(one, two, data[0], outer.four, again.default[0]);\
+              await import('data:text/plain,1').catch((error) => console.log(error.message));\
+              </script>"
+                .to_vec(),
+        )]);
+        assert_eq!(
+            logs,
+            [
+                "1 2 3 4 5",
+                "a data: module has unsupported MIME type text/plain"
+            ]
+        );
+    }
+
+    #[test]
     fn header_values_may_hold_tabs() {
         let headers = |value: &str| BTreeMap::from([("Link".to_string(), value.to_string())]);
         let kept = normalize_headers(headers(" <https://a.example\t>; rel=preconnect\t")).unwrap();

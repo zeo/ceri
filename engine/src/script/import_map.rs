@@ -41,8 +41,12 @@ fn mappings(value: Option<&Value>, base: &AppUrl) -> Result<Vec<(String, String)
         if key.ends_with('/') != address.ends_with('/') {
             continue;
         }
-        let Ok(url) = base.resolve(address) else {
-            continue;
+        let mut resolved = match content_address(address) {
+            Some(held) => held,
+            None => match base.resolve(address) {
+                Ok(url) => url.to_string(),
+                Err(_) => continue,
+            },
         };
         let key = if is_url_like(key) {
             match base.resolve(key) {
@@ -52,7 +56,6 @@ fn mappings(value: Option<&Value>, base: &AppUrl) -> Result<Vec<(String, String)
         } else {
             key.clone()
         };
-        let mut resolved = url.to_string();
         if address.ends_with('/') && !resolved.ends_with('/') {
             resolved.push('/');
         }

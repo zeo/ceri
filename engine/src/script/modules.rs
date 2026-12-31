@@ -1150,6 +1150,43 @@ impl ScriptRuntime {
         Ok(Value::Undefined)
     }
 
+    // the content of a module whose address holds it, a data: or blob: one, for what imports it
+    pub(super) fn held_module(
+        &mut self,
+        address: &str,
+        kind: &ast::ImportKind,
+    ) -> Result<Vec<u8>, ScriptError> {
+        let scheme = address[..5].to_ascii_lowercase();
+        let policies = self.content_security_policy();
+        let check = policies.url(Directive::ScriptElem, address, Initiator::default());
+        let permitted = self.permits(check);
+        self.report_refusals();
+        if !permitted {
+            return Err(runtime_error(format!(
+                "a {scheme} module was refused by the content security policy"
+            )));
+        }
+        let resource = Resource::held_in(address)
+            .or_else(|| {
+                let (mime_type, body) = self.object_url(address)?;
+                Some(Resource::new(mime_type, body))
+            })
+            .ok_or_else(|| runtime_error(format!("module {address} was not found")))?;
+        let fits = match kind {
+            ast::ImportKind::Script => is_javascript(&resource),
+            ast::ImportKind::Json => is_json(&resource),
+            ast::ImportKind::Unsupported(_) => false,
+            _ => true,
+        };
+        if !fits {
+            return Err(runtime_error(format!(
+                "a {scheme} module has unsupported MIME type {}",
+                resource.mime_type()
+            )));
+        }
+        Ok(resource.into_parts().1)
+    }
+
     pub(super) fn synthetic_module(
         &mut self,
         bytes: Vec<u8>,
@@ -1329,14 +1366,29 @@ impl ScriptRuntime {
             }
             let mapped = self.import_map.resolve(&specifier, &url);
             let target_ref = mapped.as_deref().unwrap_or(&specifier);
+            let held = content_address(target_ref);
             let candidate_url = url.resolve(target_ref).ok();
-            let known = candidate_url
-                .as_ref()
-                .map(|requested| module_cache_key(requested, &kind));
+            let known = match &held {
+                Some(address) => Some(module_cache_key(address, &kind)),
+                None => candidate_url
+                    .as_ref()
+                    .map(|requested| module_cache_key(requested, &kind)),
+            };
             let dependency = if let Some(dep) = &known
                 && (graph.records.contains_key(dep) || self.modules.cache.contains_key(dep))
             {
                 dep.clone()
+            } else if let Some((address, dep)) = held.zip(known.clone()) {
+                let bytes = self.held_module(&address, &kind)?;
+                let url = url.clone();
+                match kind {
+                    ast::ImportKind::Script => {
+                        let module = compiler::compile_module_cached(&utf8_text(bytes))?;
+                        self.instantiate(graph, module, url, dep.clone(), loader)?;
+                    }
+                    _ => self.instantiate_synthetic(graph, bytes, url, &kind, dep.clone())?,
+                }
+                dep
             } else if kind == ast::ImportKind::Script
                 && let Some(dep) = known
                 && let Some((url, module)) =

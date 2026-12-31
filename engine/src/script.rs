@@ -5265,29 +5265,23 @@ impl ScriptRuntime {
             Some(DynamicImportType::Text) => ast::ImportKind::Text,
             Some(DynamicImportType::Bytes) => ast::ImportKind::Bytes,
         };
-        if import_type.is_none()
-            && let Some(resource) = Resource::held_in(target.trim())
-        {
-            let key = target.trim().to_string();
-            let check = policies.url(Directive::ScriptElem, &key, Initiator::default());
-            let permitted = self.permits(check);
-            self.report_refusals();
-            if !permitted {
-                return Err(runtime_error(
-                    "a data: module was refused by the content security policy",
-                ));
-            }
+        if let Some(address) = content_address(target) {
+            let key = modules::module_cache_key(&address, &kind);
             if let Some(cached) = self.modules.cache.get(&key).cloned() {
-                let promises = self.start_cached_module_evaluation(&key, defer_phase);
+                let promises = match import_type {
+                    None => self.start_cached_module_evaluation(&key, defer_phase),
+                    Some(_) => Vec::new(),
+                };
                 return Ok((cached, promises));
             }
-            if !is_javascript(&resource) {
-                return Err(runtime_error(format!(
-                    "a data: module has unsupported MIME type {}",
-                    resource.mime_type()
-                )));
+            let body = self.held_module(&address, &kind)?;
+            if import_type.is_some() {
+                let values = self.synthetic_module(body, &kind)?;
+                let namespace = ModuleNamespace::with_key(key.as_str(), values);
+                self.modules.cache.insert(key, namespace.clone());
+                return Ok((namespace, Vec::new()));
             }
-            let source = utf8_text(resource.into_parts().1);
+            let source = utf8_text(body);
             let resources = self.resources.clone().unwrap_or_default();
             let provider = self.resource_provider.clone();
             let mut loader = ModuleLoader {
@@ -17794,6 +17788,11 @@ fn clone_request(request: &RequestHandle) -> Result<RequestHandle, ScriptError> 
 
 // a non-network address retained by Request and its clones
 fn held_address(reference: &str) -> Option<String> {
+    content_address(reference).or_else(|| extension_address(reference))
+}
+
+// a blob: or data: address, whose content no server has
+fn content_address(reference: &str) -> Option<String> {
     let address = reference.trim().split('#').next().unwrap_or_default();
     ["blob:", "data:"]
         .iter()
@@ -17803,7 +17802,6 @@ fn held_address(reference: &str) -> Option<String> {
                 .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
         })
         .then(|| address.to_string())
-        .or_else(|| extension_address(reference))
 }
 
 // the type a data: URL names, with its parameters
