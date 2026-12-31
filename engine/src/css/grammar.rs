@@ -1,4 +1,4 @@
-use super::{css_wide_keyword, is_color, is_image, is_valid_anchor_expr, math_unit};
+use super::{css_wide_keyword, is_color, is_image, is_valid_anchor_expr, math, math_unit};
 use crate::hashing::HashMap;
 use std::sync::OnceLock;
 
@@ -33,7 +33,7 @@ enum Type {
     Quantity(u8),
 }
 
-const NUMBER: u8 = 1;
+pub(super) const NUMBER: u8 = 1;
 pub(super) const LENGTH: u8 = 2;
 pub(super) const PERCENT: u8 = 4;
 pub(super) const ANGLE: u8 = 8;
@@ -229,7 +229,7 @@ impl<'a> Token<'a> {
     }
 }
 
-fn number_length(bytes: &[u8]) -> usize {
+pub(super) fn number_length(bytes: &[u8]) -> usize {
     let digits = |from: usize| {
         let rest = &bytes[from.min(bytes.len())..];
         rest.iter().take_while(|byte| byte.is_ascii_digit()).count()
@@ -252,7 +252,7 @@ fn number_length(bytes: &[u8]) -> usize {
     end
 }
 
-fn word_length(bytes: &[u8]) -> usize {
+pub(super) fn word_length(bytes: &[u8]) -> usize {
     let mut index = 0;
     while let Some(&byte) = bytes.get(index) {
         match byte {
@@ -318,129 +318,12 @@ fn tokens(text: &str) -> Option<Vec<Token<'_>>> {
     Some(found)
 }
 
-// what a math function comes to, as the bits of the kinds it mixes
-fn math_kind(name: &str, inner: &str) -> Option<u8> {
-    let name = name.to_ascii_lowercase();
-    let known = matches!(
-        name.as_str(),
-        "" | "calc"
-            | "min"
-            | "max"
-            | "clamp"
-            | "round"
-            | "mod"
-            | "rem"
-            | "abs"
-            | "sign"
-            | "sin"
-            | "cos"
-            | "tan"
-            | "asin"
-            | "acos"
-            | "atan"
-            | "atan2"
-            | "pow"
-            | "sqrt"
-            | "hypot"
-            | "log"
-            | "exp"
-    );
-    if !known {
-        return None;
-    }
-    let tokens = tokens(inner)?;
-    let mut parts = tokens
-        .split(|token| token.kind == Kind::Mark(b','))
-        .collect::<Vec<_>>();
-    if name == "round"
-        && let [way] = parts[0]
-        && ["nearest", "up", "down", "to-zero"]
-            .iter()
-            .any(|known| way.text.eq_ignore_ascii_case(known))
-    {
-        parts.remove(0);
-    }
-    let count = parts.len();
-    let fits = match name.as_str() {
-        "min" | "max" | "hypot" => count >= 1,
-        "clamp" => count == 3,
-        "round" | "log" => count == 1 || count == 2,
-        "mod" | "rem" | "pow" | "atan2" => count == 2,
-        _ => count == 1,
-    };
-    if !fits {
-        return None;
-    }
-    let mut kinds = parts
-        .into_iter()
-        .filter(|part| {
-            !(name == "clamp" && matches!(part, [word] if word.text.eq_ignore_ascii_case("none")))
-        })
-        .map(sum);
-    let first = kinds.next()??;
-    let all = kinds.try_fold(first, |all, next| mixed(all, next?))?;
-    match name.as_str() {
-        "sin" | "cos" | "tan" => (all == NUMBER || all == ANGLE).then_some(NUMBER),
-        "asin" | "acos" | "atan" => (all == NUMBER).then_some(ANGLE),
-        "atan2" => Some(ANGLE),
-        "pow" | "sqrt" | "log" | "exp" => (all == NUMBER).then_some(NUMBER),
-        "sign" => Some(NUMBER),
-        _ => Some(all),
-    }
-}
-
-fn mixed(one: u8, other: u8) -> Option<u8> {
-    let both = one | other;
-    (one == other || both == LENGTH | PERCENT).then_some(both)
-}
-
-fn sum(tokens: &[Token<'_>]) -> Option<u8> {
-    let mut rest = tokens.iter();
-    let mut total = None;
-    let mut product = factor(rest.next()?)?;
-    while let Some(sign) = rest.next() {
-        let Kind::Mark(sign) = sign.kind else {
-            return None;
-        };
-        let next = factor(rest.next()?)?;
-        match sign {
-            b'*' if product == NUMBER => product = next,
-            b'*' if next == NUMBER => {}
-            b'/' if next == NUMBER => {}
-            b'+' | b'-' => {
-                total = Some(match total {
-                    Some(total) => mixed(total, product)?,
-                    None => product,
-                });
-                product = next;
-            }
-            _ => return None,
-        }
-    }
-    total.map_or(Some(product), |total| mixed(total, product))
-}
-
-fn factor(token: &Token<'_>) -> Option<u8> {
-    match token.kind {
-        Kind::Number(_) => Some(NUMBER),
-        Kind::Quantity(kind, _) => Some(kind),
-        Kind::Function(_) => token
-            .function()
-            .and_then(|(name, inner)| math_kind(name, inner)),
-        Kind::Word => ["e", "pi", "infinity", "-infinity", "nan"]
-            .iter()
-            .any(|known| token.text.eq_ignore_ascii_case(known))
-            .then_some(NUMBER),
-        _ => None,
-    }
-}
-
 fn takes(kind: Type, positive: bool, token: &Token<'_>, bare_lengths: bool) -> bool {
     let text = token.text;
     let number = match token.kind {
         Kind::Number(value) => Some((NUMBER, Some(value))),
         Kind::Quantity(kind, value) => Some((kind, Some(value))),
-        Kind::Function(_) => factor(token).map(|kind| (kind, None)),
+        Kind::Function(_) => math::kind_of(text).map(|kind| (kind, None)),
         _ => None,
     };
     let within = |least: f64, most: f64| {

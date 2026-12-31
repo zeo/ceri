@@ -11025,84 +11025,8 @@ pub fn parse_property_syntax(raw: &str) -> Option<PropertySyntax> {
     parse_syntax_component(trimmed).map(PropertySyntax::Component)
 }
 
-fn eval_simple_calc(expr: &str) -> Option<f32> {
-    let inner = expr
-        .trim()
-        .strip_prefix("calc(")
-        .or_else(|| expr.trim().strip_prefix("CALC("))?
-        .strip_suffix(')')?
-        .trim();
-    eval_calc_expr(inner)
-}
-
-fn eval_calc_expr(expr: &str) -> Option<f32> {
-    let s = expr.trim();
-    if s.is_empty() {
-        return None;
-    }
-    // scan for top-level + or - (rightmost for left-associativity)
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut split_add = None;
-    let mut i = bytes.len();
-    while i > 0 {
-        i -= 1;
-        match bytes[i] {
-            b')' => depth += 1,
-            b'(' => depth = depth.saturating_sub(1),
-            b'+' | b'-'
-                if depth == 0
-                    && i > 0
-                    && bytes[i - 1].is_ascii_whitespace()
-                    && bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace) =>
-            {
-                split_add = Some((i, bytes[i]));
-                break;
-            }
-            _ => {}
-        }
-    }
-    if let Some((pos, op)) = split_add {
-        let l = eval_calc_expr(&s[..pos])?;
-        let r = eval_calc_expr(&s[pos + 1..])?;
-        let out = if op == b'+' { l + r } else { l - r };
-        return out.is_finite().then_some(out);
-    }
-    let mut split_mul = None;
-    depth = 0;
-    i = bytes.len();
-    while i > 0 {
-        i -= 1;
-        match bytes[i] {
-            b')' => depth += 1,
-            b'(' => depth = depth.saturating_sub(1),
-            b'*' | b'/' if depth == 0 => {
-                split_mul = Some((i, bytes[i]));
-                break;
-            }
-            _ => {}
-        }
-    }
-    if let Some((pos, op)) = split_mul {
-        let l = eval_calc_expr(&s[..pos])?;
-        let r = eval_calc_expr(&s[pos + 1..])?;
-        let out = if op == b'*' {
-            l * r
-        } else if r.abs() > f32::EPSILON {
-            l / r
-        } else {
-            return None;
-        };
-        return out.is_finite().then_some(out);
-    }
-    if s.starts_with('(') && s.ends_with(')') {
-        return eval_calc_expr(&s[1..s.len() - 1]);
-    }
-    s.parse::<f32>().ok().filter(|v| v.is_finite())
-}
-
 pub(crate) fn parse_registered_number(value: &str) -> Option<f32> {
-    math::eval_number(value).or_else(|| eval_simple_calc(value.trim()))
+    math::eval_number(value)
 }
 
 pub(crate) fn parse_registered_percentage(value: &str) -> Option<f32> {
@@ -11135,16 +11059,7 @@ pub(crate) fn parse_registered_angle_deg(value: &str) -> Option<f32> {
 }
 
 pub(crate) fn parse_registered_time_ms(value: &str) -> Option<f32> {
-    let lower = value.trim().to_ascii_lowercase();
-    if let Some(ms) = lower.strip_suffix("ms") {
-        let n = ms.trim().parse::<f32>().ok()?;
-        return n.is_finite().then_some(n);
-    }
-    if let Some(s) = lower.strip_suffix('s') {
-        let n = s.trim().parse::<f32>().ok()?;
-        return n.is_finite().then_some(n * 1000.0);
-    }
-    None
+    parse_time(&value.trim().to_ascii_lowercase()).map(|time| time as f32)
 }
 
 fn format_clean_number(v: f32) -> String {
@@ -11171,11 +11086,10 @@ fn validate_syntax_component(
             if let Ok(v) = trimmed.parse::<i64>() {
                 return Some(format!("{v}"));
             }
-            if trimmed.to_ascii_lowercase().starts_with("calc(") {
-                let v = eval_simple_calc(trimmed)?;
-                return Some(format!("{}", v.round() as i64));
+            if !math::starts_with_math_fn(trimmed) {
+                return None;
             }
-            None
+            math::eval_integer(trimmed).map(|v| v.to_string())
         }
         SyntaxComponent::Percentage => {
             let v = parse_registered_percentage(trimmed)?;
@@ -23971,6 +23885,9 @@ fn parse_play_state(value: &str) -> Option<bool> {
 
 // milliseconds, which a delay may count backwards
 fn parse_time(value: &str) -> Option<f64> {
+    if math::starts_with_math_fn(value) {
+        return math::eval_time(value);
+    }
     let (number, scale) = match value.strip_suffix("ms") {
         Some(number) => (number, 1.0),
         None => (value.strip_suffix('s')?, 1000.0),
@@ -38625,14 +38542,14 @@ fn unshift_rules(rules: &mut [Rule], shifts: &[(usize, usize)]) {
 
 pub(crate) mod math {
     use super::{
-        Length, MOST_LENGTH, active_container_axes, font_height, layout_environment, line_height,
-        zero_advance,
+        Length, MOST_LENGTH, active_container_axes, font_height, grammar, layout_environment,
+        line_height, zero_advance,
     };
     use crate::hashing::HashMap;
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    const MAX_MATH_DEPTH: usize = 64;
+    const MAX_MATH_DEPTH: usize = 100;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub(crate) struct MathId(pub(crate) u32);
@@ -38645,13 +38562,93 @@ pub(crate) mod math {
         ToZero,
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum ValueKind {
-        Number,
-        Length,
-        Percent,
-        Angle,
-        Flex,
+    // how often each kind of unit is multiplied into a quantity, as it is once in 1px * 1s / 1ms
+    #[derive(Clone, Copy, Debug)]
+    struct ValueKind {
+        length: i8,
+        percent: i8,
+        angle: i8,
+        time: i8,
+        // percentages were added to lengths in it, and so stand for lengths
+        mixed: bool,
+    }
+
+    impl ValueKind {
+        const NUMBER: Self = Self {
+            length: 0,
+            percent: 0,
+            angle: 0,
+            time: 0,
+            mixed: false,
+        };
+        const LENGTH: Self = Self {
+            length: 1,
+            ..Self::NUMBER
+        };
+        const PERCENT: Self = Self {
+            percent: 1,
+            ..Self::NUMBER
+        };
+        const ANGLE: Self = Self {
+            angle: 1,
+            ..Self::NUMBER
+        };
+        const TIME: Self = Self {
+            time: 1,
+            ..Self::NUMBER
+        };
+
+        fn powers(self) -> [i8; 4] {
+            [self.length, self.percent, self.angle, self.time]
+        }
+
+        fn is_number(self) -> bool {
+            self.powers() == [0; 4]
+        }
+
+        fn added(self, other: Self) -> Option<Self> {
+            let mixed = self.mixed || other.mixed;
+            if self.powers() == other.powers() {
+                return Some(Self { mixed, ..self });
+            }
+            let as_length = |kind: Self| Self {
+                length: kind.length + kind.percent,
+                percent: 0,
+                mixed: true,
+                ..kind
+            };
+            let (one, two) = (as_length(self), as_length(other));
+            (one.powers() == two.powers()).then_some(one)
+        }
+
+        fn multiplied(self, other: Self, times: i8) -> Option<Self> {
+            let power = |mine: i8, theirs: i8| {
+                let sum = mine.checked_add(theirs * times)?;
+                (sum.abs() < 32).then_some(sum)
+            };
+            Some(Self {
+                length: power(self.length, other.length)?,
+                percent: power(self.percent, other.percent)?,
+                angle: power(self.angle, other.angle)?,
+                time: power(self.time, other.time)?,
+                mixed: self.mixed || other.mixed,
+            })
+        }
+
+        // the bits a grammar compares, none for what is no value by itself
+        fn bits(self) -> Option<u8> {
+            Some(match self.powers() {
+                [0, 0, 0, 0] if !self.mixed => grammar::NUMBER,
+                [0, 1, 0, 0] => grammar::PERCENT,
+                [1, 0, 0, 0] if !self.mixed => grammar::LENGTH,
+                [length, percent, 0, 0] if length + percent == 1 => {
+                    grammar::LENGTH | grammar::PERCENT
+                }
+                [0, 0, 1, 0] => grammar::ANGLE,
+                [0, 0, 0, 1] => grammar::TIME,
+                _ => return None,
+            })
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38669,7 +38666,6 @@ pub(crate) mod math {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum UnaryOp {
-        Neg,
         Abs,
         Sign,
         Sin,
@@ -38984,7 +38980,6 @@ pub(crate) mod math {
 
     fn eval_unary(op: UnaryOp, v: f64) -> f64 {
         match op {
-            UnaryOp::Neg => -v,
             UnaryOp::Abs => v.abs(),
             UnaryOp::Sign => {
                 if v.is_nan() {
@@ -39034,39 +39029,6 @@ pub(crate) mod math {
         }
     }
 
-    fn combine_additive(a: ValueKind, b: ValueKind) -> Option<ValueKind> {
-        match (a, b) {
-            (ValueKind::Number, ValueKind::Number) => Some(ValueKind::Number),
-            (ValueKind::Angle, ValueKind::Angle) => Some(ValueKind::Angle),
-            (ValueKind::Percent, ValueKind::Percent) => Some(ValueKind::Percent),
-            (ValueKind::Flex, ValueKind::Flex) => Some(ValueKind::Flex),
-            (ValueKind::Length, ValueKind::Length)
-            | (ValueKind::Length, ValueKind::Percent)
-            | (ValueKind::Percent, ValueKind::Length) => Some(ValueKind::Length),
-            _ => None,
-        }
-    }
-
-    fn combine_mul(a: ValueKind, b: ValueKind) -> Option<ValueKind> {
-        match (a, b) {
-            (ValueKind::Number, other) | (other, ValueKind::Number) => Some(other),
-            _ => None,
-        }
-    }
-
-    fn combine_div(a: ValueKind, b: ValueKind) -> Option<ValueKind> {
-        match (a, b) {
-            (other, ValueKind::Number) => Some(other),
-            (ValueKind::Length, ValueKind::Length)
-            | (ValueKind::Percent, ValueKind::Percent)
-            | (ValueKind::Angle, ValueKind::Angle)
-            | (ValueKind::Flex, ValueKind::Flex)
-            | (ValueKind::Length, ValueKind::Percent)
-            | (ValueKind::Percent, ValueKind::Length) => Some(ValueKind::Number),
-            _ => None,
-        }
-    }
-
     fn fold_unary(op: UnaryOp, node: MathNode) -> MathNode {
         if let Some(v) = node.as_const() {
             MathNode::Leaf(UnitVal::Const(eval_unary(op, v)))
@@ -39078,8 +39040,27 @@ pub(crate) mod math {
     fn fold_binary(op: BinOp, left: MathNode, right: MathNode) -> MathNode {
         if let (Some(a), Some(b)) = (left.as_const(), right.as_const()) {
             MathNode::Leaf(UnitVal::Const(eval_binary(op, a, b)))
+        } else if op == BinOp::Div
+            && let MathNode::Leaf(a) = left
+            && let MathNode::Leaf(b) = right
+            && let Some(ratio) = ratio(a, b)
+        {
+            MathNode::Leaf(UnitVal::Const(ratio))
         } else {
             MathNode::Binary(op, Box::new(left), Box::new(right))
+        }
+    }
+
+    // how many times one goes into the other, where that hangs on nothing around them
+    fn ratio(one: UnitVal, other: UnitVal) -> Option<f64> {
+        use UnitVal::{Em, Percent, Rem, Vh, Vw};
+        match (one, other) {
+            (Percent(a), Percent(b))
+            | (Em(a), Em(b))
+            | (Rem(a), Rem(b))
+            | (Vw(a), Vw(b))
+            | (Vh(a), Vh(b)) => Some(a / b),
+            _ => None,
         }
     }
 
@@ -39100,7 +39081,6 @@ pub(crate) mod math {
         src: &'a str,
         pos: usize,
         depth: usize,
-        allow_flex: bool,
     }
 
     impl<'a> Parser<'a> {
@@ -39146,7 +39126,7 @@ pub(crate) mod math {
                 }
                 self.pos += 1;
                 let right = self.parse_term()?;
-                let kind = combine_additive(left.kind, right.kind)?;
+                let kind = left.kind.added(right.kind)?;
                 let bin = if op == b'+' { BinOp::Add } else { BinOp::Sub };
                 left = TypedNode {
                     kind,
@@ -39157,15 +39137,15 @@ pub(crate) mod math {
         }
 
         fn parse_term(&mut self) -> Option<TypedNode> {
-            let mut left = self.parse_unary()?;
+            let mut left = self.parse_primary()?;
             loop {
                 // restore pos on miss so parse_expr_inner still sees whitespace before + and -
                 let saved = self.pos;
                 match self.peek() {
                     Some(b'*') => {
                         self.pos += 1;
-                        let right = self.parse_unary()?;
-                        let kind = combine_mul(left.kind, right.kind)?;
+                        let right = self.parse_primary()?;
+                        let kind = left.kind.multiplied(right.kind, 1)?;
                         left = TypedNode {
                             kind,
                             node: fold_binary(BinOp::Mul, left.node, right.node),
@@ -39173,8 +39153,8 @@ pub(crate) mod math {
                     }
                     Some(b'/') => {
                         self.pos += 1;
-                        let right = self.parse_unary()?;
-                        let kind = combine_div(left.kind, right.kind)?;
+                        let right = self.parse_primary()?;
+                        let kind = left.kind.multiplied(right.kind, -1)?;
                         left = TypedNode {
                             kind,
                             node: fold_binary(BinOp::Div, left.node, right.node),
@@ -39189,138 +39169,108 @@ pub(crate) mod math {
             Some(left)
         }
 
-        fn parse_unary(&mut self) -> Option<TypedNode> {
-            let mut neg = false;
-            while let Some(b) = self.peek() {
-                match b {
-                    b'+' => self.pos += 1,
-                    b'-' => {
-                        self.pos += 1;
-                        neg = !neg;
-                    }
-                    _ => break,
-                }
+        fn number(value: f64) -> TypedNode {
+            TypedNode {
+                kind: ValueKind::NUMBER,
+                node: MathNode::Leaf(UnitVal::Const(value)),
             }
-            let mut val = self.parse_primary()?;
-            if neg {
-                val.node = fold_unary(UnaryOp::Neg, val.node);
+        }
+
+        // the end of the text closes what is still open
+        fn close(&mut self) -> Option<()> {
+            match self.peek() {
+                Some(b')') => self.pos += 1,
+                Some(_) => return None,
+                None => {}
             }
-            Some(val)
+            Some(())
         }
 
         fn parse_primary(&mut self) -> Option<TypedNode> {
-            let ch = self.peek()?;
-            if ch == b'(' {
+            if self.peek()? == b'(' {
                 self.pos += 1;
                 let inner = self.parse_expr()?;
-                if self.peek() != Some(b')') {
-                    return None;
-                }
-                self.pos += 1;
+                self.close()?;
                 return Some(inner);
             }
-            let b = self.src.as_bytes();
-            if ch.is_ascii_digit() || ch == b'.' {
-                return self.parse_number_or_dim();
+            let rest = &self.src.as_bytes()[self.pos..];
+            let digits = grammar::number_length(rest);
+            if digits > 0 {
+                return self.parse_number_or_dim(digits);
             }
-            if ch.is_ascii_alphabetic() {
-                let start = self.pos;
-                while self.pos < b.len()
-                    && (b[self.pos].is_ascii_alphanumeric() || b[self.pos] == b'-')
-                {
-                    self.pos += 1;
-                }
-                let ident = self.src[start..self.pos].to_ascii_lowercase();
-                if self.src.as_bytes().get(self.pos) == Some(&b'(') {
-                    return self.parse_fn(&ident);
-                }
-                return match ident.as_str() {
-                    "pi" => Some(TypedNode {
-                        kind: ValueKind::Number,
-                        node: MathNode::Leaf(UnitVal::Const(std::f64::consts::PI)),
-                    }),
-                    "e" => Some(TypedNode {
-                        kind: ValueKind::Number,
-                        node: MathNode::Leaf(UnitVal::Const(std::f64::consts::E)),
-                    }),
-                    "infinity" => Some(TypedNode {
-                        kind: ValueKind::Number,
-                        node: MathNode::Leaf(UnitVal::Const(f64::INFINITY)),
-                    }),
-                    "nan" => Some(TypedNode {
-                        kind: ValueKind::Number,
-                        node: MathNode::Leaf(UnitVal::Const(f64::NAN)),
-                    }),
-                    _ => None,
-                };
+            let word = grammar::word_length(rest);
+            let name = self
+                .src
+                .get(self.pos..self.pos + word)?
+                .to_ascii_lowercase();
+            self.pos += word;
+            if self.src.as_bytes().get(self.pos) == Some(&b'(') {
+                return self.parse_fn(&name);
             }
-            None
+            Some(Self::number(match name.as_str() {
+                "pi" => std::f64::consts::PI,
+                "e" => std::f64::consts::E,
+                "infinity" => f64::INFINITY,
+                "-infinity" => f64::NEG_INFINITY,
+                "nan" => f64::NAN,
+                _ => return None,
+            }))
         }
 
-        fn parse_number_or_dim(&mut self) -> Option<TypedNode> {
-            let b = self.src.as_bytes();
-            let start = self.pos;
-            while self.pos < b.len() && (b[self.pos].is_ascii_digit() || b[self.pos] == b'.') {
-                self.pos += 1;
-            }
-            if self.pos + 1 < b.len()
-                && matches!(b[self.pos], b'e' | b'E')
-                && (b[self.pos + 1].is_ascii_digit()
-                    || (matches!(b[self.pos + 1], b'+' | b'-')
-                        && b.get(self.pos + 2).is_some_and(u8::is_ascii_digit)))
-            {
-                self.pos += 2;
-                while self.pos < b.len() && b[self.pos].is_ascii_digit() {
-                    self.pos += 1;
-                }
-            }
-            let num = self.src[start..self.pos].parse::<f64>().ok()?;
-            let ustart = self.pos;
-            while self.pos < b.len() && (b[self.pos].is_ascii_alphabetic() || b[self.pos] == b'%') {
-                self.pos += 1;
-            }
-            let unit = self.src[ustart..self.pos].to_ascii_lowercase();
-            let (kind, leaf) = match crate::css::viewport_unit(&unit) {
-                "" => (ValueKind::Number, UnitVal::Const(num)),
-                "%" => (ValueKind::Percent, UnitVal::Percent(num)),
-                "px" => (ValueKind::Length, UnitVal::Const(num)),
-                "in" => (ValueKind::Length, UnitVal::Const(num * 96.0)),
-                "cm" => (ValueKind::Length, UnitVal::Const(num * (96.0 / 2.54))),
-                "mm" => (ValueKind::Length, UnitVal::Const(num * (96.0 / 25.4))),
-                "q" => (ValueKind::Length, UnitVal::Const(num * (96.0 / 101.6))),
-                "pt" => (ValueKind::Length, UnitVal::Const(num * (96.0 / 72.0))),
-                "pc" => (ValueKind::Length, UnitVal::Const(num * 16.0)),
-                "em" => (ValueKind::Length, UnitVal::Em(num)),
-                "rem" => (ValueKind::Length, UnitVal::Rem(num)),
-                "vw" => (ValueKind::Length, UnitVal::Vw(num)),
-                "vh" => (ValueKind::Length, UnitVal::Vh(num)),
-                "vmin" => (ValueKind::Length, UnitVal::Vmin(num)),
-                "vmax" => (ValueKind::Length, UnitVal::Vmax(num)),
-                "ch" => (ValueKind::Length, UnitVal::Ch(num)),
-                "ex" => (ValueKind::Length, UnitVal::Ex(num)),
-                "cap" => (ValueKind::Length, UnitVal::Cap(num)),
-                "lh" => (ValueKind::Length, UnitVal::Lh(num)),
-                "rlh" => (ValueKind::Length, UnitVal::Rlh(num)),
-                "ic" => (ValueKind::Length, UnitVal::Em(num)),
-                "ric" => (ValueKind::Length, UnitVal::Rem(num)),
-                "cqw" => (ValueKind::Length, UnitVal::Cqw(num)),
-                "cqh" => (ValueKind::Length, UnitVal::Cqh(num)),
-                "cqi" => (ValueKind::Length, UnitVal::Cqi(num)),
-                "cqb" => (ValueKind::Length, UnitVal::Cqb(num)),
-                "cqmin" => (ValueKind::Length, UnitVal::Cqmin(num)),
-                "cqmax" => (ValueKind::Length, UnitVal::Cqmax(num)),
-                "deg" => (ValueKind::Angle, UnitVal::Const(num.to_radians())),
+        fn parse_number_or_dim(&mut self, digits: usize) -> Option<TypedNode> {
+            let rest = &self.src[self.pos..];
+            let num = rest[..digits].parse::<f64>().ok()?;
+            let unit = match rest.as_bytes().get(digits) {
+                Some(b'%') => 1,
+                _ => grammar::word_length(&rest.as_bytes()[digits..]),
+            };
+            let name = rest.get(digits..digits + unit)?.to_ascii_lowercase();
+            self.pos += digits + unit;
+            let (kind, leaf) = match crate::css::viewport_unit(&name) {
+                "" => return Some(Self::number(num)),
+                "%" => (ValueKind::PERCENT, UnitVal::Percent(num)),
+                "deg" => (ValueKind::ANGLE, UnitVal::Const(num.to_radians())),
                 "grad" => (
-                    ValueKind::Angle,
+                    ValueKind::ANGLE,
                     UnitVal::Const(num * std::f64::consts::PI / 200.0),
                 ),
-                "rad" => (ValueKind::Angle, UnitVal::Const(num)),
+                "rad" => (ValueKind::ANGLE, UnitVal::Const(num)),
                 "turn" => (
-                    ValueKind::Angle,
+                    ValueKind::ANGLE,
                     UnitVal::Const(num * std::f64::consts::TAU),
                 ),
-                "fr" if self.allow_flex => (ValueKind::Flex, UnitVal::Const(num)),
-                _ => return None,
+                "s" => (ValueKind::TIME, UnitVal::Const(num * 1000.0)),
+                "ms" => (ValueKind::TIME, UnitVal::Const(num)),
+                unit => (
+                    ValueKind::LENGTH,
+                    match unit {
+                        "px" => UnitVal::Const(num),
+                        "in" => UnitVal::Const(num * 96.0),
+                        "cm" => UnitVal::Const(num * (96.0 / 2.54)),
+                        "mm" => UnitVal::Const(num * (96.0 / 25.4)),
+                        "q" => UnitVal::Const(num * (96.0 / 101.6)),
+                        "pt" => UnitVal::Const(num * (96.0 / 72.0)),
+                        "pc" => UnitVal::Const(num * 16.0),
+                        "em" | "ic" => UnitVal::Em(num),
+                        "rem" | "ric" => UnitVal::Rem(num),
+                        "vw" => UnitVal::Vw(num),
+                        "vh" => UnitVal::Vh(num),
+                        "vmin" => UnitVal::Vmin(num),
+                        "vmax" => UnitVal::Vmax(num),
+                        "ch" => UnitVal::Ch(num),
+                        "ex" => UnitVal::Ex(num),
+                        "cap" => UnitVal::Cap(num),
+                        "lh" => UnitVal::Lh(num),
+                        "rlh" => UnitVal::Rlh(num),
+                        "cqw" => UnitVal::Cqw(num),
+                        "cqh" => UnitVal::Cqh(num),
+                        "cqi" => UnitVal::Cqi(num),
+                        "cqb" => UnitVal::Cqb(num),
+                        "cqmin" => UnitVal::Cqmin(num),
+                        "cqmax" => UnitVal::Cqmax(num),
+                        _ => return None,
+                    },
+                ),
             };
             Some(TypedNode {
                 kind,
@@ -39339,11 +39289,52 @@ pub(crate) mod math {
                 self.pos += 1;
                 args.push(self.parse_expr()?);
             }
-            if self.peek() != Some(b')') {
-                return None;
-            }
-            self.pos += 1;
+            self.close()?;
             Some(args)
+        }
+
+        // a bound may be left out by the word none
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn parse_clamp(&mut self) -> Option<TypedNode> {
+            let mut parts = Vec::with_capacity(3);
+            for mark in *b"(,," {
+                if self.peek() != Some(mark) {
+                    return None;
+                }
+                self.pos += 1;
+                self.skip_ws();
+                let rest = &self.src.as_bytes()[self.pos..];
+                let word = grammar::word_length(rest);
+                parts.push(if rest[..word].eq_ignore_ascii_case(b"none") {
+                    self.pos += word;
+                    None
+                } else {
+                    Some(self.parse_expr()?)
+                });
+            }
+            self.close()?;
+            let (high, value, low) = (parts.pop()?, parts.pop()??, parts.pop()?);
+            let mut kind = value.kind;
+            for bound in [&low, &high].into_iter().flatten() {
+                kind = kind.added(bound.kind)?;
+            }
+            kind.bits()?;
+            let bound = |bound: Option<TypedNode>, open: f64| {
+                bound.map_or(MathNode::Leaf(UnitVal::Const(open)), |bound| bound.node)
+            };
+            let low = bound(low, f64::NEG_INFINITY);
+            let high = bound(high, f64::INFINITY);
+            let node = match (low.as_const(), value.node.as_const(), high.as_const()) {
+                (Some(low), Some(value), Some(high)) => {
+                    let wrong = low.is_nan() || value.is_nan() || high.is_nan();
+                    MathNode::Leaf(UnitVal::Const(match wrong {
+                        true => f64::NAN,
+                        false => low.max(value.min(high)),
+                    }))
+                }
+                _ => MathNode::Clamp(Box::new(low), Box::new(value.node), Box::new(high)),
+            };
+            Some(TypedNode { kind, node })
         }
 
         #[cfg_attr(debug_assertions, inline(never))]
@@ -39387,24 +39378,22 @@ pub(crate) mod math {
             } else {
                 None
             };
-            if self.peek() != Some(b')') {
-                return None;
-            }
-            self.pos += 1;
+            self.close()?;
             match b_val {
                 Some(step) => {
-                    let kind = combine_additive(a.kind, step.kind)?;
+                    let kind = a.kind.added(step.kind)?;
+                    kind.bits()?;
                     Some(TypedNode {
                         kind,
                         node: fold_round(mode, a.node, step.node),
                     })
                 }
                 None => {
-                    if a.kind != ValueKind::Number {
+                    if !a.kind.is_number() {
                         return None;
                     }
                     Some(TypedNode {
-                        kind: ValueKind::Number,
+                        kind: a.kind,
                         node: fold_round(mode, a.node, MathNode::Leaf(UnitVal::Const(1.0))),
                     })
                 }
@@ -39413,16 +39402,22 @@ pub(crate) mod math {
 
         #[cfg_attr(debug_assertions, inline(never))]
         fn parse_fn(&mut self, name: &str) -> Option<TypedNode> {
-            if name == "round" {
-                return self.parse_round_fn();
+            match name {
+                "round" => return self.parse_round_fn(),
+                "clamp" => return self.parse_clamp(),
+                _ => {}
             }
             let mut args = self.parse_arg_list()?;
+            // products and the like are for calc alone
+            if name != "calc" && args.iter().any(|arg| arg.kind.bits().is_none()) {
+                return None;
+            }
             match name {
                 "calc" if args.len() == 1 => args.pop(),
                 "min" | "max" if !args.is_empty() => {
                     let mut kind = args[0].kind;
                     for arg in &args[1..] {
-                        kind = combine_additive(kind, arg.kind)?;
+                        kind = kind.added(arg.kind)?;
                     }
                     let all_const = args.iter().all(|a| a.node.as_const().is_some());
                     if all_const {
@@ -39454,38 +39449,10 @@ pub(crate) mod math {
                         },
                     })
                 }
-                "clamp" if args.len() == 3 => {
-                    let hi = args.pop()?;
-                    let mid = args.pop()?;
-                    let lo = args.pop()?;
-                    let k1 = combine_additive(lo.kind, mid.kind)?;
-                    let kind = combine_additive(k1, hi.kind)?;
-                    if let (Some(l), Some(m), Some(h)) =
-                        (lo.node.as_const(), mid.node.as_const(), hi.node.as_const())
-                    {
-                        let out = if l.is_nan() || m.is_nan() || h.is_nan() {
-                            f64::NAN
-                        } else {
-                            l.max(m.min(h))
-                        };
-                        return Some(TypedNode {
-                            kind,
-                            node: MathNode::Leaf(UnitVal::Const(out)),
-                        });
-                    }
-                    Some(TypedNode {
-                        kind,
-                        node: MathNode::Clamp(
-                            Box::new(lo.node),
-                            Box::new(mid.node),
-                            Box::new(hi.node),
-                        ),
-                    })
-                }
                 "mod" | "rem" if args.len() == 2 => {
                     let b = args.pop()?;
                     let a = args.pop()?;
-                    let kind = combine_additive(a.kind, b.kind)?;
+                    let kind = a.kind.added(b.kind)?;
                     let op = if name == "mod" {
                         BinOp::Mod
                     } else {
@@ -39506,13 +39473,13 @@ pub(crate) mod math {
                 "sign" if args.len() == 1 => {
                     let a = args.pop()?;
                     Some(TypedNode {
-                        kind: ValueKind::Number,
+                        kind: ValueKind::NUMBER,
                         node: fold_unary(UnaryOp::Sign, a.node),
                     })
                 }
                 "sin" | "cos" | "tan" if args.len() == 1 => {
                     let a = args.pop()?;
-                    if !matches!(a.kind, ValueKind::Angle | ValueKind::Number) {
+                    if !matches!(a.kind.bits()?, grammar::ANGLE | grammar::NUMBER) {
                         return None;
                     }
                     let op = match name {
@@ -39521,13 +39488,13 @@ pub(crate) mod math {
                         _ => UnaryOp::Tan,
                     };
                     Some(TypedNode {
-                        kind: ValueKind::Number,
+                        kind: ValueKind::NUMBER,
                         node: fold_unary(op, a.node),
                     })
                 }
                 "asin" | "acos" | "atan" if args.len() == 1 => {
                     let a = args.pop()?;
-                    if a.kind != ValueKind::Number {
+                    if !a.kind.is_number() {
                         return None;
                     }
                     let op = match name {
@@ -39536,14 +39503,14 @@ pub(crate) mod math {
                         _ => UnaryOp::Atan,
                     };
                     Some(TypedNode {
-                        kind: ValueKind::Angle,
+                        kind: ValueKind::ANGLE,
                         node: fold_unary(op, a.node),
                     })
                 }
                 "atan2" if args.len() == 2 => {
                     let x = args.pop()?;
                     let y = args.pop()?;
-                    combine_additive(y.kind, x.kind)?;
+                    y.kind.added(x.kind)?;
                     let node = match (&y.node, &x.node) {
                         (
                             MathNode::Leaf(UnitVal::Percent(a)),
@@ -39552,24 +39519,24 @@ pub(crate) mod math {
                         _ => fold_binary(BinOp::Atan2, y.node, x.node),
                     };
                     Some(TypedNode {
-                        kind: ValueKind::Angle,
+                        kind: ValueKind::ANGLE,
                         node,
                     })
                 }
                 "pow" if args.len() == 2 => {
                     let b = args.pop()?;
                     let a = args.pop()?;
-                    if a.kind != ValueKind::Number || b.kind != ValueKind::Number {
+                    if !a.kind.is_number() || !b.kind.is_number() {
                         return None;
                     }
                     Some(TypedNode {
-                        kind: ValueKind::Number,
+                        kind: ValueKind::NUMBER,
                         node: fold_binary(BinOp::Pow, a.node, b.node),
                     })
                 }
                 "sqrt" | "exp" if args.len() == 1 => {
                     let a = args.pop()?;
-                    if a.kind != ValueKind::Number {
+                    if !a.kind.is_number() {
                         return None;
                     }
                     let op = if name == "sqrt" {
@@ -39578,28 +39545,28 @@ pub(crate) mod math {
                         UnaryOp::Exp
                     };
                     Some(TypedNode {
-                        kind: ValueKind::Number,
+                        kind: ValueKind::NUMBER,
                         node: fold_unary(op, a.node),
                     })
                 }
                 "log" if args.len() == 1 || args.len() == 2 => {
                     if args.len() == 1 {
                         let a = args.pop()?;
-                        if a.kind != ValueKind::Number {
+                        if !a.kind.is_number() {
                             return None;
                         }
                         Some(TypedNode {
-                            kind: ValueKind::Number,
+                            kind: ValueKind::NUMBER,
                             node: fold_unary(UnaryOp::Ln, a.node),
                         })
                     } else {
                         let base = args.pop()?;
                         let a = args.pop()?;
-                        if a.kind != ValueKind::Number || base.kind != ValueKind::Number {
+                        if !a.kind.is_number() || !base.kind.is_number() {
                             return None;
                         }
                         Some(TypedNode {
-                            kind: ValueKind::Number,
+                            kind: ValueKind::NUMBER,
                             node: fold_binary(BinOp::Log, a.node, base.node),
                         })
                     }
@@ -39607,7 +39574,7 @@ pub(crate) mod math {
                 "hypot" if !args.is_empty() => {
                     let mut kind = args[0].kind;
                     for arg in &args[1..] {
-                        kind = combine_additive(kind, arg.kind)?;
+                        kind = kind.added(arg.kind)?;
                     }
                     if args.iter().all(|a| a.node.as_const().is_some()) {
                         let mut sum = 0.0;
@@ -39664,7 +39631,7 @@ pub(crate) mod math {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
-    fn parse_top_math_fn(value: &str, allow_flex: bool) -> Option<TypedNode> {
+    fn parse_top_math_fn(value: &str) -> Option<TypedNode> {
         let trimmed = value.trim();
         if !starts_with_math_fn(trimmed) {
             return None;
@@ -39673,7 +39640,6 @@ pub(crate) mod math {
             src: trimmed,
             pos: 0,
             depth: 0,
-            allow_flex,
         };
         let node = parser.parse_primary()?;
         parser.skip_ws();
@@ -39691,8 +39657,8 @@ pub(crate) mod math {
 
     #[cfg_attr(debug_assertions, inline(never))]
     pub(crate) fn eval_length(value: &str) -> Option<Length> {
-        let typed = parse_top_math_fn(value, false)?;
-        if !matches!(typed.kind, ValueKind::Length | ValueKind::Percent) {
+        let typed = parse_top_math_fn(value)?;
+        if typed.kind.bits()? & !(grammar::LENGTH | grammar::PERCENT) != 0 {
             return None;
         }
         match typed.node {
@@ -39719,8 +39685,8 @@ pub(crate) mod math {
         if let Ok(v) = trimmed.parse::<f32>() {
             return v.is_finite().then_some(v);
         }
-        let typed = parse_top_math_fn(trimmed, false)?;
-        if typed.kind != ValueKind::Number {
+        let typed = parse_top_math_fn(trimmed)?;
+        if !typed.kind.is_number() {
             return None;
         }
         let v = typed.node.as_const()?;
@@ -39741,8 +39707,8 @@ pub(crate) mod math {
                 i32::MAX
             });
         }
-        let typed = parse_top_math_fn(trimmed, false)?;
-        if typed.kind != ValueKind::Number {
+        let typed = parse_top_math_fn(trimmed)?;
+        if !typed.kind.is_number() {
             return None;
         }
         // the integer cast clamps infinities to the endpoints and maps nan to zero
@@ -39756,8 +39722,8 @@ pub(crate) mod math {
             let v = raw.trim().parse::<f32>().ok()?;
             return v.is_finite().then_some(v);
         }
-        let typed = parse_top_math_fn(trimmed, false)?;
-        if typed.kind != ValueKind::Percent {
+        let typed = parse_top_math_fn(trimmed)?;
+        if typed.kind.bits()? != grammar::PERCENT {
             return None;
         }
         match typed.node {
@@ -39773,8 +39739,8 @@ pub(crate) mod math {
 
     #[cfg_attr(debug_assertions, inline(never))]
     pub(crate) fn eval_angle_rad(value: &str) -> Option<f32> {
-        let typed = parse_top_math_fn(value, false)?;
-        if typed.kind != ValueKind::Angle {
+        let typed = parse_top_math_fn(value)?;
+        if typed.kind.bits()? != grammar::ANGLE {
             return None;
         }
         let v = typed.node.as_const()?;
@@ -39786,14 +39752,19 @@ pub(crate) mod math {
         eval_angle_rad(value).map(f32::to_degrees)
     }
 
+    // in milliseconds
     #[cfg_attr(debug_assertions, inline(never))]
-    pub(crate) fn eval_flex(value: &str) -> Option<f32> {
-        let typed = parse_top_math_fn(value, true)?;
-        if typed.kind != ValueKind::Flex {
+    pub(crate) fn eval_time(value: &str) -> Option<f64> {
+        let typed = parse_top_math_fn(value)?;
+        if typed.kind.bits()? != grammar::TIME {
             return None;
         }
-        let v = typed.node.as_const()?;
-        (v.is_finite() && v >= 0.0).then_some(v as f32)
+        typed.node.as_const().filter(|time| time.is_finite())
+    }
+
+    // what a function comes to, as the bits a grammar compares
+    pub(super) fn kind_of(value: &str) -> Option<u8> {
+        parse_top_math_fn(value)?.kind.bits()
     }
 }
 
@@ -44926,6 +44897,75 @@ mod tests {
             (list[2].property, list[2].duration, list[2].delay),
             (AnimatableProperty::Margin, 100.0, 10.0)
         );
+    }
+
+    // the answers are chromium's
+    #[test]
+    fn math_keeps_count_of_its_units() {
+        let width = |value: &str| {
+            let length = math::eval_length(&format!("calc({value})"))?;
+            length
+                .resolve(400.0, 10.0)
+                .map(|px| (px * 100.0).round() / 100.0)
+        };
+        for (value, px) in [
+            ("100px / 50% * 1px", 0.5),
+            ("1px * 1px / 1px", 1.0),
+            ("hypot(3px, 4px) * 1px / 1px", 5.0),
+            ("1s * 1px / 1s", 1.0),
+            ("(1px * 1px + 2px * 2px) / 1px", 5.0),
+            ("50% / 1px * 1px", 200.0),
+            ("(50% + 10px) / 10px * 1px", 21.0),
+            ("2 / 1px * 1px * 1px", 2.0),
+            ("1px * 1px * 1px / 1px / 1px", 1.0),
+            ("sqrt(4px / 1px) * 1px", 2.0),
+            ("atan2(1s, 1000ms) / 1deg * 1px", 45.0),
+            ("mod(1500ms, 1s) / 1ms * 1px", 500.0),
+            ("50% + 1s / 1s * 1px", 201.0),
+            ("clamp(none, 5px, 3px)", 3.0),
+            ("clamp(1px, 5px, none)", 5.0),
+            ("clamp(none, 50%, none)", 200.0),
+            ("1px * 1deg / 1deg", 1.0),
+            ("5px - +5px", 0.0),
+            ("1E1px*1", 10.0),
+            ("PI * 3px", 9.42),
+            ("(5px", 5.0),
+        ] {
+            assert_eq!(width(value), Some(px), "{value}");
+        }
+        for value in [
+            "1px * 1px",
+            "1fr / 1fr * 1px",
+            "min(1px * 2px, 4px * 1px) / 1px",
+            "round(7px * 1px, 2px * 1px) / 1px",
+            "abs(-3px * 1px) / 1px",
+            "pow(2px, 2) / 1px",
+            "1px + 1s",
+            "-(5px)",
+            "-calc(5px)",
+            "- 5px",
+            "-pi * 1px",
+            "+infinity * 1px",
+            "5. * 1px",
+            "5px -3px",
+            "5px- 3px",
+            "5px + 0",
+            "round(5.5px)",
+            "5%%",
+            "5px,5px",
+            "",
+        ] {
+            assert_eq!(width(value), None, "{value}");
+        }
+        let nested = |depth: usize| "calc(".repeat(depth) + "10px" + &")".repeat(depth);
+        assert_eq!(math::eval_length(&nested(100)), Some(Length::Px(10.0)));
+        assert_eq!(math::eval_length(&nested(101)), None);
+        assert_eq!(parse_number("calc(10% / 20%)"), Some(0.5));
+        assert_eq!(parse_number("calc((50% + 10px) / 10px)"), None);
+        assert_eq!(math::eval_integer("calc(10px / 4px)"), Some(3));
+        assert_eq!(parse_time("calc(3 * 50ms)"), Some(150.0));
+        assert_eq!(parse_time("calc(1s * 10px / 5px + 500ms)"), Some(2500.0));
+        assert_eq!(parse_time("calc(3 * 1px)"), None);
     }
 
     #[test]

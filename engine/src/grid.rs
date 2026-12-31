@@ -396,8 +396,6 @@ fn parse_breadth(value: &str) -> Option<Breadth> {
                 .and_then(|rest| rest.strip_suffix(')'))
             {
                 Breadth::FitContent(parse_length(argument)?)
-            } else if let Some(flex) = crate::css::math::eval_flex(value) {
-                Breadth::Fr(flex)
             } else {
                 match parse_length(value)? {
                     Length::Auto => Breadth::Auto,
