@@ -132,7 +132,7 @@ struct Script {
     // where the text starts in its document, for a script inline in a page
     line: u32,
     column: u32,
-    lines: Vec<usize>,
+    lines: Lines,
     code: Option<Rc<Code>>,
     module: bool,
 }
@@ -140,7 +140,7 @@ struct Script {
 impl Script {
     // a byte offset in the text as the protocol's line and UTF-16 column in the document
     fn location(&self, offset: usize) -> (u32, u32) {
-        locate(&self.text, &self.lines, (self.line, self.column), offset)
+        (self.lines).locate(&self.text, (self.line, self.column), offset)
     }
 
     fn offset(&self, line: u32, column: u32) -> Option<usize> {
@@ -149,9 +149,10 @@ impl Script {
             0 => column.saturating_sub(self.column),
             _ => column,
         };
-        let start = *self.lines.get(relative)?;
+        let start = *self.lines.starts.get(relative)?;
         let end = self
             .lines
+            .starts
             .get(relative + 1)
             .copied()
             .unwrap_or(self.text.len());
@@ -187,7 +188,7 @@ struct Origin {
     url: String,
     line: u32,
     column: u32,
-    lines: Vec<usize>,
+    lines: Lines,
 }
 
 // a frame's code and the op it is at
@@ -313,7 +314,7 @@ impl ScriptRuntime {
                 url: url.clone(),
                 line,
                 column,
-                lines: line_starts(&code.text),
+                lines: Lines::of(&code.text),
             },
         );
         if !self.inspector.capturing {
@@ -341,7 +342,7 @@ impl ScriptRuntime {
         let script = Script {
             id: NEXT_SCRIPT.fetch_add(1, Ordering::Relaxed).to_string(),
             url,
-            lines: line_starts(&text),
+            lines: Lines::of(&text),
             text,
             line,
             column,
@@ -384,7 +385,7 @@ impl ScriptRuntime {
                 "sourceMapURL": "",
                 "hasSourceURL": false,
                 "isModule": script.module,
-                "length": utf16_length(&script.text),
+                "length": utf16_units(script.text.as_bytes()),
                 "scriptLanguage": "JavaScript",
                 "embedderName": script.url,
             },
@@ -429,19 +430,14 @@ impl ScriptRuntime {
         let (url, (line, column)) = match self.debugger.origins.get(&text_address(&code.text)) {
             Some(origin) => (
                 origin.url.clone(),
-                locate(
-                    &code.text,
-                    &origin.lines,
-                    (origin.line, origin.column),
-                    offset,
-                ),
+                (origin.lines).locate(&code.text, (origin.line, origin.column), offset),
             ),
             // text that is no whole script, an eval's or the Function constructor's
             None => {
                 let before = &code.text[..offset];
                 (
                     String::new(),
-                    locate(before, &line_starts(before), (0, 0), offset),
+                    Lines::of(before).locate(before, (0, 0), offset),
                 )
             }
         };
@@ -455,7 +451,7 @@ impl ScriptRuntime {
     pub(super) fn note_unparsed(&mut self, source: &str, offset: usize) {
         let (url, line, column) = self.debugger.origin.clone().unwrap_or_default();
         let before = source.get(..offset).unwrap_or(source);
-        let (line, column) = locate(before, &line_starts(before), (line, column), before.len());
+        let (line, column) = Lines::of(before).locate(before, (line, column), before.len());
         self.debugger.unparsed = Some(Place {
             url,
             line: line + 1,
@@ -1323,14 +1319,45 @@ fn text_address(text: &Rc<str>) -> usize {
     Rc::as_ptr(text) as *const u8 as usize
 }
 
-// a byte offset in a text as the protocol's line and UTF-16 column, in the document the text
-// starts in at the given line and column
-fn locate(text: &str, lines: &[usize], start: (u32, u32), offset: usize) -> (u32, u32) {
-    let line = lines.partition_point(|start| *start <= offset) - 1;
-    let column = utf16_length(&text[lines[line]..offset]);
-    match line {
-        0 => (start.0, start.1 + column),
-        _ => (start.0 + line as u32, column),
+// where the lines of a text start, and how many UTF-16 units come before every so many of its
+// bytes: a minified script is one line of a million letters, and an error asks for the column of
+// each call it was made in
+struct Lines {
+    starts: Vec<usize>,
+    units: Vec<u32>,
+}
+
+impl Lines {
+    const STEP: usize = 1024;
+
+    fn of(text: &str) -> Self {
+        let mut before = 0;
+        let count = |bytes| {
+            let units = before;
+            before += utf16_units(bytes);
+            units
+        };
+        Self {
+            starts: line_starts(text),
+            units: text.as_bytes().chunks(Self::STEP).map(count).collect(),
+        }
+    }
+
+    fn units_before(&self, text: &str, offset: usize) -> u32 {
+        let at = (offset / Self::STEP).min(self.units.len().saturating_sub(1));
+        let counted = self.units.get(at).copied().unwrap_or_default();
+        counted + utf16_units(&text.as_bytes()[at * Self::STEP..offset])
+    }
+
+    // a byte offset in the text as the protocol's line and UTF-16 column, in the document the
+    // text starts in at the given line and column
+    fn locate(&self, text: &str, start: (u32, u32), offset: usize) -> (u32, u32) {
+        let line = self.starts.partition_point(|start| *start <= offset) - 1;
+        let column = self.units_before(text, offset) - self.units_before(text, self.starts[line]);
+        match line {
+            0 => (start.0, start.1 + column),
+            _ => (start.0 + line as u32, column),
+        }
     }
 }
 
@@ -1346,12 +1373,11 @@ fn line_starts(text: &str) -> Vec<usize> {
     starts
 }
 
-// a minified script is one line of a million letters, so this goes by bytes: a character has
-// one that is no continuation, and one of two units starts at 0xf0 or above
-fn utf16_length(text: &str) -> u32 {
-    text.bytes()
-        .map(|byte| u32::from(byte as i8 >= -0x40) + u32::from(byte >= 0xf0))
-        .sum()
+// goes by bytes, so that a text can be counted in parts: a character has one that is no
+// continuation, and one of two units starts at 0xf0 or above
+fn utf16_units(bytes: &[u8]) -> u32 {
+    let units = |&byte: &u8| u32::from(byte as i8 >= -0x40) + u32::from(byte >= 0xf0);
+    bytes.iter().map(units).sum()
 }
 
 fn hash(text: &str) -> String {
@@ -1372,7 +1398,7 @@ mod tests {
             text: text.into(),
             line,
             column,
-            lines: line_starts(text),
+            lines: Lines::of(text),
             code: None,
             module: false,
         }
@@ -1387,7 +1413,7 @@ mod tests {
             "a\u{10000}\u{10ffff}é",
         ] {
             assert_eq!(
-                super::utf16_length(text) as usize,
+                utf16_units(text.as_bytes()) as usize,
                 text.encode_utf16().count()
             );
         }
@@ -1402,5 +1428,14 @@ mod tests {
         assert_eq!(inline.offset(7, 40), Some(12));
         assert_eq!(inline.offset(3, 0), None);
         assert_eq!(inline.offset(8, 0), None);
+        let text = "\u{1f600}é, x\n".repeat(700) + &"\u{1f600}é, xy".repeat(700);
+        let long = script(&text, 2, 5);
+        for (offset, _) in text.char_indices().chain([(text.len(), ' ')]) {
+            let before = &text[..offset];
+            let line = before.matches('\n').count() as u32;
+            let column = before.rsplit('\n').next().unwrap().encode_utf16().count() as u32;
+            let first = if line == 0 { 5 } else { 0 };
+            assert_eq!(long.location(offset), (2 + line, first + column));
+        }
     }
 }
