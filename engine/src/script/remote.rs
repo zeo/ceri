@@ -543,11 +543,6 @@ impl ScriptRuntime {
         self.unless_sandboxed(sandbox.forms, "a form submission", "allow-forms")
     }
 
-    pub(super) fn may_open_windows(&mut self, frame: Option<NodeId>) -> bool {
-        let sandbox = self.sandbox_in(frame);
-        self.unless_sandboxed(sandbox.popups, "opening a new window", "allow-popups")
-    }
-
     // whether a link or a form of a frame that shares this page may send another frame, or the
     // page with none, elsewhere
     pub(super) fn may_leave_frame(&mut self, node: NodeId, target: Option<NodeId>) -> bool {

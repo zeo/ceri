@@ -330,13 +330,10 @@ impl ScriptRuntime {
             Ok(url) if url.is_web() => url.to_string(),
             _ => return Ok(Value::Null),
         };
-        if !self.may_open_windows(self.script_frame()) {
+        if !self.may_open_window(self.script_frame()) {
             return Ok(Value::Null);
         }
-        let from = match self.script_frame() {
-            Some(owner) => self.frame_windows[&owner].link.clone(),
-            None => self.link.clone(),
-        };
+        let from = self.running_link();
         let name = match name.to_ascii_lowercase().as_str() {
             "_blank" => String::new(),
             _ => name,

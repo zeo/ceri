@@ -3310,6 +3310,7 @@ impl ScriptRuntime {
         self.pointer.button = button;
         if pressed {
             self.note_activation();
+            self.pressed = true;
             self.pointer.buttons |= bit;
         } else {
             self.pointer.buttons &= !bit;

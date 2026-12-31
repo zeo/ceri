@@ -1622,6 +1622,12 @@ pub trait LinkOpener {
         false
     }
 
+    // whether a page gets a window or tab only for a click or key press, and one for each; an
+    // app's own pages open them as they like
+    fn wants_a_click(&self) -> bool {
+        false
+    }
+
     // opens a window whose browser gets the line through Browser::with_opener; dropping the line
     // tells the page that the window closed
     fn open_window(&self, _request: &WindowRequest, _line: WindowLine) {}
@@ -3301,6 +3307,11 @@ impl Browser {
         runtime.show_address();
         let handed = (self.link_opener.as_ref()).is_some_and(|opener| opener.opens_windows());
         runtime.hand_back_windows(self.extension_page.is_none() && self.web_mode && handed);
+        // the pages of extensions are trusted like the browser
+        runtime.windows_want_a_click(
+            self.extension_page.is_none()
+                && (self.link_opener.as_ref()).is_some_and(|opener| opener.wants_a_click()),
+        );
         runtime
     }
 
@@ -8529,7 +8540,7 @@ impl Browser {
         let handled = {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             // a click the host makes for its user activates the page as a press would
-            page.runtime.note_activation();
+            page.runtime.note_click();
             page.runtime
                 .click_node(node)
                 .map_err(|error| NavigationError::Script(error.to_string()))?

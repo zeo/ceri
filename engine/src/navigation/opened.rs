@@ -270,7 +270,7 @@ impl Pair {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{EngineHost, InputEvent};
+    use crate::host::{EngineHost, InputEvent, PointerButton};
     use crate::navigation::{
         LinkOpener, Resource, ResourceBundle, ResourceProvider, ResourceRequest, ResourceResponse,
     };
@@ -314,6 +314,7 @@ mod tests {
         asked: RefCell<Vec<(WindowRequest, WindowLine)>>,
         plain: RefCell<Vec<String>>,
         closed: Cell<bool>,
+        wants_a_click: Cell<bool>,
     }
 
     impl LinkOpener for Tabs {
@@ -323,6 +324,10 @@ mod tests {
 
         fn opens_windows(&self) -> bool {
             true
+        }
+
+        fn wants_a_click(&self) -> bool {
+            self.wants_a_click.get()
         }
 
         fn open_window(&self, request: &WindowRequest, line: WindowLine) {
@@ -340,7 +345,16 @@ mod tests {
     }
 
     fn window(web: &Rc<Web>, opener: Option<(&str, WindowLine)>, url: &str) -> Window {
-        let tabs = Rc::new(Tabs::default());
+        window_with(Tabs::default(), web, opener, url)
+    }
+
+    fn window_with(
+        tabs: Tabs,
+        web: &Rc<Web>,
+        opener: Option<(&str, WindowLine)>,
+        url: &str,
+    ) -> Window {
+        let tabs = Rc::new(tabs);
         let mut browser = Browser::with_resource_provider(ResourceBundle::default(), web.clone())
             .with_web_mode(true)
             .with_link_opener(tabs.clone());
@@ -459,6 +473,62 @@ mod tests {
                 wanted("about:blank", "", true, None),
             ]
         );
+    }
+
+    #[test]
+    fn a_page_gets_one_window_for_each_click_and_none_without() {
+        let web = web(&[(
+            "https://page.test/",
+            None,
+            r#"<style>body { margin: 0 } a, p { display: block; height: 50px; margin: 0 }</style>
+            <p>press</p><a target=_blank href="/link">link</a>
+            <iframe srcdoc="<script>window.open('https://page.test/frame')</script>"></iframe>
+            <script>
+                const answers = [];
+                const ask = name => answers.push(window.open("/" + name) !== null);
+                const quietly = name => window.open("/" + name, "", "noopener");
+                ask("load"); quietly("load");
+                document.querySelector("a").click();
+                setTimeout(() => ask("timer"), 20);
+                const p = document.querySelector("p");
+                p.onmousedown = () => ask("down");
+                p.onclick = () => {
+                    ask("click");
+                    quietly("click");
+                    document.querySelector("a").click();
+                    setTimeout(() => ask("late"), 10);
+                };
+            </script>"#,
+        )]);
+        let tabs = Tabs {
+            wants_a_click: Cell::new(true),
+            ..Tabs::default()
+        };
+        let mut page = window_with(tabs, &web, None, "https://page.test/");
+        settle(&mut [&mut page]);
+        assert_eq!(read(&mut page, "answers.join()"), "false,false");
+        let press = |page: &mut Window, y: f32| {
+            let (x, button) = (20.0, PointerButton::Primary);
+            for event in [
+                InputEvent::PointerMove { x, y },
+                InputEvent::PointerDown { x, y, button },
+                InputEvent::PointerUp { x, y, button },
+                InputEvent::Click { x, y },
+            ] {
+                page.host.input(event).expect("input");
+            }
+            settle(&mut [page]);
+        };
+        for _ in 0..2 {
+            read(&mut page, "answers.length = 0; ''");
+            press(&mut page, 20.0);
+            assert_eq!(read(&mut page, "answers.join()"), "true,false,false");
+        }
+        press(&mut page, 70.0);
+        let asked = page.tabs.asked.borrow();
+        let windows: Vec<_> = asked.iter().map(|(request, _)| &*request.url).collect();
+        assert_eq!(windows, ["https://page.test/down"; 2]);
+        assert_eq!(*page.tabs.plain.borrow(), ["https://page.test/link"]);
     }
 
     #[test]

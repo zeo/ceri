@@ -705,12 +705,41 @@ impl ScriptRuntime {
     // a trusted press or key marks the page as activated by its user
     pub(crate) fn note_activation(&mut self) {
         self.activated_at = Some(self.clock);
+        self.window_opened = false;
     }
 
     // whether the user pressed or typed into the page in the last few seconds
     pub(super) fn transiently_active(&self) -> bool {
         self.activated_at
             .is_some_and(|at| self.clock.saturating_sub(at) <= ACTIVATION_MILLISECONDS)
+    }
+
+    // a click is part of the press before it, except where the host sends clicks alone
+    pub(crate) fn note_click(&mut self) {
+        let opened = std::mem::take(&mut self.pressed) && self.window_opened;
+        self.note_activation();
+        self.window_opened = opened;
+    }
+
+    pub(crate) fn windows_want_a_click(&mut self, wanted: bool) {
+        self.windows_want_a_click = wanted;
+    }
+
+    // whether a frame, or the page, may open a window now
+    pub(super) fn may_open_window(&mut self, frame: Option<NodeId>) -> bool {
+        let sandbox = self.sandbox_in(frame);
+        if !self.unless_sandboxed(sandbox.popups, "opening a new window", "allow-popups") {
+            return false;
+        }
+        if !self.windows_want_a_click {
+            return true;
+        }
+        let allowed =
+            self.transiently_active() && !std::mem::replace(&mut self.window_opened, true);
+        if !allowed {
+            self.report("A window was not opened, as no click or key press asked for it.");
+        }
+        allowed
     }
 
     pub(crate) fn fullscreen_requested(&self) -> bool {

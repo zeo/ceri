@@ -2140,6 +2140,11 @@ pub struct ScriptRuntime {
     clipboard_withheld: bool,
     drag: Option<dragging::Drag>,
     script_dialogs: Option<Rc<dyn crate::navigation::ScriptDialogs>>,
+    // whether the last click or key press has had its window
+    window_opened: bool,
+    // the click that goes with it is yet to come
+    pressed: bool,
+    windows_want_a_click: bool,
     print_handler: Option<Rc<dyn Fn()>>,
     print_requests: u32,
     printing: bool,
@@ -3804,6 +3809,9 @@ impl ScriptRuntime {
             clipboard_withheld: false,
             drag: None,
             script_dialogs: None,
+            window_opened: false,
+            pressed: false,
+            windows_want_a_click: false,
             print_handler: None,
             print_requests: 0,
             printing: false,
@@ -7492,7 +7500,7 @@ impl ScriptRuntime {
     }
 
     fn open_in_tab(&mut self, reference: String, background: bool, frame: Option<NodeId>) {
-        if !self.may_open_windows(frame) {
+        if !self.may_open_window(frame) {
             return;
         }
         self.queue_navigation(NavigationRequest::Open {
@@ -20639,6 +20647,9 @@ impl ScriptRuntime {
             clipboard_withheld: _,
             drag: _,
             script_dialogs: _,
+            window_opened: _,
+            pressed: _,
+            windows_want_a_click: _,
             print_handler: _,
             print_requests: _,
             printing: _,
