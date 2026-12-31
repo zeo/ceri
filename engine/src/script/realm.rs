@@ -1006,6 +1006,7 @@ pub(super) struct Intrinsics {
     pub(super) regexp_constructor: ObjectHandle,
     pub(super) regexp_proto_shape: u32,
     pub(super) regexp_ctor_shape: u32,
+    pub(super) last_match: super::regexp::LastMatch,
     pub(super) regexp_string_iterator_prototype: ObjectHandle,
     pub(super) array_values: Value,
     pub(super) iterator_prototype: ObjectHandle,
@@ -2359,6 +2360,12 @@ fn init_promise_regexp_builtins(
         None,
     );
     build.method(&regexp, "escape", Native::RegExpEscape, 1);
+    for (key, part) in super::regexp::REGEXP_STATICS {
+        let setter = matches!(part, super::regexp::MatchPart::Input)
+            .then_some(Native::RegExp(super::regexp::RegExpMethod::SetInput));
+        let getter = Native::RegExp(super::regexp::RegExpMethod::LastMatch(*part));
+        build.getter(&regexp, key, getter, setter);
+    }
     let regexp_constructor = regexp.clone();
     globals.push(("RegExp", Value::Object(regexp)));
 
@@ -3796,6 +3803,7 @@ fn create_intrinsics_inner(
         regexp_constructor: prom_re.regexp_constructor,
         regexp_proto_shape,
         regexp_ctor_shape,
+        last_match: super::regexp::LastMatch::default(),
         regexp_string_iterator_prototype: prom_re.regexp_string_iterator_prototype,
         array_values: iter_arr.array_values,
         iterator_prototype: iter_arr.iterator_prototype,

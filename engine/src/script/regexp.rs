@@ -22,6 +22,49 @@ pub(super) enum RegExpMethod {
     Source,
     Flags,
     Flag(char),
+    LastMatch(MatchPart),
+    SetInput,
+}
+
+// what a static getter of RegExp such as RegExp.$1 tells of the last match
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MatchPart {
+    Input,
+    Whole,
+    LastGroup,
+    Before,
+    After,
+    Group(usize),
+}
+
+pub(super) const REGEXP_STATICS: &[(&str, MatchPart)] = &[
+    ("input", MatchPart::Input),
+    ("$_", MatchPart::Input),
+    ("lastMatch", MatchPart::Whole),
+    ("$&", MatchPart::Whole),
+    ("lastParen", MatchPart::LastGroup),
+    ("$+", MatchPart::LastGroup),
+    ("leftContext", MatchPart::Before),
+    ("$`", MatchPart::Before),
+    ("rightContext", MatchPart::After),
+    ("$'", MatchPart::After),
+    ("$1", MatchPart::Group(1)),
+    ("$2", MatchPart::Group(2)),
+    ("$3", MatchPart::Group(3)),
+    ("$4", MatchPart::Group(4)),
+    ("$5", MatchPart::Group(5)),
+    ("$6", MatchPart::Group(6)),
+    ("$7", MatchPart::Group(7)),
+    ("$8", MatchPart::Group(8)),
+    ("$9", MatchPart::Group(9)),
+];
+
+// the last match of a realm by where it began: few scripts ask for its parts, and those that do
+// have it matched there once more
+#[derive(Default)]
+pub(super) struct LastMatch {
+    found: Option<(Rc<Regex>, JsStr, usize)>,
+    input: JsStr,
 }
 
 pub(super) struct RegExpIteratorState {
@@ -166,6 +209,7 @@ impl ScriptRuntime {
         &mut self,
         regexp: &Value,
         data: &RegExpData,
+        text: &JsStr,
         subject: &[u16],
     ) -> Result<Option<Found>, ScriptError> {
         let flags = data.regex.flags;
@@ -202,15 +246,48 @@ impl ScriptRuntime {
                 Ok(None)
             }
             Some(found) => {
+                let (begin, end) = found.captures[0].unwrap_or((start, start));
                 if uses_last_index {
-                    let end = found.captures[0].map_or(start, |(_, end)| end);
                     self.set_last_index(regexp, end)?;
                 }
+                self.note_match(data, text, begin);
                 Ok(Some(Found {
                     captures: found.captures,
                 }))
             }
         }
+    }
+
+    fn note_match(&mut self, data: &RegExpData, text: &JsStr, start: usize) {
+        self.intrinsics.last_match = LastMatch {
+            found: Some((data.regex.clone(), text.clone(), start)),
+            input: text.clone(),
+        };
+    }
+
+    fn last_match_part(&self, part: MatchPart) -> JsStr {
+        let last = &self.intrinsics.last_match;
+        if part == MatchPart::Input {
+            return last.input.clone();
+        }
+        let Some((regex, text, start)) = &last.found else {
+            return JsStr::default();
+        };
+        let subject = text.utf16_shared();
+        let Ok(Some(found)) = regex.find(&subject, *start, true) else {
+            return JsStr::default();
+        };
+        let (begin, end) = found.captures[0].unwrap_or((*start, *start));
+        let span = match part {
+            MatchPart::Input | MatchPart::Whole => Some((begin, end)),
+            MatchPart::Before => Some((0, begin)),
+            MatchPart::After => Some((end, subject.len())),
+            MatchPart::LastGroup => found.captures[1..].last().copied().flatten(),
+            MatchPart::Group(number) => found.captures.get(number).copied().flatten(),
+        };
+        span.map_or_else(JsStr::default, |(start, end)| {
+            JsStr::from_utf16(&subject[start..end])
+        })
     }
 
     #[inline]
@@ -354,7 +431,7 @@ impl ScriptRuntime {
         }
         let data = self.regexp_data(rx, RegExpMethod::Exec)?;
         let subject = text.utf16_shared();
-        let found = self.exec_raw(rx, &data, &subject)?;
+        let found = self.exec_raw(rx, &data, text, &subject)?;
         Ok(match found {
             Some(found) => self.match_array(&data, &subject, text, &found),
             None => Value::Null,
@@ -450,6 +527,12 @@ impl ScriptRuntime {
         use RegExpMethod as M;
         match method {
             M::Species => Ok(this),
+            M::LastMatch(part) => Ok(Value::String(self.last_match_part(part))),
+            M::SetInput => {
+                let input = self.coerce_js_str(argument(&arguments, 0))?;
+                self.intrinsics.last_match.input = input;
+                Ok(Value::Undefined)
+            }
             M::Constructor => self.call_regexp_constructor(&arguments, new_target),
             M::Source => match &this {
                 Value::Object(object)
@@ -513,7 +596,7 @@ impl ScriptRuntime {
                 let data = self.regexp_data(&this, method)?;
                 let text = self.coerce_js_str(argument(&arguments, 0))?;
                 let subject = text.utf16_shared();
-                let found = self.exec_raw(&this, &data, &subject)?;
+                let found = self.exec_raw(&this, &data, &text, &subject)?;
                 Ok(match found {
                     Some(found) => self.match_array(&data, &subject, &text, &found),
                     None => Value::Null,
@@ -533,10 +616,14 @@ impl ScriptRuntime {
                         && !data.regex.flags.global
                         && let Some(fast) = data.regex.ascii_fast()
                     {
-                        return Ok(Value::Bool(fast.find_next(text.as_bytes(), 0).is_some()));
+                        let found = fast.find_next(text.as_bytes(), 0);
+                        if let Some((start, _)) = found {
+                            self.note_match(&data, &text, start);
+                        }
+                        return Ok(Value::Bool(found.is_some()));
                     }
                     let subject = text.utf16_shared();
-                    let found = self.exec_raw(&this, &data, &subject)?;
+                    let found = self.exec_raw(&this, &data, &text, &subject)?;
                     return Ok(Value::Bool(found.is_some()));
                 }
                 let found = self.regexp_exec(&this, &text)?;
@@ -635,9 +722,12 @@ impl ScriptRuntime {
             && !data.regex.flags.sticky
             && let Some(fast) = data.regex.ascii_fast()
         {
+            let found = fast.find_next(text.as_bytes(), 0);
+            if let Some((start, _)) = found {
+                self.note_match(&data, text, start);
+            }
             return Ok(Some(Value::Number(
-                fast.find_next(text.as_bytes(), 0)
-                    .map_or(-1.0, |(s, _)| s as f64),
+                found.map_or(-1.0, |(start, _)| start as f64),
             )));
         }
         let subject = text.utf16_shared();
@@ -645,9 +735,11 @@ impl ScriptRuntime {
             .regex
             .find(&subject, 0, data.regex.flags.sticky)
             .map_err(|message| self.range_error(message))?;
-        Ok(Some(Value::Number(found.map_or(-1.0, |m| {
-            m.captures[0].map_or(0, |(s, _)| s) as f64
-        }))))
+        let start = found.map(|found| found.captures[0].map_or(0, |(start, _)| start));
+        if let Some(start) = start {
+            self.note_match(&data, text, start);
+        }
+        Ok(Some(Value::Number(start.map_or(-1.0, |start| start as f64))))
     }
 
     pub(super) fn regexp_match_str(
@@ -670,6 +762,7 @@ impl ScriptRuntime {
             let bytes = text.as_bytes();
             self.set_last_index(rx, 0)?;
             let mut results = Vec::new();
+            let mut last = None;
             let mut pos = 0usize;
             while pos <= bytes.len()
                 && let Some((start, end)) = fast.find_next(bytes, pos)
@@ -679,7 +772,11 @@ impl ScriptRuntime {
                 if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
                     return Err(self.range_error("match results exceed the deterministic limit"));
                 }
+                last = Some(start);
                 pos = if end > start { end } else { start + 1 };
+            }
+            if let Some(start) = last {
+                self.note_match(&data, text, start);
             }
             return Ok(Some(if results.is_empty() {
                 Value::Null
@@ -689,7 +786,7 @@ impl ScriptRuntime {
         }
         let subject = text.utf16_shared();
         if !data.regex.flags.global {
-            let found = self.exec_raw(rx, &data, &subject)?;
+            let found = self.exec_raw(rx, &data, text, &subject)?;
             return Ok(Some(match found {
                 Some(found) => self.match_array(&data, &subject, text, &found),
                 None => Value::Null,
@@ -698,6 +795,7 @@ impl ScriptRuntime {
         let full_unicode = data.regex.flags.unicode || data.regex.flags.unicode_sets;
         self.set_last_index(rx, 0)?;
         let mut results = Vec::new();
+        let mut last = None;
         let mut pos = 0usize;
         while pos <= subject.len() {
             let found = data
@@ -712,11 +810,15 @@ impl ScriptRuntime {
             if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
                 return Err(self.range_error("match results exceed the deterministic limit"));
             }
+            last = Some(start);
             pos = if start == end {
                 advance(&subject, end, full_unicode)
             } else {
                 end
             };
+        }
+        if let Some(start) = last {
+            self.note_match(&data, text, start);
         }
         Ok(Some(if results.is_empty() {
             Value::Null
@@ -908,7 +1010,7 @@ impl ScriptRuntime {
             && let Some(fast) = data.regex.ascii_fast()
             && let Some(result) = self.call_regexp_replace_ascii_fast(
                 this,
-                fast,
+                (data, fast),
                 flags.global,
                 &text,
                 replacement,
@@ -944,7 +1046,11 @@ impl ScriptRuntime {
                 };
             }
             self.set_last_index(this, 0)?;
-        } else if let Some(found) = self.exec_raw(this, data, &subject)? {
+            if let Some(last) = found_list.last() {
+                let start = last.captures[0].map_or(0, |(start, _)| start);
+                self.note_match(data, &text, start);
+            }
+        } else if let Some(found) = self.exec_raw(this, data, &text, &subject)? {
             found_list.push(found);
         }
         if found_list.is_empty() {
@@ -1032,7 +1138,7 @@ impl ScriptRuntime {
     fn call_regexp_replace_ascii_fast(
         &mut self,
         this: &Value,
-        fast: &super::pattern::AsciiFast,
+        (data, fast): (&RegExpData, &super::pattern::AsciiFast),
         global: bool,
         text: &JsStr,
         replacement: &Value,
@@ -1106,6 +1212,7 @@ impl ScriptRuntime {
             };
             out.extend_from_slice(&bytes[..first_s]);
             push_tpl(&mut out, &bytes[first_s..first_e]);
+            let mut last = first_s;
             let mut next_pos = first_e;
             if global {
                 let mut count = 1usize;
@@ -1118,9 +1225,11 @@ impl ScriptRuntime {
                     }
                     out.extend_from_slice(&bytes[next_pos..s]);
                     push_tpl(&mut out, &bytes[s..e]);
+                    last = s;
                     next_pos = e;
                 }
             }
+            self.note_match(data, text, last);
             out.extend_from_slice(&bytes[next_pos..]);
             // safety: text and template are both ASCII
             let s = unsafe { std::str::from_utf8_unchecked(&out) };
@@ -1143,6 +1252,8 @@ impl ScriptRuntime {
                 pos = e;
             }
         }
+        let last = spans.last().map_or(first_s, |&(start, _)| start);
+        self.note_match(data, text, last);
         let mut out_ascii: Option<Vec<u8>> = Some(Vec::with_capacity(bytes.len()));
         let mut out_utf16: Vec<u16> = Vec::new();
         let mut next_pos = 0usize;
@@ -1422,11 +1533,15 @@ impl ScriptRuntime {
                 ]))));
             }
             let bytes = text.as_bytes();
+            let mut last = None;
             let parts = if !repeat {
-                Self::split_ascii_single(text, bytes, split_kind, limit)
+                Self::split_ascii_single(text, bytes, split_kind, limit, &mut last)
             } else {
-                Self::split_ascii_repeat(text, bytes, split_kind, limit)
+                Self::split_ascii_repeat(text, bytes, split_kind, limit, &mut last)
             };
+            if let Some(start) = last {
+                self.note_match(data, text, start);
+            }
             return Ok(Value::Array(heap.alloc_array_fast(ArrayData::from(parts))));
         }
         let mut parts = Vec::new();
@@ -1446,22 +1561,29 @@ impl ScriptRuntime {
         // match run for each position
         if let Some(ascii) = data.regex.ascii_units() {
             let mut previous = 0;
+            let mut last = None;
             for (position, &unit) in subject.iter().enumerate() {
                 let found = match unit < 128 {
                     true => ascii >> unit & 1 == 1,
                     false => data.regex.unit_match(unit) == Some(true),
                 };
                 if found {
+                    last = Some(position);
                     parts.push(Value::String(JsStr::from_utf16(
                         &subject[previous..position],
                     )));
                     if parts.len() == limit {
-                        return Ok(Self::new_array(parts));
+                        break;
                     }
                     previous = position + 1;
                 }
             }
-            parts.push(Value::String(JsStr::from_utf16(&subject[previous..])));
+            if let Some(start) = last {
+                self.note_match(data, text, start);
+            }
+            if parts.len() < limit {
+                parts.push(Value::String(JsStr::from_utf16(&subject[previous..])));
+            }
             return Ok(Self::new_array(parts));
         }
         let mut previous = 0;
@@ -1479,6 +1601,7 @@ impl ScriptRuntime {
             if start >= subject.len() {
                 break;
             }
+            self.note_match(data, text, start);
             if end == previous {
                 position = advance(&subject, start, unicode);
                 continue;
@@ -1509,6 +1632,7 @@ impl ScriptRuntime {
         bytes: &[u8],
         kind: super::pattern::AsciiSplit,
         limit: usize,
+        last: &mut Option<usize>,
     ) -> Vec<Value> {
         use super::pattern::AsciiSplit;
         let mut cuts = [0usize; 32];
@@ -1524,6 +1648,7 @@ impl ScriptRuntime {
             if !hit {
                 continue;
             }
+            *last = Some(position);
             if let Some(parts) = overflow_parts.as_mut() {
                 parts.push(Value::String(JsStr::new(&text[previous..position])));
                 if parts.len() == limit {
@@ -1580,6 +1705,7 @@ impl ScriptRuntime {
         bytes: &[u8],
         kind: super::pattern::AsciiSplit,
         limit: usize,
+        last: &mut Option<usize>,
     ) -> Vec<Value> {
         use super::pattern::AsciiSplit;
         let matches = |byte: u8| match kind {
@@ -1592,6 +1718,7 @@ impl ScriptRuntime {
         let mut position = 0usize;
         while position < bytes.len() {
             if matches(bytes[position]) {
+                *last = Some(position);
                 parts.push(Value::String(JsStr::new(&text[previous..position])));
                 if parts.len() == limit {
                     return parts;
@@ -1649,6 +1776,47 @@ mod tests {
             Some(
                 "true|false|b|a|true|false|false|true|true|false|$<n>-ab|[object RegExp]|true|1|2|true"
             )
+        );
+    }
+
+    #[test]
+    fn regexp_statics_tell_of_the_last_match() {
+        let document =
+            crate::dom::Document::parse(r#"<p id="out"></p>"#).expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const seen = [];
+                const last = () => seen.push([RegExp.lastMatch, RegExp.leftContext, RegExp.rightContext, RegExp.$1, RegExp["$+"]].join(","));
+                last();
+                /(b)(c)?/.exec("abcd"); last();
+                /x/.test("abcd"); last();
+                /c+/.test("abccd"); last();
+                "one hot".replace(/(o)(\w)/g, () => (last(), "")); last();
+                "a-b-c".replace(/-/g, "+"); last();
+                "k=v;w=x".match(/(\w)=(\w)/g); last();
+                "abc".search(/c/); last();
+                "a, b, c".split(/, /); last();
+                "a,b,c".split(/,/, 1); last();
+                "\u00e9 1 2".split(/ /); last();
+                RegExp.input = 5; seen.push(RegExp.$_ + typeof RegExp.input, RegExp.lastMatch);
+                class Sub extends RegExp {}
+                /(q)/.test("q"); seen.push(Sub.$1);
+                document.getElementById("out").textContent = seen.join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(concat!(
+                ",,,,|bc,a,d,b,c|bc,a,d,b,c|cc,ab,d,,|",
+                "ot,one h,,o,t|ot,one h,,o,t|ot,one h,,o,t|",
+                "-,a-b,c,,|w=x,k=v;,,w,x|c,ab,,,|, ,a, b,c,,|,,a,b,c,,| ,\u{e9} 1,2,,|",
+                "5string| |q"
+            ))
         );
     }
 }
