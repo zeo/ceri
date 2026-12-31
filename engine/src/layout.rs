@@ -9325,7 +9325,9 @@ fn settle_static(child: &mut Rc<LayoutBox>, style: &Style, (x, y): (f32, f32)) {
         0.0
     };
     if dx != 0.0 || dy != 0.0 {
-        translate_layout_box(Rc::make_mut(child), dx, dy);
+        let child = Rc::make_mut(child);
+        translate_layout_box(child, dx, dy);
+        hold_pinned(child, dx, dy);
     }
 }
 
@@ -42521,6 +42523,30 @@ mod tests {
         let layout = layout_with_state(&document, &stylesheet, viewport, &StyleState::default());
         let inner = document.find_element_by_id("in").expect("in");
         assert_eq!(layout.find_node_boxes(inner)[0].rect.x, 40.0);
+    }
+
+    #[test]
+    fn a_fixed_box_keeps_its_insets_inside_a_box_standing_at_its_static_place() {
+        let document = Document::parse_markup(
+            r#"<style>body { margin: 0; height: 900px } p { height: 500px; margin: 0 }
+                .in { position: fixed; width: 50px; height: 20px; right: 10px; bottom: 5px }
+                .half { bottom: auto } i { display: block; height: 10px }</style><main><p></p>
+            <div style="position: absolute"><div class="in" id="a"><i id="b"></i></div></div>
+            <div style="position: fixed"><section><div class="in" id="c"></div></section></div>
+            <div style="position: absolute"><div class="in half" id="d"></div></div></main>"#,
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let layout = layout_with_state(&document, &stylesheet, viewport, &StyleState::default());
+        for (id, y) in [("a", 275.0), ("b", 275.0), ("c", 275.0), ("d", 500.0)] {
+            let node = document.find_element_by_id(id).expect(id);
+            let rect = layout.find_node_boxes(node)[0].rect;
+            assert_eq!((rect.x, rect.y), (325.0, y), "{id}");
+        }
     }
 
     // a border written on one cell moves the lines of its neighbours, whose rows were not written
