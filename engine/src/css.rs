@@ -3662,7 +3662,14 @@ impl HasAnswers {
 }
 
 // a host whose tree may style a part, the names the part goes by there, and the tree's sheet
-type PartTree<'a> = (NodeId, Vec<&'a str>, Option<Rc<Stylesheet>>);
+struct PartTree<'a> {
+    host: NodeId,
+    names: Vec<&'a str>,
+    // none where it is the page's own
+    sheet: Option<Rc<Stylesheet>>,
+    // the sheet is of the host's own shadow tree, which reaches the host as :host
+    inside: bool,
+}
 
 // a cascade across shadow trees, each declaration with the depth of the tree it comes from
 type ShadowCascade<'a> = HashMap<Cow<'a, str>, (u32, Specificity, usize, Cow<'a, str>)>;
@@ -17945,10 +17952,10 @@ impl Stylesheet {
     fn part_declarations<'a>(
         &'a self,
         target: CascadeTarget<'_>,
-        host: NodeId,
-        exposed_parts: &[&str],
+        tree: &PartTree<'_>,
         variables: Option<CustomPropsRef<'_>>,
     ) -> BorrowedCascade<'a> {
+        let host = tree.host;
         let CascadeTarget {
             document,
             node: part_node,
@@ -17966,14 +17973,7 @@ impl Stylesheet {
                 continue;
             }
             let proximity = if rule.scopes == 0 {
-                if !selector.matches_part_selector(
-                    document,
-                    part_node,
-                    host,
-                    exposed_parts,
-                    pseudo,
-                    state,
-                ) {
+                if !selector.matches_part_selector(document, part_node, tree, pseudo, state) {
                     continue;
                 }
                 0
@@ -17983,16 +17983,7 @@ impl Stylesheet {
                     document,
                     host,
                     state,
-                    || {
-                        selector.matches_part_selector(
-                            document,
-                            part_node,
-                            host,
-                            exposed_parts,
-                            pseudo,
-                            state,
-                        )
-                    },
+                    || selector.matches_part_selector(document, part_node, tree, pseudo, state),
                 ) else {
                     continue;
                 };
@@ -18059,10 +18050,11 @@ impl Stylesheet {
             let declarations = sheet.slotted_declarations(target, *slot, variables);
             merge_shadow_declarations(&mut scoped, document.shadow_depth(*slot), declarations);
         }
-        for (host, exposed, sheet) in &parts {
-            let sheet = sheet.as_deref().unwrap_or(self);
-            let declarations = sheet.part_declarations(target, *host, exposed, variables);
-            merge_shadow_declarations(&mut scoped, document.shadow_depth(*host), declarations);
+        for tree in &parts {
+            let sheet = tree.sheet.as_deref().unwrap_or(self);
+            let declarations = sheet.part_declarations(target, tree, variables);
+            let depth = document.shadow_depth(tree.host) + u32::from(tree.inside);
+            merge_shadow_declarations(&mut scoped, depth, declarations);
         }
         // presentation attributes beat user agent rules and lose to author rules
         if pseudo.is_none() {
@@ -18129,7 +18121,7 @@ impl Stylesheet {
     }
 
     // the enclosing hosts whose trees have ::part() rules, with the names the element goes by
-    // there through exportparts and the sheet, or none where it is the page's own
+    // there through exportparts
     fn trees_naming_part<'a>(
         &self,
         document: &'a Document,
@@ -18147,14 +18139,19 @@ impl Stylesheet {
                 break;
             };
             let host_root = document.tree_root(host);
-            if document.shadow_host(host_root).is_some() {
-                if let Some(sheet) = self.shadow_sheet(document, host_root)
-                    && !sheet.part_selectors.is_empty()
+            for (root, inside) in [(document.tree_root(current), true), (host_root, false)] {
+                let shadow = document.shadow_host(root).is_some();
+                let sheet = shadow.then(|| self.shadow_sheet(document, root)).flatten();
+                let own = (!shadow).then_some(self);
+                if (sheet.as_deref().or(own)).is_some_and(|sheet| !sheet.part_selectors.is_empty())
                 {
-                    trees.push((host, exposed.clone(), Some(sheet)));
+                    trees.push(PartTree {
+                        host,
+                        names: exposed.clone(),
+                        sheet,
+                        inside,
+                    });
                 }
-            } else if !self.part_selectors.is_empty() {
-                trees.push((host, exposed.clone(), None));
             }
             let Some(host_el) = document.element(host) else {
                 break;
@@ -20492,8 +20489,7 @@ impl Selector {
         &self,
         document: &Document,
         part_node: NodeId,
-        host: NodeId,
-        exposed_parts: &[&str],
+        tree: &PartTree<'_>,
         pseudo: Option<PseudoElement>,
         state: &StyleState,
     ) -> bool {
@@ -20512,7 +20508,7 @@ impl Selector {
         }
         if !names
             .iter()
-            .all(|wanted| exposed_parts.iter().any(|&exposed| exposed == wanted))
+            .all(|wanted| tree.names.iter().any(|&exposed| exposed == wanted))
         {
             return false;
         }
@@ -20522,7 +20518,13 @@ impl Selector {
         pseudo_classes
             .iter()
             .all(|class| class.matches(part_el, document, part_node, state))
-            && self.matches_part(self.parts.len() - 1, document, host, state)
+            && match tree.inside {
+                true => {
+                    self.parts.len() == 1
+                        && last.compound.holds_for_host(document, tree.host, state) == Some(true)
+                }
+                false => self.matches_part(self.parts.len() - 1, document, tree.host, state),
+            }
     }
 
     fn matches_part(
@@ -20985,12 +20987,24 @@ impl CompoundSelector {
 
     // none marks an alternative that cannot select a featureless host, even under :not()
     fn matches_host(&self, document: &Document, host: NodeId, state: &StyleState) -> Option<bool> {
+        match self.shadow_pseudo {
+            Some(_) => None,
+            None => self.holds_for_host(document, host, state),
+        }
+    }
+
+    // the same of a compound whose ::part() has been looked at already
+    fn holds_for_host(
+        &self,
+        document: &Document,
+        host: NodeId,
+        state: &StyleState,
+    ) -> Option<bool> {
         if self.universal
             || self.tag.is_some()
             || self.id.is_some()
             || !self.classes.is_empty()
             || !self.attributes.is_empty()
-            || self.shadow_pseudo.is_some()
         {
             return None;
         }
@@ -45119,6 +45133,40 @@ mod tests {
             parse_font_sources("url('a(1).woff2') format('woff2')"),
             [FontFaceSource::Url("a(1).woff2".to_string())]
         );
+    }
+
+    #[test]
+    fn a_tree_styles_its_own_parts_through_its_host() {
+        let mut doc = Document::parse_markup("<x-a id=a class=k></x-a><p part=p id=p></p>")
+            .expect("document should parse");
+        let host = doc.find_element_by_id("a").expect("host");
+        let shadow = doc.attach_shadow(host, true).expect("shadow");
+        let style = doc.create_element("style");
+        let rules = doc.create_text(
+            ":host::part(p) { margin: 7px; padding: 1px }\
+             :host(.k)::part(p q) { margin-top: 5px }\
+             :host(.none)::part(p) { margin-top: 1px }\
+             ::part(p) { margin-top: 2px }\
+             :host ::part(p) { margin-top: 3px }\
+             div { padding: 2px }",
+        );
+        doc.append_child(style, rules).unwrap();
+        doc.append_child(shadow, style).unwrap();
+        let part = doc.create_element("div");
+        doc.set_attribute(part, "part", "p q".to_string());
+        doc.append_child(shadow, part).unwrap();
+        let sheet = Stylesheet::parse(":host::part(p) { margin: 9px }").expect("sheet");
+        let state = StyleState::default();
+        let margins = |doc: &Document, node| {
+            let style = sheet.style_for(document_context(doc, node, &state));
+            (style.margin.top, style.margin.left, style.padding.left)
+        };
+        let px = Length::px;
+        assert_eq!(margins(&doc, part), (px(5.0), px(7.0), px(1.0)));
+        doc.set_attribute(host, "class", String::new());
+        assert_eq!(margins(&doc, part), (px(7.0), px(7.0), px(1.0)));
+        let outside = doc.find_element_by_id("p").expect("paragraph");
+        assert_eq!(margins(&doc, outside).1, px(0.0));
     }
 
     #[test]
