@@ -151,6 +151,23 @@ enum Mask {
     },
 }
 
+// what a box is painted into before it is drawn transformed
+struct TransformedLayer {
+    canvas: Canvas,
+    // keeps what paints into it to the part that it holds
+    clip: Option<Rect>,
+    // where the whole box starts, and how many of its device pixels were left out before the part
+    origin: (f32, f32),
+    cut: (f32, f32),
+}
+
+// a channel's value, from nothing up, to the nearest whole one
+#[inline(always)]
+fn nearest_byte(value: f32) -> u8 {
+    let whole = value as i32;
+    (whole + i32::from(value - whole as f32 >= 0.5)).clamp(0, 255) as u8
+}
+
 fn mask_coverage(masks: &[Mask], point: (f32, f32)) -> f32 {
     masks.iter().map(|mask| mask.coverage(point)).product()
 }
@@ -946,12 +963,12 @@ impl Canvas {
                     );
                     for pixel_y in (top..sy0).chain(sy1..bottom) {
                         let row = pixel_y as f32 + 0.5;
-                        let whole = device.whole_run(row, left..right);
-                        if whole.start > left || whole.end < right {
+                        let (touched, whole) = device.runs(row, left..right);
+                        if whole.start > touched.start || whole.end < touched.end {
                             let row_pixels = &mut self.pixels
                                 [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
                             let pixels = row_pixels.as_chunks_mut::<4>().0;
-                            for pixel_x in (left..whole.start).chain(whole.end..right) {
+                            for pixel_x in (touched.start..whole.start).chain(whole.end..touched.end) {
                                 let center = (pixel_x as f32 + 0.5, row);
                                 let coverage = device.coverage(center);
                                 if coverage <= 0.0 {
@@ -1000,22 +1017,22 @@ impl Canvas {
         for pixel_y in top..bottom {
             let row = pixel_y as f32 + 0.5;
             // most of a row lies whole inside the shape, where only the paint is asked for
-            let whole = if whole_all {
-                left..right
+            let (touched, whole) = if whole_all {
+                (left..right, left..right)
             } else if let Some(ref straight) = straight_whole
                 && row >= straight_top
                 && row <= straight_bot
             {
-                straight.clone()
+                (left..right, straight.clone())
             } else {
-                device.whole_run(row, left..right)
+                device.runs(row, left..right)
             };
-            if whole.start > left || whole.end < right {
+            if whole.start > touched.start || whole.end < touched.end {
                 if unmasked_all {
                     let row_pixels = &mut self.pixels
                         [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
                     let pixels = row_pixels.as_chunks_mut::<4>().0;
-                    for pixel_x in (left..whole.start).chain(whole.end..right) {
+                    for pixel_x in (touched.start..whole.start).chain(whole.end..touched.end) {
                         let center = (pixel_x as f32 + 0.5, row);
                         let coverage = device.coverage(center);
                         if coverage <= 0.0 {
@@ -1031,7 +1048,7 @@ impl Canvas {
                         );
                     }
                 } else {
-                    for pixel_x in (left..whole.start).chain(whole.end..right) {
+                    for pixel_x in (touched.start..whole.start).chain(whole.end..touched.end) {
                         let center = (pixel_x as f32 + 0.5, row);
                         let coverage = device.coverage(center);
                         if coverage <= 0.0 {
@@ -2481,22 +2498,88 @@ impl Canvas {
         }
     }
 
+    // a transparent surface for a box that is drawn here transformed: over all of `bounds`, or
+    // where only part of them can show inside the clip, over that part, with its pixels where
+    // the whole would have them, and none when nothing shows. `spread` is how far a filter
+    // carries what lies outside
+    fn transformed_layer(
+        &self,
+        bounds: Rect,
+        transform: &crate::transform::Matrix,
+        clip: Option<Rect>,
+        spread: f32,
+    ) -> Option<TransformedLayer> {
+        // moving content keeps its layer for as long as it stays within the same tiles
+        const TILE: f32 = 128.0;
+        // scaled content renders at the scale it is shown at, up to four times, so it stays sharp
+        let mut scale = self.scale * transform.max_scale().clamp(1.0, 4.0);
+        let area = bounds.width * bounds.height * scale * scale;
+        if area > MAX_TRANSFORM_LAYER_PIXELS {
+            scale *= (MAX_TRANSFORM_LAYER_PIXELS / area).sqrt();
+        }
+        let whole = || TransformedLayer {
+            canvas: Self::transparent(bounds, scale),
+            clip: None,
+            origin: (bounds.x, bounds.y),
+            cut: (0.0, 0.0),
+        };
+        let seen = intersect_clip(clip, self.extent())?;
+        let unmapping = transform.unmapping()?;
+        let corners = [
+            (seen.x, seen.y),
+            (seen.x + seen.width, seen.y),
+            (seen.x, seen.y + seen.height),
+            (seen.x + seen.width, seen.y + seen.height),
+        ]
+        .map(|(x, y)| unmapping.point(x, y));
+        // a corner that shows nothing in front of the viewer leaves the part unbounded
+        let [Some(a), Some(b), Some(c), Some(d)] = corners else {
+            return Some(whole());
+        };
+        let margin = spread + 2.0 / scale;
+        let part = |start: f32, length: f32, at: [f32; 4]| {
+            let whole = (length * scale).ceil().max(1.0);
+            let tile = |at: f32| (at - start) * scale / TILE;
+            let first = at.into_iter().fold(f32::INFINITY, f32::min) - margin;
+            let last = at.into_iter().fold(f32::NEG_INFINITY, f32::max) + margin;
+            let first = (tile(first).floor() * TILE).max(0.0);
+            let last = (tile(last).ceil() * TILE).min(whole);
+            (first < last).then_some((first, last, whole))
+        };
+        let (left, right, width) = part(bounds.x, bounds.width, [a.0, b.0, c.0, d.0])?;
+        let (top, bottom, height) = part(bounds.y, bounds.height, [a.1, b.1, c.1, d.1])?;
+        if (right - left, bottom - top) == (width, height) {
+            return Some(whole());
+        }
+        let canvas = Self::transparent(
+            Rect {
+                x: bounds.x + left / scale,
+                y: bounds.y + top / scale,
+                width: (right - left) / scale,
+                height: (bottom - top) / scale,
+            },
+            scale,
+        );
+        Some(TransformedLayer {
+            clip: Some(canvas.extent()),
+            canvas,
+            origin: (bounds.x, bounds.y),
+            cut: (left, top),
+        })
+    }
+
     // draws a transformed layer: each covered pixel is pulled back through the inverse
     // projection and sampled bilinearly, with transparent texels outside the layer giving
     // antialiased edges
     fn composite_transformed(
         &mut self,
-        layer: Canvas,
+        from: TransformedLayer,
         transform: &crate::transform::Matrix,
         clip: Option<Rect>,
         opacity: f32,
     ) {
-        let layer_rect = Rect {
-            x: layer.shift.0,
-            y: layer.shift.1,
-            width: layer.width as f32 / layer.scale,
-            height: layer.height as f32 / layer.scale,
-        };
+        let layer = &from.canvas;
+        let layer_rect = layer.extent();
         let corners = [
             (layer_rect.x, layer_rect.y),
             (layer_rect.x + layer_rect.width, layer_rect.y),
@@ -2541,7 +2624,7 @@ impl Canvas {
             }
         };
         let Some(bounds) = DeviceBounds::of(self, target, clip) else {
-            recycle_layer(layer.pixels);
+            recycle_layer(from.canvas.pixels);
             return;
         };
         let factor = opacity.clamp(0.0, 1.0);
@@ -2595,56 +2678,81 @@ impl Canvas {
                         self.pixels[di + 3] = (a + (da * inv + 127) / 255).min(255) as u8;
                     }
                 }
-                recycle_layer(layer.pixels);
+                recycle_layer(from.canvas.pixels);
                 return;
             }
         }
+        self.blend_transformed(&from, transform, bounds, |target, sample, mask| {
+            let factor = factor * mask;
+            let alpha = sample[3] * factor;
+            for (channel, source) in target.iter_mut().zip(sample) {
+                let value = source * factor + f32::from(*channel) * (1.0 - alpha / 255.0);
+                *channel = nearest_byte(value);
+            }
+        });
+        recycle_layer(from.canvas.pixels);
+    }
+
+    // hands over every pixel inside the bounds that the layer shows through at, with what it
+    // shows there and how much of that the masks let through
+    #[inline(always)]
+    fn blend_transformed(
+        &mut self,
+        from: &TransformedLayer,
+        transform: &crate::transform::Matrix,
+        bounds: DeviceBounds,
+        blend: impl Fn(&mut [u8; 4], [f32; 4], f32),
+    ) {
+        let Some(unmapping) = transform.unmapping() else {
+            return;
+        };
+        let (layer, origin, cut) = (&from.canvas, from.origin, from.cut);
+        let (width, height) = (layer.width as f32, layer.height as f32);
+        let stride = self.width as usize * 4;
         for pixel_y in bounds.top..bounds.bottom {
+            let y = (pixel_y as f32 + 0.5) / self.scale + self.shift.1;
+            let unmasked =
+                self.masks_whole_run(pixel_y as f32 + 0.5, bounds.left..bounds.right);
             for pixel_x in bounds.left..bounds.right {
                 let x = (pixel_x as f32 + 0.5) / self.scale + self.shift.0;
-                let y = (pixel_y as f32 + 0.5) / self.scale + self.shift.1;
-                let Some((local_x, local_y)) = transform.unmap_point(x, y) else {
+                let Some((local_x, local_y)) = unmapping.point(x, y) else {
                     continue;
                 };
-                let u = (local_x - layer.shift.0) * layer.scale - 0.5;
-                let v = (local_y - layer.shift.1) * layer.scale - 0.5;
+                let u = (local_x - origin.0) * layer.scale - 0.5 - cut.0;
+                let v = (local_y - origin.1) * layer.scale - 0.5 - cut.1;
+                if u <= -1.0 || v <= -1.0 || u >= width || v >= height {
+                    continue;
+                }
                 let sample = layer.sample_premultiplied(u, v);
                 if sample[3] <= 0.0 {
                     continue;
                 }
-                let index = ((pixel_y * self.width + pixel_x) * 4) as usize;
-                let factor = if self.masks.is_empty() {
-                    factor
+                let mask = if unmasked.contains(&pixel_x) {
+                    1.0
                 } else {
-                    factor * self.mask_at(pixel_x, pixel_y)
+                    self.mask_at(pixel_x, pixel_y)
                 };
-                let alpha = sample[3] * factor;
-                for (target, source) in self.pixels[index..index + 4].iter_mut().zip(sample) {
-                    *target = (source * factor + f32::from(*target) * (1.0 - alpha / 255.0))
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                }
+                let index = pixel_y as usize * stride + pixel_x as usize * 4;
+                let target: &mut [u8; 4] = (&mut self.pixels[index..index + 4])
+                    .try_into()
+                    .expect("pixel chunk is 4 bytes");
+                blend(target, sample, mask);
             }
         }
-        recycle_layer(layer.pixels);
     }
 
     #[cold]
     #[inline(never)]
     fn composite_transformed_blended(
         &mut self,
-        layer: Canvas,
+        from: TransformedLayer,
         transform: &crate::transform::Matrix,
         clip: Option<Rect>,
         opacity: f32,
         mode: BlendMode,
     ) {
-        let layer_rect = Rect {
-            x: layer.shift.0,
-            y: layer.shift.1,
-            width: layer.width as f32 / layer.scale,
-            height: layer.height as f32 / layer.scale,
-        };
+        let layer = &from.canvas;
+        let layer_rect = layer.extent();
         let corners = [
             (layer_rect.x, layer_rect.y),
             (layer_rect.x + layer_rect.width, layer_rect.y),
@@ -2688,59 +2796,49 @@ impl Canvas {
             }
         };
         let Some(bounds) = DeviceBounds::of(self, target, clip) else {
-            recycle_layer(layer.pixels);
+            recycle_layer(from.canvas.pixels);
             return;
         };
         let factor = opacity.clamp(0.0, 1.0);
-        for pixel_y in bounds.top..bounds.bottom {
-            for pixel_x in bounds.left..bounds.right {
-                let x = (pixel_x as f32 + 0.5) / self.scale + self.shift.0;
-                let y = (pixel_y as f32 + 0.5) / self.scale + self.shift.1;
-                let Some((local_x, local_y)) = transform.unmap_point(x, y) else {
-                    continue;
-                };
-                let u = (local_x - layer.shift.0) * layer.scale - 0.5;
-                let v = (local_y - layer.shift.1) * layer.scale - 0.5;
-                let sample = layer.sample_premultiplied(u, v);
-                if sample[3] <= 0.0 {
-                    continue;
-                }
-                let index = ((pixel_y * self.width + pixel_x) * 4) as usize;
-                let factor = if self.masks.is_empty() {
-                    factor
-                } else {
-                    factor * self.mask_at(pixel_x, pixel_y)
-                };
-                let target: &mut [u8; 4] = (&mut self.pixels[index..index + 4])
-                    .try_into()
-                    .expect("pixel chunk is 4 bytes");
-                blend_premultiplied_over(target, sample, factor, mode);
-            }
-        }
-        recycle_layer(layer.pixels);
+        self.blend_transformed(&from, transform, bounds, |target, sample, mask| {
+            blend_premultiplied_over(target, sample, factor * mask, mode);
+        });
+        recycle_layer(from.canvas.pixels);
     }
 
     // bilinear sample of premultiplied pixels, transparent beyond the edges
+    #[inline(always)]
     fn sample_premultiplied(&self, u: f32, v: f32) -> [f32; 4] {
-        let (x0, y0) = (u.floor(), v.floor());
-        let (fraction_x, fraction_y) = (u - x0, v - y0);
+        let whole = |at: f32| {
+            let cut = at as i32;
+            cut - i32::from(cut as f32 > at)
+        };
+        let (x, y) = (whole(u), whole(v));
+        let (fraction_x, fraction_y) = (u - x as f32, v - y as f32);
+        let texel = |x: i32, y: i32| -> [u8; 4] {
+            if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+                return [0; 4];
+            }
+            let index = (y as usize * self.width as usize + x as usize) * 4;
+            let texel = self.pixels[index..index + 4].try_into();
+            texel.expect("pixel chunk is 4 bytes")
+        };
+        let texels = [
+            texel(x, y),
+            texel(x + 1, y),
+            texel(x, y + 1),
+            texel(x + 1, y + 1),
+        ];
+        if texels == [[0; 4]; 4] {
+            return [0.0; 4];
+        }
+        let (above, below) = (1.0 - fraction_y, fraction_y);
+        let (before, after) = (1.0 - fraction_x, fraction_x);
+        let weights = [before * above, after * above, before * below, after * below];
         let mut sum = [0.0_f32; 4];
-        for (dy, weight_y) in [(0.0, 1.0 - fraction_y), (1.0, fraction_y)] {
-            for (dx, weight_x) in [(0.0, 1.0 - fraction_x), (1.0, fraction_x)] {
-                let (x, y) = (x0 + dx, y0 + dy);
-                let weight = weight_x * weight_y;
-                if weight == 0.0
-                    || x < 0.0
-                    || y < 0.0
-                    || x >= self.width as f32
-                    || y >= self.height as f32
-                {
-                    continue;
-                }
-                let index = ((y as u32 * self.width + x as u32) * 4) as usize;
-                for (total, value) in sum.iter_mut().zip(&self.pixels[index..index + 4]) {
-                    *total += f32::from(*value) * weight;
-                }
+        for at in 0..4 {
+            for channel in 0..4 {
+                sum[channel] += f32::from(texels[at][channel]) * weights[at];
             }
         }
         sum
@@ -3491,7 +3589,8 @@ impl Canvas {
         let mut run = pixels;
         for mask in &self.masks {
             match mask {
-                Mask::Rounded(shape) | Mask::Background(shape) => run = shape.whole_run(row, run),
+                Mask::Rounded(shape) => run = shape.runs(row, run).1,
+                Mask::Background(shape) => run = shape.whole_run(row, run),
                 _ => return run.start..run.start,
             }
             if run.is_empty() {
@@ -6252,6 +6351,61 @@ impl Shape {
         start..end
     }
 
+    // the pixels of a row the shape touches at all, and those among them it covers whole. the
+    // distance to an edge only grows away from it, corners included, so where a curve takes up
+    // much of the row both runs end where a search finds them
+    fn runs(
+        self,
+        row: f32,
+        pixels: std::ops::Range<u32>,
+    ) -> (std::ops::Range<u32>, std::ops::Range<u32>) {
+        const FEW: usize = 64;
+        let whole = self.whole_run(row, pixels.clone());
+        if pixels.len() - whole.len() <= FEW {
+            return (pixels, whole);
+        }
+        let first = |from: u32, holds: &dyn Fn(f32) -> bool| {
+            let (mut start, mut end) = (from, pixels.end);
+            while start < end {
+                let middle = start + (end - start) / 2;
+                if holds(middle as f32 + 0.5) {
+                    end = middle;
+                } else {
+                    start = middle + 1;
+                }
+            }
+            start
+        };
+        let within = |most: f32| {
+            let start = first(pixels.start, &|x| self.side_distance((x, row), 0) <= most);
+            let end = first(start, &|x| self.side_distance((x, row), 1) > most);
+            start..end
+        };
+        let touched = within(0.5);
+        let whole = within(-0.5);
+        if whole.is_empty() {
+            return (touched.clone(), touched.start..touched.start);
+        }
+        (touched, whole)
+    }
+
+    // the signed distance as far as the left side (0) or the right side (1) has a say in it
+    fn side_distance(self, (x, y): (f32, f32), side: usize) -> f32 {
+        let offsets = crate::layout::corner_offsets(shape_rect(self), x, y);
+        let (top, bottom) = (offsets[0].1, offsets[2].1);
+        [side, 3 - side].into_iter().fold(
+            -offsets[side].0.min(top).min(bottom),
+            |edge, corner| match corner_distance(
+                self.radii[corner],
+                offsets[corner],
+                CurveEdge::Outer,
+            ) {
+                Some(distance) => edge.max(distance),
+                None => edge,
+            },
+        )
+    }
+
     fn signed_distance(self, point: (f32, f32)) -> f32 {
         self.edge_distance(point, CurveEdge::Outer)
     }
@@ -6261,32 +6415,18 @@ impl Shape {
     }
 
     fn edge_distance(self, (x, y): (f32, f32), kind: CurveEdge) -> f32 {
-        let inner = matches!(kind, CurveEdge::Inner);
-        let clipped = matches!(kind, CurveEdge::Clip);
         let offsets = crate::layout::corner_offsets(shape_rect(self), x, y);
         let [(left, top), _, (right, bottom), _] = offsets;
         let side = -left.min(right).min(top).min(bottom);
         let mut edge = side;
-        for (index, ((rx, ry), (dx, dy))) in self.radii.into_iter().zip(offsets).enumerate() {
-            if rx <= 0.0 || ry <= 0.0 || dx >= rx || dy >= ry {
+        for (index, (radii, offset)) in self.radii.into_iter().zip(offsets).enumerate() {
+            let Some(distance) = corner_distance(radii, offset, kind) else {
                 continue;
-            }
-            let (u, v) = (rx - dx, ry - dy);
-            // the ellipse equation divided by its gradient gives distance along the normal
-            let distance = if rx == ry && !clipped {
-                let rr = u * u + v * v;
-                (rr - rx * rx) / (2.0 * rr.sqrt().max(f32::MIN_POSITIVE))
-            } else {
-                let (nx, ny) = (u / rx, v / ry);
-                let (gx, gy) = (nx / rx, ny / ry);
-                let gradient = if inner || clipped {
-                    gx + gy
-                } else {
-                    (gx * gx + gy * gy).sqrt()
-                };
-                (nx * nx + ny * ny - 1.0) / (2.0 * gradient.max(f32::MIN_POSITIVE))
             };
-            if inner && rx != ry && (if index % 2 == 0 { dy } else { dx }) >= 0.0 {
+            if matches!(kind, CurveEdge::Inner)
+                && radii.0 != radii.1
+                && (if index % 2 == 0 { offset.1 } else { offset.0 }) >= 0.0
+            {
                 edge = distance;
             } else {
                 edge = edge.max(distance);
@@ -6294,6 +6434,33 @@ impl Shape {
         }
         edge
     }
+}
+
+// the signed distance to a corner's curve, for a point that lies in the corner
+#[inline(always)]
+fn corner_distance(
+    (rx, ry): (f32, f32),
+    (dx, dy): (f32, f32),
+    kind: CurveEdge,
+) -> Option<f32> {
+    if rx <= 0.0 || ry <= 0.0 || dx >= rx || dy >= ry {
+        return None;
+    }
+    let clipped = matches!(kind, CurveEdge::Clip);
+    let (u, v) = (rx - dx, ry - dy);
+    // the ellipse equation divided by its gradient gives distance along the normal
+    Some(if rx == ry && !clipped {
+        let rr = u * u + v * v;
+        (rr - rx * rx) / (2.0 * rr.sqrt().max(f32::MIN_POSITIVE))
+    } else {
+        let (nx, ny) = (u / rx, v / ry);
+        let (gx, gy) = (nx / rx, ny / ry);
+        let gradient = match kind {
+            CurveEdge::Outer => (gx * gx + gy * gy).sqrt(),
+            CurveEdge::Inner | CurveEdge::Clip => gx + gy,
+        };
+        (nx * nx + ny * ny - 1.0) / (2.0 * gradient.max(f32::MIN_POSITIVE))
+    })
 }
 
 enum Paint {
@@ -11228,23 +11395,20 @@ fn paint_context(
             return;
         }
         let bounds = subtree_bounds(layout_box, ancestor_offset);
-        // scaled content renders at the scale it is shown at, up to four times, so it stays sharp
-        let mut layer_scale = canvas.scale * full.max_scale().clamp(1.0, 4.0);
-        let area = bounds.width * bounds.height * layer_scale * layer_scale;
-        if area > MAX_TRANSFORM_LAYER_PIXELS {
-            layer_scale *= (MAX_TRANSFORM_LAYER_PIXELS / area).sqrt();
-        }
-        let mut layer = Canvas::transparent(bounds, layer_scale);
+        let spread = crate::filter::reach(layout_box.filters.own());
+        let Some(mut layer) = canvas.transformed_layer(bounds, &full, clip, spread) else {
+            return;
+        };
         if skip.is_none() && !layout_box.filters.backdrop().is_empty() {
-            paint_transformed_backdrop(canvas, &mut layer, layout_box, images, rect, &full);
+            paint_transformed_backdrop(canvas, &mut layer.canvas, layout_box, images, rect, &full);
         }
         paint_context_contents(
-            &mut layer,
+            &mut layer.canvas,
             layout_box,
             ContextPaint {
                 images,
                 prose_selections,
-                clip: None,
+                clip: layer.clip,
                 ancestor_offset,
                 opacity: 1.0,
                 skip_mask: false,
@@ -11252,7 +11416,7 @@ fn paint_context(
             &mut None,
         );
         // the filter acts in the box's own space, before the transform
-        filter_layer(&mut layer, layout_box.filters.own());
+        filter_layer(&mut layer.canvas, layout_box.filters.own());
         if layout_box.mix_blend_mode != BlendMode::Normal {
             canvas.composite_transformed_blended(
                 layer,
@@ -11450,30 +11614,28 @@ fn paint_3d_context(
         if bounds.width <= 0.0 || bounds.height <= 0.0 {
             continue;
         }
-        let mut layer_scale = canvas.scale * plane.matrix.max_scale().clamp(1.0, 4.0);
-        let area = bounds.width * bounds.height * layer_scale * layer_scale;
-        if area > MAX_TRANSFORM_LAYER_PIXELS {
-            layer_scale *= (MAX_TRANSFORM_LAYER_PIXELS / area).sqrt();
-        }
-        let mut layer = Canvas::transparent(bounds, layer_scale);
+        let spread = crate::filter::reach(plane.layout.filters.own());
+        let Some(mut layer) = canvas.transformed_layer(bounds, &plane.matrix, clip, spread) else {
+            continue;
+        };
         if plane.own_surface_only {
             paint_3d_own_surface(
-                &mut layer,
+                &mut layer.canvas,
                 plane.layout,
                 images,
                 prose_selections,
-                None,
+                layer.clip,
                 plane.ancestor_offset,
                 1.0,
             );
         } else {
             paint_context_contents(
-                &mut layer,
+                &mut layer.canvas,
                 plane.layout,
                 ContextPaint {
                     images,
                     prose_selections,
-                    clip: None,
+                    clip: layer.clip,
                     ancestor_offset: plane.ancestor_offset,
                     opacity: 1.0,
                     skip_mask: false,
@@ -11481,7 +11643,7 @@ fn paint_3d_context(
                 &mut None,
             );
         }
-        filter_layer(&mut layer, plane.layout.filters.own());
+        filter_layer(&mut layer.canvas, plane.layout.filters.own());
         if plane.layout.mix_blend_mode != BlendMode::Normal {
             canvas.composite_transformed_blended(
                 layer,
@@ -20212,6 +20374,109 @@ mod tests {
             "an unrepeated tile masks the rest"
         );
         assert_eq!(pixel(5, 55), [255, 255, 255]);
+    }
+
+    #[test]
+    fn transformed_layers_paint_the_part_that_shows_as_the_whole_would() {
+        let document = Document::parse_markup(concat!(
+            "<html><body><div class='box'><p>some words that wrap over lines</p><i></i><b></b>",
+            "</div></body></html>",
+        ))
+        .expect("document should parse");
+        let boxes = [
+            "transform: rotate(20deg)",
+            "transform: translate(-130.4px, 33.7px)",
+            "transform: scale(2.3, 0.8) skewX(12deg); opacity: 0.7",
+            "transform: perspective(900px) rotateY(50deg); filter: blur(6px)",
+            "transform: rotate(-7deg); filter: drop-shadow(9px 14px 5px #00f) saturate(0.4)",
+            "transform: rotate(9deg); mix-blend-mode: multiply",
+            "transform: rotateX(30deg); transform-style: preserve-3d",
+        ];
+        for style in boxes {
+            let stylesheet = Stylesheet::parse(&format!(
+                "html, body {{ margin: 0; background: #fff }}
+                 .box {{ position: absolute; left: -200px; top: -150px; width: 1500px; height: 1300px;
+                   border-radius: 45% 25% / 30% 50%; {style};
+                   background: linear-gradient(35deg, #f80, #08f) }}
+                 p {{ position: absolute; left: 640px; top: 520px; width: 90px }}
+                 i {{ position: absolute; left: 560px; top: 480px; width: 170px; height: 90px;
+                   transform: rotate(33deg); background: #171; border-radius: 50% }}
+                 b {{ position: absolute; left: 700px; top: 650px; width: 60px; height: 60px;
+                   filter: blur(3px); background: #a0a }}"
+            ))
+            .expect("stylesheet should parse");
+            let size = Size {
+                width: 900.0,
+                height: 700.0,
+            };
+            let layout = crate::layout::layout(&document, &stylesheet, size);
+            let whole = paint(&layout);
+            let mut part = Canvas::new(900, 700, Color::WHITE);
+            let area = Rect {
+                x: 410.0,
+                y: 330.0,
+                width: 120.0,
+                height: 90.0,
+            };
+            repaint(&mut part, &layout, &[], area);
+            let apart = (330..420)
+                .flat_map(|y| (y * 900 + 410) * 4..(y * 900 + 530) * 4)
+                .map(|at| part.rgba_pixels()[at].abs_diff(whole.rgba_pixels()[at]))
+                .collect::<Vec<_>>();
+            let most = *apart.iter().max().expect("the area has pixels");
+            let differing = apart.iter().filter(|&&by| by > 0).count();
+            // a scale that is no whole number and a perspective leave the last bits of a position
+            // to rounding
+            let near = u8::from(style.contains("scale") || style.contains("perspective"));
+            assert!(most <= near, "{style}: {differing} channels differ by up to {most}");
+            let bounds = Rect {
+                x: -200.0,
+                y: -150.0,
+                width: 1500.0,
+                height: 1300.0,
+            };
+            let turned = crate::transform::Matrix::translate(4.0, 3.0, 0.0);
+            let layer = part
+                .transformed_layer(bounds, &turned, Some(area), 0.0)
+                .expect("the area should show some of it");
+            assert!(layer.canvas.width <= 384 && layer.canvas.height <= 384);
+            let away = crate::transform::Matrix::translate(3000.0, 0.0, 0.0);
+            assert!(part.transformed_layer(bounds, &away, None, 9.0).is_none());
+        }
+    }
+
+    #[test]
+    fn rows_of_a_curved_shape_end_where_its_coverage_does() {
+        let rect = Rect {
+            x: 3.3,
+            y: 2.6,
+            width: 400.0,
+            height: 150.0,
+        };
+        for radii in [
+            [(200.0, 75.0); 4],
+            [(75.0, 75.0); 4],
+            [(280.0, 90.0), (120.0, 40.0), (280.0, 110.0), (120.0, 60.0)],
+            [(390.0, 150.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+            [(0.0, 0.0), (100.0, 20.0), (0.0, 0.0), (300.0, 130.0)],
+        ] {
+            let shape = Shape::from_rect(rect, radii);
+            for row in 0..160 {
+                let y = row as f32 + 0.5;
+                let (touched, whole) = shape.runs(y, 0..410);
+                assert!(whole.start >= touched.start && whole.end <= touched.end);
+                for x in 0..410 {
+                    let coverage = shape.coverage((x as f32 + 0.5, y));
+                    if whole.contains(&x) {
+                        assert!(coverage > 0.9999, "{radii:?} covers {coverage} at {x},{row}");
+                    } else if !touched.contains(&x) {
+                        assert!(coverage < 0.0001, "{radii:?} covers {coverage} at {x},{row}");
+                    }
+                }
+                let middle = shape.runs(75.5, 0..410).1;
+                assert!(middle.len() > 200, "{radii:?} covers {middle:?} whole");
+            }
+        }
     }
 
     #[test]

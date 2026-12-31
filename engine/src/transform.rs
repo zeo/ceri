@@ -166,18 +166,26 @@ impl Matrix {
 
     // finds the point on the element plane that projects onto a screen point
     pub(crate) fn unmap_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
-        let inverse = invert3(self.flattened())?;
-        let w = inverse[6] * x + inverse[7] * y + inverse[8];
-        if w.abs() <= 1e-9 {
-            return None;
+        self.unmapping()?.point(x, y)
+    }
+
+    // the same for many points
+    pub(crate) fn unmapping(&self) -> Option<Unmapping> {
+        let mut inverse = invert3(self.flattened())?;
+        let depth = [self.at(3, 0), self.at(3, 1), self.at(3, 3)];
+        let flat = depth[0] == 0.0 && depth[1] == 0.0;
+        if flat {
+            if depth[2] <= 1e-6 {
+                return None;
+            }
+            let w = inverse[8];
+            inverse = inverse.map(|value| value / w);
         }
-        let local = (
-            (inverse[0] * x + inverse[1] * y + inverse[2]) / w,
-            (inverse[3] * x + inverse[4] * y + inverse[5]) / w,
-        );
-        // the forward map must also land in front of the viewer
-        self.map_point(local.0, local.1)?;
-        Some(local)
+        Some(Unmapping {
+            inverse,
+            depth,
+            flat,
+        })
     }
 
     // largest stretch along either screen axis, which sets the resolution a layer needs
@@ -214,6 +222,37 @@ impl Matrix {
         };
         m(0, 0) * sub(1, 2, 3) - m(0, 1) * sub(0, 2, 3) + m(0, 2) * sub(0, 1, 3)
             - m(0, 3) * sub(0, 1, 2)
+    }
+}
+
+pub(crate) struct Unmapping {
+    inverse: [f32; 9],
+    depth: [f32; 3],
+    // nothing of the plane is nearer than the rest, which leaves no point to divide by its depth
+    flat: bool,
+}
+
+impl Unmapping {
+    #[inline(always)]
+    pub(crate) fn point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let inverse = &self.inverse;
+        if self.flat {
+            return Some((
+                inverse[0] * x + inverse[1] * y + inverse[2],
+                inverse[3] * x + inverse[4] * y + inverse[5],
+            ));
+        }
+        let w = inverse[6] * x + inverse[7] * y + inverse[8];
+        if w.abs() <= 1e-9 {
+            return None;
+        }
+        let local = (
+            (inverse[0] * x + inverse[1] * y + inverse[2]) / w,
+            (inverse[3] * x + inverse[4] * y + inverse[5]) / w,
+        );
+        // the forward map must also land in front of the viewer
+        let depth = self.depth[0] * local.0 + self.depth[1] * local.1 + self.depth[2];
+        (depth > 1e-6).then_some(local)
     }
 }
 
