@@ -331,6 +331,7 @@ impl ScriptRuntime {
             color_scheme: page.extras.color_scheme,
             reduced_motion: page.extras.reduced_motion,
             forced_colors: page.extras.forced_colors,
+            font_sizes: page.extras.font_sizes,
             marker_images: inputs.extras.marker_images.clone(),
             transitions: inputs.motion.transitions().clone(),
             animation_clocks: inputs.motion.clocks().clone(),

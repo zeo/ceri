@@ -894,6 +894,8 @@ static INTERFACES: &[Interface] = &[
             ("anchors", ReadOnly),
             ("getElementsByName", Method(1)),
             ("hasFocus", Method(0)),
+            ("hasStorageAccess", Method(0)),
+            ("requestStorageAccess", Method(0)),
         ],
     },
     Interface {
@@ -4610,6 +4612,12 @@ impl ScriptRuntime {
                     .pointer_lock_element()
                     .and_then(|element| self.seen_from(node, element));
                 self.optional_node(element)
+            }
+            ("hasStorageAccess", Access::Call) if on_document => {
+                Value::Promise(self.ask_storage_access(false))
+            }
+            ("requestStorageAccess", Access::Call) if on_document => {
+                Value::Promise(self.ask_storage_access(true))
             }
             ("exitFullscreen", Access::Call) if on_document => {
                 if self.leave_fullscreen()? {

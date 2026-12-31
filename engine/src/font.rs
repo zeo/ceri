@@ -2446,6 +2446,38 @@ type FallbackCache = HashMap<(char, FontStyle), Option<Rc<FontFace>>>;
 // colour glyphs by glyph and the text colour their foreground layers take
 type ColorGlyphCache = HashMap<(GlyphKey, [u8; 4]), Option<Rc<ColorGlyph>>>;
 
+// the installed families that stand for the generic ones, each the platform's own when empty
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FontFamilies {
+    // for text that names no family
+    pub standard: String,
+    pub serif: String,
+    pub sans_serif: String,
+    pub monospace: String,
+}
+
+impl FontFamilies {
+    fn named(&self, generic: &str) -> Option<&str> {
+        let family = match generic {
+            "serif" => &self.serif,
+            "sans-serif" => &self.sans_serif,
+            "monospace" => &self.monospace,
+            _ => return None,
+        };
+        (!family.is_empty()).then_some(family.as_str())
+    }
+
+    // as a FontSource is asked for them
+    fn lowercase(&self) -> Self {
+        Self {
+            standard: self.standard.to_lowercase(),
+            serif: self.serif.to_lowercase(),
+            sans_serif: self.sans_serif.to_lowercase(),
+            monospace: self.monospace.to_lowercase(),
+        }
+    }
+}
+
 // what text comes to in a set of faces
 #[derive(Default)]
 pub(crate) struct FontAnswers {
@@ -2459,6 +2491,7 @@ pub(crate) struct FontAnswers {
 // text metrics and rasterized glyphs for the whole engine, cached per face and size
 pub struct FontSet {
     source: Option<Rc<dyn FontSource>>,
+    preferred: RefCell<FontFamilies>,
     web_faces: RefCell<Vec<WebFace>>,
     web_font_fetcher: RefCell<Option<WebFontFetcher>>,
     // none where text waits for its faces
@@ -2469,7 +2502,7 @@ pub struct FontSet {
     web_face_changes: Cell<u64>,
     answers: RefCell<Rc<FontAnswers>>,
     // the answers while there are no web faces, shared by a page and the frames in it
-    without_web_faces: Rc<FontAnswers>,
+    without_web_faces: RefCell<Rc<FontAnswers>>,
     glyphs: RefCell<HashMap<GlyphKey, Option<Rc<GlyphBitmap>>>>,
     color_glyphs: RefCell<ColorGlyphCache>,
     glyph_bounds: RefCell<HashMap<GlyphKey, Option<[f32; 4]>>>,
@@ -2610,13 +2643,14 @@ impl FontSet {
     fn answering(answers: Rc<FontAnswers>) -> Self {
         Self {
             source: None,
+            preferred: RefCell::default(),
             web_faces: RefCell::default(),
             web_font_fetcher: RefCell::default(),
             web_font_sender: RefCell::default(),
             has_usable_web_face: Cell::new(None),
             web_face_changes: Cell::new(0),
             answers: RefCell::new(answers.clone()),
-            without_web_faces: answers,
+            without_web_faces: RefCell::new(answers),
             glyphs: RefCell::default(),
             color_glyphs: RefCell::default(),
             glyph_bounds: RefCell::default(),
@@ -2681,10 +2715,20 @@ impl FontSet {
         self.has_usable_web_face.set(None);
         self.web_face_changes.set(self.web_face_changes.get() + 1);
         *self.answers.borrow_mut() = if self.web_faces.borrow().is_empty() {
-            self.without_web_faces.clone()
+            self.without_web_faces.borrow().clone()
         } else {
             Rc::default()
         };
+    }
+
+    // sets text in other families where a page leaves the choice to the browser
+    pub(crate) fn prefer(&self, families: &FontFamilies) {
+        let families = families.lowercase();
+        if *self.preferred.borrow() != families {
+            *self.preferred.borrow_mut() = families;
+            *self.without_web_faces.borrow_mut() = Rc::default();
+            self.forget_answers();
+        }
     }
 
     // stands for the faces there are: another once they change
@@ -2696,7 +2740,8 @@ impl FontSet {
     pub(crate) fn without_web_faces(&self) -> Self {
         Self {
             source: self.source.clone(),
-            ..Self::answering(self.without_web_faces.clone())
+            preferred: self.preferred.clone(),
+            ..Self::answering(self.without_web_faces.borrow().clone())
         }
     }
 
@@ -3830,9 +3875,28 @@ impl FontSet {
             .iter()
             .zip(names.as_deref().unwrap_or(&[]))
             .map(|(family, name)| (family.as_str(), name.as_str()));
+        let preferred = self.preferred.borrow();
+        let standard = match preferred.standard.as_str() {
+            "" => "serif",
+            standard => standard,
+        };
         // a stack that names nothing installed ends at the standard font, a serif
-        for (family, name) in requested.chain([("serif", "serif")]) {
+        for (family, name) in requested.chain([(standard, standard), ("serif", "serif")]) {
             let generic = GENERIC_FAMILIES.contains(&family);
+            if generic
+                && !name.starts_with('"')
+                && let Some(chosen) = preferred.named(family)
+                && let Some(face) = self.source.as_ref().and_then(|it| it.face(chosen, style))
+            {
+                push(
+                    &mut faces,
+                    StackFace {
+                        source: StackSource::Face(FaceSource::Ready(face)),
+                        ranges: Rc::from([]),
+                        used_for: FaceRange::default(),
+                    },
+                );
+            }
             // a quoted generic is a literal family name, never the platform's generic
             if !generic || name.starts_with('"') {
                 let web = self.web_faces_for(family, style);
@@ -5461,6 +5525,42 @@ pub(crate) mod tests {
             let stack = intern_font_stack("Bundled, Next");
             let chosen = fonts.primary(stack, FontStyle::NORMAL).unwrap();
             assert!(Rc::ptr_eq(&chosen, &face));
+        }
+    }
+
+    #[test]
+    fn the_users_families_stand_for_the_generic_ones() {
+        struct Named(HashMap<&'static str, Rc<FontFace>>);
+        impl FontSource for Named {
+            fn face(&self, family: &str, _: FontStyle) -> Option<Rc<FontFace>> {
+                self.0.get(family).cloned()
+            }
+        }
+        let face = || Rc::new(FontFace::parse(synthetic_font()).unwrap());
+        let faces = ["serif", "sans-serif", "monospace", "mine", "arial"];
+        let named: HashMap<_, _> = faces.into_iter().map(|name| (name, face())).collect();
+        let fonts = FontSet::from_source(Rc::new(Named(named.clone())));
+        let pick = |fonts: &FontSet, name| {
+            let face = (fonts.primary(intern_font_stack(name), FontStyle::NORMAL)).unwrap();
+            faces
+                .into_iter()
+                .find(|name| Rc::ptr_eq(&face, &named[name]))
+        };
+        assert_eq!(pick(&fonts, "sans-serif"), Some("sans-serif"));
+        assert_eq!(pick(&fonts, ""), Some("serif"));
+        let before = fonts.web_face_changes();
+        fonts.prefer(&FontFamilies {
+            standard: "Arial".to_string(),
+            sans_serif: "Mine".to_string(),
+            monospace: "Not Here".to_string(),
+            ..FontFamilies::default()
+        });
+        assert_ne!(fonts.web_face_changes(), before);
+        for fonts in [&fonts, &fonts.without_web_faces()] {
+            assert_eq!(pick(fonts, "sans-serif"), Some("mine"));
+            assert_eq!(pick(fonts, "monospace"), Some("monospace"));
+            assert_eq!(pick(fonts, "serif"), Some("serif"));
+            assert_eq!(pick(fonts, "nowhere"), Some("arial"));
         }
     }
 

@@ -1332,6 +1332,13 @@ pub trait ResourceProvider {
     ) -> Option<SocketConnector> {
         self.connect_framed_socket(url, framing)
     }
+
+    // whether the innermost of these pages, which are as in ResourceRequest::framing with the
+    // frame context of the one that asks, has the cookies inside the others that it has on its
+    // own. called on a thread that may wait for the user where asking them is allowed
+    fn storage_access(&self, _framing: &[String], _context: u64, _ask: bool) -> bool {
+        true
+    }
 }
 
 // answers file urls from disk and leaves every other request to the embedder's provider
@@ -1470,6 +1477,10 @@ impl ResourceProvider for LocalFiles {
 
     fn takes_over(&self, request: &ResourceRequest) -> bool {
         (self.inner.as_ref()).is_some_and(|inner| inner.takes_over(request))
+    }
+
+    fn storage_access(&self, framing: &[String], context: u64, ask: bool) -> bool {
+        (self.inner.as_ref()).is_none_or(|inner| inner.storage_access(framing, context, ask))
     }
 }
 
@@ -3353,10 +3364,17 @@ struct SelectionUnit {
     words: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UserPreferences {
     pub color_scheme: ColorScheme,
     pub reduced_motion: bool,
+    // what navigator.languages answers, the first being the default of Intl as well; none leaves
+    // both to the host's locale
+    pub languages: Vec<String>,
+    pub font_sizes: crate::css::FontSizes,
+    pub font_families: crate::font::FontFamilies,
+    // whether sites are asked not to sell or share what they learn of the user
+    pub global_privacy_control: bool,
     // the palette the system forces on pages, as windows high contrast does
     pub forced_colors: Option<crate::css::SystemColors>,
 }
@@ -3514,6 +3532,8 @@ impl Browser {
         if let Some(locale) = &self.locale {
             runtime.set_locale(locale.clone());
         }
+        runtime.set_languages(&self.preferences.languages);
+        runtime.set_privacy_signal(self.preferences.global_privacy_control);
         runtime.set_viewport_metrics(self.effective_viewport_metrics());
         runtime.set_frame_interval(self.frame_interval);
         if start_hidden {
@@ -4495,19 +4515,29 @@ impl Browser {
     }
 
     pub fn with_fonts(mut self, fonts: Rc<FontSet>) -> Self {
+        fonts.prefer(&self.preferences.font_families);
         self.fonts = fonts;
         self
     }
 
     pub fn set_user_preferences(&mut self, preferences: UserPreferences) {
-        self.preferences = preferences;
-        if let Some(page) = self.page.as_ref() {
+        self.fonts.prefer(&preferences.font_families);
+        self.preferences = preferences.clone();
+        if let Some(page) = self.page.as_mut() {
             let mut inputs = page.layout_inputs.borrow_mut();
             inputs.extras.color_scheme = preferences.color_scheme;
             inputs.extras.reduced_motion = preferences.reduced_motion;
             inputs.extras.forced_colors = preferences.forced_colors;
+            inputs.extras.font_sizes = preferences.font_sizes;
+            drop(inputs);
+            page.runtime
+                .set_privacy_signal(preferences.global_privacy_control);
+            if let Err(error) = page.runtime.change_languages(&preferences.languages) {
+                page.runtime
+                    .report(format!("languagechange listener failed: {error}"));
+            }
         }
-        self.tell_embedded(&InputEvent::PreferencesChanged(preferences));
+        self.tell_embedded(&InputEvent::PreferencesChanged(Box::new(preferences)));
         self.evaluate_media_queries();
     }
 
@@ -4589,6 +4619,7 @@ impl Browser {
                 reduced_motion: self.preferences.reduced_motion,
                 overlay_scrollbars: self.overlay_scrollbars.is_some(),
                 forced_colors: self.preferences.forced_colors,
+                font_sizes: self.preferences.font_sizes,
                 ..StyleState::default()
             },
             motion: crate::motion::Motion::default(),
@@ -4596,7 +4627,7 @@ impl Browser {
     }
 
     pub fn user_preferences(&self) -> UserPreferences {
-        self.preferences
+        self.preferences.clone()
     }
 
     // the origin a page's cors checks run for, which pages of an app have none of
@@ -6114,6 +6145,7 @@ impl Browser {
         state.reduced_motion = self.preferences.reduced_motion;
         state.overlay_scrollbars = self.overlay_scrollbars.is_some();
         state.forced_colors = self.preferences.forced_colors;
+        state.font_sizes = self.preferences.font_sizes;
         let _styles = crate::css::memoize_styles();
         self.stylesheet(page)
             .computed_style(&document, element, &state)
@@ -19270,6 +19302,43 @@ return r.join(' | ');
         let status = document.find_element_by_id("status").expect("status");
         assert_eq!(document.text_content(status), "0px 0 0 20px true");
         drop(canvas);
+    }
+
+    #[test]
+    fn default_text_sizes_follow_the_user_on_an_open_page() {
+        let page = r#"<style>#tenth { font-size: 62.5% } #rem { width: 10rem; height: 1px }</style>
+            <p id="plain">a</p><pre id="code">a</pre><p id="big" style="font-size: large">a</p>
+            <p id="fixed" style="font-size: 10px">a <b id="em" style="font-size: 2em">b</b></p>
+            <p id="none" style="font-size: 0">a</p><div id="tenth"></div><div id="rem"></div>"#;
+        let mut browser = Browser::new(bundle(page));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let read = |browser: &mut Browser| {
+            browser
+                .evaluate_script(
+                    r#"["plain", "code", "big", "fixed", "em", "none", "tenth"].map((id) =>
+                        parseFloat(getComputedStyle(document.getElementById(id)).fontSize)).join() + " "
+                        + document.getElementById("rem").offsetWidth"#,
+                )
+                .expect("script")
+        };
+        assert_eq!(read(&mut browser), "16,13,18,10,20,0,10 160");
+        let mut preferences = UserPreferences {
+            font_sizes: crate::css::FontSizes {
+                standard: 20,
+                monospace: 15,
+                minimum: 0,
+            },
+            ..UserPreferences::default()
+        };
+        browser.set_user_preferences(preferences.clone());
+        assert_eq!(read(&mut browser), "20,15,24,10,20,0,12.5 200");
+        preferences.font_sizes.minimum = 14;
+        browser.set_user_preferences(preferences);
+        assert_eq!(read(&mut browser), "20,15,24,14,28,0,14 200");
+        browser.set_user_preferences(UserPreferences::default());
+        assert_eq!(read(&mut browser), "16,13,18,10,20,0,10 160");
     }
 
     #[test]

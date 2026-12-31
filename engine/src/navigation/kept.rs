@@ -72,7 +72,7 @@ impl Browser {
             opener_policy: self.opener_policy(),
             url: self.current_url.clone(),
             user_stylesheet: self.user_stylesheet.clone(),
-            preferences: self.preferences,
+            preferences: self.preferences.clone(),
             zoom: self.zoom,
         }
     }
@@ -201,7 +201,7 @@ impl Browser {
         self.set_pointer_lock(self.pointer_lock);
         match self.preferences == around.preferences {
             true => self.evaluate_media_queries(),
-            false => self.set_user_preferences(self.preferences),
+            false => self.set_user_preferences(self.preferences.clone()),
         }
         self.tell_embedded(&crate::host::InputEvent::Visible(self.visible));
 

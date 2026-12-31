@@ -3497,7 +3497,7 @@ fn lay_out_document(
     });
     let _viewport_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
         viewport,
-        root_font_size: 16.0,
+        root_font_size: style_state.font_sizes.initial(),
         root_line_height: crate::css::INITIAL_LINE_HEIGHT,
         zoom: None,
     });
@@ -3566,7 +3566,7 @@ fn lay_out_document(
         z_index: 0,
         creates_stacking_context: true,
         placement: None,
-        font_size: 16.0,
+        font_size: style_state.font_sizes.initial(),
         overflow: Overflow::Visible,
         overflow_axes: viewport_overflow(document, stylesheet, style_state),
         visible: true,
@@ -6131,7 +6131,7 @@ fn layout_document_children(
     let mut cursor_y = 0.0_f32;
     let mut positioned = Vec::new();
     let root_parent = ParentStyle {
-        font_size: 16.0,
+        font_size: style_state.font_sizes.initial(),
         color: Color::BLACK,
         weight: FontWeight::NORMAL,
         text: SharedText::default(),
@@ -13076,7 +13076,7 @@ fn offered_overflow(
     style_state: &StyleState,
 ) -> [Overflow; 2] {
     let parent = ParentStyle {
-        font_size: 16.0,
+        font_size: style_state.font_sizes.initial(),
         color: Color::BLACK,
         weight: FontWeight::NORMAL,
         text: SharedText::default(),
@@ -40287,13 +40287,13 @@ pub(crate) fn root_metrics(
     _viewport: Size,
     style_state: &StyleState,
 ) -> (f32, f32) {
-    const INITIAL_FONT_SIZE: f32 = 16.0;
+    let initial = style_state.font_sizes.initial();
     let Some(root) = document.document_element() else {
-        return (INITIAL_FONT_SIZE, crate::css::INITIAL_LINE_HEIGHT);
+        return (initial, crate::css::INITIAL_LINE_HEIGHT);
     };
     let style = stylesheet.style_for(Subject::new(document, root).style_context(
         &ParentStyle {
-            font_size: INITIAL_FONT_SIZE,
+            font_size: initial,
             color: Color::BLACK,
             weight: FontWeight::NORMAL,
             text: SharedText::default(),
@@ -40303,9 +40303,9 @@ pub(crate) fn root_metrics(
     ));
     let font_size = style
         .font_size
-        .resolve(INITIAL_FONT_SIZE, INITIAL_FONT_SIZE)
+        .resolve(initial, initial)
         .filter(|size| size.is_finite() && *size > 0.0)
-        .unwrap_or(INITIAL_FONT_SIZE);
+        .unwrap_or(initial);
     // what rem and rlh measure is zoomed where they are used
     let zoom = style.zoom;
     (font_size / zoom, used_line_height(&style, font_size) / zoom)

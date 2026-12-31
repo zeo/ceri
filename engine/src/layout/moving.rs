@@ -175,7 +175,7 @@ fn patch_layout(
     }
     let _viewport_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
         viewport,
-        root_font_size: 16.0,
+        root_font_size: next_state.font_sizes.initial(),
         root_line_height: crate::css::INITIAL_LINE_HEIGHT,
         zoom: None,
     });

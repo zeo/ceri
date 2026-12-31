@@ -427,7 +427,7 @@ pub use bridge::{
 #[cfg(feature = "media")]
 pub use camera::{CameraFacing, CameraInfo, CameraInput, CameraPictures, CameraShape, Cameras};
 pub use csp::extension_allows_wasm;
-pub use css::{Color, ColorScheme, Cursor, Display, Stylesheet};
+pub use css::{Color, ColorScheme, Cursor, Display, FontSizes, Stylesheet};
 pub use deflate::{gzip, zlib_compress, zlib_compress_thorough};
 pub use devtools::{devtools_serving, serve_devtools};
 pub use dom::{
@@ -435,7 +435,8 @@ pub use dom::{
     ScriptSource, StylesheetSource,
 };
 pub use font::{
-    FontFace, FontSet, FontSource, FontStack, FontStyle, GlyphBitmap, intern_font_stack,
+    FontFace, FontFamilies, FontSet, FontSource, FontStack, FontStyle, GlyphBitmap,
+    intern_font_stack,
 };
 pub use host::{
     A11yNode, AccessibilityAction, AccessibilityDiff, AccessibilitySnapshot, ContextMenuTarget,

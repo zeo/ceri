@@ -560,6 +560,7 @@ fn permission_state(name: &str, wake_lock: &'static str) -> Option<&'static str>
     Some(match name {
         "screen-wake-lock" => wake_lock,
         "clipboard-read" | "clipboard-write" | "persistent-storage" => "granted",
+        "storage-access" => "prompt",
         "midi"
         | "background-sync"
         | "background-fetch"
@@ -569,7 +570,6 @@ fn permission_state(name: &str, wake_lock: &'static str) -> Option<&'static str>
         | "gyroscope"
         | "magnetometer"
         | "ambient-light-sensor"
-        | "storage-access"
         | "top-level-storage-access"
         | "idle-detection"
         | "nfc"

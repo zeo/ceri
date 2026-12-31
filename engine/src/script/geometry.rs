@@ -2095,6 +2095,7 @@ impl ScriptRuntime {
         state.reduced_motion = extras.reduced_motion;
         state.overlay_scrollbars = extras.overlay_scrollbars;
         state.forced_colors = extras.forced_colors;
+        state.font_sizes = extras.font_sizes;
         if !self.in_frame_view {
             state.clock = self.clock;
         }
@@ -5124,6 +5125,7 @@ impl ScriptRuntime {
             reduced_motion: extras.reduced_motion,
             overlay_scrollbars: extras.overlay_scrollbars,
             forced_colors: extras.forced_colors,
+            font_sizes: extras.font_sizes,
             ..StyleState::default()
         };
         crate::css::media_query_matches(query, &state)

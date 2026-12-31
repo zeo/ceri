@@ -64,6 +64,14 @@ impl ResourceProvider for Given<Arc<dyn ResourceProvider + Send + Sync>> {
     ) -> Result<Option<ResourceResponse>, NavigationError> {
         self.inner.provide_response(&self.request(request))
     }
+
+    fn storage_access(&self, framing: &[String], context: u64, ask: bool) -> bool {
+        let context = match context {
+            0 => self.context,
+            context => context,
+        };
+        self.inner.storage_access(framing, context, ask)
+    }
 }
 
 impl ResourceProvider for Given<Rc<dyn ResourceProvider>> {
@@ -105,6 +113,14 @@ impl ResourceProvider for Given<Rc<dyn ResourceProvider>> {
         request: &ResourceRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
         self.inner.provide_response(&self.request(request))
+    }
+
+    fn storage_access(&self, framing: &[String], context: u64, ask: bool) -> bool {
+        let context = match context {
+            0 => self.context,
+            context => context,
+        };
+        self.inner.storage_access(framing, context, ask)
     }
 
     fn page_cookies(&self, page: &ResourceRequest) -> Option<Vec<PageCookie>> {

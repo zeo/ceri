@@ -1270,6 +1270,17 @@ fn app_icon_source(assets: &AssetOrigin) -> Option<Vec<u8>> {
     None
 }
 
+// whether a family of this name is installed
+pub fn has_font(family: &str) -> bool {
+    let family = family.to_lowercase();
+    ceri_engine::FontSource::face(
+        &SystemFonts::lazy(),
+        &family,
+        ceri_engine::FontStyle::NORMAL,
+    )
+    .is_some()
+}
+
 pub fn system_font_set() -> FontSet {
     FontSet::from_source(Rc::new(SystemFonts::lazy()))
 }

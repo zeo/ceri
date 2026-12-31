@@ -200,7 +200,7 @@ pub enum InputEvent {
     Focus,
     ModifiersChanged(KeyModifiers),
     ScaleChanged(f32),
-    PreferencesChanged(UserPreferences),
+    PreferencesChanged(Box<UserPreferences>),
     AdvanceTime(u64),
 }
 
@@ -3073,11 +3073,10 @@ impl EngineHost {
                 }
             }
             InputEvent::PreferencesChanged(preferences) => {
-                let changed = self.browser.user_preferences() != preferences;
-                self.browser.set_user_preferences(preferences);
-                let flushed = if preferences.reduced_motion
-                    && let Some(state) = self.smooth_scroll.take()
-                {
+                let changed = self.browser.user_preferences() != *preferences;
+                let reduced_motion = preferences.reduced_motion;
+                self.browser.set_user_preferences(*preferences);
+                let flushed = if reduced_motion && let Some(state) = self.smooth_scroll.take() {
                     self.browser.scroll_by(
                         self.viewport,
                         state.node,
@@ -9388,7 +9387,7 @@ b
             reduced_motion: true,
             ..UserPreferences::default()
         };
-        host.input(InputEvent::PreferencesChanged(prefs))
+        host.input(InputEvent::PreferencesChanged(Box::new(prefs.clone())))
             .expect("preferences update should succeed");
 
         let result = host
@@ -9405,7 +9404,7 @@ b
 
         // disable reduced motion, start easing, then re-enable reduced motion mid-flight
         prefs.reduced_motion = false;
-        host.input(InputEvent::PreferencesChanged(prefs))
+        host.input(InputEvent::PreferencesChanged(Box::new(prefs.clone())))
             .expect("preferences reset should succeed");
         host.input(InputEvent::SmoothScroll {
             x: 20.0,
@@ -9418,7 +9417,7 @@ b
         assert!(host.next_wake().is_some());
 
         prefs.reduced_motion = true;
-        host.input(InputEvent::PreferencesChanged(prefs))
+        host.input(InputEvent::PreferencesChanged(Box::new(prefs)))
             .expect("toggling reduced motion should flush remaining scroll");
         assert_eq!(host.next_wake(), None);
         assert!((scroll_offset_y(&host) - 240.0).abs() < 1e-3);

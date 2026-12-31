@@ -257,6 +257,10 @@ impl ResourceProvider for SharedReferring {
         let reply = self.inner.provide_response(request)?;
         self.origin_policy.check(&self.page, request, reply)
     }
+
+    fn storage_access(&self, framing: &[String], context: u64, ask: bool) -> bool {
+        self.inner.storage_access(framing, context, ask)
+    }
 }
 
 impl ResourceProvider for Referring {
@@ -344,6 +348,12 @@ impl ResourceProvider for Referring {
 
     fn connect_socket(&self, url: &str) -> Option<SocketConnector> {
         self.inner.connect_socket(url)
+    }
+
+    fn storage_access(&self, framing: &[String], context: u64, ask: bool) -> bool {
+        // the cookies read before may be others than the page has by now
+        self.cookies.take();
+        self.inner.storage_access(framing, context, ask)
     }
 }
 

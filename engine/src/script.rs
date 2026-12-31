@@ -181,6 +181,7 @@ mod slots;
 mod smil;
 mod sockets;
 mod specified;
+mod storage_access;
 mod streams;
 mod strings;
 mod style;
@@ -2345,6 +2346,7 @@ pub struct ScriptRuntime {
     access: page_access::Access,
     places: geolocation::Places,
     user_media: user_media::UserMedia,
+    storage_access: storage_access::StorageAccess,
     gamepads: gamepad::PageGamepads,
     // document.fonts and the faces it holds
     font_set: RefCell<Option<object::ObjectHandle>>,
@@ -2380,6 +2382,9 @@ pub struct ScriptRuntime {
     time_origin: f64,
     page_time: dates::PageTime,
     time_zone: Rc<dyn dates::TimeZone>,
+    // the languages the host gave, none when it only gave a locale
+    spoken: Vec<String>,
+    privacy_signal: bool,
     // the locale Intl and navigator.language fall back to
     locale: String,
     pub(crate) user_agent: Arc<str>,
@@ -3963,6 +3968,7 @@ impl ScriptRuntime {
             access: page_access::Access::default(),
             places: geolocation::Places::default(),
             user_media: user_media::UserMedia::default(),
+            storage_access: storage_access::StorageAccess::default(),
             gamepads: gamepad::PageGamepads::default(),
             font_set: RefCell::new(None),
             font_set_faces: RefCell::new(Vec::new()),
@@ -3991,6 +3997,8 @@ impl ScriptRuntime {
             time_zone: Rc::new(dates::Utc),
             locale: "en-US".to_string(),
             user_agent: crate::devtools::user_agent().into(),
+            spoken: Vec::new(),
+            privacy_signal: false,
             languages: std::cell::OnceCell::new(),
             collation: std::cell::OnceCell::new(),
             host_runtime_info,
@@ -5390,8 +5398,32 @@ impl ScriptRuntime {
             return;
         }
         self.locale = locale;
+        self.spoken.clear();
         self.languages.take();
         self.collation = std::cell::OnceCell::new();
+    }
+
+    // every language the user reads, the first of them for Intl as well
+    pub(crate) fn set_languages(&mut self, languages: &[String]) {
+        let Some(first) = languages.first().filter(|_| self.spoken != languages) else {
+            return;
+        };
+        crate::svg::set_system_language(first);
+        self.set_locale(first.clone());
+        self.spoken = languages.to_vec();
+        self.languages.take();
+    }
+
+    pub(crate) fn change_languages(&mut self, languages: &[String]) -> Result<(), ScriptError> {
+        if languages.is_empty() || self.spoken == languages {
+            return Ok(());
+        }
+        self.set_languages(languages);
+        self.dispatch_window_event("languagechange").map(|_| ())
+    }
+
+    pub(crate) fn set_privacy_signal(&mut self, on: bool) {
+        self.privacy_signal = on;
     }
 
     pub(crate) fn set_file_picker(&mut self, file_picker: Option<Rc<dyn FilePicker>>) {
@@ -7768,6 +7800,7 @@ impl ScriptRuntime {
         self.pump_page_access()?;
         self.pump_user_media()?;
         self.pump_places()?;
+        self.pump_storage_access()?;
         {
             let _profile = crate::profile::scope("script: cycles");
             // retired frames can hold megabytes of built-ins well below the allocation threshold
@@ -8051,6 +8084,12 @@ impl ScriptRuntime {
             "languages" => self
                 .languages
                 .get_or_init(|| {
+                    if !self.spoken.is_empty() {
+                        let tags = self.spoken.iter();
+                        return Self::frozen_array(
+                            tags.map(|tag| Value::String(tag.as_str().into())).collect(),
+                        );
+                    }
                     let mut tags = vec![Value::String(self.locale.as_str().into())];
                     if self.locale == "en-US" {
                         tags.push(Value::String("en".into()));
@@ -8087,6 +8126,7 @@ impl ScriptRuntime {
             // the person has not said
             "doNotTrack" => Value::Null,
             "onLine" | "cookieEnabled" => Value::Bool(true),
+            "globalPrivacyControl" => Value::Bool(self.privacy_signal),
             "webdriver" | "pdfViewerEnabled" => Value::Bool(false),
             "maxTouchPoints" => Value::Number(0.0),
             "permissions" => Value::Object(self.intrinsics.navigator_apis.permissions.clone()),
@@ -21075,6 +21115,7 @@ impl ScriptRuntime {
             access: _,
             places: _,
             user_media: _,
+            storage_access: _,
             gamepads: _,
             font_set: _,
             font_set_faces: _,
@@ -21104,6 +21145,8 @@ impl ScriptRuntime {
             locale: _,
             user_agent: _,
             languages: _,
+            spoken: _,
+            privacy_signal: _,
             collation: _,
             host_runtime_info: _,
             bridge: _,
@@ -21429,6 +21472,7 @@ impl ScriptRuntime {
         self.notices.trace(tracer);
         self.places.trace(tracer);
         self.user_media.trace(tracer);
+        self.storage_access.trace(tracer);
         self.gamepads.trace(tracer);
         for req in self.lock_queue.borrow().iter() {
             req.trace(tracer);
@@ -29988,6 +30032,39 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some("en-US,en|true|true|true|en-GB|true")
+        );
+    }
+
+    #[test]
+    fn the_users_languages_and_privacy_signal_reach_the_page_and_its_workers() {
+        let document = document("<main><p id='status'></p></main>");
+        let mut runtime = ScriptRuntime::new(document.clone());
+        let told = |languages: &[&str]| languages.iter().map(|tag| tag.to_string()).collect();
+        let german: Vec<String> = told(&["de-CH", "de", "en"]);
+        runtime.set_languages(&german);
+        runtime.set_privacy_signal(true);
+        runtime
+            .execute(
+                r#"
+                const seen = [];
+                const say = () => seen.push([navigator.language, navigator.languages.join(),
+                    Object.isFrozen(navigator.languages), navigator.globalPrivacyControl,
+                    new Intl.NumberFormat().resolvedOptions().locale].join(" "));
+                const show = () => document.getElementById("status").textContent = seen.join("|");
+                say();
+                onlanguagechange = () => { say(); show(); };
+                "#,
+            )
+            .expect("script");
+        runtime.change_languages(&german).expect("no change");
+        runtime.set_privacy_signal(false);
+        runtime
+            .change_languages(&told(&["fr", "de-CH"]))
+            .expect("a change");
+        let status = document.borrow().find_element_by_id("status").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("de-CH de-CH,de,en true true de-CH|fr fr,de-CH true false fr")
         );
     }
 

@@ -248,7 +248,7 @@ impl Stylesheet {
         document.element(node)?;
         let inputs = (std::ptr::from_ref(self), std::ptr::from_ref(state));
         let (environment, zero_font) = (layout_environment(), ZERO_FONT.with(std::cell::Cell::get));
-        let (mut font_size, mut color) = (16.0, Color::BLACK);
+        let (mut font_size, mut color) = (state.font_sizes.initial(), Color::BLACK);
         let (mut weight, mut text) = (FontWeight::NORMAL, SharedText::default());
         let mut computed = None;
         // a shadow tree inherits from its host, and a slotted element from its slot

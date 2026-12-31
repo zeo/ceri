@@ -2805,6 +2805,7 @@ struct CascadeStyleKey {
     natural: Option<crate::image::Natural>,
     hidden: bool,
     color_scheme: ColorScheme,
+    font_sizes: FontSizes,
     reduced_motion: bool,
     parent: (f32, Color, FontWeight, SharedText),
     environment: LayoutEnvironment,
@@ -3467,6 +3468,7 @@ struct Matching {
     print_media: bool,
     color_scheme: ColorScheme,
     forced_colors: Option<SystemColors>,
+    font_sizes: FontSizes,
     reduced_motion: bool,
     root: Option<NodeId>,
     container_sizes: Shared<BTreeMap<NodeId, crate::media::ContainerSize>>,
@@ -3523,6 +3525,7 @@ impl Matching {
                 self.color_scheme != other.color_scheme
                     || self.page_scheme != other.page_scheme
                     || self.forced_colors != other.forced_colors
+                    || self.font_sizes != other.font_sizes
                     || self.reduced_motion != other.reduced_motion,
                 "preferences",
             ),
@@ -3578,6 +3581,7 @@ impl Matching {
             print_media: is_print_media(),
             color_scheme: state.color_scheme,
             forced_colors: state.forced_colors,
+            font_sizes: state.font_sizes,
             reduced_motion: state.reduced_motion,
             root: state.root,
             container_sizes: state.container_sizes.clone(),
@@ -4507,6 +4511,47 @@ pub(crate) const KEYWORD_FONT_SIZES: [[f32; 8]; 2] = [
     [9.0, 10.0, 12.0, 13.0, 16.0, 20.0, 26.0, 39.0],
 ];
 
+// how large text is that a page gives no size, and the least any text is shown at
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FontSizes {
+    pub standard: u16,
+    pub monospace: u16,
+    // zero for none
+    pub minimum: u16,
+}
+
+impl Default for FontSizes {
+    fn default() -> Self {
+        Self {
+            standard: 16,
+            monospace: 13,
+            minimum: 0,
+        }
+    }
+}
+
+impl FontSizes {
+    // what the root element's parent would have
+    pub(crate) fn initial(self) -> f32 {
+        f32::from(self.standard)
+    }
+
+    fn keyword(self, index: usize, monospace: bool) -> f32 {
+        // what each name comes to beside medium, for sizes the tables are not made for
+        const FACTORS: [f32; 8] = [0.6, 0.75, 0.89, 1.0, 1.2, 1.5, 2.0, 3.0];
+        let medium = if monospace {
+            self.monospace
+        } else {
+            self.standard
+        };
+        let table = &KEYWORD_FONT_SIZES[usize::from(monospace)];
+        if f32::from(medium) == table[3] {
+            return table[index];
+        }
+        (f32::from(medium) * FACTORS[index]).max(1.0)
+    }
+}
+
 // math counts as absolute unless it comes down to a bare percentage
 fn font_size_basis(size: Length, source: &str) -> FontSizeBasis {
     match size {
@@ -4522,7 +4567,12 @@ fn generic_monospace(stack: crate::font::FontStack) -> bool {
 }
 
 // resolves a size that keyword or inheritance left to the family, once the family is known
-fn settle_font_size(style: &mut Style, parent_font_size: f32, parent: &InheritedText) {
+fn settle_font_size(
+    style: &mut Style,
+    parent_font_size: f32,
+    parent: &InheritedText,
+    sizes: FontSizes,
+) {
     if style.font_size_basis == FontSizeBasis::Relative
         && parent.font_size_basis == FontSizeBasis::Absolute
     {
@@ -4531,7 +4581,7 @@ fn settle_font_size(style: &mut Style, parent_font_size: f32, parent: &Inherited
     let mono = generic_monospace(style.font_family);
     match style.font_size_basis {
         FontSizeBasis::Keyword(index) => {
-            let size = KEYWORD_FONT_SIZES[usize::from(mono)][usize::from(index)];
+            let size = sizes.keyword(usize::from(index), mono);
             style.font_size = Length::px(size * style.zoom);
         }
         FontSizeBasis::Relative if mono != generic_monospace(parent.family) => {
@@ -4539,10 +4589,18 @@ fn settle_font_size(style: &mut Style, parent_font_size: f32, parent: &Inherited
                 .font_size
                 .resolve(parent_font_size, parent_font_size)
                 .unwrap_or(parent_font_size);
-            let scale = KEYWORD_FONT_SIZES[1][3] / KEYWORD_FONT_SIZES[0][3];
+            let scale = f32::from(sizes.monospace) / f32::from(sizes.standard);
             style.font_size = Length::px(if mono { size * scale } else { size / scale });
         }
         _ => {}
+    }
+    if sizes.minimum > 0 {
+        let least = f32::from(sizes.minimum) * style.zoom;
+        let size = style.font_size.resolve(parent_font_size, parent_font_size);
+        // text of no size is hidden on purpose
+        if size.is_some_and(|size| size > 0.0 && size < least) {
+            style.font_size = Length::px(least);
+        }
     }
 }
 
@@ -5771,6 +5829,7 @@ pub(crate) struct StyleState {
     pub(crate) color_scheme: ColorScheme,
     // the user's palette while the system forces colours, as windows high contrast does
     pub(crate) forced_colors: Option<SystemColors>,
+    pub(crate) font_sizes: FontSizes,
     pub(crate) reduced_motion: bool,
     pub(crate) overlay_scrollbars: bool,
     pub(crate) clock: u64,
@@ -5870,6 +5929,7 @@ impl StyleState {
             && self.resolution == other.resolution
             && self.color_scheme == other.color_scheme
             && self.forced_colors == other.forced_colors
+            && self.font_sizes == other.font_sizes
             && self.reduced_motion == other.reduced_motion
             && self.overlay_scrollbars == other.overlay_scrollbars
             && self.transitions == other.transitions
@@ -5910,6 +5970,7 @@ impl StyleState {
             && self.resolution == other.resolution
             && self.color_scheme == other.color_scheme
             && self.forced_colors == other.forced_colors
+            && self.font_sizes == other.font_sizes
             && self.reduced_motion == other.reduced_motion
             && self.overlay_scrollbars == other.overlay_scrollbars
             && self.clock == other.clock
@@ -5954,6 +6015,7 @@ impl StyleState {
             && self.resolution == other.resolution
             && self.color_scheme == other.color_scheme
             && self.forced_colors == other.forced_colors
+            && self.font_sizes == other.font_sizes
             && self.reduced_motion == other.reduced_motion
             && self.overlay_scrollbars == other.overlay_scrollbars
             && self.transitions == other.transitions
@@ -14044,7 +14106,7 @@ impl Stylesheet {
             registered_custom_map(
                 inherited,
                 regs,
-                font_size.unwrap_or(16.0),
+                font_size.unwrap_or_else(|| state.font_sizes.initial()),
                 is_top,
                 font_size_raw,
                 &declared_custom,
@@ -14093,7 +14155,7 @@ impl Stylesheet {
         above: Option<&FontAbove<'_>>,
     ) -> (SharedText, f32) {
         let Some(above) = above else {
-            return (SharedText::default(), 16.0);
+            return (SharedText::default(), state.font_sizes.initial());
         };
         above
             .font
@@ -14164,7 +14226,12 @@ impl Stylesheet {
                 apply_declaration(&mut style, property, &value);
             }
         }
-        settle_font_size(&mut style, parent_font_size, &context.parent_text);
+        settle_font_size(
+            &mut style,
+            parent_font_size,
+            &context.parent_text,
+            state.font_sizes,
+        );
         let size = style
             .font_size
             .resolve(parent_font_size, parent_font_size)
@@ -14638,6 +14705,7 @@ impl Stylesheet {
                 natural,
                 hidden,
                 color_scheme: context.state.color_scheme,
+                font_sizes: context.state.font_sizes,
                 reduced_motion: context.state.reduced_motion,
                 parent: (
                     context.parent_font_size,
@@ -15521,7 +15589,12 @@ impl Stylesheet {
                 }
             }
         }
-        settle_font_size(&mut style, parent_font_size, &parent_text_value);
+        settle_font_size(
+            &mut style,
+            parent_font_size,
+            &parent_text_value,
+            state.font_sizes,
+        );
         // the caller knows the parent's font size at the parent's zoom alone
         if rezoomed.is_some() {
             let size = style.font_size.resolve(parent_font_size, parent_font_size);

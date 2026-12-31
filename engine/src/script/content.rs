@@ -614,6 +614,8 @@ impl ScriptRuntime {
         ));
         world.set_time_zone(self.time_zone.clone());
         world.set_locale(self.locale.clone());
+        world.set_languages(&self.spoken);
+        world.set_privacy_signal(self.privacy_signal);
         world.content_provider = Some(provider.clone());
         world.content_revision = revision;
         if self.web_mode {

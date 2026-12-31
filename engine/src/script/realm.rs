@@ -488,6 +488,7 @@ const NAVIGATOR_GETTERS: &[&str] = &[
     "platform",
     "onLine",
     "cookieEnabled",
+    "globalPrivacyControl",
     "webdriver",
     "pdfViewerEnabled",
     "maxTouchPoints",

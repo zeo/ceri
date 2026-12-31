@@ -3185,10 +3185,12 @@ impl AppWindow {
         let preferences = UserPreferences {
             color_scheme: scheme,
             forced_colors: forced_palette(),
-            ..self.preferences
+            ..self.preferences.clone()
         };
         if preferences != self.preferences
-            && self.submit(InputEvent::PreferencesChanged(preferences))
+            && self.submit(InputEvent::PreferencesChanged(Box::new(
+                preferences.clone(),
+            )))
         {
             self.preferences = preferences;
         }

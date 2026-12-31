@@ -581,6 +581,7 @@ pub(super) fn hidden_in_extension(name: &str) -> bool {
 const NAVIGATOR_MEMBERS: &[&str] = &[
     "language",
     "languages",
+    "globalPrivacyControl",
     "userAgent",
     "appVersion",
     "appName",
@@ -628,6 +629,8 @@ struct WorkerStart {
     user_agent: Arc<str>,
     time_zone: Option<Box<dyn dates::TimeZone + Send>>,
     locale: String,
+    languages: Vec<String>,
+    privacy_signal: bool,
     url: AppUrl,
     // the script when the page already held it, in a blob: or data: URL
     body: Option<Vec<u8>>,
@@ -757,6 +760,8 @@ impl WorkerStart {
             runtime.set_time_zone(Rc::from(zone));
         }
         runtime.set_locale(self.locale);
+        runtime.set_languages(&self.languages);
+        runtime.set_privacy_signal(self.privacy_signal);
         if self.web_mode {
             runtime.set_web_policy(self.policy, self.secure_context);
         } else {
@@ -907,6 +912,8 @@ impl ScriptRuntime {
                     user_agent: self.user_agent.clone(),
                     time_zone: self.time_zone.worker_copy(),
                     locale: self.locale.clone(),
+                    languages: self.spoken.clone(),
+                    privacy_signal: self.privacy_signal,
                     url,
                     body: body.flatten(),
                     address,

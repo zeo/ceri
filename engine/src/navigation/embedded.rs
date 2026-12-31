@@ -186,6 +186,15 @@ impl ResourceProvider for SharedFramed {
         }
     }
 
+    fn storage_access(&self, framing: &[String], context: u64, ask: bool) -> bool {
+        let around = match framing {
+            [] => &self.around,
+            _ => framing,
+        };
+        self.inner
+            .storage_access(around, self.context_of(context), ask)
+    }
+
     fn provide_request(
         &self,
         request: &ResourceRequest,
@@ -275,6 +284,15 @@ impl ResourceProvider for Framed {
         };
         self.inner
             .connect_socket_from(url, &self.framing(framing), context)
+    }
+
+    fn storage_access(&self, framing: &[String], context: u64, ask: bool) -> bool {
+        let context = match context {
+            0 => self.link.frame_context(),
+            context => context,
+        };
+        self.inner
+            .storage_access(&self.framing(framing), context, ask)
     }
 }
 
@@ -477,7 +495,7 @@ impl Browser {
         child.visible = self.visible;
         child.focused = false;
         child.pointer_modifiers = self.pointer_modifiers;
-        child.preferences = self.preferences;
+        child.preferences = self.preferences.clone();
         child.overlay_scrollbars = self
             .overlay_scrollbars
             .map(|_| super::OverlayScrollbars::new());
@@ -1176,6 +1194,78 @@ mod tests {
             ResourceResponse::new(status, kind, headers, body.as_bytes())
                 .map(|r| Some(r.with_frame_context(context)))
         }
+    }
+
+    #[test]
+    fn a_frame_asks_for_its_cookies_in_the_name_of_the_pages_around_it() {
+        type Told = Arc<std::sync::Mutex<Vec<(String, bool)>>>;
+        #[derive(Clone)]
+        struct Guarded(Told);
+        impl ResourceProvider for Guarded {
+            fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+                Some(Arc::new(self.clone()))
+            }
+            fn storage_access(&self, framing: &[String], _context: u64, ask: bool) -> bool {
+                (self.0.lock().unwrap()).push((framing.join(" "), ask));
+                framing.is_empty() || ask
+            }
+            fn provide_response(
+                &self,
+                request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let body = match request.url().host() {
+                    "page.test" => {
+                        r#"<body style="margin:0"><script>
+                        const heard = [];
+                        onmessage = (e) => heard.push(e.data);
+                        document.hasStorageAccess().then((has) => heard.push("page " + has));
+                        </script><iframe style="border:0;width:100px;height:100px" src="https://inner.test/"></iframe>"#
+                    }
+                    _ => {
+                        r#"<body style="margin:0;height:100px"><script>
+                        const say = (text) => top.postMessage(text, "*");
+                        document.hasStorageAccess().then((has) => say("frame " + has));
+                        document.requestStorageAccess().catch((error) => say(error.name));
+                        onclick = () => document.requestStorageAccess().then(() => say("granted"));
+                        </script>"#
+                    }
+                };
+                let body = body.as_bytes();
+                ResourceResponse::new(200, "text/html", BTreeMap::new(), body).map(Some)
+            }
+        }
+        let told: Told = Arc::default();
+        let browser = Browser::with_resource_provider(
+            ResourceBundle::default(),
+            Rc::new(Guarded(told.clone())),
+        )
+        .with_web_mode(true);
+        let mut host = EngineHost::new(browser, VIEW);
+        host.navigate("https://page.test/").expect("page");
+        let wait = |host: &mut EngineHost, count: usize| {
+            for _ in 0..200 {
+                settle(host);
+                if read(host, "heard.length") == count.to_string() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            read(host, "heard.sort().join()")
+        };
+        assert_eq!(wait(&mut host, 3), "NotAllowedError,frame false,page true");
+        press(&mut host, 20.0, 20.0);
+        assert_eq!(
+            wait(&mut host, 4),
+            "NotAllowedError,frame false,granted,page true"
+        );
+        let told = told.lock().unwrap();
+        assert!(told.contains(&(String::new(), false)), "{told:?}");
+        let framed = "https://inner.test https://page.test".to_string();
+        assert_eq!(told.iter().filter(|(_, ask)| *ask).count(), 1, "{told:?}");
+        assert!(told.contains(&(framed, true)), "{told:?}");
     }
 
     #[test]

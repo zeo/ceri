@@ -19063,10 +19063,10 @@ mod css_light_dark_and_color_scheme {
             (ColorScheme::Dark, dark),
             (ColorScheme::Light, light),
         ] {
-            host.input(InputEvent::PreferencesChanged(UserPreferences {
+            host.input(InputEvent::PreferencesChanged(Box::new(UserPreferences {
                 color_scheme,
                 ..UserPreferences::default()
-            }))
+            })))
             .unwrap();
             let frame = render_frame(&mut host);
             let expected = [link, light, dark, [255, 0, 0], teal, teal];
@@ -19107,10 +19107,10 @@ mod css_light_dark_and_color_scheme {
             (ColorScheme::Dark, 255, 34),
             (ColorScheme::Light, 0, 238),
         ] {
-            host.input(InputEvent::PreferencesChanged(UserPreferences {
+            host.input(InputEvent::PreferencesChanged(Box::new(UserPreferences {
                 color_scheme,
                 ..UserPreferences::default()
-            }))
+            })))
             .unwrap();
             let frame = render_frame(&mut host);
             assert_eq!(&pixel_at(&frame, 30, 30)[..3], &[canvas; 3]);
@@ -19128,10 +19128,10 @@ mod css_light_dark_and_color_scheme {
             <div style="width: 20px; height: 20px; background: currentColor"></div>
             </body></html>"#;
         let mut host = open_host(html, VIEWPORT);
-        host.input(InputEvent::PreferencesChanged(UserPreferences {
+        host.input(InputEvent::PreferencesChanged(Box::new(UserPreferences {
             color_scheme: ColorScheme::Dark,
             ..UserPreferences::default()
-        }))
+        })))
         .unwrap();
         for (style, text, canvas) in [
             ("", 0, 255),
@@ -19193,17 +19193,17 @@ mod css_light_dark_and_color_scheme {
         );
         let light = render_frame(&mut host);
         assert_eq!(&pixel_at(&light, 20, 20)[..3], &[255, 0, 0]);
-        host.input(InputEvent::PreferencesChanged(UserPreferences {
+        host.input(InputEvent::PreferencesChanged(Box::new(UserPreferences {
             color_scheme: ColorScheme::Dark,
             ..UserPreferences::default()
-        }))
+        })))
         .expect("prefs dark");
         let dark = render_frame(&mut host);
         assert_eq!(&pixel_at(&dark, 20, 20)[..3], &[0, 170, 0]);
-        host.input(InputEvent::PreferencesChanged(UserPreferences {
+        host.input(InputEvent::PreferencesChanged(Box::new(UserPreferences {
             color_scheme: ColorScheme::Light,
             ..UserPreferences::default()
-        }))
+        })))
         .expect("prefs light");
         let back = render_frame(&mut host);
         assert_eq!(&pixel_at(&back, 20, 20)[..3], &[255, 0, 0]);

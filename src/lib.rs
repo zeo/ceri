@@ -85,7 +85,7 @@ pub use ceri_engine::{
 };
 #[cfg(feature = "media")]
 pub use custom::with_desktop_media;
-pub use custom::{App, AppHandle, run, system_font_set};
+pub use custom::{App, AppHandle, has_font, run, system_font_set};
 pub use desktop::DesktopTimeZone;
 pub use dialog::{FileDialog, FileFilter, MessageButtons, MessageDialog, MessageLevel};
 pub use files::FileScope;
