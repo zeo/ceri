@@ -23532,6 +23532,26 @@ mod tests {
     }
 
     #[test]
+    fn bigints_compare_and_shift_by_value() {
+        let mut runtime = ScriptRuntime::new(document("<p></p>"));
+        runtime
+            .execute(
+                r#"
+                console.log([1n < 2n, 2n < 1n, 2n < 2n, "1" < 2n, 2n < "1", 1n < "x", 1n < 1.5].join());
+                console.log([-5n >> 1n, 1n << 70n, 4n << -1n, -1n >> (1n << 80n)].join());
+                "#,
+            )
+            .expect("script should run");
+        assert_eq!(
+            runtime.logs(),
+            [
+                "true,false,false,true,false,false,true",
+                "-3,1180591620717411303424,2,-1"
+            ]
+        );
+    }
+
+    #[test]
     fn a_document_a_script_made_can_be_written_to() {
         let document = document(r#"<p id="out"></p>"#);
         let mut runtime = ScriptRuntime::new(document.clone());

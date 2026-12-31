@@ -146,33 +146,80 @@ fn bit_length(limbs: &[u32]) -> usize {
     })
 }
 
-// truncating division of magnitudes by shift and subtract, a limb at a time
+fn small_magnitude(limbs: &[u32]) -> Option<u128> {
+    (limbs.len() <= 4).then(|| {
+        limbs
+            .iter()
+            .rev()
+            .fold(0, |total, &limb| (total << 32) | u128::from(limb))
+    })
+}
+
+fn magnitude_limbs(mut value: u128) -> Vec<u32> {
+    let mut limbs = Vec::with_capacity(4);
+    while value > 0 {
+        limbs.push(value as u32);
+        value >>= 32;
+    }
+    limbs
+}
+
+// truncating division of magnitudes, knuth's algorithm d
 fn divmod_magnitude(left: &[u32], right: &[u32]) -> (Vec<u32>, Vec<u32>) {
     if compare_magnitude(left, right) == Ordering::Less {
         return (Vec::new(), left.to_vec());
     }
+    if let (Some(left), Some(right)) = (small_magnitude(left), small_magnitude(right)) {
+        return (magnitude_limbs(left / right), magnitude_limbs(left % right));
+    }
     if right.len() == 1 {
         let (quotient, remainder) = divmod_small(left, right[0]);
-        let remainder = if remainder == 0 {
-            Vec::new()
-        } else {
-            vec![remainder]
-        };
-        return (quotient, remainder);
+        return (quotient, magnitude_limbs(u128::from(remainder)));
     }
-    let shift = bit_length(left) - bit_length(right);
-    let mut remainder = left.to_vec();
-    let mut quotient = vec![0u32; shift / 32 + 1];
-    let mut divisor = shift_left_magnitude(right, shift);
-    for bit in (0..=shift).rev() {
-        if compare_magnitude(&remainder, &divisor) != Ordering::Less {
-            remainder = sub_magnitude(&remainder, &divisor);
-            quotient[bit / 32] |= 1 << (bit % 32);
+    // with the divisor's top bit set a guessed digit is at most two too large
+    let shift = right[right.len() - 1].leading_zeros() as usize;
+    let divisor = shift_left_magnitude(right, shift);
+    let mut remainder = shift_left_magnitude(left, shift);
+    remainder.resize(left.len() + 1, 0);
+    let size = divisor.len();
+    let (top, next) = (u64::from(divisor[size - 1]), u64::from(divisor[size - 2]));
+    let mut quotient = vec![0u32; left.len() - size + 1];
+    for index in (0..quotient.len()).rev() {
+        let window = &mut remainder[index..=index + size];
+        let head = (u64::from(window[size]) << 32) | u64::from(window[size - 1]);
+        let mut digit = head / top;
+        let mut rest = head % top;
+        while digit >> 32 != 0 || digit * next > ((rest << 32) | u64::from(window[size - 2])) {
+            digit -= 1;
+            rest += top;
+            if rest >> 32 != 0 {
+                break;
+            }
         }
-        divisor = shift_right_magnitude(&divisor, 1);
+        let mut carry = 0u64;
+        let mut borrow = false;
+        for (limb, part) in window.iter_mut().zip(divisor.iter().chain([&0])) {
+            let product = digit * u64::from(*part) + carry;
+            carry = product >> 32;
+            let (difference, under) = limb.overflowing_sub(product as u32);
+            let (difference, under_again) = difference.overflowing_sub(u32::from(borrow));
+            *limb = difference;
+            borrow = under || under_again;
+        }
+        if borrow {
+            digit -= 1;
+            let mut carry = 0u64;
+            for (limb, part) in window.iter_mut().zip(divisor.iter().chain([&0])) {
+                let sum = u64::from(*limb) + u64::from(*part) + carry;
+                *limb = sum as u32;
+                carry = sum >> 32;
+            }
+        }
+        quotient[index] = digit as u32;
     }
     trim(&mut quotient);
-    (quotient, remainder)
+    trim(&mut remainder);
+    (quotient, shift_right_magnitude(&remainder, shift))
 }
 
 impl BigInt {
@@ -226,8 +273,20 @@ impl BigInt {
 
     // the nearest double, rounding as Number(bigint) does
     pub(super) fn to_f64(&self) -> f64 {
-        let value: f64 = self.to_string_radix(10).parse().unwrap_or(f64::NAN);
-        value
+        let dropped = bit_length(&self.limbs).saturating_sub(64);
+        let top = shift_right_magnitude(&self.limbs, dropped)
+            .iter()
+            .rev()
+            .fold(0, |total, &limb| (total << 32) | u64::from(limb));
+        // a bit lost below the top 64 still decides between two doubles
+        let lost = self.limbs[..dropped / 32].iter().any(|&limb| limb != 0)
+            || self
+                .limbs
+                .get(dropped / 32)
+                .is_some_and(|limb| limb & ((1 << (dropped % 32)) - 1) != 0);
+        let scale = i32::try_from(dropped).map_or(f64::INFINITY, |bits| 2f64.powi(bits));
+        let magnitude = (top | u64::from(lost)) as f64 * scale;
+        if self.negative { -magnitude } else { magnitude }
     }
 
     pub(super) fn parse(text: &str) -> Option<Self> {
@@ -291,19 +350,21 @@ impl BigInt {
     }
 
     pub(super) fn add(&self, other: &Self) -> Self {
-        if self.negative == other.negative {
-            return Self::from_parts(self.negative, add_magnitude(&self.limbs, &other.limbs));
-        }
-        match compare_magnitude(&self.limbs, &other.limbs) {
-            Ordering::Less => {
-                Self::from_parts(other.negative, sub_magnitude(&other.limbs, &self.limbs))
-            }
-            _ => Self::from_parts(self.negative, sub_magnitude(&self.limbs, &other.limbs)),
-        }
+        self.add_signed(other.negative, &other.limbs)
     }
 
     pub(super) fn sub(&self, other: &Self) -> Self {
-        self.add(&other.negate())
+        self.add_signed(!other.negative, &other.limbs)
+    }
+
+    fn add_signed(&self, negative: bool, limbs: &[u32]) -> Self {
+        if self.negative == negative {
+            return Self::from_parts(negative, add_magnitude(&self.limbs, limbs));
+        }
+        match compare_magnitude(&self.limbs, limbs) {
+            Ordering::Less => Self::from_parts(negative, sub_magnitude(limbs, &self.limbs)),
+            _ => Self::from_parts(self.negative, sub_magnitude(&self.limbs, limbs)),
+        }
     }
 
     pub(super) fn mul(&self, other: &Self) -> Self {
@@ -427,6 +488,15 @@ impl BigInt {
 
     pub(super) fn bitwise(&self, other: &Self, operation: fn(u32, u32) -> u32) -> Self {
         let width = self.limbs.len().max(other.limbs.len()) + 1;
+        if !self.negative && !other.negative {
+            let limb = |limbs: &[u32], index| limbs.get(index).copied().unwrap_or(0);
+            return Self::from_parts(
+                false,
+                (0..width)
+                    .map(|index| operation(limb(&self.limbs, index), limb(&other.limbs, index)))
+                    .collect(),
+            );
+        }
         let left = self.twos(width);
         let right = other.twos(width);
         Self::from_twos(
@@ -494,20 +564,18 @@ impl BigInt {
 
     // the low 64 bits as two's complement, for BigInt64Array and DataView
     pub(super) fn to_u64(&self) -> u64 {
-        let limbs = self.as_bits(64, false).limbs;
-        u64::from(*limbs.first().unwrap_or(&0)) | (u64::from(*limbs.get(1).unwrap_or(&0)) << 32)
+        let limb = |index| u64::from(self.limbs.get(index).copied().unwrap_or(0));
+        let magnitude = limb(0) | (limb(1) << 32);
+        if self.negative {
+            magnitude.wrapping_neg()
+        } else {
+            magnitude
+        }
     }
 
     // the value as an i128, when it fits one
     pub(super) fn to_i128(&self) -> Option<i128> {
-        if self.limbs.len() > 4 {
-            return None;
-        }
-        let magnitude = self
-            .limbs
-            .iter()
-            .rev()
-            .fold(0_u128, |total, &limb| (total << 32) | u128::from(limb));
+        let magnitude = small_magnitude(&self.limbs)?;
         if self.negative {
             0_i128.checked_sub_unsigned(magnitude)
         } else {
@@ -516,15 +584,9 @@ impl BigInt {
     }
 
     pub(super) fn from_i128(value: i128) -> Self {
-        let mut magnitude = value.unsigned_abs();
-        let mut limbs = Vec::new();
-        while magnitude > 0 {
-            limbs.push(magnitude as u32);
-            magnitude >>= 32;
-        }
         Self {
             negative: value < 0,
-            limbs,
+            limbs: magnitude_limbs(value.unsigned_abs()),
         }
     }
 
@@ -582,6 +644,67 @@ mod tests {
     }
 
     #[test]
+    fn long_division_agrees_with_multiplication() {
+        let one = big("1");
+        let power = |bits| one.shift(bits).unwrap();
+        let divisors = [
+            big("0xffffffff"),
+            big("0x80000000000000000000000000000001"),
+            power(160).sub(&one),
+            power(160).add(&one),
+            power(191).sub(&power(64)),
+            power(512).sub(&power(448)).sub(&big("0x7a3f1d5")),
+        ];
+        let quotients = [
+            one.clone(),
+            power(32).sub(&one),
+            power(96),
+            power(320).sub(&power(32)),
+            power(1024).sub(&big("0x123456789abcdef")),
+        ];
+        for divisor in &divisors {
+            for quotient in &quotients {
+                for remainder in [BigInt::zero(), one.clone(), divisor.sub(&one)] {
+                    let dividend = divisor.mul(quotient).add(&remainder);
+                    assert_eq!(
+                        dividend.divmod(divisor),
+                        Some((quotient.clone(), remainder.clone())),
+                    );
+                }
+            }
+        }
+    }
+
+    // a digit guessed from the two top limbs is one too large here
+    #[test]
+    fn long_division_takes_a_wrong_digit_back() {
+        let dividend = big("0x8000000000000000000000030000000000000000");
+        let divisor = big("0x200000000000000000000001");
+        let (quotient, remainder) = dividend.divmod(&divisor).unwrap();
+        assert_eq!(quotient.mul(&divisor).add(&remainder), dividend);
+        assert_eq!(remainder.compare(&divisor), Ordering::Less);
+        assert!(!remainder.is_negative());
+    }
+
+    // logging in to telegram raises numbers of this size to such powers several times
+    #[test]
+    fn powers_modulo_a_large_number_are_quick() {
+        let one = big("1");
+        let modulus = one
+            .shift(2048)
+            .unwrap()
+            .sub(&one.shift(1984).unwrap())
+            .sub(&one);
+        let start = std::time::Instant::now();
+        let mut result = big("3").pow(&big("1290")).unwrap();
+        for _ in 0..2048 {
+            result = result.mul(&result).divmod(&modulus).unwrap().1;
+        }
+        assert!(!result.is_zero());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
     fn bitwise_operations_use_twos_complement() {
         assert_eq!(
             big("-1")
@@ -617,6 +740,15 @@ mod tests {
         );
         assert!(BigInt::from_f64(1.5).is_none());
         assert_eq!(big("9007199254740993").to_f64(), 9007199254740992.0);
+        assert_eq!(big("-9007199254740995").to_f64(), -9007199254740996.0);
+        let tie = big("1")
+            .shift(200)
+            .unwrap()
+            .add(&big("1").shift(147).unwrap());
+        assert_eq!(tie.to_f64(), 2f64.powi(200));
+        assert_eq!(tie.add(&big("1")).to_f64(), 2f64.powi(200) + 2f64.powi(148));
+        assert_eq!(big("1").shift(1024).unwrap().to_f64(), f64::INFINITY);
+        assert_eq!(big("0").to_f64(), 0.0);
         assert_eq!(big("10").compare_f64(10.5), Some(Ordering::Less));
         assert_eq!(big("-3").compare_f64(-3.0), Some(Ordering::Equal));
     }

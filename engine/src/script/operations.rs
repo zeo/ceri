@@ -609,15 +609,14 @@ impl ScriptRuntime {
             B::BitOr => left.bitwise(right, |a, b| a | b),
             B::BitXor => left.bitwise(right, |a, b| a ^ b),
             B::ShiftLeft | B::ShiftRight => {
-                let count: i64 =
-                    right
-                        .to_string_radix(10)
-                        .parse()
-                        .unwrap_or(if right.is_negative() {
-                            i64::MIN
-                        } else {
-                            i64::MAX
-                        });
+                let count = right
+                    .to_i128()
+                    .and_then(|count| i64::try_from(count).ok())
+                    .unwrap_or(if right.is_negative() {
+                        i64::MIN
+                    } else {
+                        i64::MAX
+                    });
                 let count = if matches!(operator, B::ShiftLeft) {
                     count
                 } else {
@@ -875,23 +874,17 @@ impl ScriptRuntime {
         if let (Value::String(left), Value::String(right)) = (&left, &right) {
             return Ok(Some(left.cmp_utf16(right) == std::cmp::Ordering::Less));
         }
-        let bigint_of = |value: &Value| -> Option<Option<super::bigint::BigInt>> {
-            match value {
-                Value::BigInt(value) => Some(Some((**value).clone())),
-                Value::String(text) => Some(super::bigint::BigInt::parse(text)),
-                _ => None,
-            }
-        };
         match (&left, &right) {
-            (Value::BigInt(_), Value::String(_))
-            | (Value::String(_), Value::BigInt(_))
-            | (Value::BigInt(_), Value::BigInt(_)) => {
-                return Ok(
-                    match (bigint_of(&left).flatten(), bigint_of(&right).flatten()) {
-                        (Some(a), Some(b)) => Some(a.compare(&b) == std::cmp::Ordering::Less),
-                        _ => None,
-                    },
-                );
+            (Value::BigInt(a), Value::BigInt(b)) => {
+                return Ok(Some(a.compare(b) == std::cmp::Ordering::Less));
+            }
+            (Value::BigInt(a), Value::String(text)) => {
+                return Ok(super::bigint::BigInt::parse(text)
+                    .map(|b| a.compare(&b) == std::cmp::Ordering::Less));
+            }
+            (Value::String(text), Value::BigInt(b)) => {
+                return Ok(super::bigint::BigInt::parse(text)
+                    .map(|a| a.compare(b) == std::cmp::Ordering::Less));
             }
             (Value::BigInt(a), _) => {
                 let b = self.coerce_number(right.clone())?;
