@@ -392,6 +392,7 @@ mod selection;
 mod shapes;
 mod shaping;
 mod shared_bytes;
+mod shown_host;
 mod sound;
 mod stack;
 mod svg;
@@ -486,6 +487,7 @@ pub use script::{
     NetworkRegexError, PageCookie, ScriptError, ScriptRuntime, TimeZone, fetch_for_extension,
     fetch_for_extension_with_files, seed_local_storage,
 };
+pub use shown_host::shown_host;
 pub use sound::{AudioChunk, AudioInfo, AudioReader};
 pub use video::{
     AudioDecoderConfig, AudioDecoderQueue, AudioDecoderSupport, AudioEncoderConfig,

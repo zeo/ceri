@@ -3386,6 +3386,12 @@ fn is_emoji_base(value: u32) -> bool {
         && super::pattern_unicode::property("Emoji").is_some_and(|emoji| in_table(emoji, value))
 }
 
+// whether a character has what a \p{...} of that name asks for
+pub(crate) fn has_property(name: &str, character: char) -> bool {
+    super::pattern_unicode::property(name)
+        .is_some_and(|ranges| in_table(ranges, u32::from(character)))
+}
+
 fn in_table(ranges: &[(u32, u32)], value: u32) -> bool {
     ranges
         .binary_search_by(|&(first, last)| {

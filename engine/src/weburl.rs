@@ -962,7 +962,7 @@ fn domain_to_ascii(domain: &str) -> Option<String> {
 }
 
 // rfc 3492 punycode for one label
-fn punycode(label: &str) -> String {
+pub(crate) fn punycode(label: &str) -> String {
     const BASE: u32 = 36;
     const T_MIN: u32 = 1;
     const T_MAX: u32 = 26;
