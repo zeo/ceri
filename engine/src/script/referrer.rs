@@ -157,7 +157,15 @@ impl Referring {
             &self.page.borrow(),
             || self.page_policy(),
             &self.origin_policy,
+            &self.cleartext(),
         )
+    }
+
+    fn cleartext(&self) -> crate::csp::Cleartext {
+        self.document
+            .try_borrow()
+            .map(|document| document.content_security_policy().cleartext().clone())
+            .unwrap_or_default()
     }
 
     fn page_policy(&self) -> &'static str {
@@ -175,10 +183,15 @@ fn sign(
     page: &AppUrl,
     fallback: impl FnOnce() -> &'static str,
     origin_policy: &PagePolicy,
+    cleartext: &crate::csp::Cleartext,
 ) -> Option<ResourceRequest> {
+    let upgraded = (cleartext.upgraded_url(request.url())).map(|url| request.clone().at(url));
+    let request = upgraded.as_ref().unwrap_or(request);
     let omit = origin_policy.omit_credentials(page, request);
     if request.headers().contains_key("referer") {
-        return omit.then(|| request.clone().with_credentials(false));
+        return omit
+            .then(|| request.clone().with_credentials(false))
+            .or(upgraded);
     }
     let policy = match request.referral().1 {
         "" => fallback(),
@@ -203,6 +216,7 @@ struct SharedReferring {
     inner: Arc<dyn ResourceProvider + Send + Sync>,
     page: AppUrl,
     policy: &'static str,
+    cleartext: crate::csp::Cleartext,
 }
 
 impl ResourceProvider for SharedReferring {
@@ -232,7 +246,13 @@ impl ResourceProvider for SharedReferring {
         &self,
         request: &ResourceRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
-        let signed = sign(request, &self.page, || self.policy, &self.origin_policy);
+        let signed = sign(
+            request,
+            &self.page,
+            || self.policy,
+            &self.origin_policy,
+            &self.cleartext,
+        );
         let request = signed.as_ref().unwrap_or(request);
         let reply = self.inner.provide_response(request)?;
         self.origin_policy.check(&self.page, request, reply)
@@ -276,6 +296,7 @@ impl ResourceProvider for Referring {
             origin_policy: self.origin_policy.clone(),
             page: self.page.borrow().clone(),
             policy: self.page_policy(),
+            cleartext: self.cleartext(),
         }))
     }
 

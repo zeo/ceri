@@ -725,6 +725,9 @@ impl ScriptRuntime {
         let parent = self.location.borrow().clone();
         let link = self.frame_windows[&owner].link.parent()?;
         let policies = self.script_policies(owner);
+        let upgraded =
+            (policies.cleartext().upgraded_url(request.url())).map(|url| request.clone().at(url));
+        let request = upgraded.as_ref().unwrap_or(request);
         let allowed =
             |url: &AppUrl| policies.url(Directive::Frame, &url.to_string(), Initiator::default());
         let web = |url: &AppUrl| self.web_mode && url.is_web();

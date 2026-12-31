@@ -5886,7 +5886,9 @@ impl ScriptRuntime {
 
     pub(crate) fn report(&mut self, message: impl Into<String>) {
         let text = message.into();
-        let level = if text.starts_with("dropped CSS rule:") {
+        let noted = text.starts_with("dropped CSS rule:")
+            || text.starts_with("Mixed Content:") && text.ends_with("upgraded to HTTPS.");
+        let level = if noted {
             "warn"
         } else {
             "error"
@@ -14947,6 +14949,9 @@ impl ScriptRuntime {
                 }
             }
         };
+        let url = (self.content_security_policy().cleartext())
+            .upgraded_url(&url)
+            .unwrap_or(url);
         let target = held
             .clone()
             .or_else(|| external.clone())

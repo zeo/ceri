@@ -6,7 +6,7 @@ use super::object::{Property, Slot};
 use super::reflect::ProxyData;
 use super::window_pairs::{FarPlace, FarSide};
 use super::*;
-use crate::csp::{Directive, Guard, Initiator, Policies};
+use crate::csp::{Cleartext, Directive, Guard, Initiator, Policies};
 use crate::navigation::FramePage;
 use std::rc::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -119,6 +119,7 @@ pub(crate) struct WindowLink {
     name: RefCell<String>,
     page: RefCell<Option<AppUrl>>,
     frame_context: Cell<u64>,
+    cleartext: RefCell<Cleartext>,
     pub(super) policy: RefCell<PagePolicy>,
     frames: RefCell<Vec<Rc<WindowLink>>>,
     child_worlds: std::cell::OnceCell<Rc<()>>,
@@ -274,6 +275,17 @@ impl WindowLink {
 
     pub(crate) fn show(&self, url: &AppUrl) {
         self.page.replace(Some(url.clone()));
+    }
+
+    pub(crate) fn set_cleartext(&self, cleartext: Cleartext) {
+        self.cleartext.replace(cleartext);
+    }
+
+    // how the nearest page around this one that has a say treats addresses in the clear
+    pub(crate) fn cleartext_around(&self) -> Option<Cleartext> {
+        std::iter::successors(self.parent(), |link| link.parent())
+            .map(|link| link.cleartext.borrow().clone())
+            .find(Cleartext::is_set)
     }
 
     pub(crate) fn set_frame_context(&self, context: u64) {

@@ -1687,6 +1687,73 @@ mod tests {
         assert!(logs.contains("already open"), "{logs}");
     }
 
+    const PLAIN: &str = r#"<link rel="stylesheet" href="http://plain.test/a.css">
+        <script src="http://plain.test/a.js"></script>
+        <script>
+        const heard = [];
+        onmessage = e => heard.push(e.data);
+        fetch("http://plain.test/data").then(r => r.text(), () => "refused").then(t => heard.push(t));
+        try { new WebSocket("ws://plain.test/"); heard.push("socket"); } catch (e) { heard.push(e.name); }
+        </script>"#;
+
+    fn asked(web: &Web) -> Vec<String> {
+        let mut asked: Vec<_> = (web.asked.borrow().iter())
+            .map(|(url, ..)| url.clone())
+            .filter(|url| url.contains("plain.test"))
+            .collect();
+        asked.sort();
+        asked.dedup();
+        asked
+    }
+
+    #[test]
+    fn a_safe_page_neither_runs_nor_reads_what_came_in_the_clear() {
+        let (mut host, web) = open(&[
+            ("https://page.test/", html(PLAIN)),
+            ("http://plain.test/a.js", html("window.ran = 1")),
+            ("http://plain.test/data", html("read")),
+        ]);
+        assert_eq!(asked(&web), [""; 0]);
+        assert_eq!(read(&mut host, "heard.sort().join() + typeof ran"), "SecurityError,refusedundefined");
+        let logs = logs(&mut host).join("\n");
+        for kind in ["stylesheet", "script", "resource"] {
+            let line = format!("but requested an insecure {kind} '");
+            assert!(logs.contains(&line), "{kind}: {logs}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_asks_for_it_has_old_addresses_loaded_encrypted_in_its_frames_too() {
+        const ANSWERS: &[(&str, &str)] = &[
+            ("access-control-allow-origin", "*"),
+            ("content-type", "text/javascript"),
+        ];
+        let (mut host, web) = open(&[
+            (
+                "https://page.test/",
+                html(Box::leak(
+                    format!(
+                        r#"<meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests">{PLAIN}
+                        <iframe src="http://plain.test/frame"></iframe>"#
+                    )
+                    .into_boxed_str(),
+                )),
+            ),
+            ("https://plain.test/data", (200, ANSWERS, "read")),
+            (
+                "https://plain.test/frame",
+                html("<script>fetch('http://plain.test/inner').then(r => r.text()).then(t => parent.postMessage(t, '*'))</script>"),
+            ),
+            ("https://plain.test/inner", html("inner")),
+        ]);
+        assert_eq!(
+            asked(&web),
+            ["a.css", "a.js", "data", "frame", "inner"].map(|name| format!("https://plain.test/{name}"))
+        );
+        assert_eq!(read(&mut host, "heard.sort().join()"), "inner,read,socket");
+        assert!(!logs(&mut host).join("\n").contains("Mixed Content"));
+    }
+
     #[test]
     fn a_sandbox_holds_a_page_of_another_origin_to_what_it_allows() {
         let run = |sandbox: &str| -> String {

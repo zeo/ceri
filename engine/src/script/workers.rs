@@ -691,14 +691,14 @@ impl WorkerStart {
                 ));
             }
             self.policy.embedder = embedder;
-            self.policies = Policies::default();
+            self.policies = self.policies.emptied();
             self.policies.set_self_origin(reply.url.origin());
             if let Some(policy) = reply.response.headers().get("content-security-policy") {
                 self.policies.add(policy);
             }
             (reply.url, Resource::from(reply.response))
         } else {
-            self.policies = Policies::default();
+            self.policies = self.policies.emptied();
             resolve_runtime_request(&self.resources, provider, &request, None, &mut route)?
                 .ok_or_else(missing)?
         };

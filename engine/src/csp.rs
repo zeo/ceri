@@ -442,9 +442,130 @@ impl Default for SelfOrigin {
     }
 }
 
+// how a page treats addresses that anyone on the way could answer for (W3C Mixed Content and
+// Upgrade Insecure Requests)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cleartext {
+    // the page that came encrypted, this one or one around it, which nothing may weaken
+    page: Option<String>,
+    // whether such an address is asked for over https instead
+    upgrades: bool,
+}
+
+impl Cleartext {
+    pub(crate) fn of_page(url: &crate::navigation::AppUrl, around: Option<Self>) -> Self {
+        let around = around.unwrap_or_default();
+        let safe = url.is_web() && url.scheme() == "https";
+        Self {
+            page: safe.then(|| url.to_string()).or(around.page),
+            upgrades: around.upgrades,
+        }
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        self.page.is_some() || self.upgrades
+    }
+
+    // the address to ask instead of one in the clear
+    pub(crate) fn upgraded(&self, url: &str) -> Option<String> {
+        if !self.upgrades {
+            return None;
+        }
+        insecure(url)?;
+        let (scheme, rest) = url.split_once(':')?;
+        let secure = match scheme {
+            "ws" => "wss",
+            _ => "https",
+        };
+        Some(format!("{secure}:{rest}"))
+    }
+
+    pub(crate) fn upgraded_url(
+        &self,
+        url: &crate::navigation::AppUrl,
+    ) -> Option<crate::navigation::AppUrl> {
+        self.upgrades
+            .then(|| self.upgraded(&url.to_string()))
+            .flatten()
+            .and_then(|url| crate::navigation::AppUrl::parse_web(&url).ok())
+    }
+
+    // what the console says of an address a safe page asks for, and whether it is refused
+    pub(crate) fn mixes(&self, directive: Directive, url: &str) -> Option<Mixed> {
+        let page = self.page.as_deref()?;
+        let target = insecure(url)?;
+        let host = target.host?;
+        // there are no certificates for these, and the browser asks the user instead
+        if is_local(&host) {
+            return None;
+        }
+        let shown = matches!(directive, Directive::Img | Directive::Media);
+        let (kind, end) = match directive {
+            _ if shown && host_address(&host).is_none() => (
+                "element",
+                "This request was automatically upgraded to HTTPS.",
+            ),
+            _ => (
+                match directive {
+                    Directive::ScriptElem => "script",
+                    Directive::StyleElem => "stylesheet",
+                    Directive::Img => "image",
+                    Directive::Media => "media file",
+                    Directive::Font => "font",
+                    Directive::Worker => "worker script",
+                    Directive::Frame => "frame",
+                    _ => "resource",
+                },
+                "This request has been blocked; the content must be served over HTTPS.",
+            ),
+        };
+        let message = format!(
+            "Mixed Content: The page at '{page}' was loaded over HTTPS, but requested an insecure {kind} '{url}'. {end}"
+        );
+        Some(match kind {
+            "element" => Mixed::Upgraded(message),
+            _ => Mixed::Refused(message),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Mixed {
+    Upgraded(String),
+    Refused(String),
+}
+
+// an address whose answer could be anyone's, which this computer's own cannot
+fn insecure(url: &str) -> Option<Target<'_>> {
+    let target = Target::parse(url)?;
+    let host = target.host.as_deref()?;
+    let here = host == "localhost"
+        || host.ends_with(".localhost")
+        || host_address(host).is_some_and(|ip| ip.is_loopback());
+    (matches!(target.scheme.as_str(), "http" | "ws") && !here).then_some(target)
+}
+
+fn host_address(host: &str) -> Option<std::net::IpAddr> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    Some(bare.parse::<std::net::IpAddr>().ok()?.to_canonical())
+}
+
+fn is_local(host: &str) -> bool {
+    use std::net::IpAddr;
+    match host_address(host) {
+        Some(IpAddr::V4(ip)) => {
+            let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+            ip.is_private() || ip.is_link_local() || shared
+        }
+        Some(IpAddr::V6(ip)) => ip.is_unique_local() || ip.is_unicast_link_local(),
+        None => host.ends_with(".local"),
+    }
+}
+
 // the policies a document enforces; a load must pass every one
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Policies {
+    cleartext: Cleartext,
     list: Arc<Vec<Policy>>,
     self_origin: SelfOrigin,
     // refusals found where no console was at hand, each once, until the page logs them
@@ -531,23 +652,49 @@ impl Policies {
         }
     }
 
-    // a header value may hold several policies separated by commas
     pub(crate) fn is_empty(&self) -> bool {
         self.list.is_empty()
     }
 
+    pub(crate) fn cleartext(&self) -> &Cleartext {
+        &self.cleartext
+    }
+
+    pub(crate) fn set_cleartext(&mut self, cleartext: Cleartext) {
+        self.cleartext = cleartext;
+    }
+
+    // a header value may hold several policies separated by commas
     pub(crate) fn add(&mut self, text: &str) {
+        let start = self.list.len();
         Arc::make_mut(&mut self.list).extend(text.split(',').filter_map(Policy::parse));
+        self.note_upgrades(start);
     }
 
     // a policy the document itself holds in a meta element, where these have no say
     pub(crate) fn add_written(&mut self, text: &str) {
+        let start = self.list.len();
         let list = Arc::make_mut(&mut self.list);
         for mut policy in text.split(',').filter_map(Policy::parse) {
             (policy.directives).retain(|(name, _)| {
                 !matches!(name.as_str(), "sandbox" | "frame-ancestors" | "report-uri")
             });
             list.push(policy);
+        }
+        self.note_upgrades(start);
+    }
+
+    fn note_upgrades(&mut self, start: usize) {
+        self.cleartext.upgrades |= self.list[start..].iter().any(|policy| {
+            (policy.directives.iter()).any(|(name, _)| name == "upgrade-insecure-requests")
+        });
+    }
+
+    // none yet, for a worker that keeps to how its page treats the clear
+    pub(crate) fn emptied(&self) -> Self {
+        Self {
+            cleartext: self.cleartext.clone(),
+            ..Self::default()
         }
     }
 
@@ -588,6 +735,15 @@ impl Policies {
         url: &str,
         element: Initiator<'_>,
     ) -> Result<(), String> {
+        let upgraded = self.cleartext.upgraded(url);
+        let url = upgraded.as_deref().unwrap_or(url);
+        match self.cleartext.mixes(directive, url) {
+            Some(Mixed::Refused(message)) => return Err(message),
+            Some(Mixed::Upgraded(message)) => {
+                self.permits(Err(message));
+            }
+            None => {}
+        }
         self.allows_url(directive, url, element, false)
             .map_err(|violation| violation.message(&format!("{} '{url}'", directive.refusal()), ""))
     }
@@ -1339,5 +1495,72 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn checked(text: &str) -> Policies {
+        let page = crate::navigation::AppUrl::parse_web("https://bank.test/a?b").unwrap();
+        let mut csp = Policies::default();
+        csp.set_cleartext(Cleartext::of_page(&page, None));
+        csp.add(text);
+        csp
+    }
+
+    #[test]
+    fn a_safe_page_runs_and_reads_nothing_that_came_in_the_clear() {
+        let csp = checked("");
+        for (directive, kind) in [
+            (Directive::ScriptElem, "script"),
+            (Directive::StyleElem, "stylesheet"),
+            (Directive::Font, "font"),
+            (Directive::Connect, "resource"),
+            (Directive::Worker, "worker script"),
+        ] {
+            assert_eq!(
+                csp.url(directive, "http://cdn.test:8080/x", PAGE).unwrap_err(),
+                format!(
+                    "Mixed Content: The page at 'https://bank.test/a?b' was loaded over HTTPS, but requested an insecure {kind} 'http://cdn.test:8080/x'. This request has been blocked; the content must be served over HTTPS."
+                )
+            );
+        }
+        assert!(csp.url(Directive::Connect, "ws://cdn.test/", PAGE).is_err());
+        // there is no certificate for an address, so a picture there stays behind too
+        assert!(csp.url(Directive::Img, "http://203.0.113.5/a.png", PAGE).is_err());
+        for fine in [
+            "https://cdn.test/x",
+            "http://localhost:3000/x",
+            "http://127.0.0.1/x",
+            "data:text/plain,x",
+            // what is on the user's own network is for the user to allow
+            "http://192.168.1.1/x",
+            "http://printer.local/x",
+        ] {
+            assert!(csp.url(Directive::Connect, fine, PAGE).is_ok(), "{fine}");
+        }
+        assert!(csp.take_refused().is_empty());
+        for _ in 0..2 {
+            assert!(csp.url(Directive::Img, "http://cdn.test/a.png", PAGE).is_ok());
+        }
+        let told = csp.take_refused();
+        assert_eq!(told.len(), 1);
+        assert!(told[0].ends_with("This request was automatically upgraded to HTTPS."));
+
+        // a page that came in the clear itself has nothing to lose, unless a safe one is around it
+        let page = crate::navigation::AppUrl::parse_web("http://old.test/").unwrap();
+        assert!(!Cleartext::of_page(&page, None).is_set());
+        let framed = Cleartext::of_page(&page, Some(csp.cleartext().clone()));
+        assert!(framed.mixes(Directive::ScriptElem, "http://cdn.test/x").is_some());
+    }
+
+    #[test]
+    fn a_page_can_have_its_old_addresses_asked_for_encrypted() {
+        let csp = checked("upgrade-insecure-requests; script-src https://cdn.test");
+        assert!(csp.url(Directive::ScriptElem, "http://cdn.test/x.js", PAGE).is_ok());
+        assert!(csp.url(Directive::ScriptElem, "http://other.test/x.js", PAGE).is_err());
+        let to = |url| csp.cleartext().upgraded(url);
+        assert_eq!(to("http://a.test:81/x?y").as_deref(), Some("https://a.test:81/x?y"));
+        assert_eq!(to("ws://a.test/").as_deref(), Some("wss://a.test/"));
+        assert_eq!(to("https://a.test/"), None);
+        assert_eq!(to("http://localhost/"), None);
+        assert_eq!(checked("default-src *").cleartext().upgraded("http://a.test/"), None);
     }
 }

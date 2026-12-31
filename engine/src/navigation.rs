@@ -1,4 +1,4 @@
-use crate::csp::{Directive, Initiator, Policies};
+use crate::csp::{Cleartext, Directive, Initiator, Policies};
 use crate::css::{ColorScheme, FontFaceSource, Shared, StyleState, Stylesheet};
 use crate::dom::{AccessibilityNode, Boundary, Document, NodeId, ScriptSource, StylesheetSource};
 use crate::encoding::{Encoding, utf8_text};
@@ -4577,19 +4577,24 @@ impl Browser {
             return Ok(NavigationStatus::Loaded);
         }
         if let Some(embedding) = &self.embedding {
+            request = request
+                .with_top_level(false)
+                .with_destination(ResourceDestination::Frame);
+            let upgraded = (embedding.link.cleartext_around())
+                .and_then(|cleartext| cleartext.upgraded_url(request.url()));
+            if let Some(url) = upgraded {
+                request = request.at(url);
+            }
             let guard = embedding.link.guard();
             let refused = (guard.as_ref())
                 .filter(|_| !embedding.is_opening())
-                .and_then(|guard| guard.admits(&requested_url.to_string()).err());
+                .and_then(|guard| guard.admits(&request.url().to_string()).err());
             if let Some(refused) = refused {
                 self.install_error_page(&requested_url, 403, &refused);
                 self.commit_new_document(requested_url, commit);
                 return Ok(NavigationStatus::ErrorPage { status: 403 });
             }
-            request = request
-                .with_top_level(false)
-                .with_destination(ResourceDestination::Frame)
-                .guarded(guard);
+            request = request.guarded(guard);
         }
         let mut observation = if let Some(embedding) = &mut self.embedding {
             embedding.observation.take().or_else(|| {
@@ -4752,6 +4757,11 @@ impl Browser {
         document
             .borrow_mut()
             .set_content_security_policy(policies.clone());
+        let link = match &self.embedding {
+            Some(embedding) => &embedding.link,
+            None => &self.windows.link,
+        };
+        link.set_cleartext(policies.cleartext().clone());
         let content_provider = self
             .content_scripts
             .as_ref()
@@ -7438,6 +7448,8 @@ impl Browser {
     ) -> Rc<Policies> {
         let mut policies = Policies::default();
         policies.set_self_origin(url.origin());
+        let around = (self.embedding.as_ref()).and_then(|it| it.link.cleartext_around());
+        policies.set_cleartext(Cleartext::of_page(url, around));
         if let Some(page) = &self.extension_page {
             policies.add_extension(
                 &page.manifest,

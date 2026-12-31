@@ -170,7 +170,9 @@ impl ScriptRuntime {
         let Some(source) = self.event_sources.get(&id) else {
             return;
         };
-        let url = source.url.clone();
+        let url = (self.content_security_policy().cleartext())
+            .upgraded(&source.url)
+            .unwrap_or_else(|| source.url.clone());
         let mut headers = BTreeMap::new();
         headers.insert("Accept".to_string(), "text/event-stream".to_string());
         headers.insert("Cache-Control".to_string(), "no-cache".to_string());
