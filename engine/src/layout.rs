@@ -10935,6 +10935,31 @@ struct SnapCollectContext {
     span: ScrollSpan,
 }
 
+// the snapport of a scroller that snaps, and where what it holds snaps to
+fn snap_targets(
+    layout: &LayoutBox,
+    shift: (f32, f32),
+    span: ScrollSpan,
+) -> Option<(Rect, Vec<SnapTargetPoint>)> {
+    let snap = layout.scroll_snap.as_deref()?;
+    if snap.snap_type.axis == crate::css::ScrollSnapAxis::None {
+        return None;
+    }
+    let snapport = scroll_container_snapport(layout, snap);
+    let [snap_x, snap_y] = snap.snap_type.axis.axes(snap.writing_mode);
+    let mut targets = Vec::new();
+    let ctx = SnapCollectContext {
+        writing_mode: snap.writing_mode,
+        rtl: snap.rtl,
+        snap_x,
+        snap_y,
+        snapport,
+        span,
+    };
+    collect_snap_targets(&layout.children, shift, (0.0, 0.0), &ctx, &mut targets);
+    Some((snapport, targets))
+}
+
 fn collect_snap_targets(
     children: &[Rc<LayoutBox>],
     shift: (f32, f32),
@@ -11630,6 +11655,23 @@ fn same_after_move(fresh: &LayoutBox, kept: &LayoutBox) -> bool {
             let sizes = Rc::make_mut(tracks).sizes.iter_mut().flatten();
             for (size, kept) in sizes.zip(kept.sizes.iter().flatten()) {
                 near(size, *kept);
+            }
+        }
+        // the places a scroller snaps to lie where it stood when they were found
+        if let (Some(snap), Some(kept)) = (&mut fresh.scroll_snap, &kept.scroll_snap) {
+            let (x, y) = (
+                kept.snapport.x - snap.snapport.x,
+                kept.snapport.y - snap.snapport.y,
+            );
+            let areas = snap.targets.iter_mut().map(|target| &mut target.area);
+            let others = kept.targets.iter().map(|target| &target.area);
+            let ports = std::iter::once((&mut snap.snapport, &kept.snapport));
+            for (area, kept) in ports.chain(areas.zip(others)) {
+                *area = translate_rect(*area, (x, y));
+                near(&mut area.x, kept.x);
+                near(&mut area.y, kept.y);
+                near(&mut area.width, kept.width);
+                near(&mut area.height, kept.height);
             }
         }
         for (child, kept) in fresh.children.iter_mut().zip(&kept.children) {
@@ -13837,7 +13879,9 @@ fn layout_element_with_clamp(
                 let mut positioned_block = padding_block(&layout);
                 positioned_block.width = (positioned_block.width - gutter).max(0.0);
                 positioned_block.height = (positioned_block.height - bars.height).max(0.0);
-                positioned_block.x += bar_before;
+                // what is placed in a scroller now has missed being scrolled
+                positioned_block.x += bar_before - layout.scroll_offset.0;
+                positioned_block.y -= layout.scroll_offset.1;
                 if positioned_block.height > 0.0 {
                     let shift = layout.child_shift;
                     layout.has_child_shift |= resolve_deferred_abspos(
@@ -13851,6 +13895,7 @@ fn layout_element_with_clamp(
                         style_state,
                         track_viewport,
                     );
+                    reach_placed(&mut layout, padding, style_state);
                 }
             }
         }
@@ -33751,38 +33796,21 @@ fn finalize_scroll(
         };
         layout.scroll_content = scroll_content_from_raw(layout, raw, floor);
     }
+    settle_scroll(layout, padding, contains_absolute, style_state);
+}
+
+// scrolls a scroller as far as asked and its content goes, and settles what sticks and snaps in it
+fn settle_scroll(
+    layout: &mut LayoutBox,
+    padding: ResolvedEdges,
+    contains_absolute: bool,
+    style_state: &StyleState,
+) {
     let span = scroll_span(layout);
-    let has_snap = layout
-        .scroll_snap
-        .as_deref()
-        .is_some_and(|s| s.snap_type.axis != crate::css::ScrollSnapAxis::None);
-    if has_snap {
-        let (snapport, targets) = {
-            let snap = layout.scroll_snap.as_deref().unwrap();
-            let snapport = scroll_container_snapport(layout, snap);
-            let [snap_x, snap_y] = snap.snap_type.axis.axes(snap.writing_mode);
-            let mut targets = Vec::new();
-            let ctx = SnapCollectContext {
-                writing_mode: snap.writing_mode,
-                rtl: snap.rtl,
-                snap_x,
-                snap_y,
-                snapport,
-                span,
-            };
-            collect_snap_targets(
-                &layout.children,
-                layout.child_shift,
-                (0.0, 0.0),
-                &ctx,
-                &mut targets,
-            );
-            (snapport, targets)
-        };
-        if let Some(snap) = layout.scroll_snap.as_mut() {
-            snap.snapport = snapport;
-            snap.targets = targets;
-        }
+    let found = snap_targets(layout, layout.child_shift, span);
+    if let (Some((snapport, targets)), Some(snap)) = (found, &mut layout.scroll_snap) {
+        snap.snapport = snapport;
+        snap.targets = targets;
     }
     let requested = style_state
         .scroll_offsets
@@ -34258,24 +34286,29 @@ fn move_scroll(layout: &mut LayoutBox, offset: (f32, f32), exact: Option<&[NodeI
         if exact.is_some_and(follows) {
             return false;
         }
-        let port = unstick_contents(&mut layout.children);
-        let shift = (
-            layout.scroll_offset.0 - offset.0,
-            layout.scroll_offset.1 - offset.1,
-        );
-        layout.cached_extent.clear();
-        let contains = layout.anchoring.contains_absolute() || layout.is_document();
-        if layout.has_child_shift && can_shift_contents(layout) {
-            shift_contents(layout, shift);
-        } else {
-            scroll_contents(layout, contains, shift, exact.is_none());
-        }
-        layout.scroll_offset = offset;
-        if let Some(port) = port {
-            stick_contents(layout, port);
-        }
+        scroll_on(layout, offset, exact.is_none());
     }
     true
+}
+
+// moves what a scroller holds from its last scroll offset to another
+fn scroll_on(layout: &mut LayoutBox, offset: (f32, f32), preview: bool) {
+    let port = unstick_contents(&mut layout.children);
+    let shift = (
+        layout.scroll_offset.0 - offset.0,
+        layout.scroll_offset.1 - offset.1,
+    );
+    layout.cached_extent.clear();
+    let contains = layout.anchoring.contains_absolute() || layout.is_document();
+    if layout.has_child_shift && can_shift_contents(layout) {
+        shift_contents(layout, shift);
+    } else {
+        scroll_contents(layout, contains, shift, preview);
+    }
+    layout.scroll_offset = offset;
+    if let Some(port) = port {
+        stick_contents(layout, port);
+    }
 }
 
 // the same for a frame shown until the page has its next one ready: what follows a scroll by
@@ -34499,6 +34532,22 @@ fn for_each_outlying_box(
 
 // how far down a box's content goes, and how far away from the side it starts at, in border box
 // coordinates, so the extent counts both borders as the scrollport does
+// takes in the boxes that were placed only once the height of what contains them was known
+fn reach_placed(layout: &mut LayoutBox, padding: ResolvedEdges, style_state: &StyleState) {
+    let scrolls = matches!(layout.overflow, Overflow::Auto | Overflow::Hidden);
+    if scrolls {
+        // measured before anything in it is scrolled or sticks
+        flush_child_shifts(layout, (0.0, 0.0));
+        scroll_on(layout, (0.0, 0.0), false);
+        unstick_contents(&mut layout.children);
+    }
+    let raw = raw_scroll_extent(layout, padding, true, f32::NEG_INFINITY, layout.from_right);
+    layout.scroll_content = scroll_content_from_raw(layout, raw, layout.scroll_content);
+    if scrolls {
+        settle_scroll(layout, padding, true, style_state);
+    }
+}
+
 fn raw_scroll_extent(
     layout: &LayoutBox,
     padding: ResolvedEdges,

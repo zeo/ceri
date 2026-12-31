@@ -24763,6 +24763,25 @@ b</code></pre>
     }
 
     #[test]
+    fn a_box_held_by_the_bottom_counts_where_it_comes_to_stand() {
+        let source = "<style>body{margin:0}.o{position:relative;width:300px;margin-bottom:90px}\
+            .o>div{height:20px}i{position:absolute;bottom:9px;left:0;width:120px;height:30px}</style>\
+            <div class=o><div><i style='transform:rotate(60deg)'></i></div></div>\
+            <div class=o><div><i style='bottom:-50px'></i></div></div>\
+            <div class=o><div><i style='bottom:auto;top:75%'></i></div></div>\
+            <div class=o><div><i style='bottom:auto;top:0;height:150%'></i></div></div>\
+            <div class=o><div><i></i></div></div>\
+            <div class=o style='overflow:hidden'><div><i style='bottom:-50px'></i></div></div>\
+            <script>const all = [...document.querySelectorAll('.o')];\
+            console.log(all.map((box) => box.scrollHeight).join(' '));\
+            const last = all[5], top = (box) => box.getBoundingClientRect().y;\
+            last.scrollTop = 15;\
+            console.log(last.scrollTop, top(last.querySelector('i')) - top(last))</script>";
+        let (browser, _, _) = image_page(source, 400.0, 300.0);
+        assert_eq!(logs(&browser), ["55 70 45 30 20 70", "15 25"]);
+    }
+
+    #[test]
     fn an_empty_paint_attribute_says_nothing() {
         let source = r##"<style>*{margin:0}svg{display:block;fill:#f00}</style>
             <svg width=20 height=20><rect width=20 height=20 fill=""></rect></svg>
