@@ -241,6 +241,100 @@ pub(crate) fn reach(filters: &[Filter]) -> f32 {
         .sum()
 }
 
+// a layer that a blur went over, as it was painted and as it came out
+#[derive(Default)]
+struct FilteredLayer {
+    filters: Vec<Filter>,
+    size: (usize, usize),
+    scale: f32,
+    mirrored: bool,
+    painted: Vec<u8>,
+    filtered: Vec<u8>,
+}
+
+#[derive(Default)]
+struct FilteredLayers {
+    // the latest last
+    layers: Vec<FilteredLayer>,
+    // how many went in since one was last of use, and how many more are not kept for that
+    wasted: u32,
+    skipped: u32,
+}
+
+thread_local! {
+    static FILTERED: std::cell::RefCell<FilteredLayers> = const {
+        std::cell::RefCell::new(FilteredLayers {
+            layers: Vec::new(),
+            wasted: 0,
+            skipped: 0,
+        })
+    };
+}
+
+pub(crate) fn forget_filtered() {
+    FILTERED.take();
+}
+
+// the same for a layer of a page, which frame after frame can paint alike while something else
+// in the page moves: telling that takes a fraction of the time a blur does
+pub(crate) fn apply_to_layer(
+    filters: &[Filter],
+    pixels: &mut [u8],
+    size: (usize, usize),
+    scale: f32,
+    mirrored: bool,
+) {
+    const MOST_BYTES: usize = 32 * 1024 * 1024;
+    const LEAST_BYTES: usize = 16 * 1024;
+    const WASTED: u32 = 8;
+    const SKIPPED: u32 = 40;
+    let quick = filters
+        .iter()
+        .all(|filter| matches!(filter, Filter::Matrix(_)));
+    if quick || pixels.len() < LEAST_BYTES || pixels.len() * 2 > MOST_BYTES {
+        return apply(filters, pixels, size, scale, mirrored);
+    }
+    FILTERED.with_borrow_mut(|kept| {
+        let alike = |layer: &FilteredLayer| {
+            layer.size == size
+                && layer.scale == scale
+                && layer.mirrored == mirrored
+                && layer.filters == filters
+                && layer.painted == pixels
+        };
+        if let Some(at) = kept.layers.iter().rposition(alike) {
+            let layer = kept.layers.remove(at);
+            pixels.copy_from_slice(&layer.filtered);
+            kept.layers.push(layer);
+            (kept.wasted, kept.skipped) = (0, 0);
+            crate::profile::count("paint: filtered layer taken");
+            return;
+        }
+        if kept.skipped > 0 {
+            kept.skipped -= 1;
+            return apply(filters, pixels, size, scale, mirrored);
+        }
+        kept.wasted += 1;
+        if kept.wasted == WASTED {
+            (kept.wasted, kept.skipped) = (0, SKIPPED);
+        }
+        let mut held: usize = kept.layers.iter().map(|layer| layer.painted.len()).sum();
+        let mut layer = FilteredLayer::default();
+        while held + pixels.len() > MOST_BYTES / 2 {
+            layer = kept.layers.remove(0);
+            held -= layer.painted.len();
+        }
+        layer.painted.clear();
+        layer.painted.extend_from_slice(pixels);
+        apply(filters, pixels, size, scale, mirrored);
+        layer.filtered.clear();
+        layer.filtered.extend_from_slice(pixels);
+        layer.filters = filters.to_vec();
+        (layer.size, layer.scale, layer.mirrored) = (size, scale, mirrored);
+        kept.layers.push(layer);
+    });
+}
+
 // runs the list over a premultiplied rgba surface whose pixels are `scale` to a css pixel; an
 // element's content fades out past the surface's edges, while a backdrop reads past them as
 // if mirrored there, as chromium tiles a backdrop before filtering it
@@ -872,6 +966,40 @@ impl ThreeBox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_layer_painted_alike_comes_out_as_if_filtered_again() {
+        let size = (90, 70);
+        let painted = |shade: usize| -> Vec<u8> {
+            let pixel = |at: usize| (at * 7 % 251 + shade) as u8;
+            (0..size.0 * size.1 * 4).map(pixel).collect()
+        };
+        let blurred = [Filter::Blur(3.0)];
+        let shadow = Filter::DropShadow {
+            offset: (2.0, 3.0),
+            blur: 2.0,
+            color: Color::BLACK,
+        };
+        forget_filtered();
+        // more than are kept, and enough of them unlike to stop it for a while
+        for shade in [0, 0, 1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 9, 0, 0] {
+            for (filters, scale, mirrored) in [
+                (&blurred[..], 1.0, false),
+                (&blurred[..], 1.0, true),
+                (&blurred[..], 1.5, false),
+                (&[Filter::Blur(3.0), shadow][..], 1.0, false),
+            ] {
+                let (mut kept, mut fresh) = (painted(shade), painted(shade));
+                apply_to_layer(filters, &mut kept, size, scale, mirrored);
+                apply(filters, &mut fresh, size, scale, mirrored);
+                assert!(
+                    kept == fresh,
+                    "{filters:?} at {scale}, {mirrored}, shade {shade}"
+                );
+            }
+        }
+        forget_filtered();
+    }
 
     #[test]
     fn lines_blurred_side_by_side_match_each_alone() {

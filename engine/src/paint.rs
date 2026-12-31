@@ -4130,6 +4130,7 @@ pub(crate) fn forget_layers() {
         rasters.entries.clear();
         rasters.entries.shrink_to_fit();
     });
+    crate::filter::forget_filtered();
     VECTOR_SCENES.with(|scenes| scenes.take());
     TEXT_SHADOWS.with(|shadows| {
         let mut shadows = shadows.borrow_mut();
@@ -11526,7 +11527,7 @@ fn misses(layout_box: &LayoutBox, ancestor_offset: (f32, f32), clip: Option<Rect
 
 fn filter_layer(layer: &mut Canvas, filters: &[crate::filter::Filter]) {
     let size = (layer.width as usize, layer.height as usize);
-    crate::filter::apply(filters, &mut layer.pixels, size, layer.scale, false);
+    crate::filter::apply_to_layer(filters, &mut layer.pixels, size, layer.scale, false);
 }
 
 // paints into a layer that leaves the filter room to spread, filters it, and draws it inside
@@ -11642,7 +11643,7 @@ fn capture_backdrop_layer(
         target.copy_from_slice(&canvas.pixels[start..start + row_bytes]);
     }
     let size = (layer.width as usize, layer.height as usize);
-    crate::filter::apply(filters, &mut layer.pixels, size, canvas.scale, true);
+    crate::filter::apply_to_layer(filters, &mut layer.pixels, size, canvas.scale, true);
     let shape = canvas.device_shape(Shape::from_rect(canvas.snap_rect(rect), layout_box.radii));
     let has_clip_or_mask = layout_box.clip_path.is_some() || !layout_box.masks.is_empty();
     if let Some(region) = &layout_box.clip_path {
@@ -11731,7 +11732,7 @@ fn paint_transformed_backdrop(
         }
     }
     let size = (backdrop.width as usize, backdrop.height as usize);
-    crate::filter::apply(filters, &mut backdrop.pixels, size, backdrop.scale, true);
+    crate::filter::apply_to_layer(filters, &mut backdrop.pixels, size, backdrop.scale, true);
     clip_backdrop_layer(&mut backdrop, layout_box, images, rect);
     if let Some(shown) = DeviceBounds::of(layer, rect, None) {
         layer.composite(backdrop, shown, 1.0);
