@@ -26679,6 +26679,121 @@ b</code></pre>
     }
 
     #[test]
+    fn a_registered_length_counts_in_the_font_its_element_has() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>
+                @property --unit { syntax: "<length>"; inherits: true; initial-value: 1px }
+                html { font-size: 10px }
+                p, pre { height: 1px; margin: 0; width: var(--unit) }
+                section, h1, code, i { --unit: 1em }
+                #keyword { font-size: var(--none, medium) }
+                #step { font-size: larger }
+                #short { font: 20px serif }
+                #share { font-size: 50% }
+                #reset { all: initial; --unit: 1em }
+                #fixed { --unit: 0.5em; font: italic 30px/1 var(--family, serif) }
+            </style>
+            <section id="keyword"><p></p></section><section id="step"><p></p></section>
+            <section id="short"><p></p></section><section id="share"><p></p></section>
+            <section id="reset"><p></p></section><section id="fixed"><p></p></section>
+            <h1><p></p></h1><code><p></p></code><div id="outer"><div><i><p></p></i></div></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut read = |script: &str| {
+            browser
+                .evaluate_script(&format!(
+                    r#"{script}; [...document.querySelectorAll("p")].map(p => getComputedStyle(p).getPropertyValue("--unit")).join()"#
+                ))
+                .expect("the script should run")
+        };
+        assert_eq!(
+            read("0"),
+            "16px,12px,20px,5px,16px,15px,20px,10px,10px"
+        );
+        assert_eq!(
+            read(r#"document.getElementById("outer").style.fontSize = "18px""#),
+            "16px,12px,20px,5px,16px,15px,20px,10px,18px"
+        );
+    }
+
+    #[test]
+    fn values_and_rules_may_leave_their_brackets_and_strings_open() {
+        let mut browser = Browser::new(bundle(
+            r##"<style>div { width: 200px } i { display: block; height: 3px }</style>
+            <div><i id="set"></i></div><div><i id="text"></i></div><div><i id="method"></i></div>
+            <div><i style="width: calc(100% - (64px"></i></div>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const by = id => document.getElementById(id);
+                    by("set").style.width = "calc(100% - 64px";
+                    by("text").style.cssText = "width: calc((100% - 64px";
+                    by("method").style.setProperty("width", "calc(100% - 64px");
+                    [...document.querySelectorAll("i")].map(i => i.offsetWidth)
+                        .concat(by("set").style.width, by("set").getAttribute("style")).join("|")"#
+                )
+                .expect("the script should run"),
+            "136|136|136|136|calc(100% - 64px)|width: calc(100% - 64px);"
+        );
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"const { style } = by("set"), sheet = new CSSStyleSheet(), seen = [];
+                    style.backgroundImage = 'url("a.png';
+                    style.fontFamily = '"Ab c';
+                    style.width = "calc(1px))";
+                    seen.push(style.backgroundImage, style.fontFamily, style.width);
+                    sheet.replaceSync(".a { width: calc(100% - 1px");
+                    sheet.insertRule(".b { content: 'open");
+                    sheet.insertRule("@media all { .c { color: rgb(1, 2, 3");
+                    sheet.cssRules[0].insertRule(".d { left: calc(1px");
+                    seen.push(sheet.cssRules.length, sheet.cssRules[1].style.content, sheet.cssRules[2].style.width);
+                    seen.push(sheet.cssRules[0].cssRules[1].style.color, sheet.cssRules[0].cssRules[0].cssText);
+                    seen.push(CSS.supports("width", "calc(1px"), CSS.supports("width", "calc(1px))"));
+                    seen.join("|")"#
+                )
+                .expect("the script should run"),
+            r#"url("a.png")|"Ab c"|calc(100% - 64px)|3|"open"|calc(100% - 1px)|rgb(1, 2, 3)|.d { left: calc(1px); }|true|false"#
+        );
+    }
+
+    #[test]
+    fn pictures_and_controls_in_a_shadow_tree_are_known_to_layout_and_selectors() {
+        let mut browser = Browser::new(bundle(
+            r##"<div id="host"></div><script>
+                const image = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='76' height='38'/%3E";
+                document.getElementById("host").attachShadow({ mode: "open" }).innerHTML =
+                    `<style>#wide { width: 152px } :disabled { width: 33px; padding: 0; border: 0 }</style>
+                    <img src="${image}"><img id="wide" src="${image}"><canvas width="20" height="30"></canvas><fieldset disabled><input></fieldset>`;
+            </script>"##,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        browser
+            .layout(Size {
+                width: 600.0,
+                height: 400.0,
+            })
+            .expect("page should lay out");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    r#"[...document.getElementById("host").shadowRoot.querySelectorAll("img, canvas, input")]
+                        .map(box => box.offsetWidth + "x" + (box.localName == "input" || box.offsetHeight)).join()"#
+                )
+                .expect("the script should run"),
+            "76x38,152x76,20x30,33xtrue"
+        );
+    }
+
+    #[test]
     fn kept_cascades_follow_classes_siblings_hover_and_inline_style() {
         let mut browser = Browser::new(bundle(
             r##"<style>#box { width: 50px; height: 20px } .wide #box { width: 70px }

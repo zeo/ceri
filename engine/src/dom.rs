@@ -4990,6 +4990,10 @@ impl Document {
         let mut lists: [Vec<NodeId>; 6] = Default::default();
         let mut collect = |node, element: &Element| {
             if let Some(index) = element.runtime_list() {
+                // a window counts and names the frames of its document's own tree alone
+                if index == 5 && self.tree_root(node) != self.root.get() {
+                    return;
+                }
                 lists[index].push(node);
                 if index == 0 {
                     lists[1].push(node);
@@ -4999,20 +5003,36 @@ impl Document {
         if let Some(candidates) = &self.runtime_candidates {
             for &node in candidates {
                 if let Some(element) = self.element(node)
-                    && self.tree_root(node) == self.root.get()
+                    && self.is_connected(node)
                 {
                     collect(node, element);
                 }
             }
             for list in &mut lists {
-                list.sort_by(|&a, &b| self.tree_order(a, b));
+                list.sort_by_cached_key(|&node| self.composed_place(node));
             }
         } else {
-            for (node, element) in self.connected_elements() {
-                collect(node, element);
+            let mut waiting = vec![self.root.get()];
+            while let Some(node) = waiting.pop() {
+                if let Some(element) = self.element(node) {
+                    collect(node, element);
+                }
+                waiting.extend(self.children(node).iter().rev());
+                waiting.extend(self.shadow_root(node));
             }
         }
         lists
+    }
+
+    // the way down to a node through the shadow trees above it, which orders nodes as their tags
+    // come with a shadow tree ahead of its host's own children
+    fn composed_place(&self, node: NodeId) -> Vec<Option<usize>> {
+        let mut place = std::iter::once(node)
+            .chain(self.composed_ancestors(node))
+            .map(|node| self.index_in_parent(node))
+            .collect::<Vec<_>>();
+        place.reverse();
+        place
     }
 
     fn element_id_index(&self) -> &ElementIds {
@@ -5871,7 +5891,7 @@ mod tests {
         doc.append_child(shadow, button).unwrap();
         doc.remove(select);
         assert!(doc.runtime_candidates.is_some());
-        assert_eq!(doc.runtime_lists()[1], [input]);
+        assert_eq!(doc.runtime_lists()[1], [input, button]);
         let other = doc.parse_document("<video></video><canvas></canvas>");
         let home = doc.stand_at((other, Document::new_identity()));
         let lists = doc.runtime_lists();
@@ -5881,7 +5901,33 @@ mod tests {
         doc.stand_at(home);
         let aside = element_named(&doc, "aside");
         doc.element_mut(aside).unwrap().name = "textarea".into();
-        assert_eq!(doc.runtime_lists()[1], [input, aside]);
+        assert_eq!(doc.runtime_lists()[1], [input, aside, button]);
+    }
+
+    #[test]
+    fn runtime_lists_reach_into_shadow_trees_in_tree_order() {
+        for spare in [0, 80] {
+            let images = "<img>".repeat(spare);
+            let mut doc =
+                Document::parse(&format!("<main><p><img></p><img></main>{images}")).unwrap();
+            let host = element_named(&doc, "p");
+            let outside = doc.runtime_lists()[4].clone();
+            let shadow = doc.attach_shadow(host, true).unwrap();
+            let inner = doc.create_element("section");
+            doc.append_child(shadow, inner).unwrap();
+            let nested = doc.attach_shadow(inner, false).unwrap();
+            let [image, deep, frame] = ["img", "img", "iframe"].map(|name| doc.create_element(name));
+            doc.append_child(nested, deep).unwrap();
+            doc.append_child(shadow, image).unwrap();
+            doc.append_child(shadow, frame).unwrap();
+            assert_eq!(doc.runtime_candidates.is_none(), spare > 0);
+            let lists = doc.runtime_lists();
+            assert_eq!(lists[4][..2], [deep, image]);
+            assert_eq!(lists[4][2..], outside);
+            assert!(lists[5].is_empty());
+            doc.remove(host);
+            assert_eq!(doc.runtime_lists()[4], outside[1..]);
+        }
     }
 
     #[test]
