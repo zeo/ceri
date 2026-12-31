@@ -228,7 +228,7 @@ pub(crate) use inspector::{Answer, NodeArgument, NodeCall, encoded_body, frame_i
 pub(crate) use interfaces::content_editable_state;
 pub(crate) use pattern::has_property;
 pub use pattern::{NetworkRegex, NetworkRegexError};
-pub(crate) use websocket::accept_key;
+pub use websocket::{SocketAnswer, accept_key, shake_hands};
 pub use workers::ExtensionWorker;
 pub(crate) use xml::shown_xml;
 
@@ -32887,7 +32887,7 @@ mod tests {
             fn connect_socket(&self, url: &str) -> Option<crate::navigation::SocketConnector> {
                 let port = self.port;
                 (url == "wss://app.ceri.invalid/live?room=1").then(|| {
-                    Box::new(move || {
+                    Box::new(move |_: &crate::navigation::SocketOpening| {
                         let stream = std::net::TcpStream::connect(("127.0.0.1", port))?;
                         Ok(crate::navigation::SocketStream::new(
                             stream,

@@ -3,7 +3,9 @@
 // waits on the network
 
 use crate::bridge::Waker;
-use crate::navigation::{SocketConnector, SocketStream, SocketTransport};
+use crate::navigation::{
+    SocketConnector, SocketOpening, SocketStart, SocketStream, SocketTransport,
+};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read};
@@ -44,8 +46,7 @@ pub(super) enum Outgoing {
 
 pub(super) struct Handshake {
     pub(super) target: String,
-    pub(super) origin: String,
-    pub(super) protocols: Vec<String>,
+    pub(super) opening: SocketOpening,
 }
 
 type Transport = Arc<dyn SocketTransport>;
@@ -148,9 +149,9 @@ fn run(
     pongs: Sender<Outgoing>,
     reporter: &Reporter,
 ) {
-    let mut masks = MaskKeys::new();
-    let opened = connector().and_then(|socket| shake_hands(socket, handshake, &mut masks));
-    let (stream, protocol, extensions) = match opened {
+    let masks = MaskKeys::new();
+    let opened = connector(&handshake.opening).and_then(|socket| start(socket, handshake));
+    let (stream, protocol) = match opened {
         Ok(opened) => opened,
         Err(_) => return reporter.send(failure()),
     };
@@ -164,7 +165,8 @@ fn run(
     }
     reporter.send(SocketEvent::Opened {
         protocol,
-        extensions,
+        // none are offered
+        extensions: String::new(),
     });
     let writing = reporter.clone();
     let writer = stream.clone();
@@ -212,30 +214,60 @@ fn protocol_error(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
-pub(crate) fn accept_key(key: &str) -> String {
+/// what a server that understood the key of an opening handshake answers
+pub fn accept_key(key: &str) -> String {
     super::canvas::base64(&super::sha1_digest(
         format!("{key}{ACCEPT_GUID}").as_bytes(),
     ))
 }
 
-fn shake_hands(
-    socket: SocketStream,
-    handshake: &Handshake,
-    masks: &mut MaskKeys,
-) -> io::Result<(Transport, String, String)> {
-    let SocketStream { stream, host } = socket;
+fn start(socket: SocketStream, handshake: &Handshake) -> io::Result<(Transport, String)> {
+    let SocketStream { stream, start } = socket;
+    let protocol = match start {
+        SocketStart::Opened(protocol) => protocol,
+        SocketStart::Handshake(host) => {
+            shake_hands(&*stream, &host, &handshake.target, &handshake.opening, &[])?.protocol
+        }
+    };
+    Ok((stream, protocol))
+}
+
+/// what a server agreed to in the opening handshake
+pub struct SocketAnswer {
+    pub protocol: String,
+    pub headers: Vec<(String, String)>,
+}
+
+/// asks the server at the other end of a fresh connection to speak WebSocket and makes sure that
+/// it does; the headers are the ones only a host knows, such as cookies
+pub fn shake_hands(
+    stream: &dyn SocketTransport,
+    host: &str,
+    target: &str,
+    opening: &SocketOpening,
+    extra: &[(&str, String)],
+) -> io::Result<SocketAnswer> {
+    let mut masks = MaskKeys::new();
     stream.set_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let nonce = [masks.next(), masks.next(), masks.next(), masks.next()].concat();
     let key = super::canvas::base64(&nonce);
     let mut request = format!(
         "GET {} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nOrigin: {}\r\n",
-        handshake.target, handshake.origin
+        target, opening.origin
     );
-    if !handshake.protocols.is_empty() {
+    if !opening.protocols.is_empty() {
         request.push_str(&format!(
             "Sec-WebSocket-Protocol: {}\r\n",
-            handshake.protocols.join(", ")
+            opening.protocols.join(", ")
         ));
+    }
+    for (name, value) in extra {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    // a line break in any of these would let the page write headers of its own
+    let lines = 7 + usize::from(!opening.protocols.is_empty()) + extra.len();
+    if request.split(['\r', '\n']).count() != 2 * lines + 1 {
+        return Err(protocol_error("a line break in the handshake"));
     }
     request.push_str("\r\n");
     stream.write_all(request.as_bytes())?;
@@ -246,17 +278,17 @@ fn shake_hands(
         if head.len() >= MAX_HEAD_BYTES {
             return Err(protocol_error("the handshake response is too long"));
         }
-        Reader(&*stream).read_exact(&mut byte)?;
+        Reader(stream).read_exact(&mut byte)?;
         head.push(byte[0]);
     }
     let head = std::str::from_utf8(&head).map_err(|_| protocol_error("a malformed handshake"))?;
-    let (protocol, extensions) = check_response(head, &key, &handshake.protocols)?;
+    let answer = check_response(head, &key, &opening.protocols)?;
     stream.set_timeout(None)?;
-    Ok((stream, protocol, extensions))
+    Ok(answer)
 }
 
-// the subprotocol and extensions a 101 answer agreed to, once it proves it understood the key
-fn check_response(head: &str, key: &str, offered: &[String]) -> io::Result<(String, String)> {
+// what a 101 answer agreed to, once it proves it understood the key
+fn check_response(head: &str, key: &str, offered: &[String]) -> io::Result<SocketAnswer> {
     let mut lines = head.split("\r\n");
     let status = lines.next().and_then(|line| line.split(' ').nth(1));
     if status != Some("101") {
@@ -289,7 +321,12 @@ fn check_response(head: &str, key: &str, offered: &[String]) -> io::Result<(Stri
     if header("sec-websocket-extensions").is_some_and(|value| !value.is_empty()) {
         return Err(protocol_error("the server named an extension not offered"));
     }
-    Ok((protocol.to_string(), String::new()))
+    Ok(SocketAnswer {
+        protocol: protocol.to_string(),
+        headers: (headers.iter())
+            .map(|(name, value)| (name.clone(), value.to_string()))
+            .collect(),
+    })
 }
 
 pub(super) fn frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {

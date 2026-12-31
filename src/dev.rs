@@ -64,7 +64,7 @@ impl DevServer {
     // a websocket to the app origin, such as the hot reload channel, reaches the dev server
     pub(crate) fn socket(&self) -> SocketConnector {
         let dev = self.clone();
-        Box::new(move || Ok(SocketStream::new(dev.connect()?, dev.authority)))
+        Box::new(move |_| Ok(SocketStream::new(dev.connect()?, dev.authority)))
     }
 
     // what the dev server answers for an app URL; a 404 is a missing resource

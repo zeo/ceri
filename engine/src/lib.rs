@@ -472,8 +472,8 @@ pub use navigation::{
     PathPickerRequest, PickerFileType, Resource, ResourceBundle, ResourceCacheMode,
     ResourceDestination, ResourceProvider, ResourceRequest, ResourceResponse, SaveRequest,
     ScreenWake, ScriptDialogs, ScriptFrame, ScriptInjection, ScriptTiming, SocketConnector,
-    SocketStream, SocketTransport, UserPreferences, WindowLine, WindowRequest, external_url,
-    mime_type_for, source_text, stored_origin,
+    SocketOpening, SocketStream, SocketTransport, UserPreferences, WindowLine, WindowRequest,
+    external_url, mime_type_for, source_text, stored_origin,
 };
 pub use paint::Canvas;
 #[cfg(all(feature = "windowed", target_os = "windows"))]
@@ -484,8 +484,8 @@ pub use presenter::{
 };
 pub use script::{
     ExtensionWorker, HostBridge, HostRuntimeInfo, LEAVE_QUESTION, LoginFieldKind, NetworkRegex,
-    NetworkRegexError, PageCookie, ScriptError, ScriptRuntime, TimeZone, fetch_for_extension,
-    fetch_for_extension_with_files, seed_local_storage,
+    NetworkRegexError, PageCookie, ScriptError, ScriptRuntime, SocketAnswer, TimeZone, accept_key,
+    fetch_for_extension, fetch_for_extension_with_files, seed_local_storage, shake_hands,
 };
 pub use shown_host::shown_host;
 pub use sound::{AudioChunk, AudioInfo, AudioReader};

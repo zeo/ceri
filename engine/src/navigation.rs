@@ -929,6 +929,12 @@ impl ResourceRequest {
         self
     }
 
+    // the same request for another address of the same thing
+    pub(crate) fn at(mut self, url: AppUrl) -> Self {
+        self.url = url;
+        self
+    }
+
     pub(crate) fn referred_by(mut self, referral: Referral) -> Self {
         self.referral = referral;
         self
@@ -1383,10 +1389,24 @@ impl ResourceProvider for LocalFiles {
     }
 }
 
-// a connected stream a WebSocket handshake runs over, and the Host header it names
+// a connected stream for the frames of a WebSocket
 pub struct SocketStream {
     pub(crate) stream: std::sync::Arc<dyn SocketTransport>,
-    pub(crate) host: String,
+    pub(crate) start: SocketStart,
+}
+
+pub(crate) enum SocketStart {
+    // the opening handshake is still to come, and names this host
+    Handshake(String),
+    // a host that keeps the connection to itself did it, and the server chose this subprotocol
+    Opened(String),
+}
+
+// what the page asks a server for besides the address
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SocketOpening {
+    pub origin: String,
+    pub protocols: Vec<String>,
 }
 
 // what a WebSocket needs of its connection, which may be encrypted or held by another process;
@@ -1427,17 +1447,29 @@ impl SocketStream {
     pub fn new(stream: impl SocketTransport + 'static, host: impl Into<String>) -> Self {
         Self {
             stream: std::sync::Arc::new(stream),
-            host: host.into(),
+            start: SocketStart::Handshake(host.into()),
         }
     }
 
-    // the connection and its Host header, for a host that carries it to another process
-    pub fn into_parts(self) -> (std::sync::Arc<dyn SocketTransport>, String) {
-        (self.stream, self.host)
+    // one whose server has already agreed, to the subprotocol if there is one
+    pub fn opened(stream: impl SocketTransport + 'static, protocol: impl Into<String>) -> Self {
+        Self {
+            stream: std::sync::Arc::new(stream),
+            start: SocketStart::Opened(protocol.into()),
+        }
+    }
+
+    // the connection and the subprotocol, for a host that carries it to another process; none
+    // for one that still needs its handshake
+    pub fn into_opened(self) -> Option<(std::sync::Arc<dyn SocketTransport>, String)> {
+        match self.start {
+            SocketStart::Opened(protocol) => Some((self.stream, protocol)),
+            SocketStart::Handshake(_) => None,
+        }
     }
 }
 
-pub type SocketConnector = Box<dyn FnOnce() -> io::Result<SocketStream> + Send>;
+pub type SocketConnector = Box<dyn FnOnce(&SocketOpening) -> io::Result<SocketStream> + Send>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilePickerRequest {

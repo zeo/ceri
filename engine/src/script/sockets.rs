@@ -5,6 +5,8 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_obj
 use super::realm::{Builder, Native};
 use super::websocket::{self, Connection, Handshake, Outgoing, SocketEvent};
 use super::*;
+use crate::csp::{Directive, Mixed};
+use crate::navigation::SocketOpening;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +233,16 @@ impl ScriptRuntime {
                 ),
             ));
         }
+        let policies = self.content_security_policy();
+        let asked = policies.cleartext().upgraded(&href);
+        let asked = asked.as_deref().unwrap_or(&href);
+        if let Some(Mixed::Refused(message)) = policies.cleartext().mixes(Directive::Connect, asked) {
+            self.report(message);
+            return Err(self.socket_failure(
+                "SecurityError",
+                "Failed to construct 'WebSocket': An insecure WebSocket connection may not be initiated from a page loaded over HTTPS.",
+            ));
+        }
         let prototype = match new_target {
             Value::Object(_) => self.prototype_from_constructor(&new_target)?,
             _ => self.intrinsics.sockets.prototype.clone(),
@@ -241,15 +253,11 @@ impl ScriptRuntime {
         };
         // a socket that has not closed stays alive with its listeners, as in browsers
         self.held_targets.insert(id, object.clone());
-        let check = self.content_security_policy().url(
-            crate::csp::Directive::Connect,
-            &href,
-            crate::csp::Initiator::default(),
-        );
+        let check = policies.url(Directive::Connect, asked, crate::csp::Initiator::default());
         let connector = if self.permits(check) {
             self.resource_provider
                 .as_ref()
-                .and_then(|provider| provider.connect_socket(&href))
+                .and_then(|provider| provider.connect_socket(asked))
         } else {
             None
         };
@@ -257,10 +265,12 @@ impl ScriptRuntime {
             Some(connector) => {
                 let handshake = Handshake {
                     target: format!("{}{}", url.pathname(), url.search()),
-                    origin: self
-                        .cors_page()
-                        .unwrap_or_else(|| crate::navigation::APP_ORIGIN.to_string()),
-                    protocols,
+                    opening: SocketOpening {
+                        origin: self
+                            .cors_page()
+                            .unwrap_or_else(|| crate::navigation::APP_ORIGIN.to_string()),
+                        protocols,
+                    },
                 };
                 Some(websocket::open(
                     connector,
