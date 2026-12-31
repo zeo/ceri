@@ -40403,6 +40403,7 @@ impl LayoutBox {
 
 struct CachedSvgScene {
     text: SharedText,
+    container: u32,
     scene: Rc<crate::svg::Scene>,
     had_ref_reads: bool,
 }
@@ -40716,13 +40717,17 @@ fn build_svg_scene_cached(
         root_style.0.font_weight.0,
         root_style.2.to_bits(),
     );
+    let container = crate::css::container_environment_id();
     if let Some((scene, had_ref_reads)) = SVG_SCENE_CACHE.with(|cell| {
         let cache = cell.borrow();
         if cache.epoch != epoch {
             return None;
         }
         let entry = cache.entries.get(&key)?;
-        if entry.text != *root_style.1 {
+        // a drawing with container units in it is for one size of the container
+        let sized_alike =
+            entry.container == container || crate::css::container_units_unused(entry.container);
+        if entry.text != *root_style.1 || !sized_alike {
             return None;
         }
         Some((Rc::clone(&entry.scene), entry.had_ref_reads))
@@ -40752,6 +40757,7 @@ fn build_svg_scene_cached(
                 key,
                 CachedSvgScene {
                     text: root_style.1.clone(),
+                    container,
                     scene: Rc::clone(&scene),
                     had_ref_reads,
                 },
