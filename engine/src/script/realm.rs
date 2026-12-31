@@ -5913,6 +5913,66 @@ impl ScriptRuntime {
         done
     }
 
+    // Object.assign from an object that holds nothing but plain data, read by place for as long
+    // as no setter of the target changes it. says whether the source was such an object
+    fn assign_plain_source(
+        &mut self,
+        into: &ObjectHandle,
+        from: &ObjectHandle,
+    ) -> Result<bool, ScriptError> {
+        let shape = {
+            let from = from.borrow();
+            if !matches!(from.class, ObjectClass::Ordinary)
+                || from.is_orphan()
+                || !from.has_no_indexed_keys()
+                || !from.has_no_accessors()
+            {
+                return Ok(false);
+            }
+            from.shape.clone()
+        };
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        let (target, source) = (Value::Object(into.clone()), Value::Object(from.clone()));
+        for symbols in [false, true] {
+            for (index, key) in shape.keys.iter().enumerate() {
+                if super::object::is_private_key(key) || is_symbol_key(key) != symbols {
+                    continue;
+                }
+                let unchanged = {
+                    let from = from.borrow();
+                    Rc::ptr_eq(&from.shape, &shape).then(|| {
+                        let value = from.slots()[index].value().map(Value::resolve);
+                        value.filter(|_| from.is_slot_enumerable(index))
+                    })
+                };
+                let value = match unchanged {
+                    Some(Some(value)) => value,
+                    Some(None) => continue,
+                    None => match self.own_property_of(&source, key)? {
+                        Some(property) if property.enumerable => self.get_property(&source, key)?,
+                        _ => continue,
+                    },
+                };
+                let value = {
+                    let written = into.borrow_mut().set_own_plain_data_or_add(
+                        into,
+                        heap,
+                        &self.intrinsics.object_prototype,
+                        self.intrinsics.object_proto_shape,
+                        key,
+                        value,
+                    );
+                    match written {
+                        Ok(()) => continue,
+                        Err(value) => value,
+                    }
+                };
+                self.set_property(&target, key, value, true)?;
+            }
+        }
+        Ok(true)
+    }
+
     #[cfg_attr(debug_assertions, inline(never))]
     fn call_object_assign(
         &mut self,
@@ -5929,6 +5989,11 @@ impl ScriptRuntime {
         }
         for source in arguments.into_iter().skip(skip) {
             if matches!(source, Value::Undefined | Value::Null) {
+                continue;
+            }
+            if let (Value::Object(into), Value::Object(from)) = (&target, &source)
+                && self.assign_plain_source(into, from)?
+            {
                 continue;
             }
             let from = self.coerce_object(source)?;

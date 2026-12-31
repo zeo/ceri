@@ -4922,6 +4922,22 @@ fn step_state(
         }
     };
     let (iterator, next) = object;
+    // the object a map or set iterator would answer with is one that nobody sees
+    if let (Value::Object(next), Value::Object(iterator)) = (&next, &iterator)
+        && next.borrow().realm == runtime.active_realm
+        && let ObjectClass::Native(native) = &next.borrow().class
+        && matches!(
+            **native,
+            Native::Collection(super::collections::CollectionMethod::CursorNext)
+        )
+        && let ObjectClass::Cursor(cursor) = &iterator.borrow().class
+    {
+        let item = ScriptRuntime::cursor_step(cursor);
+        if item.is_none() {
+            *state.borrow_mut() = VmIterator::Done;
+        }
+        return Ok(item);
+    }
     let result = match runtime.call_function(next, iterator, Vec::new()) {
         Ok(result) => result,
         Err(error) => {

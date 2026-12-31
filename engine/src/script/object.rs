@@ -795,6 +795,23 @@ impl Shape {
             .fold(0u64, |bloom, key| bloom | key_bloom_mask(key));
     }
 
+    // the filter over the keys may keep the bits of one that is gone, as it only ever rules out
+    fn remove_own(&mut self, position: usize) {
+        let key = self.keys.remove(position);
+        self.attrs.remove(position);
+        if self.keys.len() <= INDEX_THRESHOLD {
+            self.index = None;
+        } else if let Some(index) = &mut self.index {
+            index.remove(&key, position);
+        }
+        self.has_enumerable = self.has_enumerable
+            && self.keys.iter().zip(&self.attrs).any(|(key, &attrs)| {
+                (attrs & ATTR_ENUMERABLE) != 0 && !is_symbol_key(key) && !is_private_key(key)
+            });
+        self.has_integer_key =
+            self.has_integer_key && self.keys.iter().any(|key| array_index(key).is_some());
+    }
+
     fn push_own(&mut self, key: Rc<str>, attrs: u8) {
         self.key_bloom |= key_bloom_mask(&key);
         if (attrs & ATTR_ENUMERABLE) != 0 && !is_symbol_key(&key) && !is_private_key(&key) {
@@ -2646,13 +2663,18 @@ impl JsObject {
                 if key == "__proto__" {
                     return Err(value);
                 }
-            } else if (borrowed.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0
-                || borrowed
+            } else if (borrowed.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+                return Err(value);
+            } else if let Some(index) =
+                borrowed
                     .shape
                     .position_with_mask_hash(key, mask, &mut hash32)
-                    .is_some()
             {
-                return Err(value);
+                // plain data that may be written lets the receiver have one of its own
+                if borrowed.shape.attrs[index] & (ATTR_ACCESSOR | ATTR_WRITABLE) != ATTR_WRITABLE {
+                    return Err(value);
+                }
+                break;
             }
             next = borrowed.prototype.as_ref();
         }
@@ -3237,10 +3259,12 @@ impl JsObject {
         ic.note_uncacheable();
     }
 
-    // the prototype chain when nothing on it answers to the key, so adding it needs only the
+    // the prototype chain when nothing on it keeps the key from being added below: no property
+    // of that name, or first one that is plain writable data. adding it then needs only the
     // same chain again
-    fn chain_without(&self, key: &str) -> Option<Box<[(ObjectWeak, ShapePin)]>> {
+    fn chain_to_add_below(&self, key: &str) -> Option<Box<[(ObjectWeak, ShapePin)]>> {
         let mut chain = Vec::new();
+        let mut found = false;
         let mut next = self.prototype.clone();
         while let Some(prototype) = next {
             let borrowed = prototype.try_borrow().ok()?;
@@ -3284,7 +3308,7 @@ impl JsObject {
             && index == from.keys.len()
             && attrs == ATTR_DATA
             && !self.is_orphan()
-            && let Some(chain) = self.chain_without(key)
+            && let Some(chain) = self.chain_to_add_below(key)
         {
             let from_ptr = Rc::as_ptr(&from);
             ic.replace_or_insert(
@@ -3901,11 +3925,7 @@ impl JsObject {
     pub(super) fn remove(&mut self, key: &str) -> Option<Value> {
         let position = self.position(key)?;
         let slot = self.properties.remove(position);
-        let shape = self.own_shape();
-        shape.keys.remove(position);
-        shape.attrs.remove(position);
-        shape.reindex();
-        shape.recompute_flags();
+        self.own_shape().remove_own(position);
         slot.value().cloned()
     }
 
@@ -4200,6 +4220,73 @@ pub(super) fn new_object(object: JsObject) -> ObjectHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assign_copies_plain_objects_of_any_size_and_minds_what_setters_do() {
+        let document = crate::dom::Document::parse("<p id='out'></p>").unwrap();
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = super::super::ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const seen = [], mark = Symbol("mark");
+                const big = {};
+                for (let i = 0; i < 30; i++) big["k" + i] = i;
+                big[mark] = "symbol"; big.last = "last";
+                Object.defineProperty(big, "hidden", { value: 1 });
+                const copy = Object.assign({ k3: "old", first: 1 }, big);
+                seen.push(Object.keys(copy).length, copy.k3, copy.k29, copy[mark], "hidden" in copy, Object.keys(copy).slice(0, 3));
+                class Shape { constructor() { this.x = 1; } get y() { return this.held; } set y(v) { this.held = v; delete big.k1; big.k2 = "changed"; } }
+                Shape.prototype.z = "inherited";
+                const instance = Object.assign(new Shape, { x: 2, z: 3 }, { y: 4 });
+                seen.push(instance.x, instance.held, Object.keys(instance), Shape.prototype.z);
+                const order = {};
+                Object.defineProperty(order, "k0", { set(v) { big.k5 = "late"; delete big.k6; }, configurable: true });
+                Object.assign(order, big);
+                seen.push(order.k5, "k6" in order, order.k7, order.last);
+                try { Object.assign(Object.freeze({ a: 1 }), { a: 2 }); } catch (error) { seen.push(error.name); }
+                Object.assign(big, big); seen.push(big.k5);
+                const proto = Object.assign({}, JSON.parse('{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"__proto__":{"i":9}}'));
+                seen.push(proto.i, Object.keys(proto).length);
+                document.getElementById("out").textContent = seen.join("|");
+                "#,
+            )
+            .unwrap();
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "32|3|29|symbol|false|k3,first,k0|2|4|x,z,held|inherited|late|false|7|last|TypeError|late|9|8"
+            )
+        );
+    }
+
+    #[test]
+    fn deleted_keys_leave_the_others_where_a_search_finds_them() {
+        let mut object = JsObject::new();
+        let mut kept: Vec<String> = (0..400).map(|i| format!("key {i}")).collect();
+        for (place, key) in kept.iter().enumerate() {
+            object.insert(key.clone(), Value::Number(place as f64));
+        }
+        // a walk over all places, front, middle and end, in no order of theirs
+        let mut place = 7;
+        while kept.len() > 1 {
+            place = (place * 31 + 11) % kept.len();
+            let key = kept.remove(place);
+            assert!(object.remove(&key).is_some());
+            assert!(object.get(&key).is_none(), "{key} is still found");
+            if kept.len().is_multiple_of(37) {
+                object.insert(key.clone(), Value::Number(-1.0));
+                kept.push(key);
+                let last = kept.len() - 1;
+                object.remove(&kept.remove(last));
+            }
+            for (at, key) in kept.iter().enumerate() {
+                assert_eq!(object.slot_position(key), Some(at), "{key}");
+            }
+        }
+        assert_eq!(object.keys().collect::<Vec<_>>(), kept);
+    }
 
     #[test]
     fn properties_keep_insertion_order_with_integer_keys_first() {
