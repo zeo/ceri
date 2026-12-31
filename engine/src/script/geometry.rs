@@ -1799,25 +1799,15 @@ fn absolute_urls(value: &str, base: &crate::AppUrl) -> String {
     let mut output = String::new();
     let mut rest = value;
     while let Some(start) = rest.find("url(") {
-        let Some(end) = rest[start..].find(')') else {
+        let Some((reference, end)) = crate::css::url_body(&rest[start + 4..]) else {
             break;
         };
         output.push_str(&rest[..start]);
-        let inner = rest[start + 4..start + end].trim();
-        let reference = inner
-            .strip_prefix('"')
-            .and_then(|inner| inner.strip_suffix('"'))
-            .or_else(|| {
-                inner
-                    .strip_prefix('\'')
-                    .and_then(|inner| inner.strip_suffix('\''))
-            })
-            .unwrap_or(inner);
         let resolved = base
-            .resolve(reference)
-            .map_or_else(|_| reference.to_string(), |url| url.to_string());
+            .resolve(&reference)
+            .map_or(reference, |url| url.to_string());
         output.push_str(&format!("url(\"{}\")", resolved.replace('"', "\\\"")));
-        rest = &rest[start + end + 1..];
+        rest = &rest[start + 4 + end + 1..];
     }
     output.push_str(rest);
     output

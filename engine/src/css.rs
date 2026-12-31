@@ -1068,7 +1068,10 @@ fn parse_css_string(token: &str) -> Option<String> {
     {
         return None;
     }
-    let inner = &token[1..token.len() - 1];
+    Some(without_escapes(&token[1..token.len() - 1]))
+}
+
+fn without_escapes(inner: &str) -> String {
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -1106,7 +1109,7 @@ fn parse_css_string(token: &str) -> Option<String> {
             }
         }
     }
-    Some(out)
+    out
 }
 
 // splits a css value into top-level tokens without breaking quoted strings or parenthesized args
@@ -24791,15 +24794,13 @@ pub(crate) fn parse_font_sources(source: &str) -> Vec<FontFaceSource> {
                 return (!name.is_empty()).then(|| FontFaceSource::Local(name.to_string()));
             }
             let url = source.strip_prefix("url(")?;
-            let end = url.find(')')?;
+            let (address, end) = url_body(url)?;
             let format = source[4 + end + 1..].trim().to_ascii_lowercase();
             let readable = format.is_empty()
                 || ["woff2", "woff", "truetype", "opentype", "collection"]
                     .iter()
                     .any(|kind| format.contains(kind));
-            readable.then(|| {
-                FontFaceSource::Url(url[..end].trim().trim_matches(['"', '\'']).to_string())
-            })
+            readable.then_some(FontFaceSource::Url(address))
         })
         .collect()
 }
@@ -24916,6 +24917,25 @@ pub(crate) fn parse_unicode_ranges(value: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
+// the address a url() names and where its closing bracket is, from what follows the opening one
+pub(crate) fn url_body(after: &str) -> Option<(String, usize)> {
+    let start = after.len() - after.trim_start().len();
+    let body = &after[start..];
+    if body.starts_with(['"', '\'']) {
+        let length = string_length(body.as_bytes()).min(body.len());
+        let address = parse_css_string(body.get(..length)?)?;
+        let end = body[length..].find(')')?;
+        return Some((address, start + length + end));
+    }
+    let mut escaped = false;
+    let end = body.bytes().position(|byte| {
+        let closes = byte == b')' && !escaped;
+        escaped = byte == b'\\' && !escaped;
+        closes
+    })?;
+    Some((without_escapes(body[..end].trim()), start + end))
+}
+
 // rewrites each url() in a stylesheet with what resolve makes of it, so rules keep pointing
 // at what their own sheet meant once its text is merged with others
 pub(crate) fn absolutize_urls(source: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
@@ -24926,23 +24946,18 @@ pub(crate) fn absolutize_urls(source: &str, resolve: &dyn Fn(&str) -> Option<Str
     while let Some(start) = rest.find("url(") {
         let (before, after) = rest.split_at(start + 4);
         output.push_str(before);
-        let Some(end) = after.find(')') else {
+        let Some((reference, end)) = url_body(after) else {
             rest = after;
-            break;
+            continue;
         };
-        let inner = after[..end].trim();
-        let quote = inner
-            .chars()
-            .next()
-            .filter(|character| matches!(character, '"' | '\''));
-        let reference = inner.trim_matches(['"', '\'']);
-        match resolve(reference)
+        let quoted = after.trim_start().starts_with(['"', '\'']);
+        match resolve(&reference)
             .filter(|_| !reference.starts_with("data:") && !reference.starts_with('#'))
         {
-            Some(absolute) => {
-                let quote = quote.map_or(String::new(), String::from);
-                output.push_str(&format!("{quote}{absolute}{quote}"));
+            Some(absolute) if quoted || absolute.contains(['"', '\'', '(', ')', '\\']) => {
+                output.push_str(&quote_css_string(&absolute));
             }
+            Some(absolute) => output.push_str(&absolute),
             None => output.push_str(&after[..end]),
         }
         rest = &after[end..];
@@ -30138,11 +30153,8 @@ pub(crate) fn leading_imports(source: &str) -> (Vec<StyleImport>, String, String
 fn parse_import(prelude: &str) -> Option<StyleImport> {
     let prelude = prelude.trim();
     let (url, mut rest) = if let Some(after) = prelude.strip_prefix("url(") {
-        let end = after.find(')')?;
-        (
-            after[..end].trim().trim_matches(['"', '\'']).to_string(),
-            &after[end + 1..],
-        )
+        let (address, end) = url_body(after)?;
+        (address, &after[end + 1..])
     } else {
         let quote = prelude
             .chars()
@@ -33265,7 +33277,7 @@ fn parse_image_set(value: &str) -> Option<(Option<LayerImage>, f32)> {
         let image = if let Some(url) = parse_css_string(first) {
             Candidate::Url(url)
         } else if let Some(url) = parse_url(first) {
-            Candidate::Url(url.to_string())
+            Candidate::Url(url)
         } else if strip_ci_fn(first, "image-set").is_some()
             || strip_ci_fn(first, "-webkit-image-set").is_some()
         {
@@ -33327,7 +33339,7 @@ fn parse_layer_image_with_res(value: &str) -> Option<(Option<LayerImage>, f32)> 
         return None;
     }
     if let Some(url) = parse_url(value) {
-        return crate::image::intern_image_source(url)
+        return crate::image::intern_image_source(&url)
             .map(|source| (Some(LayerImage::Url(source)), 1.0));
     }
     let bytes = value.as_bytes();
@@ -37703,7 +37715,7 @@ fn spaced_tokens(value: &str) -> Cow<'_, str> {
                 && bytes[index - 3..index].eq_ignore_ascii_case(b"url")
                 && !value[index + 1..].trim_start().starts_with(['"', '\'']) =>
             {
-                value[index..].find(')').unwrap_or(bytes.len())
+                url_body(&value[index + 1..]).map_or(bytes.len(), |(_, end)| end + 1)
             }
             b'\\' => 2,
             _ => 1,
@@ -37771,13 +37783,13 @@ pub(crate) fn split_words(value: &str) -> Vec<&str> {
     words
 }
 
-fn parse_url(word: &str) -> Option<&str> {
+fn parse_url(word: &str) -> Option<String> {
     let inner = word
         .get(..4)
         .filter(|prefix| prefix.eq_ignore_ascii_case("url("))
         .and_then(|_| word[4..].strip_suffix(')'))?
         .trim();
-    Some(inner.trim_matches(['"', '\'']))
+    Some(parse_css_string(inner).unwrap_or_else(|| without_escapes(inner)))
 }
 
 // every layer of the shorthand resets all four lists; only the last may carry the color
@@ -45076,6 +45088,38 @@ mod tests {
             );
             assert_eq!(scoped["color"].3, winner);
         }
+    }
+
+    #[test]
+    fn a_url_ends_at_the_bracket_after_its_string() {
+        let resolve = |reference: &str| Some(format!("https://site.test/{reference}"));
+        let resolved = |source: &str| absolutize_urls(source, &resolve);
+        assert_eq!(
+            resolved("a{background:url( \"x%20(3)%20(1).png\" )}b{color:red}"),
+            "a{background:url(\"https://site.test/x%20(3)%20(1).png\")}b{color:red}"
+        );
+        assert_eq!(
+            resolved(r"a{background:url(x\(3\).png)}b{background:url(y.png)}"),
+            "a{background:url(\"https://site.test/x(3).png\")}b{background:url(https://site.test/y.png)}"
+        );
+        assert_eq!(
+            resolved("a{background:url('data:a,(b)')}"),
+            "a{background:url('data:a,(b)')}"
+        );
+        assert_eq!(resolved("\u{feff}a{color:red}"), "a{color:red}");
+        assert_eq!(spaced_tokens(r"url(x\(3\).png)0"), r"url(x\(3\).png) 0");
+        assert_eq!(
+            parse_import("url(\"x(3).css\") print").map(|import| import.url),
+            Some("x(3).css".to_string())
+        );
+        assert_eq!(
+            parse_url(r#"url("a\"b(1).png")"#).as_deref(),
+            Some("a\"b(1).png")
+        );
+        assert_eq!(
+            parse_font_sources("url('a(1).woff2') format('woff2')"),
+            [FontFaceSource::Url("a(1).woff2".to_string())]
+        );
     }
 
     #[test]
