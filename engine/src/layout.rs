@@ -19441,6 +19441,26 @@ impl VerticalLineState {
             .fold(0.0_f32, f32::max)
     }
 
+    // ends the line where the text or a br says so, an empty one too
+    fn break_line(
+        &mut self,
+        content_y: f32,
+        inline_limit: f32,
+        container_style: &Style,
+        default_line_thickness: f32,
+    ) {
+        if self.items.is_empty() {
+            self.items.push(VerticalItem::Space(0.0));
+        }
+        self.flush(
+            content_y,
+            inline_limit,
+            container_style.text_align,
+            container_style.rtl,
+            default_line_thickness,
+        );
+    }
+
     fn flush(
         &mut self,
         content_y: f32,
@@ -19568,21 +19588,20 @@ fn layout_vertical_block_element(
     let vertical_inner = padding.top + padding.bottom + border.top + border.bottom;
     let vertical_extras = margin.top + margin.bottom + vertical_inner;
     let horizontal_inner = padding.left + padding.right + border.left + border.right;
-    let definite_inline = explicit_height.or_else(|| {
-        containing_height.map(|height| {
-            (height - vertical_extras)
-                .max(0.0)
-                .min(height_bounds.1)
-                .max(height_bounds.0)
-        })
-    });
-    // orthogonal flow with auto inline-size wraps against viewport height per css writing modes 3
-    let inline_limit = definite_inline.unwrap_or_else(|| {
-        (viewport.height - vertical_extras)
+    let room = |height: f32| {
+        (height - vertical_extras)
             .max(0.0)
             .min(height_bounds.1)
             .max(height_bounds.0)
-    });
+    };
+    let available = containing_height.map(room);
+    // among lines that run down as well a box fills the height there is. in a page of rows it is
+    // as tall as its lines, which wrap at that height or the viewport's
+    let along = parent_text.writing_mode.is_vertical();
+    let definite_inline = explicit_height.or(available.filter(|_| along));
+    let inline_limit = definite_inline
+        .or(available)
+        .unwrap_or_else(|| room(viewport.height));
     let line_height = used_line_height(style, font_size);
     let child_text = parent_text.child(style);
     let child_parent = ParentStyle {
@@ -19645,14 +19664,12 @@ fn layout_vertical_block_element(
         let mut cursor = 0_usize;
         let bytes = transformed.as_bytes();
         while cursor < bytes.len() {
-            if raw.as_bytes().get(cursor) == Some(&b'\n')
-                && run_style.space_collapse == SpaceCollapse::PreserveBreaks
-            {
-                state.flush(
+            let keeps_breaks = run_style.space_collapse.keeps_breaks();
+            if keeps_breaks && bytes[cursor] == b'\n' {
+                state.break_line(
                     content_y,
                     inline_limit,
-                    container_style.text_align,
-                    container_style.rtl,
+                    container_style,
                     default_line_height,
                 );
                 cursor += 1;
@@ -19665,7 +19682,7 @@ fn layout_vertical_block_element(
             {
                 let start = cursor;
                 while let Some(ch) = transformed[cursor..].chars().next() {
-                    if !ch.is_whitespace() {
+                    if !ch.is_whitespace() || keeps_breaks && ch == '\n' {
                         break;
                     }
                     cursor += ch.len_utf8();
@@ -19846,6 +19863,14 @@ fn layout_vertical_block_element(
         track_viewport: bool,
         state: &mut VerticalLineState,
     ) {
+        if inline_node.name() == "br" {
+            return state.break_line(
+                content_y,
+                inline_limit,
+                container_style,
+                default_line_height,
+            );
+        }
         let inline_line_height = used_line_height(inline_style, inline_font_size);
         let child_text = SharedText::of(&inherited_text(inline_style));
         let inline_parent = ParentStyle {
@@ -39604,6 +39629,7 @@ struct FlowTopInfo {
 fn hands_height_down(node: Subject<'_>, style: &Style) -> bool {
     node.document.quirks()
         && style.height == Length::Auto
+        && !style.writing_mode.is_vertical()
         && !style.position.is_out_of_flow()
         && matches!(
             style.display,

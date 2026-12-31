@@ -17612,6 +17612,28 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
             .expect("sizes should read")
     }
 
+    // as many lines as chromium makes, of letters 12 pixels wide in the font of the tests
+    #[test]
+    fn a_box_of_vertical_text_is_as_tall_as_its_lines_in_a_page_of_rows() {
+        for doctype in ["", "<!doctype html>"] {
+            let page = format!(
+                "{doctype}<style>* {{ margin: 0; font: 16px/20px Arial }} p {{ writing-mode: vertical-rl }}</style>
+                <div style='height: 300px'><p id=a>Long<br>Hi</p></div>
+                <div style='height: 30px'><p id=b>Long words that wrap</p></div>
+                <p id=c>Long<br>Hi</p>
+                <p id=d>Long<br><br><i>Hi<br></i></p>
+                <p id=e style='white-space: pre'>\nLong\n \n\nHi\n</p>
+                <p id=f style='white-space: pre-line'>\nLong \n Hi</p>
+                <section style='writing-mode: vertical-rl; height: 90px'><p id=g>Hi</p></section>"
+            );
+            let sizes = sizes_of(&page);
+            assert!(
+                sizes.ends_with("a 40x48,b 80x60,c 40x48,d 60x48,e 100x48,f 60x48,g 20x90"),
+                "{sizes}"
+            );
+        }
+    }
+
     // the numbers of these are chromium's
     #[test]
     fn quirks_mode_takes_percentage_heights_of_the_viewport() {
