@@ -1185,6 +1185,7 @@ impl ScriptRuntime {
                     return Ok(Value::Undefined);
                 }
                 let source = self.coerce_string(first)?;
+                let source = crate::css::closed(&source);
                 let index = match arguments.get(1) {
                     None | Some(Value::Undefined) => 0,
                     Some(index) => self.coerce_uint32(index.clone())? as usize,
@@ -1293,7 +1294,7 @@ impl ScriptRuntime {
         rule: &str,
         index: usize,
     ) -> Result<usize, ScriptError> {
-        let parsed = split_rules(rule);
+        let parsed = split_rules(&crate::css::closed(rule));
         let [single] = parsed.as_slice() else {
             return Err(self.throw_value(dom_exception(
                 "SyntaxError",
@@ -1457,7 +1458,7 @@ impl ScriptRuntime {
                 }
                 let text = self.coerce_string(first)?;
                 // a constructed sheet drops the @import rules it is given
-                let rules = split_rules(&text)
+                let rules = split_rules(&crate::css::closed(&text))
                     .into_iter()
                     .filter(|rule| !rule.starts_with("@import"))
                     .collect();

@@ -9812,56 +9812,8 @@ pub(crate) fn apply_content_css(
 // a sheet's text with whatever it leaves open closed, so that joined to the others in one
 // text it ends where it ends
 fn sealed_sheet(mut text: String) -> String {
-    let bytes = text.as_bytes();
-    let mut closers = Vec::new();
-    let mut quote = None;
-    let mut comment = false;
-    // whether a rule has begun at the top level without reaching its block, and with an @
-    let mut prelude = None;
-    let mut at = 0;
-    while at < bytes.len() {
-        let byte = bytes[at];
-        at += 1;
-        if comment {
-            if byte == b'*' && bytes.get(at) == Some(&b'/') {
-                comment = false;
-                at += 1;
-            }
-        } else if byte == b'\\' {
-            at += 1;
-        } else if let Some(open) = quote {
-            // a string left open ends with its line
-            if byte == open || byte == b'\n' {
-                quote = None;
-            }
-        } else if byte == b'/' && bytes.get(at) == Some(&b'*') {
-            comment = true;
-            at += 1;
-        } else {
-            match byte {
-                b'"' | b'\'' => quote = Some(byte),
-                b'{' | b'(' | b'[' => {
-                    if byte == b'{' && closers.is_empty() {
-                        prelude = None;
-                    }
-                    closers.push(byte + 1 + u8::from(byte != b'('));
-                }
-                b'}' | b')' | b']' if closers.last() == Some(&byte) => {
-                    closers.pop();
-                }
-                b';' if closers.is_empty() => prelude = None,
-                _ if closers.is_empty() && prelude.is_none() && !byte.is_ascii_whitespace() => {
-                    prelude = Some(byte == b'@');
-                }
-                _ => {}
-            }
-        }
-    }
-    if comment {
-        text.push_str("*/");
-    }
-    text.extend(quote.map(char::from));
-    text.extend(closers.into_iter().rev().map(char::from));
+    let (ending, prelude) = crate::css::left_open(&text);
+    text.push_str(&ending);
     match prelude {
         Some(true) => text.push(';'),
         Some(false) => text.push_str("{}"),
