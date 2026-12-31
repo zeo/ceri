@@ -224,11 +224,7 @@ impl ScriptRuntime {
                 state.generation += 1;
                 let _held = self.held_targets.remove(&id);
                 for name in ["abort", "loadend"] {
-                    self.fire(
-                        events::ListenerTarget::Object(id),
-                        name,
-                        events::HostEventFields::default(),
-                    )?;
+                    self.reader_event(id, name, 0, 0)?;
                 }
                 return Ok(Value::Undefined);
             }
@@ -322,6 +318,22 @@ impl ScriptRuntime {
         Ok(read_as(format, bytes, &mime_type, label.as_deref()))
     }
 
+    fn reader_event(
+        &mut self,
+        id: u32,
+        name: &str,
+        loaded: usize,
+        total: usize,
+    ) -> Result<(), ScriptError> {
+        let kind = name.to_string();
+        let event = self.new_event("ProgressEvent", kind, false, false, false, true);
+        event.set_field("loaded", Value::Number(loaded as f64));
+        event.set_field("total", Value::Number(total as f64));
+        event.set_field("lengthComputable", Value::Bool(total > 0));
+        self.dispatch(&event, events::ListenerTarget::Object(id))?;
+        Ok(())
+    }
+
     pub(super) fn deliver_reader(
         &mut self,
         id: u32,
@@ -336,9 +348,8 @@ impl ScriptRuntime {
         let Some((format, bytes, mime_type, label)) = state.pending.take() else {
             return Ok(Value::Undefined);
         };
-        let target = events::ListenerTarget::Object(id);
-        let plain = events::HostEventFields::default;
-        self.fire(target, "loadstart", plain())?;
+        let total = bytes.len();
+        self.reader_event(id, "loadstart", 0, total)?;
         if self
             .readers
             .states
@@ -347,7 +358,7 @@ impl ScriptRuntime {
         {
             return Ok(Value::Undefined);
         }
-        self.fire(target, "progress", plain())?;
+        self.reader_event(id, "progress", total, total)?;
         let result = read_as(format, bytes, &mime_type, label.as_deref());
         if let Some(state) = self.readers.states.get_mut(&id)
             && state.generation == generation
@@ -358,8 +369,8 @@ impl ScriptRuntime {
             return Ok(Value::Undefined);
         }
         let _held = self.held_targets.remove(&id);
-        self.fire(target, "load", plain())?;
-        self.fire(target, "loadend", plain())?;
+        self.reader_event(id, "load", total, total)?;
+        self.reader_event(id, "loadend", total, total)?;
         self.drain_microtasks()?;
         Ok(Value::Undefined)
     }

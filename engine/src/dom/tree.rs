@@ -388,7 +388,7 @@ impl<'d> TreeBuilder<'d> {
         let root = self.document.tree_root(context);
         self.quirks = self.document.quirks_documents.contains(&root);
         // what a template holds belongs to a document that runs no scripts
-        self.scripting = tag != Tag::Template && self.document.template_of(root).is_none();
+        self.scripting = tag != Tag::Template && self.document.runs_scripts(root);
         self.raw = raw_text_of(tag, self.scripting);
         if tag == Tag::Template {
             self.template_modes.push(Mode::InTemplate);
@@ -549,10 +549,17 @@ impl<'d> TreeBuilder<'d> {
                 self.flush_table_text();
                 self.comment(text);
             }
-            Token::Doctype { quirks } => {
+            Token::Doctype { doctype, quirks } => {
                 self.skip_newline = false;
                 self.flush_table_text();
                 if self.mode == Mode::Initial {
+                    let kind = NodeKind::Doctype(doctype);
+                    let id = self.document.allocate_inner(kind, false);
+                    let place = Place {
+                        parent: self.parent,
+                        before: None,
+                    };
+                    self.attach(place, id);
                     self.quirks = quirks;
                     self.mode = Mode::BeforeHtml;
                 }

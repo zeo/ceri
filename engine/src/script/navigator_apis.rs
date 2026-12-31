@@ -1086,24 +1086,23 @@ impl ScriptRuntime {
                 Ok(Value::Promise(self.fulfilled_promise(snapshot)))
             }
             NavFunction::GrantLock(request) => {
-                let lock = plain_object([
-                    (
-                        "name".to_string(),
-                        Value::String(request.name.clone().into()),
-                    ),
-                    (
-                        "mode".to_string(),
-                        Value::String(
-                            if request.shared {
-                                "shared"
-                            } else {
-                                "exclusive"
-                            }
-                            .into(),
+                let lock = self.host_record(
+                    "Lock",
+                    [
+                        ("name", Value::String(request.name.clone().into())),
+                        (
+                            "mode",
+                            Value::String(
+                                if request.shared {
+                                    "shared"
+                                } else {
+                                    "exclusive"
+                                }
+                                .into(),
+                            ),
                         ),
-                    ),
-                ]);
-                let lock = self.host_object(lock, "Lock");
+                    ],
+                );
                 let outcome =
                     self.call_function(request.callback.clone(), Value::Undefined, vec![lock]);
                 let promise = match outcome {
@@ -1154,7 +1153,20 @@ impl ScriptRuntime {
                 Ok(Value::Promise(self.rejected_promise_value(refusal)))
             }
             NavFunction::SendBeacon => {
-                let fetch = self.get_global("fetch")?;
+                let failed = "Failed to execute 'sendBeacon' on 'Navigator'";
+                if arguments.is_empty() {
+                    return Err(self.too_few_arguments(failed, 1, 0));
+                }
+                let url = Value::String(self.coerce_js_str(first)?);
+                let target = self
+                    .script_base()
+                    .map(|base| extension_fetch::resolve(&base, &url.string_value()));
+                if let Some(Err(_)) = target {
+                    let url = url.string_value();
+                    return Err(self.type_error(format!(
+                        "{failed}: The URL argument is ill-formed or unsupported: {url}"
+                    )));
+                }
                 let mut init = vec![
                     ("method".to_string(), Value::String("POST".into())),
                     ("keepalive".to_string(), Value::Bool(true)),
@@ -1177,8 +1189,9 @@ impl ScriptRuntime {
                 {
                     init.push(("body".to_string(), body.clone()));
                 }
+                // the engine's own fetch, whatever the page has put in its place
                 let sent =
-                    self.call_function(fetch, Value::Undefined, vec![first, plain_object(init)])?;
+                    self.call_builtin(Rc::new(Builtin::Fetch), vec![url, plain_object(init)])?;
                 if let Value::Promise(sent) = sent {
                     sent.borrow_mut().handled = true;
                 }

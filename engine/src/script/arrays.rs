@@ -3152,9 +3152,9 @@ mod tests {
                 for (let i = 0; i < 50000; i++) grown[i * 60 + 1] = i;
                 if (grown.length !== 3000001 || grown[3000000] !== "last" || grown[61] !== 1 || grown[9] !== "nine"
                     || grown.name !== "named" || Object.keys(grown).length !== 50002) throw new Error("grown");
-                closed = Object.preventExtensions(new Array(100000));
-                closed[5] = 1;
-                if (5 in closed) throw new Error("closed");
+                shut = Object.preventExtensions(new Array(100000));
+                shut[5] = 1;
+                if (5 in shut) throw new Error("shut");
                 "#,
             )
             .unwrap();
@@ -3164,7 +3164,7 @@ mod tests {
         };
         assert_eq!(sparse("filled"), None);
         assert_eq!(sparse("grown"), Some(None));
-        assert_eq!(sparse("closed"), Some(Some(100000)));
+        assert_eq!(sparse("shut"), Some(Some(100000)));
     }
 
     #[test]

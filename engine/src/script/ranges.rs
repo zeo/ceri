@@ -6,7 +6,7 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_obj
 use super::operations::is_primitive;
 use super::realm::{Builder, Native};
 use super::*;
-use crate::dom::{Boundary, LiveRange, SharedRange};
+use crate::dom::{Boundary, LiveRange, NodeKind, SharedRange};
 use std::cmp::Ordering as BoundaryOrder;
 
 #[derive(Clone, Copy, Debug)]
@@ -447,14 +447,16 @@ impl ScriptRuntime {
 
     // doctypes and attributes are nodes that no boundary can be in
     fn is_boundless_node(&self, value: &Value) -> bool {
+        if let Value::Element(handle) = value {
+            let document = self.document.borrow();
+            return matches!(document.kind(handle.id), Some(NodeKind::Doctype(_)));
+        }
         let Value::Object(object) = value else {
             return false;
         };
         let prototype = object.borrow().prototype.clone();
         prototype.is_some_and(|prototype| {
-            ["DocumentType", "Attr"]
-                .iter()
-                .any(|name| ObjectHandle::ptr_eq(&prototype, &self.intrinsics.hosts[*name]))
+            ObjectHandle::ptr_eq(&prototype, &self.intrinsics.hosts["Attr"])
         })
     }
 
@@ -1135,7 +1137,21 @@ impl ScriptRuntime {
         this: Value,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
-        let (name, _) = *member.entry;
+        let (name, kind) = *member.entry;
+        if let Method(needs) = kind
+            && arguments.len() < needs as usize
+        {
+            let holds = |members: &[(&str, Kind)]| {
+                (members.iter()).any(|entry| std::ptr::eq(entry, member.entry))
+            };
+            let interface = if holds(SELECTION_MEMBERS) {
+                "Selection"
+            } else {
+                "Range"
+            };
+            let failed = format!("Failed to execute '{name}' on '{interface}'");
+            return Err(self.too_few_arguments(&failed, needs as usize, arguments.len()));
+        }
         if ABSTRACT_MEMBERS
             .iter()
             .any(|entry| std::ptr::eq(entry, member.entry))

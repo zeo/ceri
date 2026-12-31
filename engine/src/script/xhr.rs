@@ -506,9 +506,19 @@ impl ScriptRuntime {
         let state = |runtime: &Self| runtime.xhr[&id].ready_state;
         Ok(match member {
             XhrMember::Open => {
+                if arguments.len() < 2 {
+                    let failed = "Failed to execute 'open' on 'XMLHttpRequest'";
+                    return Err(self.too_few_arguments(failed, 2, arguments.len()));
+                }
                 let method = self.coerce_string(first)?;
                 let url =
                     self.coerce_string(arguments.get(1).cloned().unwrap_or(Value::Undefined))?;
+                if method.is_empty() || !method.bytes().all(crate::navigation::is_http_token_byte) {
+                    return Err(self.xhr_failure(
+                        "SyntaxError",
+                        &format!("Failed to execute 'open' on 'XMLHttpRequest': '{method}' is not a valid HTTP method."),
+                    ));
+                }
                 let asynchronous = arguments.get(2).is_none_or(Value::truthy);
                 let upper = method.to_ascii_uppercase();
                 if matches!(upper.as_str(), "CONNECT" | "TRACE" | "TRACK") {
@@ -537,14 +547,29 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             XhrMember::SetRequestHeader => {
+                let failed = "Failed to execute 'setRequestHeader' on 'XMLHttpRequest'";
+                if arguments.len() < 2 {
+                    return Err(self.too_few_arguments(failed, 2, arguments.len()));
+                }
                 let name = self.coerce_string(first)?;
-                let value =
-                    self.coerce_string(arguments.get(1).cloned().unwrap_or(Value::Undefined))?;
+                let value = self.coerce_string(arguments[1].clone())?;
                 let xhr = &self.xhr[&id];
                 if xhr.ready_state != 1 || xhr.sending {
                     return Err(
                         self.xhr_failure("InvalidStateError", "The object's state must be OPENED.")
                     );
+                }
+                if name.is_empty() || !name.bytes().all(crate::navigation::is_http_token_byte) {
+                    return Err(self.xhr_failure(
+                        "SyntaxError",
+                        &format!("{failed}: '{name}' is not a valid HTTP header field name."),
+                    ));
+                }
+                if value.contains(['\r', '\n', '\0']) {
+                    return Err(self.xhr_failure(
+                        "SyntaxError",
+                        &format!("{failed}: '{value}' is not a valid HTTP header field value."),
+                    ));
                 }
                 let xhr = self.xhr.get_mut(&id).expect("checked by this_xhr");
                 let value = value.trim().to_string();

@@ -246,9 +246,14 @@ pub(super) enum Native {
     NavigatorGetter(&'static str),
     // reads one property the window answers without storing it
     WindowGetter(Rc<str>),
+    WindowSetter(Rc<str>),
     // reads one property of an object of the named host interface, for the accessor that
     // interface's prototype has for it
     HostGetter(&'static str, &'static str),
+    RecordGetter(&'static str, &'static str),
+    KeptGetter(&'static str),
+    Trusted(super::trusted_types::TrustedMember),
+    TouchListItem,
     HostSetter(&'static str, &'static str),
     // read and write one on* handler attribute of the named interface
     HandlerGetter(&'static str, &'static str),
@@ -305,6 +310,9 @@ pub(super) enum Native {
     DialogClose(crate::dom::NodeId),
     // a popover's or details element's queued toggle event
     Toggle(crate::dom::NodeId),
+    FieldSelected(crate::dom::NodeId),
+    RejectionHandled,
+    SmilFrame,
     // the old and new urls of a fragment navigation, for its hashchange event
     HashChange(Box<(String, String)>),
     // a media element's source selection and its events, for one run of its load algorithm
@@ -484,6 +492,7 @@ const NAVIGATOR_GETTERS: &[&str] = &[
     "pdfViewerEnabled",
     "maxTouchPoints",
     "hardwareConcurrency",
+    "doNotTrack",
     "clipboard",
     "connection",
     #[cfg(feature = "webgpu")]
@@ -558,6 +567,7 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
         ],
     ),
     ("NodeList", &["length"]),
+    ("FileList", &["length"]),
     ("DOMTokenList", &["length", "value"]),
     ("DOMException", &["code", "name", "message"]),
     ("History", &["length", "state"]),
@@ -601,6 +611,39 @@ const HOST_GETTERS: &[(&str, &[&str])] = &[
             "attributeName",
             "attributeNamespace",
             "oldValue",
+        ],
+    ),
+];
+
+// interfaces that are no more than their attributes
+const RECORDS: &[(&str, &[&str])] = &[
+    (
+        "TextMetrics",
+        &[
+            "width",
+            "actualBoundingBoxLeft",
+            "actualBoundingBoxRight",
+            "fontBoundingBoxAscent",
+            "fontBoundingBoxDescent",
+            "actualBoundingBoxAscent",
+            "actualBoundingBoxDescent",
+            "emHeightAscent",
+            "emHeightDescent",
+            "hangingBaseline",
+            "alphabeticBaseline",
+            "ideographicBaseline",
+        ],
+    ),
+    ("IdleDeadline", &["didTimeout"]),
+    ("Lock", &["name", "mode"]),
+    ("ResizeObserverSize", &["inlineSize", "blockSize"]),
+    (
+        "VideoPlaybackQuality",
+        &[
+            "creationTime",
+            "totalVideoFrames",
+            "droppedVideoFrames",
+            "corruptedVideoFrames",
         ],
     ),
 ];
@@ -782,7 +825,9 @@ const HOST_METHODS: &[(&str, &[(&str, u32)])] = &[
             ("entries", 0),
         ],
     ),
+    ("FileList", &[("item", 1)]),
     ("HTMLCollection", &[("item", 1), ("namedItem", 1)]),
+    ("HTMLAllCollection", &[("item", 0), ("namedItem", 1)]),
     ("HTMLFormControlsCollection", &[("namedItem", 1)]),
     ("HTMLOptionsCollection", &[("add", 1), ("remove", 1)]),
     (
@@ -909,6 +954,53 @@ pub(super) const WINDOW_MEMBERS: &[&str] = &[
     "webkitRequestAnimationFrame",
 ];
 
+// the members of a window that nothing can be written to; a write to any other it does not act on
+// puts the value in the member's place
+pub(super) fn is_read_only_window_member(name: &str) -> bool {
+    matches!(
+        name,
+        "window"
+            | "document"
+            | "customElements"
+            | "history"
+            | "closed"
+            | "top"
+            | "frameElement"
+            | "navigator"
+            | "isSecureContext"
+            | "crossOriginIsolated"
+            | "crypto"
+            | "indexedDB"
+            | "localStorage"
+            | "sessionStorage"
+            | "cookieStore"
+            | "caches"
+            | "originAgentCluster"
+            | "trustedTypes"
+    )
+}
+
+// members that hold text, whatever is written to them
+pub(super) fn is_window_text(name: &str) -> bool {
+    matches!(name, "name" | "status")
+}
+
+// lists that hand out what an array's values does when they are walked
+const LISTS: &[&str] = &[
+    "DOMRectList",
+    "DOMTokenList",
+    "FileList",
+    "HTMLAllCollection",
+    "HTMLCollection",
+    "HTMLFormControlsCollection",
+    "HTMLFormElement",
+    "HTMLOptionsCollection",
+    "HTMLSelectElement",
+    "NodeList",
+    "RadioNodeList",
+    "SourceBufferList",
+];
+
 // interfaces whose objects the engine hands out, so instanceof and their toString tags answer
 // as in browsers
 const HOST_INTERFACES: &[&str] = &[
@@ -923,12 +1015,12 @@ const HOST_INTERFACES: &[&str] = &[
     "PerformanceNavigation",
     "Storage",
     "DOMImplementation",
-    "DocumentType",
     "NamedNodeMap",
     "DOMTokenList",
     "NodeList",
     "RadioNodeList",
     "HTMLCollection",
+    "HTMLAllCollection",
     "HTMLFormControlsCollection",
     "HTMLOptionsCollection",
     "DOMRectList",
@@ -942,6 +1034,8 @@ const HOST_INTERFACES: &[&str] = &[
     "TextMetrics",
     "IdleDeadline",
     "Lock",
+    "ResizeObserverSize",
+    "VideoPlaybackQuality",
     "CanvasRenderingContext2D",
     "OffscreenCanvasRenderingContext2D",
     "ElementInternals",
@@ -1852,9 +1946,13 @@ fn init_errors_and_primitives(
         &error,
         "captureStackTrace",
         Native::ErrorCaptureStackTrace,
-        1,
+        2,
     );
     build.method(&error, "isError", Native::ErrorIsError, 1);
+    error.borrow_mut().define(
+        "stackTraceLimit".to_string(),
+        Property::data(Value::Number(super::debugger::STACK_FRAMES as f64)),
+    );
     globals.push(("Error", Value::Object(error.clone())));
     let mut error_prototypes = Vec::new();
     for kind in [
@@ -2182,6 +2280,12 @@ fn init_iterators_arrays_generators(
         },
     );
 
+    build.method(
+        &async_iterator_prototype,
+        symbol_key!(asyncDispose),
+        Native::Helper(super::iterator_helpers::HelperMember::AsyncDispose),
+        0,
+    );
     let async_generator_prototype = plain(&async_iterator_prototype);
     build.method(
         &async_generator_prototype,
@@ -2367,10 +2471,10 @@ fn init_promise_regexp_builtins(
     );
     build.method(&regexp, "escape", Native::RegExpEscape, 1);
     for (key, part) in super::regexp::REGEXP_STATICS {
-        let setter = matches!(part, super::regexp::MatchPart::Input)
-            .then_some(Native::RegExp(super::regexp::RegExpMethod::SetInput));
-        let getter = Native::RegExp(super::regexp::RegExpMethod::LastMatch(*part));
-        build.getter(&regexp, key, getter, setter);
+        let of = |method: fn(super::regexp::MatchPart) -> _| Native::RegExp(method(*part));
+        let getter = of(super::regexp::RegExpMethod::LastMatch);
+        let setter = of(super::regexp::RegExpMethod::SetLastMatch);
+        build.getter(&regexp, key, getter, Some(setter));
     }
     let regexp_constructor = regexp.clone();
     globals.push(("RegExp", Value::Object(regexp)));
@@ -3210,6 +3314,8 @@ fn init_intl_and_hosts(
         &hosts["DataTransferItem"],
     );
     hosts.insert("DataTransfer", transfer);
+    let entry = super::transfer::file_entry_prototype(build, object_prototype);
+    hosts.insert(super::transfer::FILE_ENTRY, entry);
     for name in [
         "CanvasRenderingContext2D",
         "OffscreenCanvasRenderingContext2D",
@@ -3218,12 +3324,10 @@ fn init_intl_and_hosts(
     }
     super::internals::define_members(build, &hosts["ElementInternals"], &hosts["CustomStateSet"]);
     super::svg_dom::define_members(build, &hosts);
-    build.getter(
-        &hosts["HTMLCollection"],
-        "length",
-        Native::HtmlCollectionLength,
-        None,
-    );
+    for interface in ["HTMLCollection", "HTMLAllCollection"] {
+        let length = Native::HtmlCollectionLength;
+        build.getter(&hosts[interface], "length", length, None);
+    }
     for (interface, name) in [
         ("HTMLOptionsCollection", "length"),
         ("HTMLOptionsCollection", "selectedIndex"),
@@ -3342,6 +3446,15 @@ fn init_intl_and_hosts(
             );
         }
     }
+    for (interface, names) in RECORDS {
+        super::records::define_attributes(build, &hosts[interface], interface, names);
+    }
+    build.method(
+        &hosts["IdleDeadline"],
+        "timeRemaining",
+        Native::Window(super::geometry::WindowMethod::IdleTimeRemaining),
+        0,
+    );
     build.method(
         &hosts["CaretPosition"],
         "getClientRect",
@@ -3407,6 +3520,7 @@ fn init_intl_and_hosts(
             None,
         );
     }
+    super::trusted_types::create(build, object_prototype, &mut hosts, globals);
     let perf_observers = super::perf_observers::create(build, object_prototype, globals);
     let segmenters = super::segmenter::create(build, object_prototype, iterator_prototype, &intl);
     let locales = super::locale::create(build, object_prototype, &intl);
@@ -3694,6 +3808,17 @@ fn create_intrinsics_inner(
         &intl.hosts,
         &mut globals,
     );
+    // names some interfaces also go by, from when they were webkit's own
+    for (old, name) in [
+        ("WebKitCSSMatrix", "DOMMatrix"),
+        ("WebKitMutationObserver", "MutationObserver"),
+        ("webkitMediaStream", "MediaStream"),
+        ("webkitURL", "URL"),
+    ] {
+        if let Some((_, interface)) = globals.iter().find(|(held, _)| *held == name) {
+            globals.push((old, interface.clone()));
+        }
+    }
     for (name, value) in &globals {
         let Value::Object(constructor) = value else {
             continue;
@@ -3705,6 +3830,20 @@ fn create_intrinsics_inner(
             Some(Slot::Data(Value::Object(prototype))) => prototype.clone(),
             _ => continue,
         };
+        let walks_as_array = matches!(
+            prototype.borrow().slot_ref(symbol_key!(iterator)),
+            Some(Slot::Data(Value::Object(walk)))
+                if matches!(&walk.borrow().class, ObjectClass::Native(native)
+                    if matches!(**native, Native::ArrayValues))
+        );
+        if walks_as_array || LISTS.contains(name) {
+            let values = iter_arr.array_values.clone();
+            build.value(&prototype, symbol_key!(iterator), values);
+        }
+        let tag = prototype.borrow().get(symbol_key!(toStringTag)).cloned();
+        if let Some(tag) = tag {
+            build.value(&prototype, symbol_key!(toStringTag), tag);
+        }
         prototype.borrow_mut().expose_members(&["constructor"]);
         constructor
             .borrow_mut()
@@ -4276,7 +4415,8 @@ impl ScriptRuntime {
 
     pub(super) fn belongs_to(&self, value: &Value, interface: &str) -> bool {
         // an element collection is the same kind of value as a node list
-        let mut belongs = interface == "HTMLCollection" && matches!(value, Value::NodeList(_));
+        let mut belongs = matches!(interface, "HTMLCollection" | "HTMLAllCollection")
+            && matches!(value, Value::NodeList(_));
         let mut prototype = self.prototype_of(value);
         while let Some(current) = prototype.filter(|_| !belongs) {
             belongs = self.is_any_realms(&current, |realm| realm.hosts.get(interface));
@@ -4487,7 +4627,8 @@ impl ScriptRuntime {
                         ..
                     }) => matches!(
                         (key, value),
-                        ("document", Value::Document)
+                        ("window", Value::Window)
+                            | ("document", Value::Document)
                             | ("navigator", Value::Navigator)
                             | ("crypto", Value::Crypto)
                             | ("location", Value::Location(_))
@@ -4514,11 +4655,14 @@ impl ScriptRuntime {
                     &format!("get {key}"),
                     0,
                 );
+                let setter = (!is_read_only_window_member(key)).then(|| {
+                    self.native_function(Native::WindowSetter(key.into()), &format!("set {key}"), 1)
+                });
                 Some(Property {
-                    slot: Slot::accessor(Some(getter), None),
+                    slot: Slot::accessor(Some(getter), setter),
                     enumerable: true,
                     writable: false,
-                    configurable: true,
+                    configurable: !matches!(key, "window" | "document" | "location" | "top"),
                 })
             }
             Value::Storage(_) => self
@@ -4575,7 +4719,14 @@ impl ScriptRuntime {
                         &format!("get {key}"),
                         0,
                     );
-                    Slot::accessor(Some(getter), None)
+                    let setter = (*name != "origin").then(|| {
+                        self.native_function(
+                            Native::HostSetter("Location", name),
+                            &format!("set {key}"),
+                            1,
+                        )
+                    });
+                    Slot::accessor(Some(getter), setter)
                 };
                 Some(Property {
                     slot,
@@ -5441,11 +5592,20 @@ impl ScriptRuntime {
                 _ => Err(self.type_error("Illegal invocation")),
             },
             Native::WindowGetter(name) => self.own_window_value(name),
+            Native::WindowSetter(name) => {
+                let value = arguments.into_iter().next().unwrap_or(Value::Undefined);
+                self.window_set(name, value, false)?;
+                Ok(Value::Undefined)
+            }
             Native::NavigatorGetter(name) => match this {
                 Value::Navigator => Ok(self.member_navigator(name).unwrap_or(Value::Undefined)),
                 _ => Err(self.type_error("Illegal invocation")),
             },
             Native::HostGetter(interface, name) => self.host_member(&this, interface, name),
+            Native::RecordGetter(interface, name) => self.record_attribute(&this, interface, name),
+            Native::Trusted(member) => self.call_trusted(*member, &this, &arguments),
+            Native::KeptGetter(name) => self.kept_attribute(&this, name),
+            Native::TouchListItem => self.touch_list_item(&this, &arguments),
             Native::HostSetter(interface, name) => {
                 if !self.belongs_to(&this, interface) {
                     return Err(self.type_error("Illegal invocation"));
@@ -5678,6 +5838,11 @@ impl ScriptRuntime {
             Native::Headers(member) => self.call_headers(*member, this, arguments),
             Native::DialogClose(node) => self.deliver_dialog_close(*node),
             Native::Toggle(node) => self.deliver_toggle(*node),
+            Native::FieldSelected(node) => self.deliver_field_selection(*node),
+            Native::SmilFrame => self.step_smil(),
+            Native::RejectionHandled => {
+                self.deliver_rejection_handled(&argument(&arguments, 0))
+            }
             Native::HashChange(change) => self.deliver_hashchange(change),
             Native::MediaLoad(node, generation) => self.deliver_media_load(*node, *generation),
             Native::TrackLoad(node) => self.deliver_track_load(*node),
@@ -7676,6 +7841,9 @@ impl ScriptRuntime {
             // global code with only its own directive deciding strictness
             Native::Eval => match first {
                 Value::String(source) => self.evaluate_indirect(&source),
+                script if let Some(source) = Self::trusted_text(&script, "TrustedScript") => {
+                    self.evaluate_indirect(&source)
+                }
                 other => Ok(other),
             },
             Native::EncodeUri(component) => {
@@ -8625,31 +8793,49 @@ fn number_to_radix(value: f64, radix: u32) -> String {
     }
     let negative = value < 0.0;
     let value = value.abs();
+    let base = f64::from(radix);
+    let digit_of = |digit: u32| std::char::from_digit(digit, radix).expect("digit in radix");
     let mut integer = value.trunc();
     let mut fraction = value - integer;
-    let mut digits = Vec::new();
-    while integer >= 1.0 {
-        let digit = (integer % f64::from(radix)) as u32;
-        digits.push(std::char::from_digit(digit, radix).expect("digit in radix"));
-        integer = (integer / f64::from(radix)).trunc();
+    // half the way to the next double: digits past this say nothing about the value
+    let mut delta = (0.5 * (value.next_up() - value)).max(f64::from_bits(1));
+    let mut places: Vec<u32> = Vec::new();
+    while fraction >= delta {
+        fraction *= base;
+        delta *= base;
+        let digit = fraction as u32;
+        places.push(digit);
+        fraction -= f64::from(digit);
+        if (fraction > 0.5 || fraction == 0.5 && digit % 2 == 1) && fraction + delta > 1.0 {
+            while places.last().is_some_and(|&digit| digit + 1 == radix) {
+                places.pop();
+            }
+            match places.last_mut() {
+                Some(digit) => *digit += 1,
+                None => integer += 1.0,
+            }
+            break;
+        }
     }
-    if digits.is_empty() {
+    let mut digits = Vec::new();
+    // past the precision of a double the low digits are unknown, and zero, as v8 writes them
+    while integer >= 9_007_199_254_740_992.0 * base {
+        integer /= base;
         digits.push('0');
+    }
+    loop {
+        let rest = integer % base;
+        digits.push(digit_of(rest as u32));
+        integer = (integer - rest) / base;
+        if integer <= 0.0 {
+            break;
+        }
     }
     digits.reverse();
     let mut text: String = digits.into_iter().collect();
-    if fraction > 0.0 {
+    if !places.is_empty() {
         text.push('.');
-        // enough digits to distinguish the value at double precision
-        let mut emitted = 0;
-        let precision = (52.0 / f64::from(radix).log2()).ceil() as usize + 1;
-        while fraction > 0.0 && emitted < precision {
-            fraction *= f64::from(radix);
-            let digit = fraction.trunc() as u32;
-            text.push(std::char::from_digit(digit, radix).expect("digit in radix"));
-            fraction -= f64::from(digit);
-            emitted += 1;
-        }
+        text.extend(places.into_iter().map(digit_of));
     }
     if negative {
         text.insert(0, '-');

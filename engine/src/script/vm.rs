@@ -757,6 +757,8 @@ fn fast_compare(op: super::ast::BinaryOperator, left: &Value, right: &Value) -> 
             B::StrictNotEqual => Some(!values_equal(left, right)),
             B::Equal | B::NotEqual => {
                 let eq = match (left, right) {
+                    // one of them equals undefined
+                    (Value::NodeList(_), _) | (_, Value::NodeList(_)) => return None,
                     (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => true,
                     (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => {
                         false
@@ -10047,6 +10049,11 @@ impl ScriptRuntime {
                 }
                 match arguments.into_iter().next() {
                     Some(Value::String(source)) => self.direct_eval(&source),
+                    Some(script)
+                        if let Some(source) = Self::trusted_text(&script, "TrustedScript") =>
+                    {
+                        self.direct_eval(&source)
+                    }
                     first => {
                         self.vm_stack.push(first.unwrap_or(Value::Undefined));
                         Ok(None)
@@ -11439,6 +11446,11 @@ impl ScriptRuntime {
             if direct {
                 return match arguments.into_iter().next() {
                     Some(Value::String(source)) => self.direct_eval(&source),
+                    Some(script)
+                        if let Some(source) = Self::trusted_text(&script, "TrustedScript") =>
+                    {
+                        self.direct_eval(&source)
+                    }
                     first => {
                         self.vm_stack.push(first.unwrap_or(Value::Undefined));
                         Ok(None)

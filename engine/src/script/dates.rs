@@ -423,126 +423,233 @@ fn parse_iso(text: &str, local_offset: &dyn Fn(f64) -> f64) -> Option<f64> {
     Some(time_clip(utc))
 }
 
-fn month_index(word: &str) -> Option<f64> {
-    let lower = word.to_ascii_lowercase();
-    MONTHS
-        .iter()
-        .position(|name| lower.starts_with(&name.to_ascii_lowercase()))
-        .filter(|_| lower.len() >= 3)
-        .map(|index| index as f64)
+// the pieces a loosely written date falls into
+#[derive(Clone, Copy, PartialEq)]
+enum DatePiece {
+    // a number and how many digits it was written with
+    Number(f64, usize),
+    Month(f64),
+    Zone(f64),
+    // the hours to add for the half of the day
+    Half(f64),
+    Word,
+    Space,
+    Symbol(char),
 }
 
-// the looser formats other engines accept: "Jan 15 2024 10:00:00 GMT+0100", "15 January
-// 2024", "January 15, 2024 10:00 PM", "1/15/2024" and the toString and toUTCString outputs
-fn parse_legacy(text: &str, local_offset: &dyn Fn(f64) -> f64) -> f64 {
-    let mut year: Option<f64> = None;
-    let mut month: Option<f64> = None;
-    let mut date: Option<f64> = None;
-    let mut time: Option<(f64, f64, f64)> = None;
-    let mut offset: Option<f64> = None;
-    let mut meridiem: Option<bool> = None;
-    let cleaned: String = text
-        .chars()
-        .map(|character| if character == ',' { ' ' } else { character })
-        .collect();
-    // drop a parenthesized zone name such as "(Central European Standard Time)"
-    let cleaned = match cleaned.find('(') {
-        Some(start) => cleaned[..start].to_string(),
-        None => cleaned,
-    };
-    for token in cleaned.split_whitespace() {
-        let upper = token.to_ascii_uppercase();
-        if upper == "AM" || upper == "PM" {
-            meridiem = Some(upper == "PM");
-        } else if upper == "Z" || upper == "UTC" || upper == "GMT" || upper == "UT" {
-            offset = Some(0.0);
-        } else if let Some(rest) = upper
-            .strip_prefix("GMT")
-            .or_else(|| upper.strip_prefix("UTC"))
-        {
-            let sign = if rest.starts_with('-') { -1.0 } else { 1.0 };
-            let numbers: String = rest.chars().filter(char::is_ascii_digit).collect();
-            if numbers.len() == 4 {
-                let value: f64 = numbers.parse().unwrap_or(0.0);
-                offset = Some(sign * ((value / 100.0).floor() * 60.0 + value % 100.0));
-            } else if !numbers.is_empty() {
-                offset = Some(sign * numbers.parse::<f64>().unwrap_or(0.0) * 60.0);
-            }
-        } else if (token.starts_with('+') || token.starts_with('-'))
-            && token.len() == 5
-            && token[1..].bytes().all(|byte| byte.is_ascii_digit())
-        {
-            let sign = if token.starts_with('-') { -1.0 } else { 1.0 };
-            let value: f64 = token[1..].parse().unwrap_or(0.0);
-            offset = Some(sign * ((value / 100.0).floor() * 60.0 + value % 100.0));
-        } else if token.contains(':') {
-            let mut fields = token.split(':').map(|field| field.parse::<f64>().ok());
-            let hours = fields.next().flatten();
-            let minutes = fields.next().flatten();
-            let seconds = fields.next().flatten().unwrap_or(0.0);
-            match (hours, minutes) {
-                (Some(hours), Some(minutes)) => time = Some((hours, minutes, seconds)),
-                _ => return f64::NAN,
-            }
-        } else if token.contains('/') {
-            let fields: Vec<Option<f64>> = token
-                .split('/')
-                .map(|field| field.parse::<f64>().ok())
-                .collect();
-            match fields.as_slice() {
-                [Some(m), Some(d), Some(y)] => {
-                    month = Some(m - 1.0);
-                    date = Some(*d);
-                    year = Some(if *y < 100.0 { y + 1900.0 } else { *y });
-                }
-                [Some(m), Some(d)] => {
-                    month = Some(m - 1.0);
-                    date = Some(*d);
-                }
-                _ => return f64::NAN,
-            }
-        } else if let Some(index) = month_index(token) {
-            month = Some(index);
-        } else if token.bytes().all(|byte| byte.is_ascii_digit()) {
-            let value: f64 = token.parse().unwrap_or(f64::NAN);
-            if date.is_none() && value <= 31.0 && token.len() <= 2 {
-                date = Some(value);
-            } else if year.is_none() {
-                year = Some(if token.len() <= 2 {
-                    value + if value < 50.0 { 2000.0 } else { 1900.0 }
-                } else {
-                    value
-                });
-            } else {
-                return f64::NAN;
-            }
-        } else if WEEKDAYS
-            .iter()
-            .any(|name| upper.starts_with(&name.to_ascii_uppercase()))
-        {
-            continue;
+const ZONES: [(&str, f64); 12] = [
+    ("ut", 0.0),
+    ("utc", 0.0),
+    ("gmt", 0.0),
+    ("z", 0.0),
+    ("est", -5.0),
+    ("edt", -4.0),
+    ("cst", -6.0),
+    ("cdt", -5.0),
+    ("mst", -7.0),
+    ("mdt", -6.0),
+    ("pst", -8.0),
+    ("pdt", -7.0),
+];
+
+fn date_pieces(text: &str) -> Vec<DatePiece> {
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let run = |keep: &dyn Fn(char) -> bool| rest.find(|c| !keep(c)).unwrap_or(rest.len());
+        let (length, piece) = if first.is_ascii_digit() {
+            let length = run(&|c| c.is_ascii_digit());
+            // past nine digits a number is as good as any other that is too large
+            let number = rest[..length].parse::<f64>().unwrap_or(f64::MAX);
+            (length, DatePiece::Number(number, length))
+        } else if first.is_whitespace() {
+            (run(&char::is_whitespace), DatePiece::Space)
+        } else if first == '(' {
+            let mut depth = 0;
+            let end = rest.char_indices().find(|&(_, c)| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth == 0
+            });
+            (end.map_or(rest.len(), |(at, _)| at + 1), DatePiece::Space)
+        } else if first >= 'A' {
+            let length = run(&|c| c >= 'A');
+            let word = rest[..length].to_ascii_lowercase();
+            let month = MONTHS
+                .iter()
+                .position(|name| word.starts_with(&name.to_ascii_lowercase()));
+            let piece = match (month, word.as_str()) {
+                (Some(month), _) => DatePiece::Month(month as f64 + 1.0),
+                (_, "am") => DatePiece::Half(0.0),
+                (_, "pm") => DatePiece::Half(12.0),
+                (_, word) => ZONES
+                    .iter()
+                    .find(|(name, _)| *name == word)
+                    .map_or(DatePiece::Word, |(_, hours)| DatePiece::Zone(*hours)),
+            };
+            (length, piece)
         } else {
-            return f64::NAN;
+            (first.len_utf8(), DatePiece::Symbol(first))
+        };
+        pieces.push(piece);
+        rest = &rest[length..];
+    }
+    pieces
+}
+
+// how v8 reads what is not in the format of the standard, which is what pages were written for:
+// numbers followed by a colon make up the time and any others the day, as year, month and day where
+// the first is no day of a month, and otherwise as month, day and year
+fn parse_legacy(text: &str, local_offset: &dyn Fn(f64) -> f64) -> f64 {
+    loose_date(text, local_offset).unwrap_or(f64::NAN)
+}
+
+fn loose_date(text: &str, local_offset: &dyn Fn(f64) -> f64) -> Option<f64> {
+    let pieces = date_pieces(text);
+    let symbol = |at: usize, wanted: char| pieces.get(at) == Some(&DatePiece::Symbol(wanted));
+    let mut day: Vec<f64> = Vec::new();
+    let mut time: Vec<f64> = Vec::new();
+    let mut month = None;
+    let mut half = None;
+    let mut read_number = false;
+    // the sign, hours and minutes of the zone
+    let (mut sign, mut zone_hours, mut zone_minutes) = (1.0, None, None);
+    let fits_time = |time: &[f64], number: f64| match time.len() {
+        1 | 2 => number < 60.0,
+        3 => number < 1000.0,
+        _ => false,
+    };
+    let mut at = 0;
+    while let Some(&piece) = pieces.get(at) {
+        at += 1;
+        match piece {
+            DatePiece::Number(number, _) => {
+                read_number = true;
+                if symbol(at, ':') {
+                    at += 1;
+                    if symbol(at, ':') {
+                        at += 1;
+                        if !time.is_empty() {
+                            return None;
+                        }
+                        time.extend([number, 0.0]);
+                    } else {
+                        if time.len() == 4 {
+                            return None;
+                        }
+                        time.push(number);
+                        if symbol(at, '.') {
+                            at += 1;
+                        }
+                    }
+                } else if symbol(at, '.') && fits_time(&time, number) {
+                    let Some(&DatePiece::Number(fraction, digits)) = pieces.get(at + 1) else {
+                        return None;
+                    };
+                    at += 2;
+                    let thousandths = (fraction * 10f64.powi(3 - digits as i32)).floor();
+                    time.push(number);
+                    time.resize(3, 0.0);
+                    time.push(thousandths);
+                } else if zone_hours.is_some() && zone_minutes.is_none() && number < 60.0 {
+                    zone_minutes = Some(number);
+                } else if fits_time(&time, number) {
+                    time.push(number);
+                    time.resize(4, 0.0);
+                    if !matches!(
+                        pieces.get(at),
+                        None | Some(DatePiece::Space | DatePiece::Symbol('+' | '-'))
+                    ) && pieces.get(at) != Some(&DatePiece::Zone(0.0))
+                    {
+                        return None;
+                    }
+                } else {
+                    if day.len() == 3 {
+                        return None;
+                    }
+                    day.push(number);
+                    at += usize::from(symbol(at, '-'));
+                }
+            }
+            DatePiece::Half(hours) if !time.is_empty() => half = Some(hours),
+            DatePiece::Month(named) => {
+                month = Some(named);
+                at += usize::from(symbol(at, '-'));
+            }
+            DatePiece::Zone(hours) if read_number => {
+                sign = if hours < 0.0 { -1.0 } else { 1.0 };
+                (zone_hours, zone_minutes) = (Some(hours.abs()), Some(0.0));
+            }
+            DatePiece::Half(_) | DatePiece::Zone(_) | DatePiece::Word => {
+                if read_number || matches!(pieces.get(at), Some(DatePiece::Number(..))) {
+                    return None;
+                }
+            }
+            DatePiece::Symbol(mark @ ('+' | '-'))
+                if !time.is_empty() || (zone_hours, zone_minutes) == (Some(0.0), Some(0.0)) =>
+            {
+                sign = if mark == '-' { -1.0 } else { 1.0 };
+                let (number, digits) = match pieces.get(at) {
+                    Some(&DatePiece::Number(number, digits)) => {
+                        at += 1;
+                        (number, digits)
+                    }
+                    _ => (0.0, 0),
+                };
+                read_number = true;
+                (zone_hours, zone_minutes) = match digits {
+                    _ if symbol(at, ':') => (Some(number), None),
+                    1 | 2 => (Some(number), Some(0.0)),
+                    3 | 4 => (Some((number / 100.0).floor()), Some(number % 100.0)),
+                    _ => return None,
+                };
+            }
+            DatePiece::Symbol('+' | '-' | ')') if read_number => return None,
+            DatePiece::Symbol(_) | DatePiece::Space => {}
         }
     }
-    let (Some(year), Some(month)) = (year, month) else {
-        return f64::NAN;
+    if day.is_empty() {
+        return None;
+    }
+    let is_day = |number: f64| (1.0..=31.0).contains(&number);
+    let given = day.len();
+    day.resize(3, 1.0);
+    let (mut year, month, date) = match month {
+        None if !is_day(day[0]) => (day[0], day[1], day[2]),
+        None => (day[2], day[0], day[1]),
+        Some(month) if given == 1 && is_day(day[0]) => (1.0, month, day[0]),
+        Some(month) if !is_day(day[0]) => (day[0], month, day[1]),
+        Some(month) => (day[1], month, day[0]),
     };
-    let (mut hours, minutes, seconds) = time.unwrap_or((0.0, 0.0, 0.0));
-    match meridiem {
-        Some(true) if hours < 12.0 => hours += 12.0,
-        Some(false) if hours == 12.0 => hours = 0.0,
-        _ => {}
+    if year < 50.0 {
+        year += 2000.0;
+    } else if year < 100.0 {
+        year += 1900.0;
+    }
+    if !(1.0..=12.0).contains(&month) || !is_day(date) || year > 1e9 {
+        return None;
+    }
+    time.resize(4, 0.0);
+    let [mut hours, minutes, seconds, thousandths] = time[..] else {
+        return None;
+    };
+    if let Some(half) = half {
+        if !(0.0..=12.0).contains(&hours) {
+            return None;
+        }
+        hours = hours % 12.0 + half;
+    }
+    let in_day = hours < 24.0 && minutes < 60.0 && seconds < 60.0 && thousandths < 1000.0;
+    if !in_day && (hours, minutes, seconds, thousandths) != (24.0, 0.0, 0.0, 0.0) {
+        return None;
     }
     let local = make_date(
-        make_day(year, month, date.unwrap_or(1.0)),
-        make_time(hours, minutes, seconds, 0.0),
+        make_day(year, month - 1.0, date),
+        make_time(hours, minutes, seconds, thousandths),
     );
-    let utc = match offset {
-        Some(offset) => local - offset * 60_000.0,
+    Some(time_clip(match zone_hours {
+        Some(zone) => local - sign * (zone * 60.0 + zone_minutes.unwrap_or(0.0)) * 60_000.0,
         None => local - local_offset(local),
-    };
-    time_clip(utc)
+    }))
 }
 
 fn argument(arguments: &[Value], index: usize) -> Value {
@@ -1149,5 +1256,112 @@ mod tests {
             utc_string(1_705_314_600_000.0),
             "Mon, 15 Jan 2024 10:30:00 GMT"
         );
+    }
+
+    #[test]
+    fn loosely_written_dates_read_as_in_browsers() {
+        let utc = |_: f64| 0.0;
+        for (text, expected) in [
+            ("2020/1/5", Some(1578182400000.0)),
+            ("2020/01/05", Some(1578182400000.0)),
+            ("2020/1/5 10:00", Some(1578218400000.0)),
+            ("2020/1/5 10:00:30", Some(1578218430000.0)),
+            ("2020-1-5", Some(1578182400000.0)),
+            ("2020-1-5 9:5", Some(1578215100000.0)),
+            ("2020.1.5", Some(1578182400000.0)),
+            ("1/5/2020", Some(1578182400000.0)),
+            ("1/5/20", Some(1578182400000.0)),
+            ("1/5/70", Some(345600000.0)),
+            ("13/5/2020", None),
+            ("1/5", Some(978652800000.0)),
+            ("5 Jan", Some(978652800000.0)),
+            ("Jan 5", Some(978652800000.0)),
+            ("Jan 5 2020", Some(1578182400000.0)),
+            ("5 Jan 2020", Some(1578182400000.0)),
+            ("2020 Jan 5", Some(1578182400000.0)),
+            ("Jan 2020", Some(1577836800000.0)),
+            ("January 2020", Some(1577836800000.0)),
+            ("5-Jan-2020", Some(1578182400000.0)),
+            ("5-Jan-20", Some(1578182400000.0)),
+            ("Jan-05-2020", Some(1578182400000.0)),
+            ("20200105", None),
+            ("1/5/2020 10:00 PM", Some(1578261600000.0)),
+            ("1/5/2020 10:00PM", None),
+            ("1/5/2020 12:00 AM", Some(1578182400000.0)),
+            ("1/5/2020 13:00 PM", None),
+            ("1/5/2020 10 PM", None),
+            ("10:00 1/5/2020", Some(1578218400000.0)),
+            ("2020/1/5 24:00", Some(1578268800000.0)),
+            ("2020/1/5 24:01", None),
+            ("2020/1/5 10:60", None),
+            ("2020/1/5 10:00:00.5", Some(1578218400500.0)),
+            ("2020/1/5 10:00:00.1234", Some(1578218400123.0)),
+            ("2020/1/5 10:00 GMT", Some(1578218400000.0)),
+            ("2020/1/5 10:00 UTC+2", Some(1578211200000.0)),
+            ("2020/1/5 10:00 GMT+0200", Some(1578211200000.0)),
+            ("2020/1/5 10:00 +0200", Some(1578211200000.0)),
+            ("2020/1/5 10:00 +02:00", Some(1578211200000.0)),
+            ("2020/1/5 10:00 -0530", Some(1578238200000.0)),
+            ("2020/1/5 10:00 EST", Some(1578236400000.0)),
+            ("2020/1/5 10:00 PDT", Some(1578243600000.0)),
+            ("2020/1/5 10:00 CET", None),
+            ("2020/1/5 10:00Z", Some(1578218400000.0)),
+            (
+                "Sun Jan 05 2020 10:00:00 GMT+0200 (Eastern European Standard Time)",
+                Some(1578211200000.0),
+            ),
+            ("Sunday, January 5, 2020 10:00:00", Some(1578218400000.0)),
+            ("Sun, 05 Jan 2020 10:00:00 GMT", Some(1578218400000.0)),
+            ("foo 1/5/2020", Some(1578182400000.0)),
+            ("1/5/2020 foo", None),
+            ("foo", None),
+            ("", None),
+            ("2020", Some(1577836800000.0)),
+            ("2020-01", Some(1577836800000.0)),
+            ("2020-01-05T10:00", Some(1578218400000.0)),
+            ("2020-01-05T10:00:00+0200", Some(1578211200000.0)),
+            ("2020-01-05T10:00:00 +0200", None),
+            ("2020-01-05T1:00", None),
+            ("2020-01-05 10:00:00", Some(1578218400000.0)),
+            ("2020-01-05 1:00", Some(1578186000000.0)),
+            ("2020-02-30", Some(1583020800000.0)),
+            ("2020/2/30", Some(1583020800000.0)),
+            ("2020/2/32", None),
+            ("0", Some(946684800000.0)),
+            ("1", Some(978307200000.0)),
+            ("12", Some(1007164800000.0)),
+            ("13", None),
+            ("32", Some(1956528000000.0)),
+            ("99", Some(915148800000.0)),
+            ("100", Some(-59011459200000.0)),
+            ("-1", Some(978307200000.0)),
+            ("2020-", Some(1577836800000.0)),
+            ("1/2/3/4", None),
+            ("1 2 3", Some(1041465600000.0)),
+            ("Mon 5", Some(988675200000.0)),
+            ("(x) 1/5/2020", Some(1578182400000.0)),
+            ("1/5/2020 (x", Some(1578182400000.0)),
+            ("1/5/2020)", None),
+            ("5th January 2020", None),
+            ("January 5th, 2020", None),
+            ("Dec 25, 1995", Some(819849600000.0)),
+            ("2020年1月5日", None),
+            ("2020/1/5, 10:00:00 AM", Some(1578218400000.0)),
+            ("1.5.2020", Some(1578182400000.0)),
+            ("1/5/2020 10:00:00:5", Some(1578218400005.0)),
+            ("T10:00", None),
+            ("10:00", None),
+            ("2020-01-05T10:00:00.123456789Z", Some(1578218400123.0)),
+            ("+2020-01-05", Some(1578182400000.0)),
+            ("1/5/0020", Some(1578182400000.0)),
+            ("Jan 5, 2020, 3:04 pm", Some(1578236640000.0)),
+            ("Sat Aug 09 6 00:12:13 GMT-0500 2008", Some(1155100333000.0)),
+            ("2020-W05", None),
+            ("12:30 PM", None),
+        ] {
+            let read = parse_iso(text, &utc).unwrap_or_else(|| parse_legacy(text, &utc));
+            let read = Some(read).filter(|time| !time.is_nan());
+            assert_eq!(read, expected, "{text}");
+        }
     }
 }

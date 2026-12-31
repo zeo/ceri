@@ -2719,6 +2719,7 @@ impl Tracer {
                 self.trace_element(&canvas.element);
             }
             ObjectClass::Navigation(record) => self.mark_object(record.1.clone()),
+            ObjectClass::Record(record) => self.mark_object(record.1.clone()),
             ObjectClass::Gamepad(record) => record.trace(self),
             ObjectClass::CryptoKey(key) => key.trace(self),
             ObjectClass::MediaMetadata(metadata) => metadata.trace(self),
@@ -3011,6 +3012,7 @@ fn class_has_interior(class: &ObjectClass) -> bool {
             | ObjectClass::Caches(_)
             | ObjectClass::Offscreen(_)
             | ObjectClass::Navigation(_)
+            | ObjectClass::Record(_)
             | ObjectClass::PerfEntries(_)
             | ObjectClass::RuleList(_)
             | ObjectClass::MediaList(_)

@@ -57,6 +57,12 @@ pub(super) fn create(
         symbol_key!(toStringTag).to_string(),
         Property::hidden(Value::String("MessageChannel".into())),
     );
+    super::records::define_attributes(
+        build,
+        &channel_prototype,
+        "MessageChannel",
+        &["port1", "port2"],
+    );
     let channel = build.constructor(
         Native::MessageChannelConstructor,
         "MessageChannel",
@@ -443,21 +449,8 @@ impl ScriptRuntime {
             _ => return Err(self.type_error("MessageChannel needs new")),
         };
         let ports = PortEnd::pair().map(|end| self.adopt_port(end));
-        let channel = new_object(JsObject::with_prototype(
-            Some(channel_prototype),
-            ObjectClass::Ordinary,
-        ));
-        for (name, port) in ["port1", "port2"].into_iter().zip(ports) {
-            channel.borrow_mut().define(
-                name.to_string(),
-                Property {
-                    enumerable: true,
-                    writable: false,
-                    ..Property::data(Value::Object(port))
-                },
-            );
-        }
-        Ok(Value::Object(channel))
+        let ports = ["port1", "port2"].into_iter().zip(ports.map(Value::Object));
+        Ok(self.make_record("MessageChannel", channel_prototype, ports))
     }
 
     pub(super) fn call_port(

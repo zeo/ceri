@@ -3705,7 +3705,8 @@ impl ScriptRuntime {
                 let line = self.canvas_line(context, &text, &fonts);
                 let [left, top, right, bottom] = line.ink(&fonts);
                 let base = line.baseline;
-                let metrics = plain_object(
+                Ok(self.host_record(
+                    "TextMetrics",
                     [
                         ("width", line.run.width),
                         ("actualBoundingBoxLeft", line.align - left),
@@ -3720,9 +3721,8 @@ impl ScriptRuntime {
                         ("alphabeticBaseline", -base),
                         ("ideographicBaseline", -line.descent - base),
                     ]
-                    .map(|(key, value)| (key.to_string(), Value::Number(value.into()))),
-                );
-                Ok(self.host_object(metrics, "TextMetrics"))
+                    .map(|(key, value)| (key, Value::Number(value.into()))),
+                ))
             }
             "clip" => {
                 let even_odd = arguments
@@ -5430,11 +5430,11 @@ mod tests {
         ctx.font='20px Arial';
         const first=ctx.measureText('Test');
         const result=[ctx.measureText('').actualBoundingBoxAscent===0,ctx.measureText('').actualBoundingBoxDescent===0];
-        let top,bottom;
+        let high,bottom;
         for(const baseline of ['top','middle','alphabetic','bottom','hanging','ideographic']){
             ctx.textBaseline=baseline;
             const m=ctx.measureText('Test');
-            if(baseline==='top')top=m.alphabeticBaseline;
+            if(baseline==='top')high=m.alphabeticBaseline;
             if(baseline==='bottom')bottom=m.alphabeticBaseline;
             result.push(Math.abs(m.fontBoundingBoxAscent-first.fontBoundingBoxAscent-m.alphabeticBaseline)<.01);
             result.push(Math.abs(m.actualBoundingBoxDescent-first.actualBoundingBoxDescent+m.alphabeticBaseline)<.01);
@@ -5442,7 +5442,7 @@ mod tests {
         ctx.direction='rtl';
         ctx.textAlign='start';
         const rtl=ctx.measureText('Test');
-        result.push(Math.abs(bottom-top-20)<.01,Math.abs(rtl.actualBoundingBoxLeft-first.actualBoundingBoxLeft-first.width)<.01);
+        result.push(Math.abs(bottom-high-20)<.01,Math.abs(rtl.actualBoundingBoxLeft-first.actualBoundingBoxLeft-first.width)<.01);
         result.every(Boolean)"#).unwrap();
         assert_eq!(got, "true");
     }

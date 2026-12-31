@@ -202,7 +202,7 @@ impl ScriptRuntime {
             return Err(self.type_error("Illegal invocation"));
         }
         match self.listener_target(&this) {
-            Some(target) => Ok(self.event_handler(target, &name[2..])),
+            Some(target) => Ok(self.event_handler(target, super::events::handled_event(name))),
             None if matches!(this, Value::Object(_)) => Err(self.type_error("Illegal invocation")),
             None => self.get_property(&this, name),
         }
@@ -220,7 +220,9 @@ impl ScriptRuntime {
             return Err(self.type_error("Illegal invocation"));
         }
         match self.listener_target(&this) {
-            Some(target) => self.set_event_handler(target, &name[2..], value),
+            Some(target) => {
+                self.set_event_handler(target, super::events::handled_event(name), value)
+            }
             None if matches!(this, Value::Object(_)) => {
                 return Err(self.type_error("Illegal invocation"));
             }

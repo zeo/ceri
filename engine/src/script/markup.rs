@@ -5,6 +5,7 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, Property, new_object};
 use super::operations::is_primitive;
 use super::realm::{Builder, Native};
 use super::*;
+use crate::dom::{Doctype, NodeKind};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MarkupMember {
@@ -16,6 +17,7 @@ pub(super) enum MarkupMember {
     CreateDocument,
     CreateDocumentType,
     HasFeature,
+    ParseUnsafe,
 }
 
 pub(super) fn create(
@@ -104,6 +106,16 @@ impl ScriptRuntime {
                 };
                 Ok(self.node_value(root))
             }
+            MarkupMember::ParseUnsafe => {
+                if arguments.is_empty() {
+                    let failed = "Failed to execute 'parseHTMLUnsafe' on 'Document'";
+                    return Err(self.too_few_arguments(failed, 1, 0));
+                }
+                let source = self.coerce_string(first)?;
+                let root = self.document.borrow_mut().parse_inert_document(&source);
+                self.attach_declared_shadows(root);
+                Ok(self.node_value(root))
+            }
             MarkupMember::SerializeToString => {
                 let node = match first.resolve() {
                     Value::Element(handle) => handle.id,
@@ -159,17 +171,17 @@ impl ScriptRuntime {
                         &qname,
                     )?;
                 }
-                let mut doctype = None;
-                if let Some(given @ Value::Object(_)) = arguments.get(2) {
-                    let mut read = |name| {
-                        let value = self.get_property(given, name)?;
-                        self.coerce_string(value)
-                    };
-                    doctype = Some(super::xml::Doctype {
-                        name: read("name")?,
-                        public: read("publicId")?,
-                        system: read("systemId")?,
-                    });
+                let given = arguments.get(2).unwrap_or(&Value::Null);
+                let doctype = self.node_object_id(given).filter(|&node| {
+                    matches!(
+                        self.document.borrow().kind(node),
+                        Some(NodeKind::Doctype(_))
+                    )
+                });
+                if doctype.is_none() && !matches!(given, Value::Null | Value::Undefined) {
+                    return Err(self.type_error(
+                        "Failed to execute 'createDocument' on 'DOMImplementation': parameter 3 is not of type 'DocumentType'.",
+                    ));
                 }
                 let mime = match ns.as_str() {
                     super::xml::XHTML => "application/xhtml+xml",
@@ -179,10 +191,12 @@ impl ScriptRuntime {
                 let root = self.document.borrow_mut().create_document();
                 let facts = super::xml::XmlDocument {
                     mime: mime.to_string(),
-                    doctype,
                     ..Default::default()
                 };
                 self.xml_documents.insert(root, facts);
+                if let Some(doctype) = doctype {
+                    self.insert_node(root, doctype, None)?;
+                }
                 if !qname.is_empty() {
                     let element = self.create_xml_element(Some(&ns), prefix, local);
                     let placed = self.document.borrow_mut().append_child(root, element);
@@ -214,14 +228,13 @@ impl ScriptRuntime {
                         .cloned()
                         .unwrap_or(Value::String("".into())),
                 )?;
-                let doctype = plain_object([
-                    ("name".to_string(), Value::String(qname.clone().into())),
-                    ("publicId".to_string(), Value::String(public_id.into())),
-                    ("systemId".to_string(), Value::String(system_id.into())),
-                    ("nodeType".to_string(), Value::Number(10.0)),
-                    ("nodeName".to_string(), Value::String(qname.into())),
-                ]);
-                Ok(self.host_object(doctype, "DocumentType"))
+                let doctype = self.document.borrow_mut().create_doctype(Doctype {
+                    name: qname,
+                    public: public_id,
+                    system: system_id,
+                });
+                self.note_created(doctype);
+                Ok(self.node_value(doctype))
             }
             MarkupMember::HasFeature => Ok(Value::Bool(true)),
         }

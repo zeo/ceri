@@ -139,7 +139,7 @@ pub(super) fn number_to_string(value: f64) -> String {
     if value < 0.0 {
         return format!("-{}", number_to_string(-value));
     }
-    let formatted = format!("{value:e}");
+    let formatted = super::numbers::shortest_text(value);
     let (mantissa, exponent) = formatted.split_once('e').expect("exponential form");
     let exponent: i32 = exponent.parse().expect("exponent digits");
     let digits: String = mantissa
@@ -476,7 +476,16 @@ impl ScriptRuntime {
                 format!("{}: {}", error.name, error.message).into()
             })),
             value if is_primitive(value) => Ok(value.clone()),
-            other => Ok(Value::String(other.string_value().into())),
+            other => {
+                let method = self.get_property(other, "toString")?;
+                if is_callable(&method) {
+                    let result = self.call_function(method, value.clone(), Vec::new())?;
+                    if is_primitive(&result) {
+                        return Ok(result);
+                    }
+                }
+                Ok(Value::String(other.string_value().into()))
+            }
         }
     }
 
@@ -913,6 +922,8 @@ impl ScriptRuntime {
         let right = right.resolve_owned();
         Ok(match (&left, &right) {
             (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => true,
+            (Value::Undefined | Value::Null, Value::NodeList(list))
+            | (Value::NodeList(list), Value::Undefined | Value::Null) => list.passes_as_undefined(),
             (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => false,
             (Value::BigInt(a), Value::Number(b)) | (Value::Number(b), Value::BigInt(a)) => {
                 a.compare_f64(*b) == Some(std::cmp::Ordering::Equal)
@@ -2108,7 +2119,12 @@ impl ScriptRuntime {
         Ok(true)
     }
 
-    fn window_set(&mut self, key: &str, value: Value, strict: bool) -> Result<(), ScriptError> {
+    pub(super) fn window_set(
+        &mut self,
+        key: &str,
+        value: Value,
+        strict: bool,
+    ) -> Result<(), ScriptError> {
         if key.starts_with(GLOBAL_LEXICAL_PREFIX) {
             return Ok(());
         }
@@ -4391,6 +4407,22 @@ impl ScriptRuntime {
                 _ => Ok(()),
             };
         }
+        let in_window = self.worker_sender.is_none();
+        if in_window && super::realm::is_read_only_window_member(name) {
+            return match strict {
+                true => Err(self.type_error(format!(
+                    "Cannot set property {name} of #<Window> which has only a getter"
+                ))),
+                false => Ok(()),
+            };
+        }
+        let value = match value {
+            text @ Value::String(_) => text,
+            other if in_window && super::realm::is_window_text(name) => {
+                Value::String(self.coerce_js_str(other)?)
+            }
+            other => other,
+        };
         let existing = self.global.borrow().values.get(name).cloned();
         match existing {
             Some(Value::Uninitialized) => {

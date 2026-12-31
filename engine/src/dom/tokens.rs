@@ -137,9 +137,15 @@ pub(super) enum Token<'a> {
     Start(StartTag<'a>),
     End(Name<'a>),
     // text whose references are still to be decoded, unless it came from a cdata section
-    Text { source: &'a str, cdata: bool },
+    Text {
+        source: &'a str,
+        cdata: bool,
+    },
     Comment(String),
-    Doctype { quirks: bool },
+    Doctype {
+        doctype: super::Doctype,
+        quirks: bool,
+    },
 }
 
 // how the contents of an element that holds text alone are read
@@ -370,7 +376,13 @@ impl<'a> Tokenizer<'a> {
         let close = self.find(cursor.min(self.source.len()), b'>');
         self.at = close + 1;
         self.end_at_most(close);
+        let text = |text: Option<&str>| without_nul(text.unwrap_or_default()).into_owned();
         Token::Doctype {
+            doctype: super::Doctype {
+                name: lowercase(name).into_owned(),
+                public: text(public),
+                system: text(system),
+            },
             quirks: broken
                 || close == self.source.len()
                 || !name.eq_ignore_ascii_case("html")

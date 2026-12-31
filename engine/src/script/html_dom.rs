@@ -3,6 +3,7 @@
 
 use super::interfaces::{Access, Kind, input_type};
 use super::*;
+use crate::dom::NodeKind;
 
 const LARGEST: u32 = i32::MAX as u32;
 
@@ -15,6 +16,8 @@ pub(super) struct HtmlDom {
     references: HashMap<(NodeId, &'static str), Vec<NodeId>>,
     // scripts made by createElement, which count as async until a script says otherwise
     async_scripts: HashSet<NodeId>,
+    // the forms whose entries are being listed
+    pub(super) listing: HashSet<NodeId>,
 }
 
 impl HtmlDom {
@@ -461,9 +464,23 @@ impl ScriptRuntime {
             return Ok(Value::Undefined);
         }
         let is = |names: &[&str]| self.element_named_one_of(handle, names);
+        if matches!(name, "name" | "publicId" | "systemId") {
+            let part = match self.document.borrow().kind(node) {
+                Some(NodeKind::Doctype(doctype)) => Some(match name {
+                    "name" => doctype.name.clone(),
+                    "publicId" => doctype.public.clone(),
+                    _ => doctype.system.clone(),
+                }),
+                _ => None,
+            };
+            return match part {
+                Some(part) => Ok(Value::String(part.into())),
+                None => Err(self.type_error("Illegal invocation")),
+            };
+        }
         Ok(match name {
             "rows" | "tBodies" | "cells" => {
-                Value::NodeList(NodeListData::live(LiveQuery::Table(node, name)))
+                Value::NodeList(self.kept_list(LiveQuery::Table(node, name)))
             }
             "toString" => self.get_property(&Value::Element(handle.clone()), "href")?,
             "getSelection" => Value::Selection(self.selection.clone()),
@@ -472,7 +489,7 @@ impl ScriptRuntime {
                 self.animations_of(Some(node), Some(&subtree))?
             }
             "showPicker" => self.show_input_picker(node)?,
-            "areas" => Value::NodeList(NodeListData::live(LiveQuery::TagName(node, "area".into()))),
+            "areas" => Value::NodeList(self.kept_list(LiveQuery::TagName(node, "area".into()))),
             "insertRow" | "insertCell" => {
                 let index = match first {
                     Value::Undefined => -1,
@@ -679,6 +696,22 @@ impl ScriptRuntime {
                 self.after_insert(node, moved, old_parent, &inserted)?;
                 Value::Undefined
             }
+            "options" => Value::NodeList(self.kept_list(LiveQuery::TagName(node, "option".into()))),
+            "text" => Value::String(self.document.borrow().text_content(node).into()),
+            // relics that do nothing in any browser
+            "captureEvents" | "clear" | "releaseEvents" => Value::Undefined,
+            // a page inside one of another site keeps to the storage it has there
+            "hasStorageAccess" => {
+                let first_party = matches!(self.top_window(), Value::Window);
+                Value::Promise(self.promise_resolve(Value::Bool(first_party))?)
+            }
+            "requestStorageAccess" => Value::Promise(match self.top_window() {
+                Value::Window => self.promise_resolve(Value::Undefined)?,
+                _ => self.rejected_promise_value(dom_exception(
+                    "NotAllowedError",
+                    "requestStorageAccess: Permission denied.",
+                )),
+            }),
             "createAttribute" | "createAttributeNS" => self.create_attribute(name, arguments)?,
             _ => self.attribute_node_member(handle, name, arguments)?,
         })
@@ -721,6 +754,10 @@ impl ScriptRuntime {
                     self.set_element_attribute(handle, name, number);
                 }
             }
+            "text" => {
+                let text = self.coerce_string(value)?;
+                self.replace_element_text_content_at(node, text)?;
+            }
             "async" => {
                 self.html_dom.async_scripts.remove(&node);
                 if value.truthy() {
@@ -758,10 +795,10 @@ impl ScriptRuntime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn seen(body: &str, script: &str) -> String {
+    pub(in crate::script) fn seen(body: &str, script: &str) -> String {
         let page = format!("<html><body>{body}<p id=seen></p></body></html>");
         let document = crate::dom::Document::parse(&page).expect("document should parse");
         let document = Rc::new(RefCell::new(document));
@@ -921,6 +958,344 @@ mod tests {
             ),
             "foo|null|v|d|InUseAttributeError|foo|false|NotFoundError|d|true|false|undefined|d|\
              HierarchyRequestError"
+        );
+    }
+
+    #[test]
+    fn a_document_keeps_its_doctype_as_its_first_node() {
+        assert_eq!(
+            seen(
+                "<div id=d></div>",
+                r#"
+                (globalThis.i = document.implementation, globalThis.h = i.createHTMLDocument("x")).doctype.nodeType,
+                h.firstChild === h.doctype, h.childNodes.length, h.doctype instanceof Node, h.doctype.parentNode === h,
+                h.doctype.name, h.doctype.publicId, h.doctype.nodeValue, h.doctype.nextSibling.nodeName,
+                (globalThis.p = new DOMParser().parseFromString("<!DOCTYPE HTML PUBLIC '-//W3C//DTD HTML 4.01//EN' \"http://a/b\"><p>x", "text/html")).doctype.publicId,
+                p.doctype.systemId, p.doctype.cloneNode().isEqualNode(p.doctype),
+                new DOMParser().parseFromString("<p>x", "text/html").doctype,
+                (globalThis.t = i.createDocumentType("a:b", "c", "d")).nodeName, t.parentNode, t.ownerDocument === document,
+                i.createDocument(null, "r", t).firstChild === t, new XMLSerializer().serializeToString(t),
+                (h.doctype.remove(), h.doctype), h.insertBefore(i.createDocumentType("q", "", ""), h.firstChild).name,
+                fails(() => h.appendChild(i.createDocumentType("q", "", ""))), fails(() => $("d").appendChild(t)),
+                fails(() => i.createDocument(null, "r", {}))
+                "#,
+            ),
+            "10|true|2|true|true|html||null|HTML|-//W3C//DTD HTML 4.01//EN|http://a/b|true|null|a:b|null|true|true|<!DOCTYPE a:b PUBLIC \"c\" \"d\">|null|q|HierarchyRequestError|HierarchyRequestError|TypeError"
+        );
+    }
+
+    #[test]
+    fn a_document_holds_one_element_and_no_text() {
+        assert_eq!(
+            seen(
+                "",
+                r#"
+                fails(() => document.appendChild(document.createElement("b"))),
+                fails(() => document.appendChild(document.createTextNode("b"))),
+                fails(() => document.insertBefore(document.createElement("b"), document.documentElement)),
+                document.appendChild(document.createComment("c")).data,
+                (globalThis.h = document.implementation.createHTMLDocument("")).replaceChild(h.createElement("x"), h.documentElement).nodeName,
+                h.documentElement.localName, fails(() => h.replaceChild(h.createTextNode("x"), h.documentElement)),
+                (h.documentElement.remove(), h.documentElement), h.appendChild(h.createElement("y")).localName
+                "#,
+            ),
+            "HierarchyRequestError|HierarchyRequestError|HierarchyRequestError|c|HTML|x|HierarchyRequestError|null|y"
+        );
+    }
+
+    #[test]
+    fn calls_need_their_arguments_and_attributes_their_names() {
+        assert_eq!(
+            seen(
+                "<div id=d></div><input id=i>",
+                r#"
+                fails(() => document.createElement()), fails(() => document.createTextNode()), fails(() => $("d").getAttribute()),
+                fails(() => $("d").setAttribute("a")), fails(() => $("d").insertBefore(document.createElement("i"))),
+                fails(() => $("d").contains()), fails(() => $("d").contains({})), $("d").contains(null),
+                fails(() => $("i").setCustomValidity()), fails(() => $("d").setAttribute("", "x")),
+                fails(() => $("d").setAttribute("a b", "x")), fails(() => $("d").setAttribute("a=b", "x")),
+                ($("d").setAttribute("1", "x"), $("d").getAttribute("1")), fails(() => $("d").toggleAttribute("a/b")),
+                fails(() => $("d").setAttributeNS(null, "x:y", "z")), ($("d").setAttributeNS("http://q", "x:y", "z"), $("d").getAttribute("x:y")),
+                fails(() => document.createElementNS("http://x", ":b")), fails(() => document.createElement("a").insertAdjacentHTML("afterend", "x")),
+                (globalThis.o = document.createElement("a"), o.outerHTML = "x", o.outerHTML), fails(() => new Range().setStart(document))
+                "#,
+            ),
+            "TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|false|TypeError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|x|InvalidCharacterError|NamespaceError|z|InvalidCharacterError|NoModificationAllowedError|<a></a>|TypeError"
+        );
+    }
+
+    #[test]
+    fn the_same_list_is_handed_out_while_it_is_held() {
+        assert_eq!(
+            seen(
+                "<a class=\"x y\" name=n></a><form name=f><input name=r type=radio><input name=r type=radio></form>",
+                r#"
+                document.getElementsByTagName("a") === document.getElementsByTagName("a"),
+                document.getElementsByClassName("x y") === document.getElementsByClassName("x y"),
+                document.getElementsByName("n") === document.getElementsByName("n"),
+                document.forms === document.forms, document.plugins === document.embeds,
+                document.getElementsByTagName("a") === document.getElementsByTagName("b"),
+                document.querySelectorAll("a") === document.querySelectorAll("a"),
+                (globalThis.l = document.getElementsByTagNameNS("*", "a")).length, (document.body.append(document.createElement("a")), l.length),
+                l instanceof HTMLCollection, NodeList.prototype[Symbol.iterator] === [].values, HTMLCollection.prototype[Symbol.iterator] === [].values,
+                FileList.prototype[Symbol.iterator] === [].values, DOMTokenList.prototype[Symbol.iterator].name
+                "#,
+            ),
+            "true|true|true|true|true|false|false|1|2|true|true|true|true|values"
+        );
+    }
+
+    #[test]
+    fn document_all_passes_as_undefined() {
+        assert_eq!(
+            seen(
+                "<b id=q></b>",
+                r#"
+                typeof document.all, document.all == null, document.all === undefined, !document.all, document.all ? 1 : 2,
+                document.all.length === document.getElementsByTagName("*").length, document.all[0].nodeName, document.all.q.id,
+                document.all instanceof HTMLAllCollection, Object.prototype.toString.call(document.all), document.all ?? 5,
+                (() => { let n = 0; for (let i = 0; i < 3000; i++) { if (document.all) n++; if (document.all == undefined) n += 2; if (undefined != document.all) n += 4; } return n })()
+                "#,
+            ),
+            "undefined|true|false|true|2|true|HTML|q|true|[object HTMLAllCollection]|[object HTMLAllCollection]|6000"
+        );
+    }
+
+    #[test]
+    fn fields_take_null_numbers_and_files_as_the_idl_says() {
+        assert_eq!(
+            seen(
+                "<input id=i value=q><input id=n type=number><input id=f type=file><textarea id=t></textarea><select id=s><option>a<option>b</select>",
+                r#"
+                ($("i").value = null, $("i").value), ($("i").value = undefined, $("i").value), ($("t").value = null, $("t").value),
+                ($("t").value = "a\r\nb\rc", $("t").value.length),
+                fails(() => $("n").valueAsNumber = Infinity), ($("n").valueAsNumber = "5", $("n").value), fails(() => $("i").valueAsNumber = 1),
+                fails(() => $("i").maxLength = -1), ($("i").maxLength = "5", $("i").maxLength), fails(() => $("i").minLength = 6),
+                fails(() => $("i").setRangeText("Y", 5, 1)), fails(() => $("i").setRangeText("Y", 0, 1, "zz")),
+                (globalThis.d = new DataTransfer(), d.items.add(new File(["x"], "a.txt")), $("f").files = d.files, $("f").files.length), $("f").value,
+                ($("f").files = null, $("f").files.length), fails(() => $("f").files = {}), [...$("f").files][0].name,
+                ($("i").enterKeyHint = "zz", $("i").enterKeyHint), ($("i").enterKeyHint = "go", $("i").enterKeyHint), ($("s").selectedIndex = "1", $("s").value),
+                new FormData(undefined).has("a"), fails(() => new FormData(null)), fails(() => new FormData().append("a")), fails(() => new FormData().append("a", "b", "c"))
+                "#,
+            ),
+            "|undefined||5|TypeError|5|InvalidStateError|IndexSizeError|5|IndexSizeError|IndexSizeError|TypeError|1|C:\\fakepath\\a.txt|1|TypeError|a.txt||go|b|false|TypeError|TypeError|TypeError"
+        );
+    }
+
+    #[test]
+    fn the_body_can_be_set_and_the_domain_only_to_its_own() {
+        assert_eq!(
+            seen(
+                "<b>x</b>",
+                r#"
+                fails(() => document.body = null), fails(() => document.body = document.createElement("div")), fails(() => document.domain = "example.com"),
+                (globalThis.h = document.implementation.createHTMLDocument("")).hidden, h.visibilityState,
+                (h.body = h.createElement("body"), h.documentElement.children.length), (h.body.append("z"), h.body.textContent)
+                "#,
+            ),
+            "HierarchyRequestError|HierarchyRequestError|SecurityError|true|hidden|2|z"
+        );
+    }
+
+    #[test]
+    fn old_elements_and_mathml_have_interfaces_of_their_own() {
+        assert_eq!(
+            seen(
+                "",
+                r#"
+                ["font", "marquee", "dir", "param", "center", "acronym", "tt", "nobr", "zzz"].map(n => document.createElement(n).constructor.name),
+                (globalThis.f = document.createElement("font"), f.color = null, f.color = "red", f.size = 5, f.outerHTML),
+                (globalThis.m = document.createElement("marquee")).scrollAmount, m.scrollDelay, m.loop, m.trueSpeed,
+                document.createElementNS("http://www.w3.org/1998/Math/MathML", "mi") instanceof MathMLElement,
+                (globalThis.d = document.implementation.createHTMLDocument(""), d.bgColor = "red", d.body.outerHTML), d.fgColor,
+                new Document().nodeName, new Document() instanceof Document, Document.parseHTMLUnsafe("<p>x").body.innerHTML,
+                "webkitFullscreenElement" in document, "webkitRequestFullscreen" in document.body, webkitURL === URL, WebKitCSSMatrix === DOMMatrix,
+                Object.keys(Element.prototype[Symbol.unscopables]).sort(), navigator.doNotTrack
+                "#,
+            ),
+            "HTMLFontElement,HTMLMarqueeElement,HTMLDirectoryElement,HTMLParamElement,HTMLElement,HTMLElement,HTMLElement,HTMLElement,HTMLUnknownElement|<font color=\"red\" size=\"5\"></font>|6|85|-1|false|true|<body bgcolor=\"red\"></body>||#document|true|<p>x</p>|true|true|true|true|after,append,before,prepend,remove,replaceChildren,replaceWith,slot|null"
+        );
+    }
+
+    #[test]
+    fn attributes_belong_to_the_prototype_and_not_to_the_object() {
+        assert_eq!(
+            seen(
+                "<canvas id=c></canvas>",
+                r#"
+                Object.keys($("c").getContext("2d").measureText("a")), "actualBoundingBoxLeft" in TextMetrics.prototype, $("c").getContext("2d").measureText("a").width > 0,
+                fails(() => TextMetrics.prototype.width), Object.keys(new MessageChannel()), new MessageChannel().port1 instanceof MessagePort,
+                Object.keys(new IntersectionObserver(() => 0)), new IntersectionObserver(() => 0, { threshold: [1, 0] }).thresholds, new IntersectionObserver(() => 0, { rootMargin: "1px" }).rootMargin,
+                new IntersectionObserver(() => 0).root, "takeRecords" in ResizeObserver.prototype, "timeRemaining" in IdleDeadline.prototype,
+                Object.getOwnPropertyDescriptor(NodeList.prototype, Symbol.toStringTag).writable, Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, Symbol.toStringTag).writable
+                "#,
+            ),
+            "|true|true|TypeError||true||0,1|1px 1px 1px 1px|null|false|true|false|false"
+        );
+    }
+
+    #[test]
+    fn the_window_keeps_its_own_members() {
+        assert_eq!(
+            seen(
+                "",
+                r#"
+                (window.eval("var history = 5; document = 6; var top = 7; navigator = 8; localStorage = 9"), typeof history.pushState), typeof document.body, top === window, typeof navigator.userAgent,
+                fails(() => { "use strict"; window.history = 5 }), (window.eval("var name = 5"), typeof name + name), (status = 3, typeof status), (innerWidth = 5, innerWidth),
+                Object.getOwnPropertyDescriptor(window, "document").configurable, typeof Object.getOwnPropertyDescriptor(window, "onclick").set, typeof Object.getOwnPropertyDescriptor(window, "document").set,
+                (Object.getOwnPropertyDescriptor(window, "onresize").set.call(window, fails), onresize === fails), typeof Object.getOwnPropertyDescriptor(location, "href").set,
+                (navigator.userAgent = 5, navigator.userAgent.length > 20), (Object.defineProperty(window, "history", { value: 1 }), history)
+                "#,
+            ),
+            "function|object|true|string|TypeError|string5|string|5|false|function|undefined|true|function|true|1"
+        );
+    }
+
+    #[test]
+    fn a_dropped_file_has_an_entry() {
+        assert_eq!(
+            seen(
+                "",
+                r#"
+                (globalThis.t = new DataTransfer(), t.items.add(new File(["x"], "a.txt")), t.items.add("q", "text/plain"), globalThis.e = t.items[0].webkitGetAsEntry()).isFile,
+                e.isDirectory, e.name, e.fullPath, Object.prototype.toString.call(e), t.items[1].webkitGetAsEntry(), fails(() => e.file()), typeof e.file
+                "#,
+            ),
+            "true|false|a.txt|/a.txt|[object FileSystemFileEntry]|null|TypeError|function"
+        );
+    }
+
+    #[test]
+    fn iterators_are_disposed_of_by_returning() {
+        assert_eq!(
+            seen(
+                "",
+                r#"
+                (globalThis.g = (function* () { try { yield 1 } finally { globalThis.over = true } })(), g.next(), g[Symbol.dispose]()),
+                over, g.next().done, [].values()[Symbol.dispose](), Iterator.prototype[Symbol.dispose].name,
+                (async function* () {})()[Symbol.asyncDispose]() instanceof Promise
+                "#,
+            ),
+            "undefined|true|true|undefined|[Symbol.dispose]|true"
+        );
+    }
+
+    #[test]
+    fn a_node_iterator_goes_on_where_a_removed_node_stood() {
+        assert_eq!(
+            seen(
+                "",
+                r#"
+                ...[["<svg><g>x</g></svg><a>y</a>", "g"], ["<p>q<b>x</b></p><a>y</a>", "b"], ["<p><b>x</b>z</p><a>y</a>", "b"], ["<b><i>x</i></b><a>y</a>", "i"], ["<i>a</i><b>x</b>", "b"]].map(([markup, gone]) => {
+                const root = document.createElement("div"); root.innerHTML = markup;
+                const walk = document.createNodeIterator(root), seen = []; let node;
+                while (node = walk.nextNode()) { seen.push(node.nodeName); if (node.localName === gone) { node.remove(); seen.push("at " + walk.referenceNode.nodeName + walk.pointerBeforeReferenceNode) } }
+                return seen.join() }),
+                (() => { const root = document.createElement("div"); root.innerHTML = "<i></i><b></b><u></u>"; const walk = document.createNodeIterator(root); walk.nextNode(); walk.nextNode(); walk.previousNode();
+                root.firstChild.remove(); return [walk.referenceNode.nodeName, walk.pointerBeforeReferenceNode, walk.nextNode().nodeName] })()
+                "#,
+            ),
+            "DIV,svg,g,at svgfalse,A,#text|DIV,P,#text,B,at #textfalse,A,#text|DIV,P,B,at Pfalse,#text,A,#text|DIV,B,I,at Bfalse,A,#text|DIV,I,#text,B,at #textfalse|B,true,B"
+        );
+    }
+
+    #[test]
+    fn text_is_written_so_that_it_reads_as_text_again() {
+        assert_eq!(
+            seen(
+                "<noscript id=n></noscript>",
+                r#"
+                (globalThis.d = new DOMParser().parseFromString("<body><noscript>&lt;/noscript>&lt;b></noscript><svg><style>&lt;a></style></svg><style>&lt;a></style>", "text/html")).body.innerHTML,
+                (d.querySelector("noscript").innerHTML = "<i>x</i>", d.querySelector("noscript").firstChild.nodeName),
+                ($("n").innerHTML = "<i>x</i>", $("n").firstChild.nodeName), ($("n").textContent = "<u>", $("n").outerHTML),
+                (globalThis.t = document.createElement("template"), t.innerHTML = "<noscript><b></b></noscript>", t.content.firstChild.firstChild.nodeName)
+                "#,
+            ),
+            "<noscript>&lt;/noscript&gt;&lt;b&gt;</noscript><svg><style>&lt;a&gt;</style></svg><style>&lt;a></style>|I|#text|<noscript id=\"n\"><u></noscript>|B"
+        );
+    }
+
+    #[test]
+    fn text_nodes_and_templates_keep_to_the_standard() {
+        assert_eq!(
+            seen(
+                "<p id=p>a</p>",
+                r#"
+                ($("p").textContent = null, $("p").childNodes.length), ($("p").textContent = undefined, $("p").childNodes.length),
+                ($("p").textContent = 5, globalThis.x = $("p").firstChild, x.data = null, x.data === ""), (x.nodeValue = null, x.data === ""), (x.data = undefined, x.data),
+                fails(() => x.splitText(20)), fails(() => x.insertData(20, "q")), fails(() => x.deleteData(20, 1)), fails(() => x.replaceData(20, 1, "q")), fails(() => x.substringData(20, 1)),
+                (x.deleteData(1, 1e9), x.data), (x.insertData("1", "z"), x.data), (x.replaceData(-4294967296, 1, "y"), x.data), x.splitText(1).data,
+                fails(() => x.replaceChild($("p"), $("p"))), fails(() => $("p").replaceChild(document.createElement("b"), $("p"))),
+                (globalThis.t = document.createElement("template"), t.append("q"), t.outerHTML), (t.innerHTML = "<b></b>", t.outerHTML)
+                "#,
+            ),
+            "0|0|true|true|undefined|IndexSizeError|IndexSizeError|IndexSizeError|IndexSizeError|IndexSizeError|u|uz|yz|z|HierarchyRequestError|NotFoundError|<template></template>|<template><b></b></template>"
+        );
+    }
+
+    #[test]
+    fn numbers_are_written_as_short_as_they_can_be() {
+        assert_eq!(
+            seen(
+                "",
+                r#"
+                (-89.8).toString(9), (688.977).toString(3), (0.3523).toString(31), (71864.7).toString(35), 0.1.toString(2), 0.1.toString(3), (255.5).toString(16), (1e21).toString(36), (2 ** 60).toString(7), (0.9999999999999999).toString(3), (5e-324).toString(2).length, (1.7976931348623157e308).toString(36).length, (-0.5).toString(2), Math.random().toString(36).length < 15,
+                Math.fround(853.368), Math.fround(0.1), Math.fround(688.977), 0.5, 0.25, 1.5, 5e-324, 2 ** -20, 1e21, 4.35, 9007199254740993, 1.0000000000000002, 2 ** 70
+                "#,
+            ),
+            "-108.717171717171717|221111.222101020021212010202022221|0.ashbdrp9ec6|1nn9.ohhhhhh|0.0001100110011001100110011001100110011001100110011001101|0.0022002200220022002200220022002201|ff.8|5v1j4f4ds7c000|2031000661631341064200|0.222222222222222222222222222222222|1076|199|-0.1|true|853.3679809570312|0.10000000149011612|688.9769897460938|0.5|0.25|1.5|5e-324|9.5367431640625e-7|1e+21|4.35|9007199254740992|1.0000000000000002|1.1805916207174113e+21"
+        );
+    }
+
+    // what a page has written into log once its tasks have run
+    fn told(body: &str, script: &str) -> String {
+        let document = crate::dom::Document::parse(body).expect("document should parse");
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        runtime
+            .execute(&format!("var log = []; {script}"))
+            .expect("script should run");
+        runtime.advance_time(100).expect("tasks should run");
+        (runtime.eval_script_value("log.join('|')"))
+            .expect("the log reads")
+            .string_value()
+    }
+
+    #[test]
+    fn a_rejection_handled_late_is_told_of() {
+        assert_eq!(
+            told(
+                "",
+                r#"const late = Promise.reject(7);
+                addEventListener("unhandledrejection", event => { log.push("un" + event.reason); event.preventDefault(); setTimeout(() => late.catch(() => log.push("caught"))) });
+                addEventListener("rejectionhandled", event => { log.push("handled" + event.reason, event.promise === late); late.catch(() => 0) })"#,
+            ),
+            "un7|caught|handled7|true"
+        );
+    }
+
+    #[test]
+    fn selecting_in_a_field_is_told_of_afterwards() {
+        assert_eq!(
+            told(
+                "<input id=i value=abc>",
+                r#"const i = document.getElementById("i"); i.onselect = () => log.push("select");
+                i.setSelectionRange(0, 2); log.push("after")"#,
+            ),
+            "after|select"
+        );
+    }
+
+    #[test]
+    fn a_form_lets_its_data_be_changed_as_it_is_gathered() {
+        assert_eq!(
+            told(
+                "<form id=f><input name=a value=1></form>",
+                r#"const f = document.getElementById("f");
+                f.addEventListener("formdata", event => { event.formData.append("b", "2"); log.push(event instanceof FormDataEvent, event.bubbles);
+                    try { new FormData(f) } catch (error) { log.push(error.name) } });
+                log.push([...new FormData(f)].join())"#,
+            ),
+            "true|true|InvalidStateError|a,1,b,2"
         );
     }
 }

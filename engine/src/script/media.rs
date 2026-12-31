@@ -2774,12 +2774,15 @@ impl ScriptRuntime {
             ("getVideoPlaybackQuality", Call) => {
                 let dropped = element.dropped as f64;
                 let total = element.presented as f64 + dropped;
-                self.object_from_entries(vec![
-                    ("creationTime".into(), Value::Number(now as f64)),
-                    ("totalVideoFrames".into(), Value::Number(total)),
-                    ("droppedVideoFrames".into(), Value::Number(dropped)),
-                    ("corruptedVideoFrames".into(), Value::Number(0.0)),
-                ])
+                self.host_record(
+                    "VideoPlaybackQuality",
+                    [
+                        ("creationTime", Value::Number(now as f64)),
+                        ("totalVideoFrames", Value::Number(total)),
+                        ("droppedVideoFrames", Value::Number(dropped)),
+                        ("corruptedVideoFrames", Value::Number(0.0)),
+                    ],
+                )
             }
             ("play", Call) => Value::Promise(self.play_media(node)),
             ("pause", Call) => {

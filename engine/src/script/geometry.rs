@@ -319,6 +319,8 @@ pub(crate) enum WindowMethod {
     PropertyItem,
     PropertyValue(Option<(NodeId, Option<crate::css::PseudoElement>)>),
     ComputedStyleTrap(ComputedStyleTrap, NodeId, Option<crate::css::PseudoElement>),
+    // what would write to a computed style, by name
+    ComputedWrite(&'static str),
     PerformanceNow,
     // a visualViewport getter, by name
     VisualViewport(&'static str),
@@ -339,7 +341,7 @@ pub(crate) enum WindowMethod {
     PerformanceSetResourceTimingBufferSize,
     RequestIdleCallback,
     CancelIdleCallback,
-    IdleTimeRemaining(u64),
+    IdleTimeRemaining,
 }
 
 pub(super) struct MediaQueryRecord {
@@ -4788,11 +4790,17 @@ impl ScriptRuntime {
                 1,
             )),
         ));
-        for (name, method) in [
-            ("getPropertyPriority", WindowMethod::PropertyPriority),
-            ("item", WindowMethod::PropertyItem),
+        for (name, method, arity) in [
+            ("getPropertyPriority", WindowMethod::PropertyPriority, 1),
+            ("item", WindowMethod::PropertyItem, 1),
+            ("setProperty", WindowMethod::ComputedWrite("setProperty"), 2),
+            (
+                "removeProperty",
+                WindowMethod::ComputedWrite("removeProperty"),
+                1,
+            ),
         ] {
-            let function = self.native_function(Native::Window(method), name, 1);
+            let function = self.native_function(Native::Window(method), name, arity);
             entries.push((name.to_string(), Property::hidden(function)));
         }
         // a computed declaration serializes to nothing
@@ -4800,6 +4808,7 @@ impl ScriptRuntime {
             "cssText".to_string(),
             Property::hidden(Value::String("".into())),
         ));
+        entries.push(("parentRule".to_string(), Property::hidden(Value::Null)));
         // elements read one after another mostly report the same properties, so the object
         // takes the last one's keys whole instead of adding hundreds of them one at a time
         match &self.computed_style_template {
@@ -4815,6 +4824,7 @@ impl ScriptRuntime {
                 for (key, property) in entries {
                     object.define(key, property);
                 }
+                object.set_prototype(Some(self.intrinsics.hosts["CSSStyleDeclaration"].clone()));
                 self.computed_style_template = Some(object.clone());
                 object
             }
@@ -4970,9 +4980,10 @@ impl ScriptRuntime {
             Some(shared) => shared.handler.clone(),
             None => self.cache_computed_style_handler(node, pseudo),
         };
-        let target = Value::Object(new_object(JsObject::default()));
+        let mut target = JsObject::default();
+        target.set_prototype(Some(self.intrinsics.hosts["CSSStyleDeclaration"].clone()));
         let proxy = Rc::new(ProxyData {
-            target: RefCell::new(Some(target)),
+            target: RefCell::new(Some(Value::Object(new_object(target)))),
             handler: RefCell::new(Some(Value::Object(handler))),
             callable: false,
             constructor: false,
@@ -5395,6 +5406,15 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             WindowMethod::PropertyPriority => Value::String("".into()),
+            WindowMethod::ComputedWrite(name) => {
+                let needs = if name == "setProperty" { 2 } else { 1 };
+                if arguments.len() < needs {
+                    let failed = format!("Failed to execute '{name}' on 'CSSStyleDeclaration'");
+                    return Err(self.too_few_arguments(&failed, needs, arguments.len()));
+                }
+                let property = self.coerce_string(first)?;
+                return Err(self.refused_computed_write(&format!("execute '{name}'"), &property));
+            }
             WindowMethod::PropertyItem => {
                 let index = super::operations::to_uint32_number(self.coerce_number(first)?);
                 match self.get_property(&this, &index.to_string())? {
@@ -5516,13 +5536,26 @@ impl ScriptRuntime {
                 self.cancel_task(first, TaskHandle::Idle(self.active_realm))?;
                 Value::Undefined
             }
-            WindowMethod::IdleTimeRemaining(end) => {
-                Value::Number((end.saturating_sub(self.idle_now()) / 1000) as f64)
+            WindowMethod::IdleTimeRemaining => {
+                let end = records::field_of(&this, "IdleDeadline", "end");
+                let Some(Value::Number(end)) = end else {
+                    return Err(self.type_error("Illegal invocation"));
+                };
+                Value::Number(((end as u64).saturating_sub(self.idle_now()) / 1000) as f64)
             }
         })
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
+    fn refused_computed_write(&mut self, failed: &str, property: &str) -> ScriptError {
+        self.throw_value(dom_exception(
+            "NoModificationAllowedError",
+            &format!(
+                "Failed to {failed} on 'CSSStyleDeclaration': These styles are computed, and therefore the '{property}' property is read-only."
+            ),
+        ))
+    }
+
     fn call_computed_style_trap(
         &mut self,
         trap: ComputedStyleTrap,
@@ -5589,6 +5622,17 @@ impl ScriptRuntime {
                     Value::Symbol(symbol) => symbol.to_string(),
                     other => self.coerce_string(other)?,
                 };
+                if key == "cssText" {
+                    return Err(self.throw_value(dom_exception(
+                        "NoModificationAllowedError",
+                        "Failed to set the 'cssText' property on 'CSSStyleDeclaration': These styles are computed, and therefore read-only.",
+                    )));
+                }
+                if let Some(css) = crate::properties::scripted(&key) {
+                    return Err(
+                        self.refused_computed_write(&format!("set a named property '{key}'"), css)
+                    );
+                }
                 self.ordinary_set(target, &key, value, &receiver, false)?;
                 Value::Bool(true)
             }
@@ -5669,18 +5713,13 @@ impl ScriptRuntime {
     pub(super) fn idle_deadline(&self, expires: Option<u64>, end: u64) -> Value {
         let timed_out = expires.is_some_and(|due| self.idle_now() >= due);
         let end = if timed_out { 0 } else { end };
-        let deadline = plain_object([
-            (
-                "timeRemaining".to_string(),
-                self.native_function(
-                    Native::Window(WindowMethod::IdleTimeRemaining(end)),
-                    "timeRemaining",
-                    0,
-                ),
-            ),
-            ("didTimeout".to_string(), Value::Bool(timed_out)),
-        ]);
-        self.host_object(deadline, "IdleDeadline")
+        self.host_record(
+            "IdleDeadline",
+            [
+                ("didTimeout", Value::Bool(timed_out)),
+                ("end", Value::Number(end as f64)),
+            ],
+        )
     }
 }
 
@@ -7052,6 +7091,32 @@ mod tests {
             )
             .expect("script should succeed");
         assert_eq!(read, r#""a",rgb(1, 1, 1),rgb(2, 2, 2),"b","b","b""#);
+    }
+
+    #[test]
+    fn a_computed_style_is_a_declaration_that_nothing_is_written_to() {
+        let document = Rc::new(RefCell::new(Document::parse("<p id=p>x</p>").unwrap()));
+        let mut runtime = ScriptRuntime::new(document);
+        let read = runtime
+            .evaluate_script(
+                r#"const s = getComputedStyle(p);
+                const fails = (f) => { try { return f() } catch (e) { return e.name + ': ' + e.message.split(' on ')[0] } };
+                [String(s), Object.prototype.toString.call(s), s instanceof CSSStyleDeclaration,
+                 Object.getPrototypeOf(s) === CSSStyleDeclaration.prototype, s.constructor === CSSStyleDeclaration,
+                 typeof s.toString, s.parentRule, 'toString' in s, String(getComputedStyle(document.body)), s.valueOf() === s,
+                 fails(() => { s.color = 'red' }), fails(() => { s.cssText = 'color: red' }),
+                 fails(() => s.setProperty('--a', 'red')), fails(() => s.setProperty('color')),
+                 fails(() => s.removeProperty('color')), (s.mark = 4, s.mark), s.nothing].join('|')"#,
+            )
+            .expect("script should succeed");
+        assert_eq!(
+            read,
+            "[object CSSStyleDeclaration]|[object CSSStyleDeclaration]|true|true|true|function||true|[object CSSStyleDeclaration]|true|\
+             NoModificationAllowedError: Failed to set a named property 'color'|\
+             NoModificationAllowedError: Failed to set the 'cssText' property|\
+             NoModificationAllowedError: Failed to execute 'setProperty'|TypeError: Failed to execute 'setProperty'|\
+             NoModificationAllowedError: Failed to execute 'removeProperty'|4|"
+        );
     }
 
     #[test]

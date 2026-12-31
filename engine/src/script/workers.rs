@@ -498,11 +498,14 @@ const WINDOW_INTERFACES: &str = "\
     OfflineAudioCompletionEvent OfflineAudioContext Option OscillatorNode PageTransitionEvent \
     PannerNode PerformanceNavigation PerformanceNavigationTiming PerformancePaintTiming PerformanceTiming \
     PeriodicWave PointerEvent PopStateEvent ProcessingInstruction RadioNodeList Range \
-    ResizeObserver ResizeObserverEntry Screen ScreenOrientation Selection \
+    ResizeObserver ResizeObserverEntry ResizeObserverSize VideoPlaybackQuality Screen ScreenOrientation Selection \
     ServiceWorkerContainer ShadowRoot StaticRange StereoPannerNode Storage StorageEvent \
     StylePropertyMap StylePropertyMapReadOnly StyleSheet StyleSheetList SubmitEvent Text \
+    DeviceMotionEvent DeviceMotionEventAcceleration DeviceMotionEventRotationRate \
+    DeviceOrientationEvent MediaStreamTrackEvent TextEvent Touch TouchEvent TouchList TrackEvent \
     TextTrack TextTrackCue TextTrackCueList TextTrackList ToggleEvent TransitionEvent \
     TreeWalker UIEvent UserActivation VTTCue ValidityState ViewTransition VisualViewport WaveShaperNode \
+    HTMLAllCollection MathMLElement WebKitCSSMatrix WebKitMutationObserver webkitMediaStream \
     WheelEvent Window XMLDocument XMLSerializer XPathEvaluator XPathExpression XPathResult";
 
 // what a window answers by name and a worker does not have

@@ -790,6 +790,31 @@ impl Policies {
             })
     }
 
+    // whether a page may name a trusted types policy so, or the directive that says it may not
+    pub(crate) fn trusted_policy(&self, name: &str, taken: bool) -> Result<(), String> {
+        for policy in self.list.iter() {
+            let directives = policy.text.split(';').map(str::trim);
+            let held = directives.into_iter().find_map(|directive| {
+                let (kind, rest) = directive
+                    .split_once(|c: char| c.is_ascii_whitespace())
+                    .unwrap_or((directive, ""));
+                kind.eq_ignore_ascii_case("trusted-types")
+                    .then_some((directive, rest))
+            });
+            let Some((directive, names)) = held else {
+                continue;
+            };
+            let listed = |wanted: &str| names.split_ascii_whitespace().any(|held| held == wanted);
+            let repeats = names
+                .split_ascii_whitespace()
+                .any(|held| held.eq_ignore_ascii_case("'allow-duplicates'"));
+            if !(listed(name) || listed("*")) || taken && !repeats {
+                return Err(directive.to_string());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn eval(&self) -> Result<(), String> {
         self.allows_eval().map_err(|violation| {
             format!(

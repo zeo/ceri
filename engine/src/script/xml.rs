@@ -3,7 +3,7 @@
 // other than HTML, SVG and MathML, and whether text is a CDATA section or a comment an instruction)
 
 use super::*;
-use crate::dom::{Attributes, Document, Element, Namespace, NodeKind};
+use crate::dom::{Attributes, Doctype, Document, Element, Namespace, NodeKind};
 
 pub(super) const XHTML: &str = "http://www.w3.org/1999/xhtml";
 pub(super) const XML: &str = "http://www.w3.org/XML/1998/namespace";
@@ -13,13 +13,6 @@ const XLINK: &str = "http://www.w3.org/1999/xlink";
 const DEPTH_LIMIT: usize = 5000;
 const EXPANSION_LIMIT: usize = 10_000_000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Doctype {
-    pub(super) name: String,
-    pub(super) public: String,
-    pub(super) system: String,
-}
-
 #[derive(Clone, Debug, Default)]
 pub(super) struct XmlDocument {
     pub(super) mime: String,
@@ -27,7 +20,6 @@ pub(super) struct XmlDocument {
     pub(super) version: Option<String>,
     pub(super) encoding: Option<String>,
     pub(super) standalone: Option<bool>,
-    pub(super) doctype: Option<Doctype>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -399,11 +391,12 @@ impl<'a> Parser<'a> {
         };
         reader.skip_space();
         let (public, system) = Self::external_id(reader)?.unwrap_or_default();
-        self.facts.doctype = Some(Doctype {
+        let doctype = self.document.create_doctype(Doctype {
             name: name.to_string(),
             public,
             system,
         });
+        self.append(doctype);
         reader.skip_space();
         if reader.eat("[") {
             self.subset(reader)?;
@@ -1214,6 +1207,7 @@ impl<'a> XmlView<'a> {
                     }
                     _ => output.push_str(&format!("<!--{text}-->")),
                 },
+                Some(NodeKind::Doctype(doctype)) => output.push_str(&doctype.markup()),
                 Some(NodeKind::Document) => {
                     if let Some(facts) = self.documents.get(&node) {
                         write_prolog(facts, output);
@@ -1431,18 +1425,6 @@ fn write_prolog(facts: &XmlDocument, output: &mut String) {
         }
         output.push_str("?>");
     }
-    if let Some(doctype) = &facts.doctype {
-        output.push_str(&format!("<!DOCTYPE {}", doctype.name));
-        if !doctype.public.is_empty() {
-            output.push_str(&format!(" PUBLIC \"{}\"", doctype.public));
-        } else if !doctype.system.is_empty() {
-            output.push_str(" SYSTEM");
-        }
-        if !doctype.system.is_empty() {
-            output.push_str(&format!(" \"{}\"", doctype.system));
-        }
-        output.push('>');
-    }
 }
 
 impl ScriptRuntime {
@@ -1487,6 +1469,7 @@ impl ScriptRuntime {
             Some(NodeKind::Text(_)) => 3,
             Some(NodeKind::Comment(_)) => 8,
             Some(NodeKind::Document) => 9,
+            Some(NodeKind::Doctype(_)) => 10,
             Some(NodeKind::Fragment) => 11,
             _ => 1,
         }
@@ -1571,6 +1554,60 @@ impl ScriptRuntime {
                 &format!("{failed}: {reason}"),
             )));
         }
+        self.check_name_namespace(failed, namespace, name)
+    }
+
+    // the same for an attribute, whose names may hold nearly anything
+    pub(super) fn check_attribute_qualified_name(
+        &mut self,
+        failed: &str,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<(), ScriptError> {
+        if !valid_attribute_name(name) {
+            return Err(self.throw_value(dom_exception(
+                "InvalidCharacterError",
+                &format!("{failed}: '{name}' is an invalid attribute name."),
+            )));
+        }
+        self.check_name_namespace(failed, namespace, name)
+    }
+
+    pub(super) fn check_attribute_name(
+        &mut self,
+        method: &str,
+        name: &str,
+    ) -> Result<(), ScriptError> {
+        if valid_attribute_name(name) {
+            return Ok(());
+        }
+        Err(self.throw_value(dom_exception(
+            "InvalidCharacterError",
+            &format!(
+                "Failed to execute '{method}' on 'Element': '{name}' is not a valid attribute name."
+            ),
+        )))
+    }
+
+    fn check_name_namespace(
+        &mut self,
+        failed: &str,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<(), ScriptError> {
+        if let Some((prefix, local)) = name.split_once(':')
+            && (prefix.is_empty() || local.is_empty())
+        {
+            let part = if prefix.is_empty() {
+                "namespace prefix"
+            } else {
+                "local name"
+            };
+            return Err(self.throw_value(dom_exception(
+                "InvalidCharacterError",
+                &format!("{failed}: The qualified name provided ('{name}') has an empty {part}."),
+            )));
+        }
         let prefix = split_name(name).0;
         if (prefix.is_some() && namespace.is_none())
             || (prefix == Some("xml") && namespace != Some(XML))
@@ -1605,18 +1642,6 @@ impl ScriptRuntime {
         self.xml_nodes.insert(node, extra);
         self.note_created(node);
         self.node_value(node)
-    }
-
-    pub(super) fn doctype_value(&self, doctype: &Doctype) -> Value {
-        let text = |text: &str| Value::String(text.into());
-        let doctype = plain_object([
-            ("name".to_string(), text(&doctype.name)),
-            ("publicId".to_string(), text(&doctype.public)),
-            ("systemId".to_string(), text(&doctype.system)),
-            ("nodeType".to_string(), Value::Number(10.0)),
-            ("nodeName".to_string(), text(&doctype.name)),
-        ]);
-        self.host_object(doctype, "DocumentType")
     }
 }
 

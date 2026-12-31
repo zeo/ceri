@@ -1,8 +1,11 @@
 // DOM events: event objects with interface prototypes, one listener registry for nodes and
 // the window, and the capture, target and bubble dispatch of the DOM standard
 
-use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
-use super::operations::{is_callable, is_primitive};
+use super::object::{
+    ATTR_ACCESSOR, ATTR_ENUMERABLE, JsObject, ObjectClass, ObjectHandle, Property, Shape, Slot,
+    new_object,
+};
+use super::operations::{is_callable, is_primitive, to_int32_number};
 use super::realm::{Builder, Native};
 use super::*;
 use std::cell::Cell;
@@ -21,13 +24,40 @@ enum Field {
     // a core member that scripts may also write
     CoreWritable,
     Number(f64),
+    // an integer that wraps around at its width
+    Whole(Width),
+    // follows from other members, and no init sets it
+    Derived,
     Flag,
     Text,
+    TextOrNull,
     // a text member that scripts may also write
     TextWritable,
     // any value, null until set
     Any,
+    // null, or an object of an interface
+    Of(&'static str),
     Method(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Width {
+    Short,
+    UShort,
+    Long,
+    ULong,
+}
+
+impl Width {
+    fn wrap(self, value: f64) -> f64 {
+        let long = to_int32_number(value);
+        match self {
+            Self::Short => f64::from(long as i16),
+            Self::UShort => f64::from(long as u16),
+            Self::Long => f64::from(long),
+            Self::ULong => f64::from(long as u32),
+        }
+    }
 }
 
 // one member of one event interface; the entry points into the static tables
@@ -43,7 +73,10 @@ struct EventInterface {
     members: &'static [(&'static str, Field)],
 }
 
-use Field::{Any, Core, CoreWritable, Flag, Method, Number, Text, TextWritable};
+use Field::{
+    Any, Core, CoreWritable, Derived, Flag, Method, Number, Of, Text, TextOrNull, TextWritable,
+    Whole,
+};
 
 // events a window hears whose target is its document
 const ABOUT_THE_DOCUMENT: &[&str] = &["beforeunload", "load", "pagehide", "pageshow", "unload"];
@@ -74,12 +107,44 @@ const BODY_SETS_ON_WINDOW: [&str; 22] = [
     "unload",
 ];
 
+const PREFIXED_EVENTS: [(&str, &str); 6] = [
+    ("animationend", "webkitAnimationEnd"),
+    ("animationiteration", "webkitAnimationIteration"),
+    ("animationstart", "webkitAnimationStart"),
+    ("fullscreenchange", "webkitfullscreenchange"),
+    ("fullscreenerror", "webkitfullscreenerror"),
+    ("transitionend", "webkitTransitionEnd"),
+];
+
+// the event a handler property is for, which is its name but for the few with capitals in them
+pub(super) fn handled_event(property: &str) -> &str {
+    let event = property.strip_prefix("on").unwrap_or(property);
+    PREFIXED_EVENTS
+        .iter()
+        .find(|(_, old)| old.eq_ignore_ascii_case(event))
+        .map_or(event, |(_, old)| old)
+}
+
 const MODIFIERS: [(&str, Field); 5] = [
     ("ctrlKey", Flag),
     ("shiftKey", Flag),
     ("altKey", Flag),
     ("metaKey", Flag),
     ("getModifierState", Method(1)),
+];
+
+// the modifiers getModifierState alone tells, by their keys
+const LOCK_MODIFIERS: &[(&str, &str)] = &[
+    ("AltGraph", "modifierAltGraph"),
+    ("CapsLock", "modifierCapsLock"),
+    ("Fn", "modifierFn"),
+    ("FnLock", "modifierFnLock"),
+    ("Hyper", "modifierHyper"),
+    ("NumLock", "modifierNumLock"),
+    ("ScrollLock", "modifierScrollLock"),
+    ("Super", "modifierSuper"),
+    ("Symbol", "modifierSymbol"),
+    ("SymbolLock", "modifierSymbolLock"),
 ];
 
 static EVENT_INTERFACES: &[EventInterface] = &[
@@ -96,7 +161,6 @@ static EVENT_INTERFACES: &[EventInterface] = &[
             ("cancelable", Core),
             ("defaultPrevented", Core),
             ("composed", Core),
-            ("isTrusted", Core),
             ("timeStamp", Core),
             ("returnValue", CoreWritable),
             ("cancelBubble", CoreWritable),
@@ -104,28 +168,28 @@ static EVENT_INTERFACES: &[EventInterface] = &[
             ("stopPropagation", Method(0)),
             ("stopImmediatePropagation", Method(0)),
             ("composedPath", Method(0)),
-            ("initEvent", Method(3)),
+            ("initEvent", Method(1)),
         ],
     },
     EventInterface {
         name: "CustomEvent",
         parent: "Event",
-        members: &[("detail", Any), ("initCustomEvent", Method(4))],
+        members: &[("detail", Any), ("initCustomEvent", Method(1))],
     },
     EventInterface {
         name: "UIEvent",
         parent: "Event",
         members: &[
-            ("view", Any),
-            ("detail", Number(0.0)),
-            ("which", Number(0.0)),
+            ("view", Of("Window")),
+            ("detail", Whole(Width::Long)),
+            ("which", Derived),
             ("initUIEvent", Method(1)),
         ],
     },
     EventInterface {
         name: "FocusEvent",
         parent: "UIEvent",
-        members: &[("relatedTarget", Any)],
+        members: &[("relatedTarget", Of("EventTarget"))],
     },
     EventInterface {
         name: "MouseEvent",
@@ -143,9 +207,11 @@ static EVENT_INTERFACES: &[EventInterface] = &[
             ("y", Number(0.0)),
             ("movementX", Number(0.0)),
             ("movementY", Number(0.0)),
-            ("button", Number(0.0)),
-            ("buttons", Number(0.0)),
-            ("relatedTarget", Any),
+            ("layerX", Derived),
+            ("layerY", Derived),
+            ("button", Whole(Width::Short)),
+            ("buttons", Whole(Width::UShort)),
+            ("relatedTarget", Of("EventTarget")),
             ("fromElement", Any),
             ("toElement", Any),
             ("initMouseEvent", Method(1)),
@@ -160,19 +226,19 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         name: "PointerEvent",
         parent: "MouseEvent",
         members: &[
-            ("pointerId", Number(0.0)),
+            ("pointerId", Whole(Width::Long)),
             ("width", Number(1.0)),
             ("height", Number(1.0)),
             ("pressure", Number(0.0)),
             ("tangentialPressure", Number(0.0)),
-            ("tiltX", Number(0.0)),
-            ("tiltY", Number(0.0)),
-            ("twist", Number(0.0)),
+            ("tiltX", Whole(Width::Long)),
+            ("tiltY", Whole(Width::Long)),
+            ("twist", Whole(Width::Long)),
             ("pointerType", Text),
             ("isPrimary", Flag),
             ("altitudeAngle", Number(std::f64::consts::FRAC_PI_2)),
             ("azimuthAngle", Number(0.0)),
-            ("persistentDeviceId", Number(0.0)),
+            ("persistentDeviceId", Whole(Width::Long)),
             ("getCoalescedEvents", Method(0)),
             ("getPredictedEvents", Method(0)),
         ],
@@ -180,7 +246,7 @@ static EVENT_INTERFACES: &[EventInterface] = &[
     EventInterface {
         name: "DragEvent",
         parent: "MouseEvent",
-        members: &[("dataTransfer", Any)],
+        members: &[("dataTransfer", Of("DataTransfer"))],
     },
     EventInterface {
         name: "WheelEvent",
@@ -189,7 +255,10 @@ static EVENT_INTERFACES: &[EventInterface] = &[
             ("deltaX", Number(0.0)),
             ("deltaY", Number(0.0)),
             ("deltaZ", Number(0.0)),
-            ("deltaMode", Number(0.0)),
+            ("deltaMode", Whole(Width::ULong)),
+            ("wheelDeltaX", Whole(Width::Long)),
+            ("wheelDeltaY", Whole(Width::Long)),
+            ("wheelDelta", Derived),
         ],
     },
     EventInterface {
@@ -198,11 +267,11 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         members: &[
             ("key", Text),
             ("code", Text),
-            ("location", Number(0.0)),
+            ("location", Whole(Width::ULong)),
             ("repeat", Flag),
             ("isComposing", Flag),
-            ("charCode", Number(0.0)),
-            ("keyCode", Number(0.0)),
+            ("charCode", Whole(Width::ULong)),
+            ("keyCode", Whole(Width::ULong)),
             ("initKeyboardEvent", Method(1)),
             MODIFIERS[0],
             MODIFIERS[1],
@@ -215,17 +284,65 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         name: "InputEvent",
         parent: "UIEvent",
         members: &[
-            ("data", Any),
+            ("data", TextOrNull),
             ("inputType", Text),
             ("isComposing", Flag),
-            ("dataTransfer", Any),
+            ("dataTransfer", Of("DataTransfer")),
             ("getTargetRanges", Method(0)),
         ],
     },
     EventInterface {
         name: "CompositionEvent",
         parent: "UIEvent",
-        members: &[("data", Text)],
+        members: &[("data", Text), ("initCompositionEvent", Method(1))],
+    },
+    EventInterface {
+        name: "TextEvent",
+        parent: "UIEvent",
+        members: &[("data", Text), ("initTextEvent", Method(1))],
+    },
+    EventInterface {
+        name: "TouchEvent",
+        parent: "UIEvent",
+        members: &[
+            ("touches", Any),
+            ("targetTouches", Any),
+            ("changedTouches", Any),
+            MODIFIERS[0],
+            MODIFIERS[1],
+            MODIFIERS[2],
+            MODIFIERS[3],
+        ],
+    },
+    EventInterface {
+        name: "DeviceMotionEvent",
+        parent: "Event",
+        members: &[
+            ("acceleration", Any),
+            ("accelerationIncludingGravity", Any),
+            ("rotationRate", Any),
+            ("interval", Number(0.0)),
+        ],
+    },
+    EventInterface {
+        name: "DeviceOrientationEvent",
+        parent: "Event",
+        members: &[
+            ("alpha", Any),
+            ("beta", Any),
+            ("gamma", Any),
+            ("absolute", Flag),
+        ],
+    },
+    EventInterface {
+        name: "TrackEvent",
+        parent: "Event",
+        members: &[("track", Any)],
+    },
+    EventInterface {
+        name: "MediaStreamTrackEvent",
+        parent: "Event",
+        members: &[("track", Of("MediaStreamTrack"))],
     },
     EventInterface {
         name: "TransitionEvent",
@@ -257,8 +374,9 @@ static EVENT_INTERFACES: &[EventInterface] = &[
             ("data", Any),
             ("origin", Text),
             ("lastEventId", Text),
-            ("source", Any),
+            ("source", Of("EventTarget")),
             ("ports", Any),
+            ("initMessageEvent", Method(1)),
         ],
     },
     EventInterface {
@@ -269,7 +387,11 @@ static EVENT_INTERFACES: &[EventInterface] = &[
     EventInterface {
         name: "CloseEvent",
         parent: "Event",
-        members: &[("wasClean", Flag), ("code", Number(0.0)), ("reason", Text)],
+        members: &[
+            ("wasClean", Flag),
+            ("code", Whole(Width::UShort)),
+            ("reason", Text),
+        ],
     },
     EventInterface {
         name: "ErrorEvent",
@@ -277,8 +399,8 @@ static EVENT_INTERFACES: &[EventInterface] = &[
         members: &[
             ("message", Text),
             ("filename", Text),
-            ("lineno", Number(0.0)),
-            ("colno", Number(0.0)),
+            ("lineno", Whole(Width::ULong)),
+            ("colno", Whole(Width::ULong)),
             ("error", Any),
         ],
     },
@@ -290,7 +412,7 @@ static EVENT_INTERFACES: &[EventInterface] = &[
     EventInterface {
         name: "ClipboardEvent",
         parent: "Event",
-        members: &[("clipboardData", Any)],
+        members: &[("clipboardData", Of("DataTransfer"))],
     },
     EventInterface {
         name: "ToggleEvent",
@@ -317,7 +439,7 @@ static EVENT_INTERFACES: &[EventInterface] = &[
             ("userInitiated", Flag),
             ("hashChange", Flag),
             ("signal", Any),
-            ("formData", Any),
+            ("formData", Of("FormData")),
             ("downloadRequest", Any),
             ("info", Any),
             ("hasUAVisualTransition", Flag),
@@ -344,7 +466,7 @@ static EVENT_INTERFACES: &[EventInterface] = &[
     EventInterface {
         name: "GamepadEvent",
         parent: "Event",
-        members: &[("gamepad", Any)],
+        members: &[("gamepad", Of("Gamepad"))],
     },
     EventInterface {
         name: "HashChangeEvent",
@@ -388,7 +510,7 @@ static EVENT_INTERFACES: &[EventInterface] = &[
     EventInterface {
         name: "OfflineAudioCompletionEvent",
         parent: "Event",
-        members: &[("renderedBuffer", Any)],
+        members: &[("renderedBuffer", Of("AudioBuffer"))],
     },
     EventInterface {
         name: "SecurityPolicyViolationEvent",
@@ -403,9 +525,9 @@ static EVENT_INTERFACES: &[EventInterface] = &[
             ("sourceFile", Text),
             ("sample", Text),
             ("disposition", Text),
-            ("statusCode", Number(0.0)),
-            ("lineNumber", Number(0.0)),
-            ("columnNumber", Number(0.0)),
+            ("statusCode", Whole(Width::UShort)),
+            ("lineNumber", Whole(Width::ULong)),
+            ("columnNumber", Whole(Width::ULong)),
         ],
     },
     EventInterface {
@@ -425,28 +547,29 @@ static EVENT_INTERFACES: &[EventInterface] = &[
     EventInterface {
         name: "PictureInPictureEvent",
         parent: "Event",
-        members: &[("pictureInPictureWindow", Any)],
+        members: &[("pictureInPictureWindow", Of("PictureInPictureWindow"))],
     },
     EventInterface {
         name: "SubmitEvent",
         parent: "Event",
-        members: &[("submitter", Any)],
+        members: &[("submitter", Of("HTMLElement"))],
     },
     EventInterface {
         name: "StorageEvent",
         parent: "Event",
         members: &[
-            ("key", Any),
-            ("oldValue", Any),
-            ("newValue", Any),
+            ("key", TextOrNull),
+            ("oldValue", TextOrNull),
+            ("newValue", TextOrNull),
             ("url", Text),
-            ("storageArea", Any),
+            ("storageArea", Of("Storage")),
+            ("initStorageEvent", Method(1)),
         ],
     },
     EventInterface {
         name: "FormDataEvent",
         parent: "Event",
-        members: &[("formData", Any)],
+        members: &[("formData", Of("FormData"))],
     },
 ];
 
@@ -464,8 +587,33 @@ const KEY_LOCATIONS: &[(&str, f64)] = &[
     ("DOM_KEY_LOCATION_NUMPAD", 3.0),
 ];
 
+const DELTA_MODES: &[(&str, f64)] = &[
+    ("DOM_DELTA_PIXEL", 0.0),
+    ("DOM_DELTA_LINE", 1.0),
+    ("DOM_DELTA_PAGE", 2.0),
+];
+
+static IS_TRUSTED: (&str, Field) = ("isTrusted", Core);
+
+const TOUCH_ATTRIBUTES: [&str; 12] = [
+    "identifier",
+    "target",
+    "screenX",
+    "screenY",
+    "clientX",
+    "clientY",
+    "pageX",
+    "pageY",
+    "radiusX",
+    "radiusY",
+    "rotationAngle",
+    "force",
+];
+
 pub(super) struct EventInterfaces {
     prototypes: HashMap<&'static str, ObjectHandle>,
+    // reads isTrusted, which every event has as a property of its own
+    trusted_getter: ObjectHandle,
 }
 
 impl EventInterfaces {
@@ -531,11 +679,11 @@ pub(super) fn create(
             },
         );
         let (construct, length) = match interface.name {
-            "BeforeUnloadEvent" => (Native::IllegalConstructor, 0),
-            name @ ("AudioProcessingEvent" | "TaskPriorityChangeEvent") => {
-                (Native::EventConstructor(name), 2)
-            }
-            name => (Native::EventConstructor(name), 1),
+            "BeforeUnloadEvent" | "TextEvent" => (Native::IllegalConstructor, 0),
+            name => (
+                Native::EventConstructor(name),
+                constructor_arguments(name) as u32,
+            ),
         };
         let constructor = build.constructor(construct, interface.name, length, &prototype);
         if let Some(parent) = constructors.get(interface.parent) {
@@ -545,6 +693,7 @@ pub(super) fn create(
         let constants = match interface.name {
             "Event" => PHASES,
             "KeyboardEvent" => KEY_LOCATIONS,
+            "WheelEvent" => DELTA_MODES,
             _ => &[],
         };
         for &(name, value) in constants {
@@ -563,7 +712,105 @@ pub(super) fn create(
         globals.push((interface.name, Value::Object(constructor)));
         prototypes.insert(interface.name, prototype);
     }
-    EventInterfaces { prototypes }
+    for (name, attributes) in [
+        ("Touch", &TOUCH_ATTRIBUTES[..]),
+        ("TouchList", &["length"]),
+        ("DeviceMotionEventAcceleration", &["x", "y", "z"]),
+        ("DeviceMotionEventRotationRate", &["alpha", "beta", "gamma"]),
+    ] {
+        let prototype = new_object(JsObject::with_prototype(
+            Some(object_prototype.clone()),
+            ObjectClass::Ordinary,
+        ));
+        super::records::define_attributes(build, &prototype, name, attributes);
+        build.value(
+            &prototype,
+            symbol_key!(toStringTag),
+            Value::String(name.into()),
+        );
+        let (construct, length) = match name {
+            "Touch" => (Native::EventConstructor(name), 1),
+            _ => (Native::IllegalConstructor, 0),
+        };
+        if name == "TouchList" {
+            build.method(&prototype, "item", Native::TouchListItem, 1);
+            build.method(&prototype, symbol_key!(iterator), Native::ArrayValues, 0);
+        }
+        let constructor = build.constructor(construct, name, length, &prototype);
+        globals.push((name, Value::Object(constructor)));
+        prototypes.insert(name, prototype);
+    }
+    let trusted = Native::Event(EventMember {
+        entry: &IS_TRUSTED,
+        access: EventAccess::Get,
+    });
+    EventInterfaces {
+        prototypes,
+        trusted_getter: build.function(trusted, "get isTrusted", 0),
+    }
+}
+
+// how many arguments the constructor of an event takes, two where its init has to say something
+fn constructor_arguments(interface: &str) -> usize {
+    match interface {
+        "AudioProcessingEvent"
+        | "FormDataEvent"
+        | "MediaStreamTrackEvent"
+        | "NavigateEvent"
+        | "NavigationCurrentEntryChangeEvent"
+        | "OfflineAudioCompletionEvent"
+        | "PictureInPictureEvent"
+        | "PromiseRejectionEvent"
+        | "TaskPriorityChangeEvent" => 2,
+        _ => 1,
+    }
+}
+
+// where a pen points, from how far it leans over each axis and back, as Pointer Events gives it
+fn tilt_to_angles(tilt_x: f64, tilt_y: f64) -> (f64, f64) {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let (x, y) = (tilt_x.to_radians(), tilt_y.to_radians());
+    let azimuth = if tilt_x == 0.0 {
+        match tilt_y {
+            y if y > 0.0 => FRAC_PI_2,
+            y if y < 0.0 => 3.0 * FRAC_PI_2,
+            _ => 0.0,
+        }
+    } else if tilt_y == 0.0 {
+        if tilt_x < 0.0 { PI } else { 0.0 }
+    } else if tilt_x.abs() == 90.0 || tilt_y.abs() == 90.0 {
+        0.0
+    } else {
+        let angle = y.tan().atan2(x.tan());
+        if angle < 0.0 { angle + TAU } else { angle }
+    };
+    let altitude = if tilt_x.abs() == 90.0 || tilt_y.abs() == 90.0 {
+        0.0
+    } else if tilt_x == 0.0 {
+        FRAC_PI_2 - y.abs()
+    } else if tilt_y == 0.0 {
+        FRAC_PI_2 - x.abs()
+    } else {
+        (1.0 / (x.tan().powi(2) + y.tan().powi(2)).sqrt()).atan()
+    };
+    (altitude, azimuth)
+}
+
+fn angles_to_tilt(altitude: f64, azimuth: f64) -> (f64, f64) {
+    use std::f64::consts::FRAC_PI_2;
+    let lean = |along: f64| {
+        let tilt = if altitude == 0.0 {
+            if along.abs() < 1e-12 {
+                0.0
+            } else {
+                FRAC_PI_2.copysign(along)
+            }
+        } else {
+            (along / altitude.tan()).atan()
+        };
+        tilt.to_degrees().round()
+    };
+    (lean(azimuth.cos()), lean(azimuth.sin()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -969,6 +1216,21 @@ pub(super) struct HostEventFields {
 }
 
 impl ScriptRuntime {
+    // the object of an event, with the one property that no prototype holds
+    fn event_object(&self, prototype: ObjectHandle) -> ObjectHandle {
+        thread_local! {
+            static EVENT: Rc<Shape> = Shape::root()
+                .with_key_attrs("isTrusted", ATTR_ENUMERABLE | ATTR_ACCESSOR);
+        }
+        let getter = Value::Object(self.intrinsics.events.trusted_getter.clone());
+        new_object(JsObject::from_shape_with_class(
+            EVENT.with(Rc::clone),
+            vec![Slot::accessor(Some(getter), None)],
+            Some(prototype),
+            ObjectClass::Ordinary,
+        ))
+    }
+
     pub(super) fn new_event_with_prototype(
         &mut self,
         prototype: ObjectHandle,
@@ -976,10 +1238,7 @@ impl ScriptRuntime {
         trusted: bool,
     ) -> Rc<EventRecord> {
         Rc::new(EventRecord {
-            object: new_object(JsObject::with_prototype(
-                Some(prototype),
-                ObjectClass::Ordinary,
-            )),
+            object: self.event_object(prototype),
             interface: "Event",
             meta: RefCell::new(EventMeta {
                 event_type,
@@ -1005,10 +1264,7 @@ impl ScriptRuntime {
         trusted: bool,
     ) -> Rc<EventRecord> {
         Rc::new(EventRecord {
-            object: new_object(JsObject::with_prototype(
-                Some(self.intrinsics.events.prototype(interface)),
-                ObjectClass::Ordinary,
-            )),
+            object: self.event_object(self.intrinsics.events.prototype(interface)),
             interface,
             meta: RefCell::new(EventMeta {
                 event_type,
@@ -1151,6 +1407,10 @@ impl ScriptRuntime {
                         set("deltaY", Value::Number(f64::from(pointer.wheel_delta.1)));
                         set("deltaZ", Value::Number(0.0));
                         set("deltaMode", Value::Number(0.0));
+                        // a notch is 120 units of the wheel, which scroll 100 pixels
+                        let units = |delta: f32| f64::from((-delta * 1.2).round()) + 0.0;
+                        set("wheelDeltaX", Value::Number(units(pointer.wheel_delta.0)));
+                        set("wheelDeltaY", Value::Number(units(pointer.wheel_delta.1)));
                     }
                 }
                 "TransitionEvent" | "AnimationEvent" => {
@@ -1655,6 +1915,7 @@ impl ScriptRuntime {
     }
 
     pub(super) fn finish_loading(&mut self) -> Result<Value, ScriptError> {
+        self.start_smil();
         // a script, sheet or image that began to load while this waited is waited for in turn
         let loading = self.tasks.iter().any(|task| {
             matches!(&task.callback, Value::Builtin(builtin)
@@ -2057,8 +2318,17 @@ impl ScriptRuntime {
         } else {
             "event"
         };
+        // the names in a handler are looked for in its element, the form that belongs to it and
+        // its document before the window
+        let mut scopes = Vec::new();
+        let root = self.document.borrow().tree_root(node);
+        if matches!(self.document.borrow().kind(root), Some(NodeKind::Document)) {
+            scopes.push(self.node_value(root));
+        }
+        scopes.extend(self.form_of(node).map(|form| self.node_value(form)));
+        scopes.push(self.node_value(node));
         let compiled = self.with_realm(realm, |runtime| {
-            runtime.compile_function_text(parameters, &source)
+            runtime.compile_handler_text(event, parameters, &source, scopes)
         });
         match compiled {
             Ok(handler) => {
@@ -2071,6 +2341,24 @@ impl ScriptRuntime {
                 None
             }
         }
+    }
+
+    fn compile_handler_text(
+        &mut self,
+        event: &str,
+        parameters: &str,
+        source: &str,
+        scopes: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        // what does not read as the body of a function must not close the one around it
+        self.compile_function_text(parameters, source)?;
+        let names: Vec<String> = (0..scopes.len()).map(|scope| format!("s{scope}")).collect();
+        let within: String = names.iter().map(|name| format!("with ({name}) ")).collect();
+        let maker = self.compile_function_text(
+            &names.join(", "),
+            &format!("{within}return function on{event}({parameters}) {{\n{source}\n}}"),
+        )?;
+        self.call_function(maker, Value::Undefined, scopes)
     }
 
     // only plain data crosses heaps. nodes and the event itself get this world's wrappers
@@ -2388,6 +2676,11 @@ impl ScriptRuntime {
             self.gc_inhibit -= 1;
         }
         event.finish_dispatch();
+        if !self.smil.is_empty()
+            && let ListenerTarget::Node(node) = target
+        {
+            self.note_smil_event(node, &event_type);
+        }
         for (index, copy, base, _) in projected {
             let runtime = &mut self.content_worlds[index].runtime;
             let _heap = super::heap::enter(runtime.heap_id);
@@ -2416,7 +2709,30 @@ impl ScriptRuntime {
 
     // the capturing or non-capturing listeners of one target, with the event in phase 1
     // (capturing), 2 (at target) or 3 (bubbling)
+    // an event of the engine's own that nothing listens for is told once more under the name it had
+    // while it was webkit's alone
     fn invoke_listeners(
+        &mut self,
+        event: &Rc<EventRecord>,
+        target: ListenerTarget,
+        phase: u8,
+        capture: bool,
+        event_type: &str,
+        orders: std::ops::RangeInclusive<u64>,
+    ) -> Result<bool, ScriptError> {
+        let invoked =
+            self.invoke_listeners_for(event, target, phase, capture, event_type, orders.clone())?;
+        let old = PREFIXED_EVENTS.iter().find(|(name, _)| *name == event_type);
+        let Some((_, old)) = old.filter(|_| !invoked && event.trusted) else {
+            return Ok(invoked);
+        };
+        let name = std::mem::replace(&mut event.meta.borrow_mut().event_type, (*old).to_string());
+        let heard = self.invoke_listeners_for(event, target, phase, capture, old, orders);
+        event.meta.borrow_mut().event_type = name;
+        heard
+    }
+
+    fn invoke_listeners_for(
         &mut self,
         event: &Rc<EventRecord>,
         target: ListenerTarget,
@@ -2679,6 +2995,20 @@ impl ScriptRuntime {
                 "Illegal invocation of '{name}' on a value that is not an Event"
             )));
         };
+        if let (Method(needs), EventAccess::Call) = (field, member.access)
+            && arguments.len() < needs as usize
+        {
+            let holds = |interface: &&EventInterface| {
+                interface
+                    .members
+                    .iter()
+                    .any(|entry| std::ptr::eq(entry, member.entry))
+            };
+            let interface = EVENT_INTERFACES.iter().find(holds);
+            let interface = interface.map_or(event.interface, |interface| interface.name);
+            let failed = format!("Failed to execute '{name}' on '{interface}'");
+            return Err(self.too_few_arguments(&failed, needs as usize, arguments.len()));
+        }
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
         // offsets run from the target's padding edge in its own untransformed units, wherever it
         // is when they are read; an svg child's from its outermost svg's
@@ -2762,6 +3092,50 @@ impl ScriptRuntime {
                             .borrow_mut()
                             .insert("detail".to_string(), detail);
                     }
+                }
+                Ok(Value::Undefined)
+            }
+            (
+                "initMessageEvent" | "initStorageEvent" | "initCompositionEvent" | "initTextEvent",
+                EventAccess::Call,
+            ) => {
+                if event.state.borrow().dispatching {
+                    return Ok(Value::Undefined);
+                }
+                let event_type = self.coerce_string(first)?;
+                let names: &[&str] = match name {
+                    "initMessageEvent" => &["data", "origin", "lastEventId", "source", "ports"],
+                    "initStorageEvent" => &["key", "oldValue", "newValue", "url", "storageArea"],
+                    _ => &["view", "data"],
+                };
+                let mut fields = Vec::new();
+                for (name, value) in names.iter().zip(arguments.iter().skip(3)) {
+                    let value = match *name {
+                        "ports" => match value {
+                            Value::Null | Value::Undefined => Self::frozen_array(Vec::new()),
+                            ports => Self::frozen_array(self.iterate_to_vec(ports.clone())?),
+                        },
+                        "key" | "oldValue" | "newValue" if matches!(value, Value::Null) => {
+                            Value::Null
+                        }
+                        "data" if name == &"data" && names[0] == "data" => value.clone(),
+                        "source" | "storageArea" | "view" => match value {
+                            Value::Undefined => Value::Null,
+                            value => value.clone(),
+                        },
+                        _ => Value::String(self.coerce_string(value.clone())?.into()),
+                    };
+                    fields.push((*name, value));
+                }
+                let mut meta = event.meta.borrow_mut();
+                meta.event_type = event_type;
+                meta.bubbles = arguments.get(1).is_some_and(Value::truthy);
+                meta.cancelable = arguments.get(2).is_some_and(Value::truthy);
+                meta.initialized = true;
+                drop(meta);
+                event.state.borrow_mut().canceled = false;
+                for (name, value) in fields {
+                    event.set_field(name, value);
                 }
                 Ok(Value::Undefined)
             }
@@ -2881,7 +3255,11 @@ impl ScriptRuntime {
                     "Shift" => "shiftKey",
                     "Alt" => "altKey",
                     "Meta" => "metaKey",
-                    _ => return Ok(Value::Bool(false)),
+                    "Accel" => "ctrlKey",
+                    other => match LOCK_MODIFIERS.iter().find(|(key, _)| *key == other) {
+                        Some((_, member)) => member,
+                        None => return Ok(Value::Bool(false)),
+                    },
                 };
                 Ok(Value::Bool(
                     event.field(field).is_some_and(|value| value.truthy()),
@@ -2896,6 +3274,21 @@ impl ScriptRuntime {
                     return Ok(event.field("relatedTarget").unwrap_or(Value::Null));
                 }
                 Ok(event.state.borrow().target.clone().unwrap_or(Value::Null))
+            }
+            ("layerX" | "layerY", EventAccess::Get) => {
+                let same = if name == "layerX" { "pageX" } else { "pageY" };
+                Ok(event.field(same).unwrap_or(Value::Number(0.0)))
+            }
+            ("wheelDelta", EventAccess::Get) => {
+                let moved = |name| {
+                    let value = event.field(name).and_then(|value| value.number().ok());
+                    value.filter(|&units| units != 0.0)
+                };
+                Ok(Value::Number(
+                    moved("wheelDeltaY")
+                        .or_else(|| moved("wheelDeltaX"))
+                        .unwrap_or(0.0),
+                ))
             }
             ("ports" | "changed" | "deleted", EventAccess::Get) => {
                 Ok(event.field(name).unwrap_or_else(|| {
@@ -2924,10 +3317,14 @@ impl ScriptRuntime {
                     }
                 }
                 Number(default) => event.field(name).unwrap_or(Value::Number(default)),
+                Whole(_) | Derived => event.field(name).unwrap_or(Value::Number(0.0)),
                 Flag => event.field(name).unwrap_or(Value::Bool(false)),
                 Text | TextWritable => event.field(name).unwrap_or_else(|| {
-                    // the one text member whose default is not the empty string
-                    let unset = if name == "disposition" { "enforce" } else { "" };
+                    let unset = match name {
+                        "disposition" => "enforce",
+                        "dataLoss" => "none",
+                        _ => "",
+                    };
                     Value::String(unset.into())
                 }),
                 _ => event.field(name).unwrap_or(Value::Null),
@@ -2942,10 +3339,7 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
         new_target: Value,
     ) -> Result<Value, ScriptError> {
-        let needed = match interface {
-            "AudioProcessingEvent" | "TaskPriorityChangeEvent" => 2,
-            _ => 1,
-        };
+        let needed = constructor_arguments(interface);
         let (Some(event_type), true) = (arguments.first().cloned(), arguments.len() >= needed)
         else {
             return Err(self.type_error(format!(
@@ -2954,11 +3348,19 @@ impl ScriptRuntime {
                 arguments.len()
             )));
         };
+        if interface == "Touch" {
+            return self.construct_touch(&event_type);
+        }
         let event_type = self.coerce_string(event_type)?;
         let init = arguments
             .get(1)
             .map(Value::resolve)
             .unwrap_or(Value::Undefined);
+        if is_primitive(&init) && !matches!(init, Value::Undefined | Value::Null) {
+            return Err(self.type_error(format!(
+                "Failed to construct '{interface}': The provided value is not of type '{interface}Init'."
+            )));
+        }
         let read = |runtime: &mut Self, name: &str| -> Result<Value, ScriptError> {
             if is_primitive(&init) {
                 Ok(Value::Undefined)
@@ -2986,11 +3388,33 @@ impl ScriptRuntime {
                 "NavigationCurrentEntryChangeEventInit",
                 "NavigationHistoryEntry",
             )],
+            "PromiseRejectionEvent" => &[("promise", "PromiseRejectionEventInit", "any")],
+            "PictureInPictureEvent" => &[(
+                "pictureInPictureWindow",
+                "PictureInPictureEventInit",
+                "PictureInPictureWindow",
+            )],
+            "OfflineAudioCompletionEvent" => &[(
+                "renderedBuffer",
+                "OfflineAudioCompletionEventInit",
+                "AudioBuffer",
+            )],
+            "FormDataEvent" => &[("formData", "FormDataEventInit", "FormData")],
+            "MediaStreamTrackEvent" => {
+                &[("track", "MediaStreamTrackEventInit", "MediaStreamTrack")]
+            }
             _ => &[],
         };
         for (member, dictionary, class) in required {
             let value = read(self, member)?;
-            if !self.navigation_value_is(class, &value) {
+            let suits = match *class {
+                "any" => !matches!(value, Value::Undefined),
+                "PictureInPictureWindow" | "FormData" | "MediaStreamTrack" => {
+                    self.event_member_is(class, &value)?
+                }
+                class => self.navigation_value_is(class, &value),
+            };
+            if !suits {
                 let reason = match value {
                     Value::Undefined => "Required member is undefined.".to_string(),
                     value if *class == "TaskPriority" => format!(
@@ -3015,7 +3439,7 @@ impl ScriptRuntime {
             .find(|candidate| candidate.name == current)
         {
             for &(name, field) in definition.members {
-                if matches!(field, Core | CoreWritable | Method(_)) {
+                if matches!(field, Core | CoreWritable | Method(_) | Derived) {
                     continue;
                 }
                 let value = read(self, name)?;
@@ -3035,8 +3459,60 @@ impl ScriptRuntime {
                         }
                         Self::frozen_array(faces)
                     }
-                    Number(_) => Value::Number(self.coerce_number(value)?),
+                    Number(_) => {
+                        let number = self.coerce_number(value)?;
+                        if !number.is_finite() {
+                            return Err(self.type_error(format!(
+                                "Failed to construct '{interface}': Failed to read the '{name}' property from '{current}Init': The provided double value is non-finite."
+                            )));
+                        }
+                        Value::Number(number)
+                    }
+                    Whole(width) => Value::Number(width.wrap(self.coerce_number(value)?)),
+                    Of(class) => {
+                        if !matches!(value, Value::Null) && !self.event_member_is(class, &value)? {
+                            return Err(self.type_error(format!(
+                                "Failed to construct '{interface}': Failed to read the '{name}' property from '{current}Init': Failed to convert value to '{class}'."
+                            )));
+                        }
+                        value
+                    }
+                    TextOrNull if matches!(value, Value::Null) => Value::Null,
+                    TextOrNull => Value::String(self.coerce_string(value)?.into()),
                     Flag => Value::Bool(value.truthy()),
+                    Text if name == "inputType" && matches!(value, Value::Null) => {
+                        Value::String("".into())
+                    }
+                    _ if name == "promise" => Value::Promise(self.promise_resolve(value)?),
+                    _ if matches!(name, "touches" | "targetTouches" | "changedTouches") => {
+                        let touches = self.iterate_to_vec(value)?;
+                        if !touches.iter().all(|touch| Self::is_record(touch, "Touch")) {
+                            return Err(self.type_error(format!(
+                                "Failed to construct 'TouchEvent': Failed to read the '{name}' property from 'TouchEventInit': Failed to convert value to 'Touch'."
+                            )));
+                        }
+                        self.touch_list(touches)
+                    }
+                    _ if matches!(
+                        name,
+                        "acceleration" | "accelerationIncludingGravity" | "rotationRate"
+                    ) =>
+                    {
+                        let (class, parts) = match name {
+                            "rotationRate" => {
+                                ("DeviceMotionEventRotationRate", ["alpha", "beta", "gamma"])
+                            }
+                            _ => ("DeviceMotionEventAcceleration", ["x", "y", "z"]),
+                        };
+                        let mut fields = Vec::new();
+                        for part in parts {
+                            fields.push((part, self.optional_double(&value, part)?));
+                        }
+                        self.make_record(class, self.intrinsics.events.prototype(class), fields)
+                    }
+                    _ if matches!(name, "alpha" | "beta" | "gamma") => {
+                        self.optional_double(&init, name)?
+                    }
                     Text => Value::String(self.coerce_string(value)?.into()),
                     _ if name == "ports" => {
                         let ports = self.iterate_to_vec(value)?;
@@ -3049,22 +3525,6 @@ impl ScriptRuntime {
                     }
                     _ if matches!(name, "changed" | "deleted") => {
                         Self::frozen_array(self.iterate_to_vec(value)?)
-                    }
-                    _ if name == "gamepad" => {
-                        if !matches!(value, Value::Null) && !gamepad::is_gamepad(&value) {
-                            return Err(self.type_error(
-                                "Failed to construct 'GamepadEvent': Failed to read the 'gamepad' property from 'GamepadEventInit': Failed to convert value to 'Gamepad'.",
-                            ));
-                        }
-                        value
-                    }
-                    _ if name == "dataTransfer" => {
-                        if !matches!(value, Value::Null) && !transfer::is_data_transfer(&value) {
-                            return Err(self.type_error(format!(
-                                "Failed to construct '{current}': Failed to read the 'dataTransfer' property from '{current}Init': Failed to convert value to 'DataTransfer'.",
-                            )));
-                        }
-                        value
                     }
                     _ => value,
                 };
@@ -3089,7 +3549,48 @@ impl ScriptRuntime {
                 .or_insert(Value::String("push".into()));
             fields.entry("info".to_string()).or_insert(Value::Undefined);
         }
+        if interface == "ErrorEvent" {
+            let mut fields = event.fields.borrow_mut();
+            fields
+                .entry("error".to_string())
+                .or_insert(Value::Undefined);
+        }
+        if interface == "TouchEvent" {
+            for key in ["touches", "targetTouches", "changedTouches"] {
+                if event.field(key).is_none() {
+                    event.set_field(key, self.touch_list(Vec::new()));
+                }
+            }
+        }
+        if interface == "KeyboardEvent"
+            && let Some(code) = event.field("keyCode")
+        {
+            event.set_field("which", code);
+        }
+        let number = |name: &str| event.field(name).and_then(|value| value.number().ok());
+        if interface == "WheelEvent" {
+            for (delta, units) in [("deltaX", "wheelDeltaX"), ("deltaY", "wheelDeltaY")] {
+                match (number(units), number(delta)) {
+                    (Some(turned), None) => event.set_field(delta, Value::Number(-turned)),
+                    (None, Some(moved)) => event.set_field(units, Value::Number(moved.trunc())),
+                    _ => {}
+                }
+            }
+        }
         if interface == "PointerEvent" {
+            let tilted = number("tiltX").is_some() || number("tiltY").is_some();
+            let angled = number("altitudeAngle").is_some() || number("azimuthAngle").is_some();
+            let or_zero = |name| number(name).unwrap_or(0.0);
+            if tilted && !angled {
+                let (altitude, azimuth) = tilt_to_angles(or_zero("tiltX"), or_zero("tiltY"));
+                event.set_field("altitudeAngle", Value::Number(altitude));
+                event.set_field("azimuthAngle", Value::Number(azimuth));
+            } else if angled && !tilted {
+                let altitude = number("altitudeAngle").unwrap_or(std::f64::consts::FRAC_PI_2);
+                let (x, y) = angles_to_tilt(altitude, or_zero("azimuthAngle"));
+                event.set_field("tiltX", Value::Number(x));
+                event.set_field("tiltY", Value::Number(y));
+            }
             for key in ["coalescedEvents", "predictedEvents"] {
                 let list = read(self, key)?;
                 if !matches!(list, Value::Undefined) {
@@ -3099,6 +3600,30 @@ impl ScriptRuntime {
         }
         // x, offsetX and pageX are not init members, they follow clientX
         if chain.any(|name| name == "MouseEvent") {
+            // a pointer event alone keeps where between two pixels it was
+            if interface != "PointerEvent" {
+                for name in [
+                    "screenX",
+                    "screenY",
+                    "clientX",
+                    "clientY",
+                    "movementX",
+                    "movementY",
+                ] {
+                    if let Some(position) = number(name) {
+                        event.set_field(name, Value::Number(position.floor()));
+                    }
+                }
+            }
+            event.set_field(
+                "which",
+                Value::Number(number("button").unwrap_or(0.0) + 1.0),
+            );
+            for (_, member) in LOCK_MODIFIERS {
+                if read(self, member)?.truthy() {
+                    event.set_field(member, Value::Bool(true));
+                }
+            }
             let (scroll_x, scroll_y) = self.document_scroll_offset();
             let mut values = event.fields.borrow_mut();
             for (client, scroll, derived) in [
@@ -3121,6 +3646,133 @@ impl ScriptRuntime {
             event.object.borrow_mut().set_prototype(Some(prototype));
         }
         Ok(Value::Event(event))
+    }
+
+    // whether a value is what a member of an event's init has to be
+    fn event_member_is(&mut self, class: &str, value: &Value) -> Result<bool, ScriptError> {
+        let value = value.resolve();
+        Ok(match class {
+            "HTMLElement" => match &value {
+                Value::Element(handle) => (self.document.borrow().element(handle.id))
+                    .is_some_and(|element| element.namespace == crate::dom::Namespace::Html),
+                _ => false,
+            },
+            "Storage" => matches!(value, Value::Storage(_)),
+            "FormData" => matches!(value, Value::FormData(_)),
+            "DataTransfer" => transfer::is_data_transfer(&value),
+            "AudioBuffer" => self.is_audio_buffer(&value),
+            "Gamepad" => gamepad::is_gamepad(&value),
+            "EventTarget" if self.listener_target(&value).is_some() => true,
+            _ if is_primitive(&value) => false,
+            // another page's window and the like stand behind objects of their own
+            _ => {
+                let class = if class == "EventTarget" {
+                    "Window"
+                } else {
+                    class
+                };
+                self.object_to_string(&value)? == format!("[object {class}]")
+            }
+        })
+    }
+
+    // a member of a dictionary that is a number or null
+    fn optional_double(&mut self, init: &Value, name: &str) -> Result<Value, ScriptError> {
+        if is_primitive(init) {
+            return Ok(Value::Null);
+        }
+        match self.get_property(init, name)? {
+            Value::Null | Value::Undefined => Ok(Value::Null),
+            value => {
+                let number = self.coerce_number(value)?;
+                if !number.is_finite() {
+                    return Err(self.type_error(format!(
+                        "Failed to read the '{name}' property: The provided double value is non-finite."
+                    )));
+                }
+                Ok(Value::Number(number))
+            }
+        }
+    }
+
+    fn touch_list(&self, touches: Vec<Value>) -> Value {
+        let list = self.make_record(
+            "TouchList",
+            self.intrinsics.events.prototype("TouchList"),
+            [("length", Value::Number(touches.len() as f64))],
+        );
+        if let Value::Object(list) = &list {
+            for (index, touch) in touches.into_iter().enumerate() {
+                let item = Property {
+                    writable: false,
+                    ..Property::data(touch)
+                };
+                list.borrow_mut().define(index.to_string(), item);
+            }
+        }
+        list
+    }
+
+    pub(super) fn touch_list_item(
+        &mut self,
+        this: &Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        if !Self::is_record(this, "TouchList") {
+            return Err(self.type_error("Illegal invocation"));
+        }
+        let Some(index) = arguments.first() else {
+            return Err(self.too_few_arguments("Failed to execute 'item' on 'TouchList'", 1, 0));
+        };
+        let index = self.coerce_uint32(index.clone())?;
+        match self.get_property(this, &index.to_string())? {
+            Value::Undefined => Ok(Value::Null),
+            touch => Ok(touch),
+        }
+    }
+
+    fn construct_touch(&mut self, init: &Value) -> Result<Value, ScriptError> {
+        if is_primitive(init) {
+            return Err(self.type_error(
+                "Failed to construct 'Touch': The provided value is not of type 'TouchInit'.",
+            ));
+        }
+        let failed = |name: &str, reason: &str| {
+            format!(
+                "Failed to construct 'Touch': Failed to read the '{name}' property from 'TouchInit': {reason}"
+            )
+        };
+        let mut fields = Vec::new();
+        for name in TOUCH_ATTRIBUTES {
+            let value = self.get_property(init, name)?;
+            let value = match (name, value) {
+                ("identifier" | "target", Value::Undefined) => {
+                    return Err(self.type_error(failed(name, "Required member is undefined.")));
+                }
+                ("identifier", value) => Value::Number(f64::from(self.coerce_int32(value)?)),
+                ("target", value) => {
+                    if !self.event_member_is("EventTarget", &value)? {
+                        return Err(self.type_error(failed(
+                            name,
+                            "Failed to convert value to 'EventTarget'.",
+                        )));
+                    }
+                    value
+                }
+                (_, Value::Undefined) => Value::Number(0.0),
+                (_, value) => {
+                    let number = self.coerce_number(value)?;
+                    if !number.is_finite() {
+                        let reason = "The provided double value is non-finite.";
+                        return Err(self.type_error(failed(name, reason)));
+                    }
+                    Value::Number(number)
+                }
+            };
+            fields.push((name, value));
+        }
+        let prototype = self.intrinsics.events.prototype("Touch");
+        Ok(self.make_record("Touch", prototype, fields))
     }
 
     // EventTarget.prototype.dispatchEvent, for nodes and the window
@@ -3151,7 +3803,7 @@ impl ScriptRuntime {
     // document.createEvent, the legacy way to make an event before initEvent
     pub(super) fn create_legacy_event(&mut self, interface: &str) -> Result<Value, ScriptError> {
         let name = match interface.to_ascii_lowercase().as_str() {
-            "event" | "events" | "htmlevents" => "Event",
+            "event" | "events" | "htmlevents" | "svgevents" => "Event",
             "customevent" => "CustomEvent",
             "uievent" | "uievents" => "UIEvent",
             "mouseevent" | "mouseevents" => "MouseEvent",
@@ -3159,10 +3811,18 @@ impl ScriptRuntime {
             "focusevent" => "FocusEvent",
             "messageevent" => "MessageEvent",
             "beforeunloadevent" => "BeforeUnloadEvent",
+            "compositionevent" => "CompositionEvent",
+            "devicemotionevent" => "DeviceMotionEvent",
+            "deviceorientationevent" => "DeviceOrientationEvent",
+            "dragevent" => "DragEvent",
+            "hashchangeevent" => "HashChangeEvent",
+            "storageevent" => "StorageEvent",
+            "textevent" => "TextEvent",
+            "transitionevent" => "TransitionEvent",
             _ => {
                 return Err(self.throw_value(dom_exception(
                     "NotSupportedError",
-                    &format!("The provided event type ('{interface}') is invalid."),
+                    &format!("Failed to execute 'createEvent' on 'Document': The provided event type ('{interface}') is invalid."),
                 )));
             }
         };
@@ -3791,6 +4451,7 @@ impl ScriptRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::script::html_dom::tests::seen;
 
     fn heard(html: &str, source: &str) -> String {
         let document = Document::parse(html).expect("a page");
@@ -3887,5 +4548,96 @@ mod tests {
         ] {
             assert_eq!(on_node(attribute, source), expected, "{source}");
         }
+    }
+
+    #[test]
+    fn events_convert_their_init_and_refuse_what_does_not_fit() {
+        assert_eq!(
+            seen(
+                "<div id=d></div>",
+                r#"
+                fails(() => new Event("x", 1)), new MouseEvent("x", { clientX: 1.5 }).clientX, new MouseEvent("x", { clientX: -1.5 }).clientX,
+                new PointerEvent("x", { clientX: 1.5 }).clientX, new MouseEvent("x", { clientX: 1.7 }).pageX,
+                fails(() => new MouseEvent("x", { clientX: NaN })), new MouseEvent("x", { button: 65537 }).button, new MouseEvent("x", { buttons: -1 }).buttons,
+                new MouseEvent("x", { button: 2 }).which, new MouseEvent("x").which, new KeyboardEvent("x", { keyCode: 65 }).which,
+                new KeyboardEvent("x", { location: "x" }).location, new UIEvent("x", { which: 5 }).which, new UIEvent("x", { detail: "5" }).detail,
+                fails(() => new MouseEvent("x", { relatedTarget: {} })), new MouseEvent("x", { relatedTarget: window }).relatedTarget === window,
+                fails(() => new UIEvent("x", { view: 5 })), new MouseEvent("x", { modifierCapsLock: true }).getModifierState("CapsLock"),
+                new InputEvent("x", { data: 5 }).data === "5", new InputEvent("x", { inputType: null }).inputType, new CloseEvent("x", { code: 70000 }).code,
+                new ErrorEvent("x").error, new ErrorEvent("x", { lineno: -1 }).lineno, new StorageEvent("x", { key: 5 }).key === "5",
+                fails(() => new StorageEvent("x", { storageArea: {} })), fails(() => new SubmitEvent("x", { submitter: {} })),
+                fails(() => new PromiseRejectionEvent("x")), new PromiseRejectionEvent("x", { promise: 5 }).promise, fails(() => new FormDataEvent("x", { formData: 5 })),
+                Math.round(new PointerEvent("x", { tiltX: 20, tiltY: 30 }).altitudeAngle * 1e6), new PointerEvent("x", { altitudeAngle: .5, azimuthAngle: 1 }).tiltX,
+                new PointerEvent("x", { altitudeAngle: .5, azimuthAngle: 1 }).tiltY
+                "#,
+            ),
+            "TypeError|1|-2|1.5|1|TypeError|1|65535|3|1|65|0|0|5|TypeError|true|TypeError|true|true||4464|undefined|4294967295|true|TypeError|TypeError|TypeError|[object Promise]|TypeError|971911|45|57"
+        );
+    }
+
+    #[test]
+    fn an_event_owns_only_whether_it_is_trusted() {
+        assert_eq!(
+            seen(
+                "",
+                r#"
+                Object.keys(new Event("x")), JSON.stringify(new Event("x")), "isTrusted" in Event.prototype,
+                fails(() => Object.defineProperty(new Event("x"), "isTrusted", { value: 1 })),
+                Object.getOwnPropertyDescriptor(new Event("x"), "isTrusted").get === Object.getOwnPropertyDescriptor(new Event("y"), "isTrusted").get
+                "#,
+            ),
+            "isTrusted|{\"isTrusted\":false}|false|TypeError|true"
+        );
+    }
+
+    #[test]
+    fn wheel_touch_and_device_events_tell_what_old_scripts_read() {
+        assert_eq!(
+            seen(
+                "",
+                r#"
+                WheelEvent.DOM_DELTA_LINE, new WheelEvent("x").DOM_DELTA_PAGE, new WheelEvent("x", { deltaX: 3, deltaY: 5.5 }).wheelDelta,
+                new WheelEvent("x", { deltaX: 3 }).wheelDeltaX, new WheelEvent("x", { wheelDeltaY: 120 }).deltaY, new WheelEvent("x", { wheelDeltaX: 7 }).wheelDelta,
+                (globalThis.o = new Touch({ identifier: 1, target: document.body, clientX: 3.5 })).clientX, o.force, o.target === document.body,
+                (globalThis.e = new TouchEvent("x", { touches: [o], ctrlKey: true })).touches.length, e.touches[0] === o, e.touches.item(0) === o, e.touches.item(1),
+                e.changedTouches.length, e.ctrlKey, [...e.touches].length, Object.keys(e.touches), fails(() => new TouchEvent("x", { touches: [1] })),
+                fails(() => new Touch({})), fails(() => new Touch({ identifier: 1, target: 5 })), "ontouchstart" in window,
+                new DeviceMotionEvent("x", { acceleration: { x: 1 } }).acceleration.x, new DeviceMotionEvent("x", { acceleration: { x: 1 } }).acceleration.y,
+                new DeviceOrientationEvent("x", { alpha: 1 }).alpha, new DeviceOrientationEvent("x").beta, new TrackEvent("x").track, fails(() => new TextEvent("x"))
+                "#,
+            ),
+            "1|2|5|3|-120|7|3.5|0|true|1|true|true|null|0|true|1|0|TypeError|TypeError|TypeError|false|1|null|1|null|null|TypeError"
+        );
+    }
+
+    #[test]
+    fn the_old_ways_to_make_events_still_do() {
+        assert_eq!(
+            seen(
+                "",
+                r#"
+                ["DragEvent", "HashChangeEvent", "StorageEvent", "TextEvent", "CompositionEvent", "SVGEvents", "TransitionEvent"].map(n => document.createEvent(n).constructor.name),
+                fails(() => document.createEvent("TouchEvent")), fails(() => document.createEvent("Event").initEvent()),
+                (globalThis.m = document.createEvent("MessageEvent"), m.initMessageEvent("m", true, false, 1, "o", "l", null, []), [m.type, m.data, m.origin, m.lastEventId, m.bubbles]),
+                (globalThis.s = document.createEvent("StorageEvent"), s.initStorageEvent("s", true, false, "k", null, "n", "u"), [s.key, s.oldValue, s.newValue, s.url]),
+                (globalThis.c = document.createEvent("CompositionEvent"), c.initCompositionEvent("c", true, false, window, "d"), [c.type, c.data])
+                "#,
+            ),
+            "DragEvent,HashChangeEvent,StorageEvent,TextEvent,CompositionEvent,Event,TransitionEvent|NotSupportedError|TypeError|m,1,o,l,true|k,,n,u|c,d"
+        );
+    }
+
+    #[test]
+    fn a_handler_attribute_sees_its_element_form_and_document() {
+        assert_eq!(
+            seen(
+                "<form id=f name=ff><input id=q name=aa value=5 onclick=\"window.told = [aa.value, value, typeof elements, typeof body, this === event.target, remove === window.remove]\"></form>",
+                r#"
+                (window.remove = 1, $("q").click(), told), String($("q").onclick).split("\n")[0],
+                ($("f").setAttribute("onreset", "return ("), $("f").onreset), ($("f").setAttribute("onsubmit", "} alert(1); {"), $("f").onsubmit)
+                "#,
+            ),
+            "5,5,object,object,true,true|function onclick(event) {|null|null"
+        );
     }
 }

@@ -21812,7 +21812,7 @@ impl PseudoClass {
             Self::Empty => document.children(node).iter().all(|&child| {
                 use crate::dom::NodeKind;
                 match document.kind(child) {
-                    Some(NodeKind::Comment(_)) => true,
+                    Some(NodeKind::Comment(_) | NodeKind::Doctype(_)) => true,
                     Some(NodeKind::Text(text)) => text.is_empty(),
                     _ => false,
                 }

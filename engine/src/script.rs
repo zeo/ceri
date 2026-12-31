@@ -55,6 +55,7 @@ mod dialogs;
 mod encoding;
 mod events;
 mod eventsource;
+mod fetch_init;
 mod filereader;
 mod fontfaces;
 mod frame_views;
@@ -165,6 +166,7 @@ mod promises;
 mod ranges;
 mod realm;
 mod receivers;
+mod records;
 mod referrer;
 mod reflect;
 mod refresh;
@@ -176,6 +178,7 @@ mod script_elements;
 mod segmenter;
 mod select;
 mod slots;
+mod smil;
 mod sockets;
 mod specified;
 mod streams;
@@ -183,6 +186,7 @@ mod strings;
 mod style;
 mod subtle;
 mod temporal;
+mod trusted_types;
 mod typed;
 mod typed_om;
 mod tz;
@@ -193,6 +197,7 @@ mod user_media;
 #[cfg(not(feature = "media"))]
 #[path = "script/off/user_media.rs"]
 mod user_media;
+mod validation;
 mod viewtransitions;
 mod vm;
 mod wake_lock;
@@ -791,6 +796,8 @@ enum LiveQuery {
     Children(NodeId, bool),
     // the elements under a node with a tag name, or any for *
     TagName(NodeId, String),
+    // the same in a namespace, or in any for *
+    TagNameNs(NodeId, String, String),
     // the elements under a node with every class named
     ClassNames(NodeId, Vec<String>),
     // the elements under a node with a name attribute
@@ -808,6 +815,14 @@ enum LiveQuery {
     Table(NodeId, &'static str),
     // the elements a window names by an id, or by the name of an embed, form, img or object
     WindowNamed(NodeId, String),
+}
+
+// the lists asked for by name that are still held, and how many entries it takes to look for those
+// that no longer are
+#[derive(Default)]
+struct NamedLists {
+    lists: HashMap<(NodeId, u8, String), std::rc::Weak<NodeListData>>,
+    swept_at: usize,
 }
 
 // every name the document gives the window, with the document and the stamp it was read at
@@ -832,6 +847,16 @@ pub(crate) fn valid_element_local_name(name: &str) -> bool {
                 && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.') || extra(c))
         }
     }
+}
+
+fn valid_attribute_name(name: &str) -> bool {
+    let ends_name = |byte| {
+        matches!(
+            byte,
+            b' ' | b'\t' | b'\n' | b'\x0c' | b'\r' | 0 | b'/' | b'=' | b'>'
+        )
+    };
+    !name.is_empty() && !name.bytes().any(ends_name)
 }
 
 // the names an element gives the window it is in
@@ -899,6 +924,16 @@ impl LiveQuery {
                     })
                     .collect()
             }
+            Self::TagNameNs(root, namespace, local) => document
+                .descendants(*root)
+                .filter(|&candidate| {
+                    document.element(candidate).is_some_and(|element| {
+                        (namespace == "*"
+                            || view.namespace(candidate).unwrap_or_default() == namespace)
+                            && (local == "*" || element.name == *local)
+                    })
+                })
+                .collect(),
             Self::ClassNames(root, classes) => elements_under(*root, &|element| {
                 !classes.is_empty() && classes.iter().all(|class| element.has_class(class))
             }),
@@ -921,10 +956,12 @@ impl LiveQuery {
                 window_names(element).any(|named| named == name)
             }),
             Self::DocumentMember(root, member) => elements_under(*root, &|element| match *member {
+                "all" => true,
+                "applets" => false,
                 "forms" => element.name == "form",
                 "images" => element.name == "img",
                 "scripts" => element.name == "script",
-                "embeds" | "plugins" => element.name == "embed",
+                "embeds" => element.name == "embed",
                 "anchors" => element.name == "a" && element.attr("name").is_some(),
                 _ => {
                     matches!(element.name.as_str(), "a" | "area") && element.attr("href").is_some()
@@ -945,6 +982,20 @@ impl LiveQuery {
             Self::DocumentMember(..) => Some(&[]),
             _ => None,
         }
+    }
+
+    // what tells a list asked for by name from others of its node
+    fn name_key(&self) -> Option<(NodeId, u8, String)> {
+        Some(match self {
+            Self::TagName(root, name) => (*root, 0, name.clone()),
+            Self::TagNameNs(root, namespace, local) => (*root, 1, format!("{local} {namespace}")),
+            Self::ClassNames(root, classes) => (*root, 2, classes.join(" ")),
+            Self::Name(root, name) => (*root, 3, name.clone()),
+            Self::FormNamed(form, name) => (*form, 4, name.clone()),
+            Self::DocumentMember(root, member) => (*root, 5, (*member).to_string()),
+            Self::Table(owner, member) => (*owner, 6, (*member).to_string()),
+            _ => return None,
+        })
     }
 
     // an HTMLCollection, where a NodeList is the rest
@@ -977,6 +1028,12 @@ impl NodeListData {
 
     fn is_collection(&self) -> bool {
         self.live.as_ref().is_some_and(LiveQuery::is_collection)
+    }
+
+    // whether it is document.all, which old scripts ask for to tell old browsers apart: it is an
+    // object that every such question takes for undefined
+    fn passes_as_undefined(&self) -> bool {
+        matches!(self.live, Some(LiveQuery::DocumentMember(_, "all")))
     }
 
     fn controls_of(&self) -> Option<NodeId> {
@@ -1198,7 +1255,7 @@ enum Value {
     Symbol(JsStr) = 9,
     Element(ElementHandle) = 10,
     BigInt(Rc<bigint::BigInt>) = 11,
-    NodeList(NodeListHandle),
+    NodeList(NodeListHandle) = 12,
     Iterator(IteratorHandle),
     Validity(ValidityHandle),
     Range(RangeHandle),
@@ -1253,6 +1310,8 @@ const VALUE_TAG_ARRAY: u8 = 6;
 const VALUE_TAG_ARRAY_ITER: u8 = 7;
 const VALUE_TAG_STRING: u8 = 8;
 const VALUE_TAG_SYMBOL: u8 = 9;
+// a list of nodes
+const VALUE_TAG_NODE_LIST: u8 = 12;
 const VALUE_TAG_BINDING: u8 = 67;
 #[cfg(test)]
 const VALUE_TAG_CONST_BINDING: u8 = 68;
@@ -2170,7 +2229,6 @@ pub struct ScriptRuntime {
     // the display as script last saw it, once it has looked at window.screen
     seen_display: Cell<Option<Display>>,
     dom_implementation: RefCell<Option<Value>>,
-    navigator_overrides: HashMap<String, Value>,
     // what a page added to the location, history, navigator, crypto and storage objects
     added_members: Vec<(Value, ObjectHandle)>,
     // whether any value without an object of its own holds something a page added
@@ -2190,6 +2248,8 @@ pub struct ScriptRuntime {
     inline_modules: u64,
     kept_lists: RefCell<HashMap<(NodeId, u8), std::rc::Weak<NodeListData>>>,
     recent_lists: RefCell<std::collections::VecDeque<NodeListHandle>>,
+    named_lists: RefCell<NamedLists>,
+    smil: smil::Smil,
     // the roots of the documents whose designMode is on
     design_documents: HashSet<NodeId>,
     // nonces a script set through the property, each with the attribute it then had, since
@@ -3186,6 +3246,8 @@ struct PromiseData {
     reactions: Vec<PromiseReaction>,
     // something waits on the promise, so a rejection of it is not left unhandled
     handled: bool,
+    // the window has been told that nothing handles its rejection
+    reported: bool,
     // the object script sees, made when first read: its own properties and its prototype,
     // which is Promise.prototype unless a subclass constructed it
     object: Option<object::ObjectHandle>,
@@ -3207,6 +3269,7 @@ fn new_promise(outcome: PromiseOutcome) -> PromiseHandle {
         outcome,
         reactions: Vec::new(),
         handled: false,
+        reported: false,
         object: None,
     }))
 }
@@ -3826,7 +3889,6 @@ impl ScriptRuntime {
             screen_objects: None,
             seen_display: Cell::new(None),
             dom_implementation: RefCell::new(None),
-            navigator_overrides: HashMap::default(),
             added_members: Vec::new(),
             has_added: Cell::new(false),
             builtins_only: Cell::new(false),
@@ -3838,6 +3900,8 @@ impl ScriptRuntime {
             inline_modules: 0,
             kept_lists: RefCell::default(),
             recent_lists: RefCell::default(),
+            named_lists: RefCell::default(),
+            smil: smil::Smil::default(),
             design_documents: HashSet::default(),
             nonces: HashMap::default(),
             xml_documents: HashMap::default(),
@@ -4324,6 +4388,7 @@ impl ScriptRuntime {
         self.dirty_controls.retain(|node| !gone(*node));
         self.last_user_edit.retain(|node| !gone(*node));
         self.html_dom.forget(gone);
+        self.smil.forget(gone);
         self.uncommitted.retain(|node, _| !gone(*node));
         self.edit_history.retain(|node, _| !gone(*node));
         self.editables.retain(|node| !gone(node));
@@ -4362,6 +4427,7 @@ impl ScriptRuntime {
 
     fn dom_error(&mut self, error: DomError) -> ScriptError {
         let exception = match error {
+            DomError::DocumentHierarchy(reason) => dom_exception("HierarchyRequestError", reason),
             DomError::HierarchyRequest => dom_exception(
                 "HierarchyRequestError",
                 "The new child element contains the parent.",
@@ -4387,6 +4453,9 @@ impl ScriptRuntime {
     }
 
     fn before_remove(&mut self, node: NodeId) -> Result<(), ScriptError> {
+        if !self.smil.is_empty() {
+            self.start_smil();
+        }
         let inside = |document: &Document, candidate: NodeId| {
             document.is_inclusive_ancestor(node, candidate)
         };
@@ -4417,7 +4486,7 @@ impl ScriptRuntime {
         let checked = self
             .document
             .borrow()
-            .validate_insertion(parent, node, Some(old));
+            .validate_replacement(parent, node, old);
         if let Err(error) = checked {
             return Err(self.dom_error(error));
         }
@@ -4428,6 +4497,13 @@ impl ScriptRuntime {
         self.refresh_select_state_after_remove(parent);
         self.after_insert(parent, node, old_parent, &added)?;
         Ok(added)
+    }
+
+    fn too_few_arguments(&mut self, failed: &str, needs: usize, given: usize) -> ScriptError {
+        self.type_error(format!(
+            "{failed}: {needs} argument{} required, but only {given} present.",
+            if needs == 1 { "" } else { "s" }
+        ))
     }
 
     fn node_argument(
@@ -4542,6 +4618,9 @@ impl ScriptRuntime {
         self.load_arrived_images();
         if self.document.borrow().has_iframes {
             self.prepare_frame_trees(inserted);
+        }
+        if self.document.borrow().has_new_animations() {
+            self.start_smil();
         }
         #[cfg(feature = "media")]
         self.media_children_inserted(parent, inserted);
@@ -7552,6 +7631,9 @@ impl ScriptRuntime {
         self.wake_indexed_db();
         self.gather_entries();
         self.receive_posted();
+        if self.document.borrow().has_new_animations() {
+            self.start_smil();
+        }
         let start = self.clock;
         let target = self.page_time.step(self.clock, milliseconds, one_frame);
         // a window whose scripts read the clock past this step was busy until the end of it,
@@ -7954,11 +8036,6 @@ impl ScriptRuntime {
 
     #[cfg_attr(debug_assertions, inline(never))]
     fn member_navigator(&self, property: &str) -> Option<Value> {
-        if !self.builtins_only.get()
-            && let Some(value) = self.navigator_overrides.get(property)
-        {
-            return Some(value.clone());
-        }
         if !self.exposes_navigator_member(property)
             || self.worker_sender.is_some()
                 && (!workers::is_navigator_member(property)
@@ -8005,6 +8082,8 @@ impl ScriptRuntime {
                 }
                 .into(),
             ),
+            // the person has not said
+            "doNotTrack" => Value::Null,
             "onLine" | "cookieEnabled" => Value::Bool(true),
             "webdriver" | "pdfViewerEnabled" => Value::Bool(false),
             "maxTouchPoints" => Value::Number(0.0),
@@ -8533,6 +8612,12 @@ impl ScriptRuntime {
                 )),
                 "method" => Ok(Value::String(request.method.clone().into())),
                 "headers" => Ok(Value::Headers(request.headers.clone())),
+                "body"
+                    if request.body.borrow().bytes.is_empty()
+                        && !(request.headers.borrow().values).contains_key("content-type") =>
+                {
+                    Ok(Value::Null)
+                }
                 "body" => Ok(self.body_stream(&request.stream)),
                 "cache" => Ok(Value::String(
                     fetch_cache_mode_name(&request.policy.cache).into(),
@@ -8786,7 +8871,29 @@ impl ScriptRuntime {
                 | (Value::Window, "location")
                 | (Value::Location(_), "href" | "hash")
         );
-        let value_string = if takes_text {
+        // clearing a field by null leaves it empty
+        let emptied = matches!(value, Value::Null)
+            && match object.resolve() {
+                Value::Element(handle) => match property {
+                    "value" => (self.document.borrow().element(handle.id)).is_some_and(|element| {
+                        matches!(element.name.as_str(), "input" | "textarea")
+                    }),
+                    "innerHTML" | "outerHTML" | "textContent" | "nodeValue" | "data" => true,
+                    _ => false,
+                },
+                _ => false,
+            }
+            || matches!(
+                (&value, object.resolve(), property),
+                (
+                    Value::Undefined,
+                    Value::Element(_),
+                    "textContent" | "nodeValue"
+                )
+            );
+        let value_string = if emptied {
+            String::new()
+        } else if takes_text {
             self.coerce_string(value.clone())?
         } else {
             value.string_value()
@@ -8845,7 +8952,36 @@ impl ScriptRuntime {
                     }
                     self.set_element_value(&handle, value_string)
                 }
-                "valueAsNumber" => self.set_element_value_as_number(&handle, value.number()?),
+                "valueAsNumber" => {
+                    let number = self.coerce_number(value)?;
+                    if number.is_infinite() {
+                        return Err(self.type_error(
+                            "Failed to set the 'valueAsNumber' property on 'HTMLInputElement': The value provided is infinite.",
+                        ));
+                    }
+                    if self.time_kind(handle.id).is_none() && !self.is_numeric_input(handle.id) {
+                        return Err(self.throw_value(dom_exception(
+                            "InvalidStateError",
+                            "Failed to set the 'valueAsNumber' property on 'HTMLInputElement': This input element does not support Number values.",
+                        )));
+                    }
+                    self.set_element_value_as_number(&handle, number)
+                }
+                "files" => {
+                    let files = match &value {
+                        Value::FileList(files) => files.to_vec(),
+                        Value::Null | Value::Undefined => return Ok(()),
+                        _ => {
+                            return Err(self.type_error(
+                                "Failed to set the 'files' property on 'HTMLInputElement': Failed to convert value to 'FileList'.",
+                            ));
+                        }
+                    };
+                    if self.input_value_mode(handle.id) == Some(ValueMode::Filename) {
+                        self.choose_files(handle.id, files);
+                    }
+                    true
+                }
                 "valueAsDate" => {
                     let Some(kind) = self
                         .time_kind(handle.id)
@@ -8873,7 +9009,10 @@ impl ScriptRuntime {
                 "defaultValue" => self.set_element_default_value(&handle, value_string)?,
                 "selected" => self.set_element_selected(&handle, truthy),
                 "defaultSelected" => self.set_element_default_selected(&handle, truthy),
-                "selectedIndex" => self.set_element_selected_index(&handle, value.number()?)?,
+                "selectedIndex" => {
+                    let index = f64::from(self.coerce_int32(value)?);
+                    self.set_element_selected_index(&handle, index)?
+                }
                 "multiple" => self.set_element_multiple(&handle, truthy),
                 "text" => self.set_element_option_text(&handle, value_string)?,
                 "selectionStart" | "selectionEnd" | "selectionDirection" => {
@@ -8886,10 +9025,12 @@ impl ScriptRuntime {
                 "readOnly" => self.set_boolean_attribute(&handle, "readonly", truthy),
                 "required" => self.set_boolean_attribute(&handle, "required", truthy),
                 "maxLength" => {
-                    self.set_element_length_attribute(&handle, "maxlength", value.number()?)?
+                    let length = self.coerce_int32(value)?;
+                    self.set_element_length_attribute(&handle, "maxlength", length)?
                 }
                 "minLength" => {
-                    self.set_element_length_attribute(&handle, "minlength", value.number()?)?
+                    let length = self.coerce_int32(value)?;
+                    self.set_element_length_attribute(&handle, "minlength", length)?
                 }
                 "scrollLeft" => {
                     self.set_scroll_offset_property(handle.id, 0, value.number()?);
@@ -9013,10 +9154,8 @@ impl ScriptRuntime {
                     true
                 }
             }
-            Value::Navigator => {
-                self.navigator_overrides.insert(property.to_string(), value);
-                true
-            }
+            // what navigator answers is not a page's to write
+            Value::Navigator => true,
             _ => false,
         };
         updated
@@ -9168,6 +9307,7 @@ impl ScriptRuntime {
             Some(NodeKind::Comment(_)) => TAG_CACHE.with(|cache| cache[31].clone()),
             Some(NodeKind::Fragment) => TAG_CACHE.with(|cache| cache[32].clone()),
             Some(NodeKind::Document) => TAG_CACHE.with(|cache| cache[33].clone()),
+            Some(NodeKind::Doctype(doctype)) => JsStr::new(&doctype.name),
             None => JsStr::new(""),
         }
     }
@@ -9183,6 +9323,7 @@ impl ScriptRuntime {
             Some(NodeKind::Comment(_)) => "#comment".to_string(),
             Some(NodeKind::Fragment) => "#document-fragment".to_string(),
             Some(NodeKind::Document) => "#document".to_string(),
+            Some(NodeKind::Doctype(doctype)) => doctype.name.clone(),
             None => String::new(),
         }
     }
@@ -9210,7 +9351,22 @@ impl ScriptRuntime {
             LiveQuery::FormControls(node) => (node, 2),
             LiveQuery::Options(node) => (node, 3),
             LiveQuery::SelectedOptions(node, _) => (node, 4),
-            _ => return NodeListData::live(query),
+            _ => {
+                let Some(key) = query.name_key() else {
+                    return NodeListData::live(query);
+                };
+                let mut named = self.named_lists.borrow_mut();
+                if let Some(list) = named.lists.get(&key).and_then(std::rc::Weak::upgrade) {
+                    return list;
+                }
+                let list = NodeListData::live(query);
+                if named.lists.len() >= named.swept_at {
+                    named.lists.retain(|_, list| list.strong_count() > 0);
+                    named.swept_at = (named.lists.len() * 2).max(64);
+                }
+                named.lists.insert(key, Rc::downgrade(&list));
+                return list;
+            }
         };
         let mut lists = self.kept_lists.borrow_mut();
         if let Some(list) = lists.get(&key).and_then(std::rc::Weak::upgrade) {
@@ -9242,6 +9398,7 @@ impl ScriptRuntime {
             {
                 "HTMLFormControlsCollection"
             }
+            _ if list.passes_as_undefined() => "HTMLAllCollection",
             _ => "HTMLCollection",
         }
     }
@@ -9307,7 +9464,7 @@ impl ScriptRuntime {
         match found.as_slice() {
             [] => None,
             [only] => Some(self.node_value(*only)),
-            _ => Some(Value::NodeList(NodeListData::live(query))),
+            _ => Some(Value::NodeList(self.kept_list(query))),
         }
     }
 
@@ -9349,7 +9506,6 @@ impl ScriptRuntime {
             "statusbar",
             "styleMedia",
             "toolbar",
-            "trustedTypes",
             "viewport",
             "when",
         ];
@@ -9760,51 +9916,6 @@ impl ScriptRuntime {
 
     fn element_validity(&self, handle: &ElementHandle) -> Value {
         Value::Validity(handle.clone())
-    }
-
-    fn validation_message(&self, node: NodeId) -> String {
-        let flags = self.constraint_flags(node);
-        if self.is_form_associated(node) {
-            return match self.internals.get(&node) {
-                Some(internals) if !flags.valid() => internals.message.clone(),
-                _ => String::new(),
-            };
-        }
-        if flags.custom_error {
-            let message = self
-                .custom_validity
-                .get(&node)
-                .expect("custom validity flag has a message");
-            return message.clone();
-        }
-        if flags.value_missing {
-            return "value missing".to_string();
-        }
-        if flags.type_mismatch {
-            return "type mismatch".to_string();
-        }
-        if flags.pattern_mismatch {
-            return "pattern mismatch".to_string();
-        }
-        if flags.too_long {
-            return "value too long".to_string();
-        }
-        if flags.too_short {
-            return "value too short".to_string();
-        }
-        if flags.bad_input {
-            return "bad input".to_string();
-        }
-        if flags.range_underflow {
-            return "range underflow".to_string();
-        }
-        if flags.range_overflow {
-            return "range overflow".to_string();
-        }
-        if flags.step_mismatch {
-            return "step mismatch".to_string();
-        }
-        String::new()
     }
 
     fn check_validity(&mut self, node: NodeId) -> Result<bool, ScriptError> {
@@ -10589,10 +10700,15 @@ impl ScriptRuntime {
         if !self.store_text_selection(node, start, end, direction) {
             return Ok(false);
         }
+        self.schedule_native_task(Native::FieldSelected(node));
+        Ok(true)
+    }
+
+    fn deliver_field_selection(&mut self, node: NodeId) -> Result<Value, ScriptError> {
         self.dispatch_event(node, "select")?;
         self.dispatch_event(node, "selectionchange")?;
         self.drain_microtasks()?;
-        Ok(true)
+        Ok(Value::Undefined)
     }
 
     // reports whether the selection of a field is another one now
@@ -10634,10 +10750,16 @@ impl ScriptRuntime {
             .unwrap_or_default();
         let replacement_units = replacement.encode_utf16().collect::<Vec<_>>();
         let (start, end) = if has_range {
-            let start = selection_offset(arguments[1].number()?);
-            let end = selection_offset(arguments[2].number()?);
+            let start = self.coerce_uint32(arguments[1].clone())? as usize;
+            let end = self.coerce_uint32(arguments[2].clone())? as usize;
             if start > end {
-                return Err(runtime_error("setRangeText start exceeds end"));
+                let interface = self.node_interface(node);
+                return Err(self.throw_value(dom_exception(
+                    "IndexSizeError",
+                    &format!(
+                        "Failed to execute 'setRangeText' on '{interface}': The provided start value ({start}) is larger than the provided end value ({end})."
+                    ),
+                )));
             }
             (start.min(units.len()), end.min(units.len()))
         } else {
@@ -10649,9 +10771,10 @@ impl ScriptRuntime {
             .transpose()?
             .unwrap_or_else(|| "preserve".to_string());
         if !matches!(mode.as_str(), "select" | "start" | "end" | "preserve") {
-            return Err(runtime_error(
-                "setRangeText selection mode must be select, start, end, or preserve",
-            ));
+            let interface = self.node_interface(node);
+            return Err(self.type_error(format!(
+                "Failed to execute 'setRangeText' on '{interface}': The provided value '{mode}' is not a valid enum value of type SelectionMode."
+            )));
         }
         let mut next_units = Vec::with_capacity(
             units
@@ -10683,8 +10806,6 @@ impl ScriptRuntime {
             selection_end,
             SelectionDirection::None,
         )?;
-        self.dispatch_event_with_details(node, "input", "", &replacement)?;
-        self.drain_microtasks()?;
         Ok(())
     }
 
@@ -10752,6 +10873,8 @@ impl ScriptRuntime {
         let value =
             if self.is_number_input(node) && crate::range::number_text(&value, false).is_none() {
                 String::new()
+            } else if name == "textarea" {
+                value.replace("\r\n", "\n").replace('\r', "\n")
             } else {
                 self.sanitized_text_value(node, value)
             };
@@ -10923,6 +11046,9 @@ impl ScriptRuntime {
 
     fn element_attribute(&self, handle: &ElementHandle, name: &str) -> Option<String> {
         let node = handle.id;
+        if let Some(base) = self.animated_base(node, name) {
+            return base;
+        }
         self.document
             .borrow()
             .attribute(node, name)
@@ -10968,29 +11094,27 @@ impl ScriptRuntime {
     }
 
     fn character_data_offset(
+        &mut self,
+        failed: &str,
         arguments: &[Value],
-        index: usize,
         length: usize,
     ) -> Result<usize, ScriptError> {
-        let offset = arguments
-            .get(index)
-            .map(Value::number)
-            .transpose()?
-            .map(selection_offset)
-            .unwrap_or_default();
+        let offset = arguments.first().cloned().unwrap_or(Value::Undefined);
+        let offset = self.coerce_uint32(offset)? as usize;
         if offset > length {
-            return Err(runtime_error("CharacterData offset exceeds text length"));
+            return Err(self.throw_value(dom_exception(
+                "IndexSizeError",
+                &format!(
+                    "Failed to execute '{failed}': The offset {offset} is greater than the node's length ({length})."
+                ),
+            )));
         }
         Ok(offset)
     }
 
-    fn character_data_count(arguments: &[Value], index: usize) -> Result<usize, ScriptError> {
-        arguments
-            .get(index)
-            .map(Value::number)
-            .transpose()?
-            .map(selection_offset)
-            .ok_or_else(|| runtime_error("CharacterData count is required"))
+    fn character_data_count(&mut self, arguments: &[Value]) -> Result<usize, ScriptError> {
+        let count = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+        Ok(self.coerce_uint32(count)? as usize)
     }
 
     fn set_element_text_content(
@@ -11011,6 +11135,9 @@ impl ScriptRuntime {
 
     fn set_element_attribute(&mut self, handle: &ElementHandle, name: &str, value: String) -> bool {
         let node = handle.id;
+        if !self.smil.is_empty() && self.write_animated(node, name, Some(value.clone())) {
+            return true;
+        }
         let opened = name.eq_ignore_ascii_case("open")
             && self.is_details(node)
             && self.document.borrow().attribute(node, "open").is_none();
@@ -11021,6 +11148,9 @@ impl ScriptRuntime {
                 .borrow_mut()
                 .set_attribute(node, name, value)
         });
+        if changed && !self.smil.is_empty() {
+            self.animation_changed(node);
+        }
         if let Some((mode, value)) = retyped {
             self.input_type_changed(handle, mode, value);
         }
@@ -11329,11 +11459,11 @@ impl ScriptRuntime {
         source: String,
     ) -> Result<bool, ScriptError> {
         let target = handle.id;
-        let parent = self
-            .document
-            .borrow()
-            .parent(target)
-            .ok_or_else(|| runtime_error("outerHTML element has no parent node"))?;
+        let parent = self.document.borrow().parent(target);
+        let Some(parent) = parent else {
+            // there is no place to put it in
+            return Ok(true);
+        };
         if parent == self.document_node() {
             return Err(self.throw_value(dom_exception(
                 "NoModificationAllowedError",
@@ -11359,11 +11489,31 @@ impl ScriptRuntime {
             "FormData" => self.construct_form_data(arguments),
             "Blob" => self.construct_blob(arguments),
             "File" => self.construct_file(arguments),
-            "Headers" => self.construct_headers(arguments),
-            "Request" => self.construct_request(arguments).map_err(|error| {
-                runtime_error(format!("Failed to construct 'Request': {}", error.message))
-            }),
-            "Response" => self.construct_response(arguments),
+            "Headers" => {
+                let init = match arguments.first().map_or(Value::Undefined, Value::resolve) {
+                    Value::Undefined => Value::Undefined,
+                    init => self.headers_init(init, "Failed to construct 'Headers'")?,
+                };
+                self.construct_headers(vec![init])
+            }
+            "Request" => {
+                let failed = "Failed to construct 'Request'";
+                if arguments.is_empty() {
+                    return Err(self.too_few_arguments(failed, 1, 0));
+                }
+                let input = self.request_input(arguments.first())?;
+                let init = self.request_init(arguments.get(1), failed)?;
+                self.construct_request(vec![input, init])
+                    .map_err(|error| runtime_error(format!("{failed}: {}", error.message)))
+            }
+            "Response" => {
+                let failed = "Failed to construct 'Response'";
+                let body = arguments.first().map_or(Value::Undefined, Value::resolve);
+                let body = self.body_init(body)?;
+                let init = arguments.get(1).unwrap_or(&Value::Undefined);
+                let init = self.response_init(init, failed)?;
+                self.construct_response(vec![body, init])
+            }
             "TaskController" => self.construct_task_controller(&arguments),
             _ => Ok(self.construct_abort_controller()),
         }
@@ -11401,6 +11551,9 @@ impl ScriptRuntime {
 
     fn remove_element_attribute(&mut self, handle: &ElementHandle, name: &str) -> bool {
         let node = handle.id;
+        if !self.smil.is_empty() && self.write_animated(node, name, None) {
+            return true;
+        }
         let retyped = self.value_before_retyping(node, name);
         self.release_attribute(node, name);
         let changed = self.with_handler_attribute(node, name, false, |runtime| {
@@ -11459,14 +11612,34 @@ impl ScriptRuntime {
         &mut self,
         handle: &ElementHandle,
         name: &str,
-        value: f64,
+        value: i32,
     ) -> Result<bool, ScriptError> {
-        if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > usize::MAX as f64 {
-            return Err(runtime_error(format!(
-                "{name} must be a non-negative integer"
+        let (member, other, wrong) = match name {
+            "maxlength" => ("maxLength", "minlength", "less than the minimum"),
+            _ => ("minLength", "maxlength", "greater than the maximum"),
+        };
+        let limit = self.control_length_attribute(handle.id, other);
+        let crosses = limit.is_some_and(|limit| {
+            let value = value.max(0) as usize;
+            if name == "maxlength" {
+                value < limit
+            } else {
+                value > limit
+            }
+        });
+        if value < 0 || crosses {
+            let interface = self.node_interface(handle.id);
+            let reason = match limit.filter(|_| value >= 0) {
+                Some(limit) => {
+                    format!("The {member} provided ({value}) is {wrong} bound ({limit}).")
+                }
+                None => format!("The value provided ({value}) is not positive or 0."),
+            };
+            return Err(self.throw_value(dom_exception(
+                "IndexSizeError",
+                &format!("Failed to set the '{member}' property on '{interface}': {reason}"),
             )));
         }
-        let value = value as usize;
         Ok(self.set_element_attribute(handle, name, value.to_string()))
     }
 
@@ -11481,21 +11654,52 @@ impl ScriptRuntime {
     }
 
     fn construct_form_data(&mut self, arguments: Vec<Value>) -> Result<Value, ScriptError> {
-        let Some(form) = arguments.first() else {
-            return Ok(Value::FormData(Rc::new(RefCell::new(FormDataData {
-                pairs: Vec::new(),
-            }))));
-        };
-        let Value::Element(handle) = form else {
-            return Err(runtime_error(
-                "FormData constructor requires a form element",
-            ));
+        let given = arguments.first().map(Value::resolve);
+        let handle = match given {
+            None | Some(Value::Undefined) => {
+                return Ok(Value::FormData(Rc::new(RefCell::new(FormDataData {
+                    pairs: Vec::new(),
+                }))));
+            }
+            Some(Value::Element(handle)) if self.node_interface(handle.id) == "HTMLFormElement" => {
+                handle
+            }
+            Some(_) => {
+                return Err(self.type_error(
+                    "Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.",
+                ));
+            }
         };
         let submitter = match arguments.get(1).map(Value::resolve) {
             None | Some(Value::Undefined | Value::Null) => None,
             Some(value) => Some(self.submitter_argument(handle.id, &value)?),
         };
-        self.form_data(handle.id, submitter, Encoding::Utf8)
+        self.heard_form_data(handle.id, submitter, Encoding::Utf8)
+    }
+
+    // the entries of a form, once the page has had its say about them
+    fn heard_form_data(
+        &mut self,
+        form: NodeId,
+        submitter: Option<NodeId>,
+        encoding: Encoding,
+    ) -> Result<Value, ScriptError> {
+        if !self.html_dom.listing.insert(form) {
+            return Err(self.throw_value(dom_exception(
+                "InvalidStateError",
+                "The form is constructing entry list.",
+            )));
+        }
+        let entries = self.form_data(form, submitter, encoding);
+        let heard = entries.and_then(|entries| {
+            let kind = "formdata".to_string();
+            let event = self.new_event("FormDataEvent", kind, true, false, false, true);
+            event.set_field("formData", entries.clone());
+            self.dispatch(&event, events::ListenerTarget::Node(form))?;
+            Ok(entries)
+        });
+        self.html_dom.listing.remove(&form);
+        heard
     }
 
     fn form_data(
@@ -11622,17 +11826,18 @@ impl ScriptRuntime {
         let last_modified = match options {
             Some(options) if !no_value(&options) => {
                 match self.get_property(&options, "lastModified")?.resolve() {
-                    Value::Undefined => 0,
-                    value => self.coerce_number(value)? as i64,
+                    Value::Undefined => None,
+                    value => Some(self.coerce_number(value)? as i64),
                 }
             }
-            _ => 0,
+            _ => None,
         };
+        let last_modified = last_modified.unwrap_or_else(|| self.now_milliseconds() as i64);
         let bytes = blob_bytes(parts, native_endings);
         Ok(Value::File(Rc::new(FileData {
             bytes,
             mime_type,
-            name: normalize_file_name(&name),
+            name,
             last_modified,
         })))
     }
@@ -11712,7 +11917,7 @@ impl ScriptRuntime {
         )))
     }
 
-    fn construct_request(&self, arguments: Vec<Value>) -> Result<Value, ScriptError> {
+    fn construct_request(&mut self, arguments: Vec<Value>) -> Result<Value, ScriptError> {
         let input = arguments
             .first()
             .cloned()
@@ -11807,6 +12012,14 @@ impl ScriptRuntime {
             policy = policy.read(|name| init.get(name).cloned(), self.script_base().as_ref())?;
             signal = parse_signal(init.get("signal"), signal)?;
         }
+        // a request always has a signal of its own, which here is the one it was given
+        let signal = signal.or_else(|| {
+            let made = self.construct_abort_controller();
+            match made {
+                Value::AbortController(controller) => Some(controller.borrow().signal.clone()),
+                _ => None,
+            }
+        });
         let method = cors::request_method(&method)?;
         if matches!(method.as_str(), "GET" | "HEAD") && !body.is_empty() {
             return Err(runtime_error(
@@ -12061,7 +12274,7 @@ impl ScriptRuntime {
                 });
             (own, accepted.unwrap_or(own).for_output())
         };
-        let Value::FormData(form_data) = self.form_data(node, submitter, encoding)? else {
+        let Value::FormData(form_data) = self.heard_form_data(node, submitter, encoding)? else {
             unreachable!("form data constructor returns form data");
         };
         let base = match self.frame_of_node(node) {
@@ -12886,13 +13099,8 @@ impl ScriptRuntime {
                 }
                 let node = handle.id;
                 let length = utf16_len(&self.text_node_data(&handle)?);
-                let offset = arguments
-                    .first()
-                    .map(Value::number)
-                    .transpose()?
-                    .map(selection_offset)
-                    .unwrap_or_default()
-                    .min(length);
+                let offset =
+                    self.character_data_offset("splitText' on 'Text", &arguments, length)?;
                 let new_node = self
                     .document
                     .borrow_mut()
@@ -12907,8 +13115,9 @@ impl ScriptRuntime {
             Builtin::ElementSubstringData(handle) => {
                 let text = self.text_node_data(&handle)?;
                 let length = utf16_len(&text);
-                let offset = Self::character_data_offset(&arguments, 0, length)?;
-                let count = Self::character_data_count(&arguments, 1)?;
+                let failed = "substringData' on 'CharacterData";
+                let offset = self.character_data_offset(failed, &arguments, length)?;
+                let count = self.character_data_count(&arguments)?;
                 Ok(Value::String(
                     utf16_substring(&text, offset, offset.saturating_add(count).min(length)).into(),
                 ))
@@ -12934,7 +13143,8 @@ impl ScriptRuntime {
                     .transpose()?
                     .unwrap_or_default();
                 let length = self.document.borrow().node_length(handle.id);
-                let offset = Self::character_data_offset(&arguments, 0, length)?;
+                let failed = "insertData' on 'CharacterData";
+                let offset = self.character_data_offset(failed, &arguments, length)?;
                 self.document
                     .borrow_mut()
                     .replace_data(handle.id, offset, 0, &replacement);
@@ -12942,8 +13152,9 @@ impl ScriptRuntime {
             }
             Builtin::ElementDeleteData(handle) => {
                 let length = self.document.borrow().node_length(handle.id);
-                let offset = Self::character_data_offset(&arguments, 0, length)?;
-                let count = Self::character_data_count(&arguments, 1)?;
+                let failed = "deleteData' on 'CharacterData";
+                let offset = self.character_data_offset(failed, &arguments, length)?;
+                let count = self.character_data_count(&arguments)?;
                 self.document
                     .borrow_mut()
                     .replace_data(handle.id, offset, count, "");
@@ -12956,8 +13167,9 @@ impl ScriptRuntime {
                     .transpose()?
                     .unwrap_or_default();
                 let length = self.document.borrow().node_length(handle.id);
-                let offset = Self::character_data_offset(&arguments, 0, length)?;
-                let count = Self::character_data_count(&arguments, 1)?;
+                let failed = "replaceData' on 'CharacterData";
+                let offset = self.character_data_offset(failed, &arguments, length)?;
+                let count = self.character_data_count(&arguments)?;
                 self.document
                     .borrow_mut()
                     .replace_data(handle.id, offset, count, &replacement);
@@ -13044,15 +13256,23 @@ impl ScriptRuntime {
             }
             #[cfg(not(feature = "media"))]
             Builtin::CanvasCaptureStream(_) => Ok(Value::Undefined),
+            Builtin::StorageGetItem(_) | Builtin::StorageRemoveItem(_) | Builtin::StorageKey(_)
+                if arguments.is_empty() =>
+            {
+                let name = match builtin {
+                    Builtin::StorageGetItem(_) => "getItem",
+                    Builtin::StorageRemoveItem(_) => "removeItem",
+                    _ => "key",
+                };
+                let failed = format!("Failed to execute '{name}' on 'Storage'");
+                Err(self.too_few_arguments(&failed, 1, 0))
+            }
+            Builtin::StorageSetItem(_) if arguments.len() < 2 => {
+                let failed = "Failed to execute 'setItem' on 'Storage'";
+                Err(self.too_few_arguments(failed, 2, arguments.len()))
+            }
             Builtin::StorageKey(storage) => {
-                let index = arguments
-                    .first()
-                    .map(Value::number)
-                    .transpose()?
-                    .unwrap_or(-1.0);
-                if !index.is_finite() || index < 0.0 || index.fract() != 0.0 {
-                    return Ok(Value::Null);
-                }
+                let index = self.coerce_uint32(arguments[0].clone())?;
                 Ok(storage
                     .borrow()
                     .values
@@ -13141,6 +13361,37 @@ impl ScriptRuntime {
         builtin: Builtin,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
+        let (name, needs) = match &builtin {
+            Builtin::FormDataAppend(_) => ("append", 2),
+            Builtin::FormDataSet(_) => ("set", 2),
+            Builtin::FormDataDelete(_) => ("delete", 1),
+            Builtin::FormDataGet(_) => ("get", 1),
+            Builtin::FormDataGetAll(_) => ("getAll", 1),
+            Builtin::FormDataHas(_) => ("has", 1),
+            Builtin::FormDataForEach(_) => ("forEach", 1),
+            _ => ("", 0),
+        };
+        if arguments.len() < needs {
+            let failed = format!("Failed to execute '{name}' on 'FormData'");
+            return Err(self.too_few_arguments(&failed, needs, arguments.len()));
+        }
+        let mut arguments = arguments;
+        if needs == 2 {
+            let is_file = matches!(arguments[1].resolve(), Value::Blob(_) | Value::File(_));
+            if arguments.len() > 2 && !is_file {
+                return Err(self.type_error(format!(
+                    "Failed to execute '{name}' on 'FormData': parameter 2 is not of type 'Blob'."
+                )));
+            }
+            if !is_file {
+                arguments[1] = Value::String(self.coerce_js_str(arguments[1].clone())?);
+            }
+            if let Some(filename) = arguments.get_mut(2)
+                && !matches!(filename, Value::Undefined)
+            {
+                *filename = Value::String(self.coerce_js_str(filename.clone())?);
+            }
+        }
         match builtin {
             Builtin::FormDataAppend(form_data) => {
                 let name = arguments
@@ -13555,13 +13806,28 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         match builtin {
-            Builtin::Fetch => Ok(Value::Promise(self.fetch_for(
-                &arguments,
-                Directive::Connect,
-                "Fetch",
-                None,
-                Some(netfetch::Asker::Page),
-            ))),
+            Builtin::Fetch => {
+                let failed = "Failed to execute 'fetch' on 'Window'";
+                let given = if arguments.is_empty() {
+                    Err(self.too_few_arguments(failed, 1, 0))
+                } else {
+                    self.request_input(arguments.first())
+                        .and_then(|input| Ok([input, self.request_init(arguments.get(1), failed)?]))
+                };
+                Ok(Value::Promise(match given {
+                    Ok(given) => self.fetch_for(
+                        &given,
+                        Directive::Connect,
+                        "Fetch",
+                        None,
+                        Some(netfetch::Asker::Page),
+                    ),
+                    Err(error) => {
+                        let reason = self.take_thrown(error);
+                        self.rejected_promise_value(reason)
+                    }
+                }))
+            }
             Builtin::CryptoGetRandomValues => {
                 let fail = "Failed to execute 'getRandomValues' on 'Crypto'";
                 let Some(Value::TypedArray(array)) = arguments.first().map(Value::resolve) else {
@@ -13673,6 +13939,19 @@ impl ScriptRuntime {
         let Value::Headers(headers) = this.resolve() else {
             return Err(self.type_error("Illegal invocation"));
         };
+        let (name, needs) = match member {
+            HeadersMember::Append => ("append", 2),
+            HeadersMember::Set => ("set", 2),
+            HeadersMember::Delete => ("delete", 1),
+            HeadersMember::Get => ("get", 1),
+            HeadersMember::Has => ("has", 1),
+            HeadersMember::ForEach => ("forEach", 1),
+            _ => ("", 0),
+        };
+        if arguments.len() < needs {
+            let failed = format!("Failed to execute '{name}' on 'Headers'");
+            return Err(self.too_few_arguments(&failed, needs, arguments.len()));
+        }
         match member {
             HeadersMember::Append => {
                 let (name, value) = normalized_header_pair(&arguments)?;
@@ -13797,7 +14076,8 @@ impl ScriptRuntime {
             Builtin::ResponseJsonConstructor => {
                 let data = arguments.first().cloned().unwrap_or(Value::Undefined);
                 let body = self.json_text(&data)?;
-                let init = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+                let init = arguments.get(1).unwrap_or(&Value::Undefined);
+                let init = self.response_init(init, "Failed to execute 'json' on 'Response'")?;
                 self.construct_response_parts(
                     Value::String(body.into()),
                     init,
@@ -13817,20 +14097,14 @@ impl ScriptRuntime {
                 let url = base
                     .resolve(&reference)
                     .map_err(|error| runtime_error(error.to_string()))?;
-                let status = arguments
-                    .get(1)
-                    .map(Value::number)
-                    .transpose()?
-                    .unwrap_or(302.0);
-                if !status.is_finite()
-                    || status.fract() != 0.0
-                    || !(0.0..=u16::MAX as f64).contains(&status)
-                {
-                    return Err(runtime_error("Response redirect status is invalid"));
-                }
-                let status = status as u16;
+                let status = match arguments.get(1).map(Value::resolve) {
+                    None | Some(Value::Undefined) => 302,
+                    Some(status) => self.coerce_uint32(status)? as u16,
+                };
                 if !matches!(status, 301 | 302 | 303 | 307 | 308) {
-                    return Err(runtime_error("Response redirect status is invalid"));
+                    return Err(self.range_error(
+                        "Failed to execute 'redirect' on 'Response': Invalid status code",
+                    ));
                 }
                 let mut headers = BTreeMap::new();
                 headers.insert("location".to_string(), url.to_string());
@@ -14208,8 +14482,15 @@ impl ScriptRuntime {
                         ),
                     }
                 };
-                let Some(parent) = parent else {
-                    return Ok(Value::Undefined);
+                let holds = |parent: &NodeId| {
+                    let document = self.document.borrow();
+                    !matches!(document.kind(*parent), Some(NodeKind::Document))
+                };
+                let Some(parent) = parent.filter(holds) else {
+                    return Err(self.throw_value(dom_exception(
+                        "NoModificationAllowedError",
+                        "Failed to execute 'insertAdjacentHTML' on 'Element': The element has no parent.",
+                    )));
                 };
                 let fragment = self.parse_fragment_in(parent, &source)?;
                 self.insert_node(parent, fragment, reference)?;
@@ -14650,9 +14931,14 @@ impl ScriptRuntime {
             next: next.clone(),
             posting: self.posting.clone(),
         };
+        let mut reported = false;
+        let held = promise.clone();
         let outcome = {
             let mut promise = promise.borrow_mut();
             promise.handled = true;
+            if std::mem::take(&mut promise.reported) {
+                reported = true;
+            }
             match &promise.outcome {
                 PromiseOutcome::Pending => {
                     promise.reactions.push(reaction);
@@ -14662,8 +14948,34 @@ impl ScriptRuntime {
                 PromiseOutcome::Rejected(reason) => PromiseOutcome::Rejected(reason.clone()),
             }
         };
+        if reported {
+            self.note_handled(held);
+        }
         self.queue_reaction(reaction, outcome);
         Ok(Value::Promise(next))
+    }
+
+    // tells the window that a rejection it heard of has been handled after all
+    fn note_handled(&mut self, promise: PromiseHandle) {
+        let tell = Value::builtin(Builtin::native(Native::RejectionHandled));
+        self.schedule_callback(tell, vec![Value::Promise(promise)]);
+    }
+
+    fn deliver_rejection_handled(&mut self, promise: &Value) -> Result<Value, ScriptError> {
+        let Value::Promise(promise) = promise else {
+            return Ok(Value::Undefined);
+        };
+        // a listener may well wait on the promise itself, so nothing of it stays borrowed
+        let outcome = promise.borrow().outcome.clone();
+        if let PromiseOutcome::Rejected(reason) = outcome {
+            let fields = events::HostEventFields {
+                value: Some(Value::Promise(promise.clone())),
+                error: Some(reason),
+                ..Default::default()
+            };
+            self.fire(events::ListenerTarget::Window, "rejectionhandled", fields)?;
+        }
+        Ok(Value::Undefined)
     }
 
     fn queue_reaction(&mut self, reaction: PromiseReaction, outcome: PromiseOutcome) {
@@ -14746,7 +15058,10 @@ impl ScriptRuntime {
                 } => reason.clone(),
                 _ => continue,
             };
-            promise.borrow_mut().handled = true;
+            {
+                let mut promise = promise.borrow_mut();
+                (promise.handled, promise.reported) = (true, true);
+            }
             let fields = events::HostEventFields {
                 value: Some(Value::Promise(promise)),
                 error: Some(reason.clone()),
@@ -15940,6 +16255,7 @@ impl Value {
             Self::Number(value) => *value != 0.0 && !value.is_nan(),
             Self::String(value) => !value.is_empty(),
             Self::Binding(binding) | Self::ConstBinding(binding) => binding.borrow().truthy(),
+            Self::NodeList(list) => !list.passes_as_undefined(),
             _ => true,
         }
     }
@@ -19192,7 +19508,7 @@ fn file_lists_equal(left: &[FileHandle], right: &[FileHandle]) -> bool {
 fn form_data_filename(value: Option<&Value>) -> Option<String> {
     value.map(Value::resolve).and_then(|value| match value {
         Value::Undefined => None,
-        value => Some(normalize_file_name(&value.string_value())),
+        value => Some(value.string_value()),
     })
 }
 
@@ -19609,6 +19925,7 @@ fn value_typeof(value: &Value) -> &'static str {
     let value = value.resolve();
     match &value {
         Value::Undefined | Value::Uninitialized => "undefined",
+        Value::NodeList(list) if list.passes_as_undefined() => "undefined",
         Value::Object(object) if object.borrow().is_callable() => "function",
         Value::Null
         | Value::Object(_)
@@ -20677,7 +20994,6 @@ impl ScriptRuntime {
             screen_objects: _,
             seen_display: _,
             dom_implementation: _,
-            navigator_overrides: _,
             added_members: _,
             has_added: _,
             builtins_only: _,
@@ -20690,6 +21006,8 @@ impl ScriptRuntime {
             inline_modules: _,
             kept_lists: _,
             recent_lists: _,
+            named_lists: _,
+            smil: _,
             design_documents: _,
             nonces: _,
             xml_documents: _,
@@ -21043,9 +21361,6 @@ impl ScriptRuntime {
         }
         if let Some(languages) = self.languages.get() {
             tracer.trace_value(languages);
-        }
-        for value in self.navigator_overrides.values() {
-            tracer.trace_value(value);
         }
         for (holder, added) in &self.added_members {
             tracer.trace_value(holder);
@@ -24195,7 +24510,7 @@ mod tests {
 
     #[test]
     fn a_select_takes_options_through_its_own_methods_and_its_options_list() {
-        let document = document(r#"<p id="out"></p>"#);
+        let document = document(r#"<body><p id="out"></p></body>"#);
         let out = document.borrow().find_element_by_id("out").unwrap();
         let mut runtime = ScriptRuntime::new(document.clone());
         runtime
@@ -24876,7 +25191,7 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("true:true:false:value missing:false:2")
+            Some("true:true:false:Please fill out this field.:false:2")
         );
 
         let name_path = document
@@ -24967,7 +25282,9 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("true|true|true|true|type mismatch")
+            Some(
+                "true|true|true|true|Please include an '@' in the email address. 'bad address' is missing an '@'."
+            )
         );
         runtime
             .execute("email.value = \"person@example.com\"; url.value = \"https://example.com/account\"; code.value = \"1234\"; document.getElementById(\"status\").textContent = email.validity.valid + \"|\" + url.validity.valid + \"|\" + code.validity.valid;")
@@ -26261,8 +26578,8 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some(match cfg!(target_os = "macos") {
-                true => "1:4:backward|hio:2:2:none|hi:0:2|null|2:2",
-                false => "1:4:backward|hio:2:2:forward|hi:0:2|null|2:2",
+                true => "1:4:backward|hio:2:2:none|hi:0:2|null|0:0",
+                false => "1:4:backward|hio:2:2:forward|hi:0:2|null|0:0",
             })
         );
 
@@ -27348,7 +27665,7 @@ mod tests {
                 const status = document.getElementById("status");
                 status.textContent = mount.textContent + "|" + (gone.parentNode === null) + ":" +
                     (keep.previousElementSibling === null) + ":" + (gone.isConnected === false) + "|" +
-                    detachedError + "|" + documentError;
+                    detached.outerHTML + "|" + documentError;
                 "#,
             )
             .expect("empty outerHTML replacement should execute");
@@ -27359,7 +27676,7 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some(
-                "keep|true:true:true|outerHTML element has no parent node|outerHTML cannot replace a direct child of the document"
+                "keep|true:true:true|<em></em>|outerHTML cannot replace a direct child of the document"
             )
         );
     }
@@ -28349,7 +28666,7 @@ mod tests {
     #[test]
     fn url_attributes_read_resolved_and_anchors_split_their_address() {
         let document = document(
-            "<a id='a' href='/x/y?q=1#h'>a</a><a id='bare'>b</a><img id='m' src='pic.png' width='40'><p id='status'>idle</p>",
+            "<body><a id='a' href='/x/y?q=1#h'>a</a><a id='bare'>b</a><img id='m' src='pic.png' width='40'><p id='status'>idle</p></body>",
         );
         let mut runtime = ScriptRuntime::new(document.clone());
         runtime
@@ -30328,7 +30645,7 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some(
-                "default||201|Created|true|yes|null|false|true|created|response body is already used|202|Accepted|application/json|{\"answer\":42}|Response status must be an integer between 200 and 599|Response body is not allowed for this status"
+                "default||201|Created|true|yes|null|false|true|created|response body is already used|202|Accepted|application/json|{\"answer\":42}|Failed to construct 'Response': The status provided (600) is outside the range [200, 599].|Response body is not allowed for this status"
             )
         );
     }
@@ -30367,7 +30684,7 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some(
-                "error|0|false||default|307||https://app.ceri.invalid/next|false|headers are immutable|Response redirect status is invalid"
+                "error|0|false||default|307||https://app.ceri.invalid/next|false|headers are immutable|Failed to execute 'redirect' on 'Response': Invalid status code"
             )
         );
     }
@@ -30819,7 +31136,9 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("report.txt|1234|6|text/plain|report|6|4|application/part|port|ready|true|true")
+            Some(
+                "docs\\report.txt|1234|6|text/plain|report|6|4|application/part|port|ready|true|true"
+            )
         );
         let requests = requests.borrow();
         assert_eq!(requests.len(), 1);
@@ -30976,7 +31295,7 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("blob|application/blob|custom.bin|application/file|1")
+            Some("blob|application/blob|uploads/custom.bin|application/file|1")
         );
         let requests = requests.borrow();
         assert_eq!(requests.len(), 1);
@@ -30989,7 +31308,7 @@ mod tests {
         );
         assert_eq!(
             requests[0].body(),
-            b"------ceri-form-data-boundaryx\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\ntwo\r\n------ceri-form-data-boundaryx\r\nContent-Disposition: form-data; name=\"blob\"; filename=\"blob\"\r\nContent-Type: application/blob\r\n\r\nblob----ceri-form-data-boundary\r\n------ceri-form-data-boundaryx\r\nContent-Disposition: form-data; name=\"file\"; filename=\"custom.bin\"\r\nContent-Type: application/file\r\n\r\nfile-bytes\r\n------ceri-form-data-boundaryx--\r\n"
+            b"------ceri-form-data-boundaryx\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\ntwo\r\n------ceri-form-data-boundaryx\r\nContent-Disposition: form-data; name=\"blob\"; filename=\"blob\"\r\nContent-Type: application/blob\r\n\r\nblob----ceri-form-data-boundary\r\n------ceri-form-data-boundaryx\r\nContent-Disposition: form-data; name=\"file\"; filename=\"uploads/custom.bin\"\r\nContent-Type: application/file\r\n\r\nfile-bytes\r\n------ceri-form-data-boundaryx--\r\n"
         );
     }
 

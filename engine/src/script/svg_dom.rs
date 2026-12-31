@@ -16,6 +16,14 @@ pub(super) enum SvgKind {
     AspectRatio,
     Rect,
     Point,
+    Whole,
+    Boolean,
+    Angle,
+    // the first or the second number of an attribute that gives both at once, or one for both
+    NumberPart(bool),
+    WholePart(bool),
+    // whether a marker turns with its path or stands at an angle
+    Orient,
     // its keywords, numbered from one
     Enumeration(&'static [&'static str]),
     Text,
@@ -27,8 +35,8 @@ pub(super) enum SvgKind {
 }
 
 use SvgKind::{
-    AspectRatio, Enumeration, Length, Lengths, Matrix, Number, Numbers, Point, Points, Rect, Text,
-    Texts, Transform, Transforms,
+    Angle, AspectRatio, Boolean, Enumeration, Length, Lengths, Matrix, Number, NumberPart, Numbers,
+    Orient, Point, Points, Rect, Text, Texts, Transform, Transforms, Whole, WholePart,
 };
 
 impl SvgKind {
@@ -73,8 +81,12 @@ impl SvgValue {
         match (self.kind, self.animated) {
             (Length, true) => "SVGAnimatedLength",
             (Length, false) => "SVGLength",
-            (Number, true) => "SVGAnimatedNumber",
-            (Number, false) => "SVGNumber",
+            (Number | NumberPart(_), true) => "SVGAnimatedNumber",
+            (Number | NumberPart(_), false) => "SVGNumber",
+            (Whole | WholePart(_), _) => "SVGAnimatedInteger",
+            (Boolean, _) => "SVGAnimatedBoolean",
+            (Angle, true) => "SVGAnimatedAngle",
+            (Angle, false) => "SVGAngle",
             (Transform, _) => "SVGTransform",
             (Matrix, _) => "SVGMatrix",
             (AspectRatio, true) => "SVGAnimatedPreserveAspectRatio",
@@ -82,7 +94,7 @@ impl SvgValue {
             (Rect, true) => "SVGAnimatedRect",
             (Rect, false) => "SVGRect",
             (Point, _) => "SVGPoint",
-            (Enumeration(_), _) => "SVGAnimatedEnumeration",
+            (Enumeration(_) | Orient, _) => "SVGAnimatedEnumeration",
             (Text, _) => "SVGAnimatedString",
             (Lengths, true) => "SVGAnimatedLengthList",
             (Lengths, false) => "SVGLengthList",
@@ -104,7 +116,11 @@ pub(super) struct SvgMember {
 }
 
 pub(super) const INTERFACES: &[&str] = &[
+    "SVGAngle",
+    "SVGAnimatedAngle",
+    "SVGAnimatedBoolean",
     "SVGAnimatedEnumeration",
+    "SVGAnimatedInteger",
     "SVGAnimatedLength",
     "SVGAnimatedLengthList",
     "SVGAnimatedNumber",
@@ -152,6 +168,17 @@ const LIST: &[Entry] = &[
 
 const MEMBERS: &[(&str, &[Entry])] = &[
     ("SVGNumber", &[("value", GetSet)]),
+    (
+        "SVGAngle",
+        &[
+            ("unitType", Get),
+            ("value", GetSet),
+            ("valueInSpecifiedUnits", GetSet),
+            ("valueAsString", GetSet),
+            ("convertToSpecifiedUnits", Call(1)),
+            ("newValueSpecifiedUnits", Call(2)),
+        ],
+    ),
     (
         "SVGLength",
         &[
@@ -228,6 +255,16 @@ const MEMBERS: &[(&str, &[Entry])] = &[
 // each interface's constants, numbered from zero
 const CONSTANTS: &[(&str, &[&str])] = &[
     (
+        "SVGAngle",
+        &[
+            "SVG_ANGLETYPE_UNKNOWN",
+            "SVG_ANGLETYPE_UNSPECIFIED",
+            "SVG_ANGLETYPE_DEG",
+            "SVG_ANGLETYPE_RAD",
+            "SVG_ANGLETYPE_GRAD",
+        ],
+    ),
+    (
         "SVGLength",
         &[
             "SVG_LENGTHTYPE_UNKNOWN",
@@ -290,6 +327,13 @@ const CONSTANTS: &[(&str, &[&str])] = &[
 ];
 
 const TRANSFORMS: [&str; 6] = ["matrix", "translate", "scale", "rotate", "skewX", "skewY"];
+// the units of an angle and how many degrees each is
+const ANGLES: [(&str, f64); 4] = [
+    ("", 1.0),
+    ("deg", 1.0),
+    ("rad", 180.0 / std::f64::consts::PI),
+    ("grad", 0.9),
+];
 const UNITS: [&str; 10] = ["", "%", "em", "ex", "px", "cm", "mm", "in", "pt", "pc"];
 const ALIGNS: [&str; 10] = [
     "none", "xMinYMin", "xMidYMin", "xMaxYMin", "xMinYMid", "xMidYMid", "xMaxYMid", "xMinYMax",
@@ -323,7 +367,10 @@ pub(super) fn define_members(build: &Builder, hosts: &HashMap<&'static str, Obje
         let list = interface.ends_with("List") && !interface.contains("Animated");
         if interface.starts_with("SVGAnimated") {
             let base = match *interface {
-                "SVGAnimatedNumber" | "SVGAnimatedEnumeration" => GetSet,
+                "SVGAnimatedNumber"
+                | "SVGAnimatedEnumeration"
+                | "SVGAnimatedInteger"
+                | "SVGAnimatedBoolean" => GetSet,
                 _ => Get,
             };
             define(
@@ -440,6 +487,15 @@ fn length_parts(text: &str) -> Option<(f64, String)> {
     Some((number, unit))
 }
 
+fn angle_parts(text: &str) -> Option<(f64, usize)> {
+    let text = text.trim();
+    let body = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = text[body.len()..].to_ascii_lowercase();
+    let unit = ANGLES.iter().position(|(known, _)| *known == unit)?;
+    let number = body.parse::<f64>().ok()?;
+    number.is_finite().then_some((number, unit))
+}
+
 fn unit_type(unit: &str) -> usize {
     UNITS
         .iter()
@@ -451,6 +507,12 @@ fn valid(kind: SvgKind, text: &str) -> bool {
     match kind {
         Length => length_parts(text).is_some(),
         Number => text.trim().trim_end_matches('%').parse::<f64>().is_ok(),
+        Whole => text.trim().parse::<i32>().is_ok(),
+        Boolean => matches!(text, "true" | "false"),
+        Angle => angle_parts(text).is_some(),
+        NumberPart(_) | WholePart(_) => {
+            floats(text).is_some_and(|numbers| matches!(numbers.len(), 1 | 2))
+        }
         Rect => floats(text).is_some_and(|numbers| numbers.len() == 4),
         AspectRatio => ALIGNS.contains(&text.split_whitespace().next().unwrap_or_default()),
         Enumeration(keywords) => keywords.contains(&text),
@@ -806,6 +868,7 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             Number => Ok(Value::Number(number_of(&self.svg_text(&value)))),
+            Angle => self.svg_angle_member(&value, member.name, set, arguments),
             Transform => self.svg_transform_member(&value, member.name, arguments),
             Matrix => self.svg_matrix_member(&value, member.name, set, arguments),
             AspectRatio => self.svg_aspect_member(&value, member.name, set.then_some(first)),
@@ -824,6 +887,18 @@ impl ScriptRuntime {
             return Ok(match value.kind {
                 Text => Value::String(text.into()),
                 Number => Value::Number(number_of(&text)),
+                Whole => Value::Number(number_of(&text)),
+                Boolean => Value::Bool(text == "true"),
+                NumberPart(second) | WholePart(second) => {
+                    let numbers = floats(&text).unwrap_or_default();
+                    let place = usize::from(second).min(numbers.len().saturating_sub(1));
+                    Value::Number(numbers.get(place).copied().unwrap_or_default())
+                }
+                Orient => Value::Number(match text.as_str() {
+                    "auto" => 1.0,
+                    "auto-start-reverse" => 0.0,
+                    _ => 2.0,
+                }),
                 Enumeration(keywords) => Value::Number(
                     keywords
                         .iter()
@@ -839,6 +914,27 @@ impl ScriptRuntime {
         };
         let text = match value.kind {
             Text => self.coerce_string(new)?,
+            Whole => self.coerce_int32(new)?.to_string(),
+            Boolean => new.truthy().to_string(),
+            NumberPart(second) | WholePart(second) => {
+                let new = match value.kind {
+                    WholePart(_) => f64::from(self.coerce_int32(new)?),
+                    _ => self.svg_numbers::<1>(&[new])?[0],
+                };
+                let mut both = floats(&self.svg_text(value)).unwrap_or_default();
+                both.resize(2, both.first().copied().unwrap_or_default());
+                both[usize::from(second)] = new;
+                joined(&both)
+            }
+            Orient => match self.coerce_uint32(new)? {
+                1 => "auto".to_string(),
+                2 => "0".to_string(),
+                other => {
+                    return Err(self.type_error(format!(
+                        "The enumeration value provided ({other}) is not one of its values."
+                    )));
+                }
+            },
             Enumeration(keywords) => {
                 let index = self.coerce_uint32(new)? as usize;
                 match index.checked_sub(1).and_then(|index| keywords.get(index)) {
@@ -943,6 +1039,62 @@ impl ScriptRuntime {
                 }
                 let per = self.svg_unit(value, unit);
                 write(self, if per == 0.0 { 0.0 } else { user / per }, unit)
+            }
+        }
+    }
+
+    fn svg_angle_member(
+        &mut self,
+        value: &SvgValue,
+        name: &str,
+        set: bool,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let (number, unit) = angle_parts(&self.svg_text(value)).unwrap_or_default();
+        let degrees = number * ANGLES[unit].1;
+        let write = |runtime: &mut Self, number: f64, unit: usize| {
+            runtime.svg_write(value, short(number) + ANGLES[unit].0);
+            Ok(Value::Undefined)
+        };
+        let float = |number: f64| Ok(Value::Number(f64::from(number as f32)));
+        match name {
+            "unitType" => Ok(Value::Number(unit as f64 + 1.0)),
+            "value" if set => {
+                let [new] = self.svg_numbers(arguments)?;
+                write(self, new / ANGLES[unit].1, unit)
+            }
+            "value" => float(degrees),
+            "valueInSpecifiedUnits" if set => {
+                let [new] = self.svg_numbers(arguments)?;
+                write(self, new, unit)
+            }
+            "valueInSpecifiedUnits" => float(number),
+            "valueAsString" if set => {
+                let text = self.coerce_string(arguments[0].clone())?;
+                match angle_parts(&text) {
+                    Some((number, unit)) => write(self, number, unit),
+                    None => self.svg_error(
+                        "SyntaxError",
+                        &format!("The value provided ('{text}') is invalid."),
+                    ),
+                }
+            }
+            "valueAsString" => Ok(Value::String((short(number) + ANGLES[unit].0).into())),
+            _ => {
+                let kind =
+                    self.coerce_uint32(arguments.first().cloned().unwrap_or(Value::Undefined))?;
+                let unit = (kind as usize).wrapping_sub(1);
+                if unit >= ANGLES.len() {
+                    return self.svg_error(
+                        "NotSupportedError",
+                        "Cannot set value with unknown or invalid units.",
+                    );
+                }
+                if name == "newValueSpecifiedUnits" {
+                    let [_, new] = self.svg_numbers(arguments)?;
+                    return write(self, new, unit);
+                }
+                write(self, degrees / ANGLES[unit].1, unit)
             }
         }
     }
@@ -1436,6 +1588,38 @@ impl ScriptRuntime {
                 };
                 element(self, found)
             }
+            "setStdDeviation" => {
+                let deviations: [f64; 2] = self.svg_numbers(arguments)?;
+                self.set_element_attribute(handle, "stdDeviation", joined(&deviations));
+                Value::Undefined
+            }
+            "setOrientToAuto" => {
+                self.set_element_attribute(handle, "orient", "auto".to_string());
+                Value::Undefined
+            }
+            "setOrientToAngle" => {
+                let angle = match &first {
+                    Value::Object(object) => match &object.borrow().class {
+                        ObjectClass::Svg(value) if value.kind == Angle => Some(value.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(angle) = angle else {
+                    return Err(self.type_error(
+                        "Failed to execute 'setOrientToAngle' on 'SVGMarkerElement': parameter 1 is not of type 'SVGAngle'.",
+                    ));
+                };
+                let text = self.svg_text(&angle);
+                self.set_element_attribute(handle, "orient", text);
+                Value::Undefined
+            }
+            "animationsPaused" | "beginElement" | "beginElementAt" | "endElement"
+            | "endElementAt" | "getCurrentTime" | "getSimpleDuration" | "getStartTime"
+            | "pauseAnimations" | "setCurrentTime" | "targetElement" | "unpauseAnimations" => {
+                self.smil_member(name, handle, arguments)?
+            }
+            "createSVGAngle" => self.svg_detached(Angle, "0".to_string()),
             "createSVGNumber" => self.svg_detached(Number, "0".to_string()),
             "createSVGLength" => self.svg_detached(Length, "0".to_string()),
             "createSVGPoint" => self.svg_point_value((0.0, 0.0)),
@@ -1513,5 +1697,31 @@ fn empty_item(kind: SvgKind) -> &'static str {
         Point => "0 0",
         Transform | Matrix => "matrix(1 0 0 1 0 0)",
         _ => "0",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::script::html_dom::tests::seen;
+
+    #[test]
+    fn svg_filter_marker_and_other_elements_reflect_their_attributes() {
+        assert_eq!(
+            seen(
+                "<svg id=s><filter><feGaussianBlur id=b stdDeviation=\"3 4\" in=SourceAlpha></feGaussianBlur><feTurbulence id=t type=fractalNoise baseFrequency=.5 numOctaves=2></feTurbulence><feConvolveMatrix id=c order=5 preserveAlpha=true kernelMatrix=\"1 2 3\"></feConvolveMatrix><feBlend id=l mode=color-dodge></feBlend><feFuncR id=r type=table tableValues=\"0 1\"></feFuncR></filter><marker id=m orient=45 markerWidth=6></marker><clipPath id=p transform=\"scale(2)\"></clipPath></svg>",
+                r#"
+                $("b") instanceof SVGFEGaussianBlurElement, $("b").stdDeviationX.baseVal, $("b").stdDeviationY.baseVal, $("b").in1.baseVal, $("b").width.baseVal.valueAsString,
+                $("t").type.baseVal, $("t").baseFrequencyY.baseVal, $("t").numOctaves.baseVal, $("t").stitchTiles.baseVal, SVGFETurbulenceElement.SVG_TURBULENCE_TYPE_TURBULENCE,
+                $("c").orderX.baseVal, $("c").preserveAlpha.baseVal, $("c").kernelMatrix.baseVal.numberOfItems, $("l").mode.baseVal === SVGFEBlendElement.SVG_FEBLEND_MODE_COLOR_DODGE,
+                $("r") instanceof SVGComponentTransferFunctionElement, $("r").tableValues.baseVal.getItem(1).value, $("r").slope.baseVal,
+                $("m").orientType.baseVal, $("m").orientAngle.baseVal.value, $("m").markerWidth.baseVal.value, $("m").markerUnits.baseVal,
+                ($("m").setOrientToAuto(), $("m").getAttribute("orient")), $("m").orientType.baseVal,
+                (globalThis.a = $("s").createSVGAngle(), a.newValueSpecifiedUnits(3, Math.PI), Math.round(a.value)), a.unitType,
+                $("p") instanceof SVGGraphicsElement, $("p").transform.baseVal.numberOfItems,
+                ["view", "script", "metadata", "desc", "set", "mpath", "animateTransform"].map(n => document.createElementNS("http://www.w3.org/2000/svg", n).constructor.name)
+                "#,
+            ),
+            "true|3|4|SourceAlpha|100%|1|0.5|2|2|2|5|true|3|true|true|1|1|2|45|6|2|auto|1|180|3|false|1|SVGViewElement,SVGScriptElement,SVGMetadataElement,SVGDescElement,SVGSetElement,SVGMPathElement,SVGAnimateTransformElement"
+        );
     }
 }

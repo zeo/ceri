@@ -3269,13 +3269,16 @@ unsafe fn helper_set_global_leaf(
         let ic = &mut *global_ic;
         let key: &str = (&*code).names.get_unchecked(name as usize);
         let lexical = rt.global.borrow().lexicals.contains(key);
-        if !lexical
-            && (key == "location"
-                || if rt.worker_sender.is_some() {
-                    super::workers::is_worker_handler(key)
-                } else {
-                    super::interfaces::is_window_handler(key)
-                })
+        if rt.active_realm != 0
+            || !lexical
+                && (key == "location"
+                    || if rt.worker_sender.is_some() {
+                        super::workers::is_worker_handler(key)
+                    } else {
+                        super::interfaces::is_window_handler(key)
+                            || super::realm::is_read_only_window_member(key)
+                            || super::realm::is_window_text(key)
+                    })
         {
             return 0;
         }

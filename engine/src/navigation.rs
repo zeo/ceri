@@ -12886,7 +12886,7 @@ mod tests {
             {
                 let document = browser.document().unwrap();
                 let document = document.borrow();
-                document.element_text_content(document.node_at(&[0, 1]))
+                document.element_text_content(document.node_at(&[1, 1]))
             }
             .as_deref(),
             Some("home")
@@ -20118,7 +20118,7 @@ bb</pre>
         assert_eq!(
             document
                 .borrow()
-                .element_text_content(document.borrow().node_at(&[0, 1]))
+                .element_text_content(document.borrow().node_at(&[1, 1]))
                 .as_deref(),
             Some("shell")
         );
@@ -24770,7 +24770,7 @@ b</code></pre>
              feed.getBoundingClientRect();
              const item = document.createElement('article');
              feed.insertBefore(item, first);
-             const top = [feed.scrollLeft, first.getBoundingClientRect().left].join();
+             const start = [feed.scrollLeft, first.getBoundingClientRect().left].join();
              item.remove();
              const reset = feed.scrollLeft;
              const target = feed.children[3];
@@ -24783,7 +24783,7 @@ b</code></pre>
              seen.push(position());
              feed.scrollLeft = 120;
              seen.push(position());
-             [top, reset, ...seen].join('/')",
+             [start, reset, ...seen].join('/')",
             )
             .unwrap();
         assert_eq!(value, "120,8/0/360,8/480,8/360,8/120,248");
@@ -24906,13 +24906,13 @@ b</code></pre>
         let positions = browser
             .evaluate_script(
                 "const feed = $('feed'), cover = $('cover'), row = $('row');
-                 const top = feed.getBoundingClientRect().top;
+                 const edge = feed.getBoundingClientRect().top;
                  feed.scrollTop = 48100;
                  let drift = 0;
                  for (let i = 0; i < 10; i++) {
                      for (const height of [200, 125, 100]) {
                          cover.style.height = height + 'px';
-                         drift = Math.max(drift, Math.abs(row.getBoundingClientRect().top - top));
+                         drift = Math.max(drift, Math.abs(row.getBoundingClientRect().top - edge));
                      }
                  }
                  [drift < 0.5, feed.scrollTop].join()",
@@ -25269,9 +25269,9 @@ b</code></pre>
             <div class=o style='overflow:hidden'><div><i style='bottom:-50px'></i></div></div>\
             <script>const all = [...document.querySelectorAll('.o')];\
             console.log(all.map((box) => box.scrollHeight).join(' '));\
-            const last = all[5], top = (box) => box.getBoundingClientRect().y;\
+            const last = all[5], from_top = (box) => box.getBoundingClientRect().y;\
             last.scrollTop = 15;\
-            console.log(last.scrollTop, top(last.querySelector('i')) - top(last))</script>";
+            console.log(last.scrollTop, from_top(last.querySelector('i')) - from_top(last))</script>";
         let (browser, _, _) = image_page(source, 400.0, 300.0);
         assert_eq!(logs(&browser), ["55 70 45 30 20 70", "15 25"]);
     }
@@ -34464,10 +34464,10 @@ c</pre>
                     <a id="empty" href="/nothing">empty</a>
                     <button id="made" onclick="
                         const link = document.createElement('a');
-                        link.href = URL.createObjectURL(new Blob(['a,b'], { type: 'text/csv' }));
+                        link.href = window.URL.createObjectURL(new Blob(['a,b'], { type: 'text/csv' }));
                         link.download = 'made.csv';
                         link.click();
-                        URL.revokeObjectURL(link.href);
+                        window.URL.revokeObjectURL(link.href);
                     ">made</button>"#;
                 ResourceResponse::new(status, "text/html", BTreeMap::new(), page.to_vec()).map(Some)
             }

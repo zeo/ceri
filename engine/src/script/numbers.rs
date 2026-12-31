@@ -356,7 +356,29 @@ fn parse_exact_exp_str(text: &str) -> (Vec<u8>, i32) {
 // the shortest decimal digits that read back as a positive finite double, and their exponent;
 // Intl rounds from these as ICU does, so 1.005 to two places is 1.01 where toFixed gives 1.00
 pub(super) fn shortest_digits(value: f64) -> (Vec<u8>, i32) {
-    parse_exact_exp_str(&format!("{value:e}"))
+    parse_exact_exp_str(&shortest_text(value))
+}
+
+// the same as text, d.ddd and an exponent. of two that are as short and as near the even one is
+// wanted, where the formatter takes the upper
+pub(super) fn shortest_text(value: f64) -> String {
+    let text = format!("{value:e}");
+    let (mantissa, exponent) = text.split_once('e').expect("exponential form");
+    if mantissa.ends_with(['1', '3', '5', '7', '9']) {
+        let kept = mantissa.len().saturating_sub(2);
+        let places = kept as i32 - exponent.parse::<i32>().expect("exponent digits");
+        let bits = value.to_bits();
+        let raw = ((bits >> 52) & 0x7ff) as i32;
+        let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+        // a value with one binary place more than these decimal ones lies halfway between two
+        if raw != 0 && 1075 - raw - significand.trailing_zeros() as i32 == places + 1 {
+            let even = format!("{value:.kept$e}");
+            if even.parse() == Ok(value) {
+                return even;
+            }
+        }
+    }
+    text
 }
 
 // the exact decimal digits and exponent of a positive finite double, d.ddd * 10^exponent

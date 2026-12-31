@@ -28,6 +28,25 @@ impl DomMember {
         self.entry.0
     }
 
+    // how many arguments a call must have
+    #[inline]
+    fn needs(self) -> usize {
+        match (self.access, self.entry.1) {
+            (Access::Call, Method(length) | OwnCall(length) | SvgCall(length)) => length as usize,
+            _ => 0,
+        }
+    }
+
+    fn interface(self) -> Option<&'static str> {
+        let holds = |members: &'static [(&'static str, Kind)]| {
+            members.iter().any(|entry| std::ptr::eq(entry, self.entry))
+        };
+        INTERFACES
+            .iter()
+            .find(|interface| holds(interface.members))
+            .map(|interface| interface.name)
+    }
+
     #[inline]
     pub(super) fn is_leaf_hot(self) -> bool {
         matches!(
@@ -129,6 +148,8 @@ pub(super) enum Kind {
     Url(&'static str),
     // an attribute read as null while it is absent, and removed by setting null
     Nullable(&'static str),
+    // a colour the document keeps in an attribute of its body
+    BodyColor(&'static str),
     // an on* event handler property
     Handler,
     // a member html_member answers, ahead of every member known only by its name
@@ -159,13 +180,13 @@ pub(super) enum Kind {
 
 use super::svg_dom::SvgKind;
 use Kind::{
-    Animated, Count, Enumerated, Flag, FrameContent, Handler, Integer, Live, Method, Nullable, Own,
-    OwnCall, OwnSet, ReadOnly, ReadWrite, Reference, References, Reflect as Attr, SvgCall, SvgOwn,
-    Url,
+    Animated, BodyColor, Count, Enumerated, Flag, FrameContent, Handler, Integer, Live, Method,
+    Nullable, Own, OwnCall, OwnSet, ReadOnly, ReadWrite, Reference, References, Reflect as Attr,
+    SvgCall, SvgOwn, Url,
 };
 use SvgKind::{
-    AspectRatio, Enumeration, Length, Lengths, Number, Numbers, Points, Rect, Text, Texts,
-    Transforms,
+    Angle, AspectRatio, Boolean, Enumeration, Length, Lengths, Number, NumberPart, Numbers, Orient,
+    Points, Rect, Text, Texts, Transforms, Whole, WholePart,
 };
 
 const ANY: u32 = i32::MAX as u32;
@@ -235,7 +256,9 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onchange", Handler),
     ("onclick", Handler),
     ("onclose", Handler),
+    ("oncontextlost", Handler),
     ("oncontextmenu", Handler),
+    ("oncontextrestored", Handler),
     ("oncopy", Handler),
     ("oncuechange", Handler),
     ("oncut", Handler),
@@ -256,6 +279,7 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("onfocusout", Handler),
     ("onformdata", Handler),
     ("onfullscreenchange", Handler),
+    ("onfullscreenerror", Handler),
     ("ongotpointercapture", Handler),
     ("oninput", Handler),
     ("oninvalid", Handler),
@@ -310,9 +334,13 @@ static EVENT_HANDLERS: &[(&str, Kind)] = &[
     ("ontransitionstart", Handler),
     ("onvolumechange", Handler),
     ("onwaiting", Handler),
+    ("onwebkitanimationend", Handler),
+    ("onwebkitanimationiteration", Handler),
+    ("onwebkitanimationstart", Handler),
+    ("onwebkittransitionend", Handler),
     ("onwheel", Handler),
 ];
-const HANDLING: &[&str] = &["Document", "HTMLElement", "SVGElement"];
+const HANDLING: &[&str] = &["Document", "HTMLElement", "MathMLElement", "SVGElement"];
 
 // the handlers of the mixin a window leaves to elements and the document
 const ELEMENT_HANDLERS: &[&str] = &[
@@ -321,6 +349,7 @@ const ELEMENT_HANDLERS: &[&str] = &[
     "onfocusin",
     "onfocusout",
     "onfullscreenchange",
+    "onfullscreenerror",
     "onpaste",
 ];
 
@@ -357,6 +386,10 @@ pub(super) fn window_handlers() -> impl Iterator<Item = &'static str> {
         .map(|&(handler, _)| handler)
         .filter(|handler| !ELEMENT_HANDLERS.contains(handler));
     WINDOW_HANDLERS.iter().copied().chain(shared)
+}
+
+pub(super) fn is_element_handler(name: &str) -> bool {
+    name.starts_with("on") && EVENT_HANDLERS.iter().any(|&(handler, _)| handler == name)
 }
 
 pub(super) fn is_window_handler(name: &str) -> bool {
@@ -682,6 +715,19 @@ static INTERFACES: &[Interface] = &[
         members: &[("target", ReadOnly)],
     },
     Interface {
+        name: "DocumentType",
+        parent: "Node",
+        members: &[
+            ("name", Own),
+            ("publicId", Own),
+            ("systemId", Own),
+            ("after", Method(0)),
+            ("before", Method(0)),
+            ("remove", Method(0)),
+            ("replaceWith", Method(0)),
+        ],
+    },
+    Interface {
         name: "DocumentFragment",
         parent: "Node",
         members: &[
@@ -728,6 +774,11 @@ static INTERFACES: &[Interface] = &[
         parent: "Node",
         members: &[
             ("moveBefore", OwnCall(2)),
+            ("captureEvents", OwnCall(0)),
+            ("clear", OwnCall(0)),
+            ("hasStorageAccess", OwnCall(0)),
+            ("releaseEvents", OwnCall(0)),
+            ("requestStorageAccess", OwnCall(0)),
             ("createAttributeNS", OwnCall(2)),
             ("createAttribute", OwnCall(1)),
             ("open", Method(0)),
@@ -735,8 +786,15 @@ static INTERFACES: &[Interface] = &[
             ("writeln", Method(0)),
             ("close", Method(0)),
             ("doctype", ReadOnly),
+            ("all", ReadOnly),
+            ("applets", ReadOnly),
+            ("bgColor", BodyColor("bgcolor")),
+            ("fgColor", BodyColor("text")),
+            ("linkColor", BodyColor("link")),
+            ("alinkColor", BodyColor("alink")),
+            ("vlinkColor", BodyColor("vlink")),
             ("documentElement", ReadOnly),
-            ("body", ReadOnly),
+            ("body", ReadWrite),
             ("head", ReadOnly),
             ("title", ReadWrite),
             ("activeElement", ReadOnly),
@@ -801,7 +859,7 @@ static INTERFACES: &[Interface] = &[
             ("getSelection", Method(0)),
             ("elementFromPoint", Method(2)),
             ("caretPositionFromPoint", Method(2)),
-            ("caretRangeFromPoint", Method(2)),
+            ("caretRangeFromPoint", Method(0)),
             ("elementsFromPoint", Method(2)),
             ("append", Method(0)),
             ("prepend", Method(0)),
@@ -870,7 +928,15 @@ static INTERFACES: &[Interface] = &[
             ("dir", Attr("dir")),
             ("accessKey", Attr("accesskey")),
             ("inputMode", Attr("inputmode")),
-            ("enterKeyHint", Attr("enterkeyhint")),
+            (
+                "enterKeyHint",
+                Enumerated(
+                    "enterkeyhint",
+                    &["enter", "done", "go", "next", "previous", "search", "send"],
+                    "",
+                    "",
+                ),
+            ),
             ("autofocus", Flag("autofocus")),
             ("inert", Flag("inert")),
             ("nonce", ReadWrite),
@@ -932,6 +998,12 @@ static INTERFACES: &[Interface] = &[
                 "preserveAspectRatio",
                 Animated("preserveAspectRatio", AspectRatio, "xMidYMid meet"),
             ),
+            ("animationsPaused", SvgCall(0)),
+            ("getCurrentTime", SvgCall(0)),
+            ("pauseAnimations", SvgCall(0)),
+            ("setCurrentTime", SvgCall(1)),
+            ("unpauseAnimations", SvgCall(0)),
+            ("createSVGAngle", SvgCall(0)),
             ("createSVGNumber", SvgCall(0)),
             ("createSVGLength", SvgCall(0)),
             ("createSVGPoint", SvgCall(0)),
@@ -1037,7 +1109,18 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "SVGAnimationElement",
         parent: "SVGElement",
-        members: &[],
+        members: &[
+            ("targetElement", SvgOwn),
+            ("getStartTime", SvgCall(0)),
+            ("getCurrentTime", SvgCall(0)),
+            ("getSimpleDuration", SvgCall(0)),
+            ("beginElement", SvgCall(0)),
+            ("beginElementAt", SvgCall(1)),
+            ("endElement", SvgCall(0)),
+            ("endElementAt", SvgCall(1)),
+            ("requiredExtensions", Live("requiredExtensions", Texts)),
+            ("systemLanguage", Live("systemLanguage", Texts)),
+        ],
     },
     Interface {
         name: "SVGPathElement",
@@ -1148,7 +1231,17 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "SVGAElement",
         parent: "SVGGraphicsElement",
-        members: &[("target", Animated("target", Text, "")), ("href", SVG_HREF)],
+        members: &[
+            ("target", Animated("target", Text, "")),
+            ("href", SVG_HREF),
+            ("download", Attr("download")),
+            ("ping", Attr("ping")),
+            ("rel", Attr("rel")),
+            ("relList", ReadWrite),
+            ("hreflang", Attr("hreflang")),
+            ("type", Attr("type")),
+            ("referrerPolicy", REFERRER),
+        ],
     },
     Interface {
         name: "SVGSwitchElement",
@@ -1211,10 +1304,13 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "SVGClipPathElement",
         parent: "SVGElement",
-        members: &[(
-            "clipPathUnits",
-            Animated("clipPathUnits", SVG_UNITS, "userSpaceOnUse"),
-        )],
+        members: &[
+            (
+                "clipPathUnits",
+                Animated("clipPathUnits", SVG_UNITS, "userSpaceOnUse"),
+            ),
+            ("transform", Animated("transform", Transforms, "")),
+        ],
     },
     Interface {
         name: "SVGMaskElement",
@@ -1327,7 +1423,7 @@ static INTERFACES: &[Interface] = &[
             ("required", ReadWrite),
             ("maxLength", ReadWrite),
             ("minLength", ReadWrite),
-            ("files", ReadOnly),
+            ("files", ReadWrite),
             ("type", ReadWrite),
             ("name", Attr("name")),
             ("placeholder", Attr("placeholder")),
@@ -1388,6 +1484,7 @@ static INTERFACES: &[Interface] = &[
             ("length", ReadWrite),
             ("add", Method(1)),
             ("item", Method(1)),
+            ("remove", Method(0)),
             ("selectedOptions", ReadOnly),
             ("showPicker", Method(0)),
             ("type", ReadOnly),
@@ -2016,7 +2113,7 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLDataListElement",
         parent: "HTMLElement",
-        members: &[],
+        members: &[("options", Own)],
     },
     Interface {
         name: "HTMLEmbedElement",
@@ -2161,7 +2258,593 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLTitleElement",
         parent: "HTMLElement",
+        members: &[("text", OwnSet)],
+    },
+    Interface {
+        name: "SVGSetElement",
+        parent: "SVGAnimationElement",
         members: &[],
+    },
+    Interface {
+        name: "SVGAnimateMotionElement",
+        parent: "SVGAnimationElement",
+        members: &[],
+    },
+    Interface {
+        name: "SVGAnimateTransformElement",
+        parent: "SVGAnimationElement",
+        members: &[],
+    },
+    Interface {
+        name: "SVGDescElement",
+        parent: "SVGElement",
+        members: &[],
+    },
+    Interface {
+        name: "SVGMetadataElement",
+        parent: "SVGElement",
+        members: &[],
+    },
+    Interface {
+        name: "SVGMPathElement",
+        parent: "SVGElement",
+        members: &[("href", SVG_HREF)],
+    },
+    Interface {
+        name: "SVGScriptElement",
+        parent: "SVGElement",
+        members: &[
+            ("type", Attr("type")),
+            ("href", SVG_HREF),
+            ("async", Flag("async")),
+        ],
+    },
+    Interface {
+        name: "SVGViewElement",
+        parent: "SVGElement",
+        members: &[
+            ("viewBox", Animated("viewBox", Rect, "0 0 0 0")),
+            (
+                "preserveAspectRatio",
+                Animated("preserveAspectRatio", AspectRatio, "xMidYMid meet"),
+            ),
+        ],
+    },
+    Interface {
+        name: "SVGMarkerElement",
+        parent: "SVGElement",
+        members: &[
+            ("refX", Animated("refX", Length, "0")),
+            ("refY", Animated("refY", Length, "0")),
+            (
+                "markerUnits",
+                Animated(
+                    "markerUnits",
+                    Enumeration(&["userSpaceOnUse", "strokeWidth"]),
+                    "strokeWidth",
+                ),
+            ),
+            ("markerWidth", Animated("markerWidth", Length, "3")),
+            ("markerHeight", Animated("markerHeight", Length, "3")),
+            ("orientType", Animated("orient", Orient, "0")),
+            ("orientAngle", Animated("orient", Angle, "0")),
+            ("viewBox", Animated("viewBox", Rect, "0 0 0 0")),
+            (
+                "preserveAspectRatio",
+                Animated("preserveAspectRatio", AspectRatio, "xMidYMid meet"),
+            ),
+            ("setOrientToAngle", SvgCall(1)),
+            ("setOrientToAuto", SvgCall(0)),
+        ],
+    },
+    Interface {
+        name: "SVGComponentTransferFunctionElement",
+        parent: "SVGElement",
+        members: &[
+            (
+                "type",
+                Animated(
+                    "type",
+                    Enumeration(&["identity", "table", "discrete", "linear", "gamma"]),
+                    "identity",
+                ),
+            ),
+            ("tableValues", Animated("tableValues", Numbers, "")),
+            ("slope", Animated("slope", Number, "1")),
+            ("intercept", Animated("intercept", Number, "0")),
+            ("amplitude", Animated("amplitude", Number, "1")),
+            ("exponent", Animated("exponent", Number, "1")),
+            ("offset", Animated("offset", Number, "0")),
+        ],
+    },
+    Interface {
+        name: "SVGFEFuncRElement",
+        parent: "SVGComponentTransferFunctionElement",
+        members: &[],
+    },
+    Interface {
+        name: "SVGFEFuncGElement",
+        parent: "SVGComponentTransferFunctionElement",
+        members: &[],
+    },
+    Interface {
+        name: "SVGFEFuncBElement",
+        parent: "SVGComponentTransferFunctionElement",
+        members: &[],
+    },
+    Interface {
+        name: "SVGFEFuncAElement",
+        parent: "SVGComponentTransferFunctionElement",
+        members: &[],
+    },
+    Interface {
+        name: "SVGFEBlendElement",
+        parent: "SVGElement",
+        members: &[
+            ("in1", Animated("in", Text, "")),
+            ("in2", Animated("in2", Text, "")),
+            (
+                "mode",
+                Animated(
+                    "mode",
+                    Enumeration(&[
+                        "normal",
+                        "multiply",
+                        "screen",
+                        "darken",
+                        "lighten",
+                        "overlay",
+                        "color-dodge",
+                        "color-burn",
+                        "hard-light",
+                        "soft-light",
+                        "difference",
+                        "exclusion",
+                        "hue",
+                        "saturation",
+                        "color",
+                        "luminosity",
+                    ]),
+                    "normal",
+                ),
+            ),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "SVGFEColorMatrixElement",
+        parent: "SVGElement",
+        members: &[
+            ("in1", Animated("in", Text, "")),
+            (
+                "type",
+                Animated(
+                    "type",
+                    Enumeration(&["matrix", "saturate", "hueRotate", "luminanceToAlpha"]),
+                    "matrix",
+                ),
+            ),
+            ("values", Animated("values", Numbers, "")),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "SVGFEComponentTransferElement",
+        parent: "SVGElement",
+        members: &[
+            ("in1", Animated("in", Text, "")),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "SVGFECompositeElement",
+        parent: "SVGElement",
+        members: &[
+            ("in2", Animated("in2", Text, "")),
+            ("in1", Animated("in", Text, "")),
+            (
+                "operator",
+                Animated(
+                    "operator",
+                    Enumeration(&["over", "in", "out", "atop", "xor", "arithmetic"]),
+                    "over",
+                ),
+            ),
+            ("k1", Animated("k1", Number, "0")),
+            ("k2", Animated("k2", Number, "0")),
+            ("k3", Animated("k3", Number, "0")),
+            ("k4", Animated("k4", Number, "0")),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "SVGFEConvolveMatrixElement",
+        parent: "SVGElement",
+        members: &[
+            ("in1", Animated("in", Text, "")),
+            ("orderX", Animated("order", WholePart(false), "3")),
+            ("orderY", Animated("order", WholePart(true), "3")),
+            ("kernelMatrix", Animated("kernelMatrix", Numbers, "")),
+            ("divisor", Animated("divisor", Number, "1")),
+            ("bias", Animated("bias", Number, "0")),
+            ("targetX", Animated("targetX", Whole, "0")),
+            ("targetY", Animated("targetY", Whole, "0")),
+            (
+                "edgeMode",
+                Animated(
+                    "edgeMode",
+                    Enumeration(&["duplicate", "wrap", "none"]),
+                    "duplicate",
+                ),
+            ),
+            (
+                "kernelUnitLengthX",
+                Animated("kernelUnitLength", NumberPart(false), "0"),
+            ),
+            (
+                "kernelUnitLengthY",
+                Animated("kernelUnitLength", NumberPart(true), "0"),
+            ),
+            ("preserveAlpha", Animated("preserveAlpha", Boolean, "false")),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "SVGFEDiffuseLightingElement",
+        parent: "SVGElement",
+        members: &[
+            ("in1", Animated("in", Text, "")),
+            ("surfaceScale", Animated("surfaceScale", Number, "1")),
+            ("diffuseConstant", Animated("diffuseConstant", Number, "1")),
+            (
+                "kernelUnitLengthX",
+                Animated("kernelUnitLength", NumberPart(false), "0"),
+            ),
+            (
+                "kernelUnitLengthY",
+                Animated("kernelUnitLength", NumberPart(true), "0"),
+            ),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "SVGFEDisplacementMapElement",
+        parent: "SVGElement",
+        members: &[
+            ("in1", Animated("in", Text, "")),
+            ("in2", Animated("in2", Text, "")),
+            ("scale", Animated("scale", Number, "0")),
+            (
+                "xChannelSelector",
+                Animated("xChannelSelector", Enumeration(&["R", "G", "B", "A"]), "A"),
+            ),
+            (
+                "yChannelSelector",
+                Animated("yChannelSelector", Enumeration(&["R", "G", "B", "A"]), "A"),
+            ),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "SVGFEDistantLightElement",
+        parent: "SVGElement",
+        members: &[
+            ("azimuth", Animated("azimuth", Number, "0")),
+            ("elevation", Animated("elevation", Number, "0")),
+        ],
+    },
+    Interface {
+        name: "SVGFEDropShadowElement",
+        parent: "SVGElement",
+        members: &[
+            ("in1", Animated("in", Text, "")),
+            ("dx", Animated("dx", Number, "2")),
+            ("dy", Animated("dy", Number, "2")),
+            (
+                "stdDeviationX",
+                Animated("stdDeviation", NumberPart(false), "2"),
+            ),
+            (
+                "stdDeviationY",
+                Animated("stdDeviation", NumberPart(true), "2"),
+            ),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+            ("setStdDeviation", SvgCall(2)),
+        ],
+    },
+    Interface {
+        name: "SVGFEFloodElement",
+        parent: "SVGElement",
+        members: &[
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "SVGFEGaussianBlurElement",
+        parent: "SVGElement",
+        members: &[
+            ("in1", Animated("in", Text, "")),
+            (
+                "stdDeviationX",
+                Animated("stdDeviation", NumberPart(false), "0"),
+            ),
+            (
+                "stdDeviationY",
+                Animated("stdDeviation", NumberPart(true), "0"),
+            ),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+            ("setStdDeviation", SvgCall(2)),
+        ],
+    },
+    Interface {
+        name: "SVGFEImageElement",
+        parent: "SVGElement",
+        members: &[
+            (
+                "preserveAspectRatio",
+                Animated("preserveAspectRatio", AspectRatio, "xMidYMid meet"),
+            ),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+            ("href", SVG_HREF),
+        ],
+    },
+    Interface {
+        name: "SVGFEMergeElement",
+        parent: "SVGElement",
+        members: &[
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "SVGFEMergeNodeElement",
+        parent: "SVGElement",
+        members: &[("in1", Animated("in", Text, ""))],
+    },
+    Interface {
+        name: "SVGFEMorphologyElement",
+        parent: "SVGElement",
+        members: &[
+            ("in1", Animated("in", Text, "")),
+            (
+                "operator",
+                Animated("operator", Enumeration(&["erode", "dilate"]), "erode"),
+            ),
+            ("radiusX", Animated("radius", NumberPart(false), "0")),
+            ("radiusY", Animated("radius", NumberPart(true), "0")),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "SVGFEOffsetElement",
+        parent: "SVGElement",
+        members: &[
+            ("in1", Animated("in", Text, "")),
+            ("dx", Animated("dx", Number, "0")),
+            ("dy", Animated("dy", Number, "0")),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "SVGFEPointLightElement",
+        parent: "SVGElement",
+        members: &[
+            ("x", Animated("x", Number, "0")),
+            ("y", Animated("y", Number, "0")),
+            ("z", Animated("z", Number, "0")),
+        ],
+    },
+    Interface {
+        name: "SVGFESpecularLightingElement",
+        parent: "SVGElement",
+        members: &[
+            ("in1", Animated("in", Text, "")),
+            ("surfaceScale", Animated("surfaceScale", Number, "1")),
+            (
+                "specularConstant",
+                Animated("specularConstant", Number, "1"),
+            ),
+            (
+                "specularExponent",
+                Animated("specularExponent", Number, "1"),
+            ),
+            (
+                "kernelUnitLengthX",
+                Animated("kernelUnitLength", NumberPart(false), "0"),
+            ),
+            (
+                "kernelUnitLengthY",
+                Animated("kernelUnitLength", NumberPart(true), "0"),
+            ),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "SVGFESpotLightElement",
+        parent: "SVGElement",
+        members: &[
+            ("x", Animated("x", Number, "0")),
+            ("y", Animated("y", Number, "0")),
+            ("z", Animated("z", Number, "0")),
+            ("pointsAtX", Animated("pointsAtX", Number, "0")),
+            ("pointsAtY", Animated("pointsAtY", Number, "0")),
+            ("pointsAtZ", Animated("pointsAtZ", Number, "0")),
+            (
+                "specularExponent",
+                Animated("specularExponent", Number, "1"),
+            ),
+            (
+                "limitingConeAngle",
+                Animated("limitingConeAngle", Number, "0"),
+            ),
+        ],
+    },
+    Interface {
+        name: "SVGFETileElement",
+        parent: "SVGElement",
+        members: &[
+            ("in1", Animated("in", Text, "")),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "SVGFETurbulenceElement",
+        parent: "SVGElement",
+        members: &[
+            (
+                "baseFrequencyX",
+                Animated("baseFrequency", NumberPart(false), "0"),
+            ),
+            (
+                "baseFrequencyY",
+                Animated("baseFrequency", NumberPart(true), "0"),
+            ),
+            ("numOctaves", Animated("numOctaves", Whole, "1")),
+            ("seed", Animated("seed", Number, "0")),
+            (
+                "stitchTiles",
+                Animated(
+                    "stitchTiles",
+                    Enumeration(&["stitch", "noStitch"]),
+                    "noStitch",
+                ),
+            ),
+            (
+                "type",
+                Animated(
+                    "type",
+                    Enumeration(&["fractalNoise", "turbulence"]),
+                    "turbulence",
+                ),
+            ),
+            ("x", Animated("x", Length, "0%")),
+            ("y", Animated("y", Length, "0%")),
+            ("width", Animated("width", Length, "100%")),
+            ("height", Animated("height", Length, "100%")),
+            ("result", Animated("result", Text, "")),
+        ],
+    },
+    Interface {
+        name: "MathMLElement",
+        parent: "Element",
+        members: &[
+            ("style", ReadWrite),
+            ("dataset", ReadOnly),
+            ("nonce", ReadWrite),
+            ("autofocus", Flag("autofocus")),
+            ("tabIndex", ReadWrite),
+            ("focus", Method(0)),
+            ("blur", Method(0)),
+        ],
+    },
+    Interface {
+        name: "HTMLDirectoryElement",
+        parent: "HTMLElement",
+        members: &[("compact", Flag("compact"))],
+    },
+    Interface {
+        name: "HTMLFontElement",
+        parent: "HTMLElement",
+        members: &[
+            ("color", Attr("color")),
+            ("face", Attr("face")),
+            ("size", Attr("size")),
+        ],
+    },
+    Interface {
+        name: "HTMLFrameSetElement",
+        parent: "HTMLElement",
+        members: &[("cols", Attr("cols")), ("rows", Attr("rows"))],
+    },
+    Interface {
+        name: "HTMLMarqueeElement",
+        parent: "HTMLElement",
+        members: &[
+            ("behavior", Attr("behavior")),
+            ("bgColor", Attr("bgcolor")),
+            ("direction", Attr("direction")),
+            ("height", Attr("height")),
+            ("hspace", Count("hspace", 0, 0, ANY)),
+            ("loop", Integer("loop", -1)),
+            ("scrollAmount", Count("scrollamount", 6, 0, ANY)),
+            ("scrollDelay", Count("scrolldelay", 85, 0, ANY)),
+            ("trueSpeed", Flag("truespeed")),
+            ("vspace", Count("vspace", 0, 0, ANY)),
+            ("width", Attr("width")),
+        ],
+    },
+    Interface {
+        name: "HTMLParamElement",
+        parent: "HTMLElement",
+        members: &[
+            ("name", Attr("name")),
+            ("value", Attr("value")),
+            ("type", Attr("type")),
+            ("valueType", Attr("valuetype")),
+        ],
     },
     Interface {
         name: "HTMLUnknownElement",
@@ -2181,6 +2864,24 @@ const VALIDATING: &[&str] = &[
     "HTMLOutputElement",
 ];
 const SELECTABLE: &[&str] = &["HTMLInputElement", "HTMLTextAreaElement"];
+
+// members under the names webkit gave them before there was a standard
+const PREFIXED: &[(&str, &str, &str)] = &[
+    ("Element", "webkitRequestFullscreen", "requestFullscreen"),
+    ("Element", "webkitRequestFullScreen", "requestFullscreen"),
+    ("Document", "webkitCancelFullScreen", "exitFullscreen"),
+    (
+        "Document",
+        "webkitCurrentFullScreenElement",
+        "fullscreenElement",
+    ),
+    ("Document", "webkitExitFullscreen", "exitFullscreen"),
+    ("Document", "webkitFullscreenElement", "fullscreenElement"),
+    ("Document", "webkitFullscreenEnabled", "fullscreenEnabled"),
+    ("Document", "webkitHidden", "hidden"),
+    ("Document", "webkitIsFullScreen", "fullscreen"),
+    ("Document", "webkitVisibilityState", "visibilityState"),
+];
 
 // constants shared by Node and its prototype
 const NODE_CONSTANTS: &[(&str, f64)] = &[
@@ -2206,6 +2907,7 @@ const NODE_CONSTANTS: &[(&str, f64)] = &[
 
 // presentational attributes that take null for the empty string
 const NULL_AS_EMPTY: &[&str] = &[
+    "color",
     "aLink",
     "bgColor",
     "cellPadding",
@@ -2322,6 +3024,40 @@ pub(super) fn create(
                 define_member(build, &prototype, entry);
             }
         }
+        for (_, old, name) in PREFIXED.iter().filter(|(on, ..)| *on == interface.name) {
+            let member = prototype.borrow().property(name).map(|it| it.to_property());
+            if let Some(member) = member {
+                prototype.borrow_mut().define((*old).to_string(), member);
+            }
+        }
+        let unscopable = match interface.name {
+            "Document" | "DocumentFragment" => &["append", "prepend", "replaceChildren"][..],
+            "CharacterData" | "DocumentType" => &["after", "before", "remove", "replaceWith"],
+            "Element" => &[
+                "after",
+                "append",
+                "before",
+                "prepend",
+                "remove",
+                "replaceChildren",
+                "replaceWith",
+                "slot",
+            ],
+            _ => &[],
+        };
+        if !unscopable.is_empty() {
+            let mut names = JsObject::with_prototype(None, ObjectClass::Ordinary);
+            for name in unscopable {
+                names.insert((*name).to_string(), Value::Bool(true));
+            }
+            prototype.borrow_mut().define(
+                symbol_key!(unscopables).to_string(),
+                Property {
+                    writable: false,
+                    ..Property::hidden(Value::Object(new_object(names)))
+                },
+            );
+        }
         prototype.borrow_mut().define(
             symbol_key!(toStringTag).to_string(),
             Property {
@@ -2349,6 +3085,83 @@ pub(super) fn create(
                 ("SVG_SPREADMETHOD_PAD", 1.0),
                 ("SVG_SPREADMETHOD_REFLECT", 2.0),
                 ("SVG_SPREADMETHOD_REPEAT", 3.0),
+            ],
+            "SVGMarkerElement" => &[
+                ("SVG_MARKERUNITS_UNKNOWN", 0.0),
+                ("SVG_MARKERUNITS_USERSPACEONUSE", 1.0),
+                ("SVG_MARKERUNITS_STROKEWIDTH", 2.0),
+                ("SVG_MARKER_ORIENT_UNKNOWN", 0.0),
+                ("SVG_MARKER_ORIENT_AUTO", 1.0),
+                ("SVG_MARKER_ORIENT_ANGLE", 2.0),
+            ],
+            "SVGFETurbulenceElement" => &[
+                ("SVG_TURBULENCE_TYPE_UNKNOWN", 0.0),
+                ("SVG_TURBULENCE_TYPE_FRACTALNOISE", 1.0),
+                ("SVG_TURBULENCE_TYPE_TURBULENCE", 2.0),
+                ("SVG_STITCHTYPE_UNKNOWN", 0.0),
+                ("SVG_STITCHTYPE_STITCH", 1.0),
+                ("SVG_STITCHTYPE_NOSTITCH", 2.0),
+            ],
+            "SVGFEMorphologyElement" => &[
+                ("SVG_MORPHOLOGY_OPERATOR_UNKNOWN", 0.0),
+                ("SVG_MORPHOLOGY_OPERATOR_ERODE", 1.0),
+                ("SVG_MORPHOLOGY_OPERATOR_DILATE", 2.0),
+            ],
+            "SVGFEDisplacementMapElement" => &[
+                ("SVG_CHANNEL_UNKNOWN", 0.0),
+                ("SVG_CHANNEL_R", 1.0),
+                ("SVG_CHANNEL_G", 2.0),
+                ("SVG_CHANNEL_B", 3.0),
+                ("SVG_CHANNEL_A", 4.0),
+            ],
+            "SVGFEConvolveMatrixElement" => &[
+                ("SVG_EDGEMODE_UNKNOWN", 0.0),
+                ("SVG_EDGEMODE_DUPLICATE", 1.0),
+                ("SVG_EDGEMODE_WRAP", 2.0),
+                ("SVG_EDGEMODE_NONE", 3.0),
+            ],
+            "SVGFECompositeElement" => &[
+                ("SVG_FECOMPOSITE_OPERATOR_UNKNOWN", 0.0),
+                ("SVG_FECOMPOSITE_OPERATOR_OVER", 1.0),
+                ("SVG_FECOMPOSITE_OPERATOR_IN", 2.0),
+                ("SVG_FECOMPOSITE_OPERATOR_OUT", 3.0),
+                ("SVG_FECOMPOSITE_OPERATOR_ATOP", 4.0),
+                ("SVG_FECOMPOSITE_OPERATOR_XOR", 5.0),
+                ("SVG_FECOMPOSITE_OPERATOR_ARITHMETIC", 6.0),
+            ],
+            "SVGFEColorMatrixElement" => &[
+                ("SVG_FECOLORMATRIX_TYPE_UNKNOWN", 0.0),
+                ("SVG_FECOLORMATRIX_TYPE_MATRIX", 1.0),
+                ("SVG_FECOLORMATRIX_TYPE_SATURATE", 2.0),
+                ("SVG_FECOLORMATRIX_TYPE_HUEROTATE", 3.0),
+                ("SVG_FECOLORMATRIX_TYPE_LUMINANCETOALPHA", 4.0),
+            ],
+            "SVGFEBlendElement" => &[
+                ("SVG_FEBLEND_MODE_UNKNOWN", 0.0),
+                ("SVG_FEBLEND_MODE_NORMAL", 1.0),
+                ("SVG_FEBLEND_MODE_MULTIPLY", 2.0),
+                ("SVG_FEBLEND_MODE_SCREEN", 3.0),
+                ("SVG_FEBLEND_MODE_DARKEN", 4.0),
+                ("SVG_FEBLEND_MODE_LIGHTEN", 5.0),
+                ("SVG_FEBLEND_MODE_OVERLAY", 6.0),
+                ("SVG_FEBLEND_MODE_COLOR_DODGE", 7.0),
+                ("SVG_FEBLEND_MODE_COLOR_BURN", 8.0),
+                ("SVG_FEBLEND_MODE_HARD_LIGHT", 9.0),
+                ("SVG_FEBLEND_MODE_SOFT_LIGHT", 10.0),
+                ("SVG_FEBLEND_MODE_DIFFERENCE", 11.0),
+                ("SVG_FEBLEND_MODE_EXCLUSION", 12.0),
+                ("SVG_FEBLEND_MODE_HUE", 13.0),
+                ("SVG_FEBLEND_MODE_SATURATION", 14.0),
+                ("SVG_FEBLEND_MODE_COLOR", 15.0),
+                ("SVG_FEBLEND_MODE_LUMINOSITY", 16.0),
+            ],
+            "SVGComponentTransferFunctionElement" => &[
+                ("SVG_FECOMPONENTTRANSFER_TYPE_UNKNOWN", 0.0),
+                ("SVG_FECOMPONENTTRANSFER_TYPE_IDENTITY", 1.0),
+                ("SVG_FECOMPONENTTRANSFER_TYPE_TABLE", 2.0),
+                ("SVG_FECOMPONENTTRANSFER_TYPE_DISCRETE", 3.0),
+                ("SVG_FECOMPONENTTRANSFER_TYPE_LINEAR", 4.0),
+                ("SVG_FECOMPONENTTRANSFER_TYPE_GAMMA", 5.0),
             ],
             "SVGTextContentElement" => &[
                 ("LENGTHADJUST_UNKNOWN", 0.0),
@@ -2380,6 +3193,10 @@ pub(super) fn create(
                     },
                 );
             }
+        }
+        if interface.name == "Document" {
+            let parse = Native::Markup(super::markup::MarkupMember::ParseUnsafe);
+            build.method(&constructor, "parseHTMLUnsafe", parse, 1);
         }
         if interface.name == "HTMLScriptElement" {
             build.method(&constructor, "supports", Native::ScriptSupports, 1);
@@ -2448,6 +3265,7 @@ pub(super) fn interface_of(document: &Document, node: NodeId) -> &'static str {
         Some(NodeKind::Document) => "HTMLDocument",
         Some(NodeKind::Text(_)) => "Text",
         Some(NodeKind::Comment(_)) => "Comment",
+        Some(NodeKind::Doctype(_)) => "DocumentType",
         Some(NodeKind::Fragment) if document.shadow_host(node).is_some() => "ShadowRoot",
         Some(NodeKind::Fragment) => "DocumentFragment",
         Some(NodeKind::Element(element)) => match element.namespace {
@@ -2481,9 +3299,43 @@ pub(super) fn interface_of(document: &Document, node: NodeId) -> &'static str {
                 "style" => "SVGStyleElement",
                 "title" => "SVGTitleElement",
                 "animate" => "SVGAnimateElement",
+                "set" => "SVGSetElement",
+                "animateMotion" => "SVGAnimateMotionElement",
+                "animateTransform" => "SVGAnimateTransformElement",
+                "desc" => "SVGDescElement",
+                "metadata" => "SVGMetadataElement",
+                "mpath" => "SVGMPathElement",
+                "script" => "SVGScriptElement",
+                "view" => "SVGViewElement",
+                "marker" => "SVGMarkerElement",
+                "feBlend" => "SVGFEBlendElement",
+                "feColorMatrix" => "SVGFEColorMatrixElement",
+                "feComponentTransfer" => "SVGFEComponentTransferElement",
+                "feComposite" => "SVGFECompositeElement",
+                "feConvolveMatrix" => "SVGFEConvolveMatrixElement",
+                "feDiffuseLighting" => "SVGFEDiffuseLightingElement",
+                "feDisplacementMap" => "SVGFEDisplacementMapElement",
+                "feDistantLight" => "SVGFEDistantLightElement",
+                "feDropShadow" => "SVGFEDropShadowElement",
+                "feFlood" => "SVGFEFloodElement",
+                "feFuncA" => "SVGFEFuncAElement",
+                "feFuncB" => "SVGFEFuncBElement",
+                "feFuncG" => "SVGFEFuncGElement",
+                "feFuncR" => "SVGFEFuncRElement",
+                "feGaussianBlur" => "SVGFEGaussianBlurElement",
+                "feImage" => "SVGFEImageElement",
+                "feMerge" => "SVGFEMergeElement",
+                "feMergeNode" => "SVGFEMergeNodeElement",
+                "feMorphology" => "SVGFEMorphologyElement",
+                "feOffset" => "SVGFEOffsetElement",
+                "fePointLight" => "SVGFEPointLightElement",
+                "feSpecularLighting" => "SVGFESpecularLightingElement",
+                "feSpotLight" => "SVGFESpotLightElement",
+                "feTile" => "SVGFETileElement",
+                "feTurbulence" => "SVGFETurbulenceElement",
                 _ => "SVGElement",
             },
-            Namespace::MathMl => "Element",
+            Namespace::MathMl => "MathMLElement",
             Namespace::Html => match element.name.as_str() {
                 "input" => "HTMLInputElement",
                 "textarea" => "HTMLTextAreaElement",
@@ -2549,6 +3401,11 @@ pub(super) fn interface_of(document: &Document, node: NodeId) -> &'static str {
                 "col" | "colgroup" => "HTMLTableColElement",
                 "thead" | "tbody" | "tfoot" => "HTMLTableSectionElement",
                 "time" => "HTMLTimeElement",
+                "dir" => "HTMLDirectoryElement",
+                "font" => "HTMLFontElement",
+                "frameset" => "HTMLFrameSetElement",
+                "marquee" => "HTMLMarqueeElement",
+                "param" => "HTMLParamElement",
                 "title" => "HTMLTitleElement",
                 name if is_known_html_element(name) || name.contains('-') => "HTMLElement",
                 _ => "HTMLUnknownElement",
@@ -2562,6 +3419,19 @@ fn is_known_html_element(name: &str) -> bool {
     matches!(
         name,
         "abbr"
+            | "acronym"
+            | "basefont"
+            | "big"
+            | "center"
+            | "nobr"
+            | "noembed"
+            | "noframes"
+            | "plaintext"
+            | "rb"
+            | "rtc"
+            | "search"
+            | "strike"
+            | "tt"
             | "address"
             | "article"
             | "aside"
@@ -2644,7 +3514,6 @@ fn is_known_html_element(name: &str) -> bool {
             | "area"
             | "object"
             | "embed"
-            | "param"
     )
 }
 
@@ -2812,6 +3681,9 @@ impl ScriptRuntime {
         this: &Value,
         arguments: &[Value],
     ) -> Option<Value> {
+        if arguments.len() < member.needs() {
+            return None;
+        }
         if member.is_leaf_hot() {
             if !matches!(this, Value::Element(_)) {
                 return None;
@@ -2953,6 +3825,9 @@ impl ScriptRuntime {
         this: &Value,
         arguments: &[Value],
     ) -> Result<Option<Value>, ScriptError> {
+        if arguments.len() < member.needs() {
+            return Ok(None);
+        }
         let name = member.name();
         match (this, name, member.access) {
             (Value::Element(handle), "setAttribute", Access::Call) => {
@@ -3028,6 +3903,7 @@ impl ScriptRuntime {
                     Some(other) => self.coerce_string(other.clone())?,
                     None => String::new(),
                 };
+                self.check_attribute_name("setAttribute", attr)?;
                 self.set_element_attribute(handle, attr, value);
                 Ok(Some(Value::Undefined))
             }
@@ -3054,6 +3930,10 @@ impl ScriptRuntime {
                     }
                     None => "",
                 };
+                if let Some(base) = self.animated_base(handle.id, attr) {
+                    let base = base.map(|text| Value::String(text.into()));
+                    return Ok(Some(base.unwrap_or(Value::Null)));
+                }
                 Ok(Some(
                     self.document
                         .borrow()
@@ -3218,7 +4098,36 @@ impl ScriptRuntime {
         this: Value,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
+        if arguments.len() < member.needs() {
+            let interface = match (member.interface(), &this) {
+                (Some(interface), _) => interface,
+                (None, Value::Element(handle)) => self.node_interface(handle.id),
+                (None, _) => "HTMLElement",
+            };
+            let failed = format!("Failed to execute '{}' on '{interface}'", member.name());
+            return Err(self.too_few_arguments(&failed, member.needs(), arguments.len()));
+        }
         match member.entry.1 {
+            BodyColor(attribute) => {
+                let handle = self.this_node(&this, member)?;
+                let body = self.document.borrow().body_of(handle.id);
+                let Some(body) = body.map(|body| self.node_handle(body)) else {
+                    return Ok(match member.access {
+                        Access::Get => Value::String("".into()),
+                        _ => Value::Undefined,
+                    });
+                };
+                if member.access == Access::Get {
+                    let value = self.element_attribute(&body, attribute);
+                    return Ok(Value::String(value.unwrap_or_default().into()));
+                }
+                let colour = match arguments.into_iter().next().unwrap_or(Value::Undefined) {
+                    Value::Null => String::new(),
+                    colour => self.coerce_string(colour)?,
+                };
+                self.set_element_attribute(&body, attribute, colour);
+                return Ok(Value::Undefined);
+            }
             FrameContent(tag) => {
                 let handle = self.this_node(&this, member)?;
                 if !self
@@ -3450,9 +4359,9 @@ impl ScriptRuntime {
         };
         let first = arguments.first().cloned().unwrap_or(Value::Undefined);
         Ok(Some(match (name, member.access) {
-            (_, Access::Get) => self.handler_member(target, &name[2..]),
+            (_, Access::Get) => self.handler_member(target, super::events::handled_event(name)),
             (_, Access::Set) => {
-                self.set_handler_member(target, &name[2..], first)?;
+                self.set_handler_member(target, super::events::handled_event(name), first)?;
                 Value::Undefined
             }
             ("addEventListener", _) => {
@@ -3741,11 +4650,8 @@ impl ScriptRuntime {
                 if !on_document {
                     return Err(self.type_error("Illegal invocation"));
                 }
-                // the HTML parser discards doctype declarations
-                self.xml_documents
-                    .get(&node)
-                    .and_then(|facts| facts.doctype.as_ref())
-                    .map_or(Value::Null, |doctype| self.doctype_value(doctype))
+                let doctype = self.document.borrow().doctype_of(node);
+                self.optional_node(doctype)
             }
             ("getSelection", Access::Call) if parsed_document => self
                 .frame_of_node(node)
@@ -3841,6 +4747,48 @@ impl ScriptRuntime {
                 let body = self.document.borrow().body_of(node);
                 self.optional_node(body)
             }
+            ("body", Access::Set) => {
+                let given = self.node_object_id(first);
+                let name = given
+                    .and_then(|given| self.with_element(given, |element| element.name.clone()));
+                let failed = "Failed to set the 'body' property on 'Document'";
+                let given = match (given, name.as_deref()) {
+                    (Some(given), Some("body" | "frameset")) => given,
+                    (Some(_), Some(name)) => {
+                        let name = name.to_ascii_uppercase();
+                        return Err(self.throw_value(dom_exception(
+                            "HierarchyRequestError",
+                            &format!("{failed}: The new body element is of type '{name}'. It must be either a 'BODY' or 'FRAMESET' element."),
+                        )));
+                    }
+                    _ => {
+                        return Err(self.throw_value(dom_exception(
+                            "HierarchyRequestError",
+                            &format!("{failed}: The 1st argument provided is either null, or an invalid HTMLElement object."),
+                        )));
+                    }
+                };
+                let (old, root) = {
+                    let document = self.document.borrow();
+                    (document.body_of(node), document.document_element_of(node))
+                };
+                match (old, root) {
+                    (Some(old), _) if old == given => {}
+                    (Some(old), Some(root)) => {
+                        self.replace_node(root, given, old)?;
+                    }
+                    (None, Some(root)) => {
+                        self.insert_node(root, given, None)?;
+                    }
+                    (_, None) => {
+                        return Err(self.throw_value(dom_exception(
+                            "HierarchyRequestError",
+                            &format!("{failed}: No document element exists."),
+                        )));
+                    }
+                }
+                Value::Undefined
+            }
             ("head", Access::Get) => {
                 let head = self.document.borrow().head_of(node);
                 self.optional_node(head)
@@ -3918,7 +4866,39 @@ impl ScriptRuntime {
                 let hostname = host.split_once(':').map_or(host, |(h, _)| h);
                 Value::String(hostname.into())
             }
-            ("domain", Access::Set) => Value::Undefined,
+            // a document keeps its own origin, whatever part of its host it names
+            ("domain", Access::Set) => {
+                let domain = self.coerce_string(first.clone())?.to_ascii_lowercase();
+                let host = {
+                    let location = self.location.borrow();
+                    let host = location.host();
+                    host.split_once(':')
+                        .map_or(host, |(name, _)| name)
+                        .to_string()
+                };
+                let holds = host == domain
+                    || host.strip_suffix(&domain).is_some_and(|rest| {
+                        rest.ends_with('.')
+                            && domain.contains('.')
+                            && host.parse::<std::net::Ipv4Addr>().is_err()
+                    });
+                if !holds {
+                    return Err(self.throw_value(dom_exception(
+                        "SecurityError",
+                        &format!("Failed to set the 'domain' property on 'Document': '{domain}' is not a suffix of '{host}'."),
+                    )));
+                }
+                Value::Undefined
+            }
+            // a document in no window is never seen
+            ("visibilityState", Access::Get)
+                if parsed_document && self.frame_of_node(node).is_none() =>
+            {
+                Value::String("hidden".into())
+            }
+            ("hidden", Access::Get) if parsed_document && self.frame_of_node(node).is_none() => {
+                Value::Bool(true)
+            }
             ("visibilityState", Access::Get) => {
                 Value::String(if self.visible { "visible" } else { "hidden" }.into())
             }
@@ -4105,6 +5085,7 @@ impl ScriptRuntime {
             }
             ("toggleAttribute", Access::Call) => {
                 let name = self.coerce_string(first.clone())?;
+                self.check_attribute_name("toggleAttribute", &name)?;
                 let present = self.document.borrow().attribute(node, &name).is_some();
                 let enabled = match second {
                     Value::Undefined => !present,
@@ -4147,7 +5128,7 @@ impl ScriptRuntime {
             }
             ("getElementsByTagName", Access::Call) => {
                 let name = self.coerce_string(first.clone())?;
-                Value::NodeList(NodeListData::live(LiveQuery::TagName(node, name)))
+                Value::NodeList(self.kept_list(LiveQuery::TagName(node, name)))
             }
             ("getElementsByTagNameNS", Access::Call) => {
                 let namespace = match first {
@@ -4155,25 +5136,12 @@ impl ScriptRuntime {
                     value => self.coerce_string(value.clone())?,
                 };
                 let local = self.coerce_string(second.clone())?;
-                let found = self.with_xml(|view| {
-                    let document = view.document;
-                    document
-                        .descendants(node)
-                        .filter(|&candidate| {
-                            document.element(candidate).is_some_and(|element| {
-                                (namespace == "*"
-                                    || view.namespace(candidate).unwrap_or_default() == namespace)
-                                    && (local == "*" || element.name == local)
-                            })
-                        })
-                        .collect()
-                });
-                self.node_list(found)
+                Value::NodeList(self.kept_list(LiveQuery::TagNameNs(node, namespace, local)))
             }
             ("getElementsByClassName", Access::Call) => {
                 let names = self.coerce_string(first.clone())?;
                 let classes = names.split_ascii_whitespace().map(String::from).collect();
-                Value::NodeList(NodeListData::live(LiveQuery::ClassNames(node, classes)))
+                Value::NodeList(self.kept_list(LiveQuery::ClassNames(node, classes)))
             }
             ("getElementById", Access::Call) if !on_document => {
                 let id = self.coerce_string(first.clone())?;
@@ -4189,7 +5157,12 @@ impl ScriptRuntime {
                 Some(other) => {
                     Value::Bool(self.document.borrow().is_inclusive_ancestor(node, other))
                 }
-                None => Value::Bool(false),
+                None if matches!(first, Value::Null | Value::Undefined) => Value::Bool(false),
+                None => {
+                    return Err(self.type_error(
+                        "Failed to execute 'contains' on 'Node': parameter 1 is not of type 'Node'.",
+                    ));
+                }
             },
             ("isSameNode", Access::Call) => Value::Bool(self.node_object_id(first) == Some(node)),
             ("lookupNamespaceURI", Access::Call) => {
@@ -4283,6 +5256,10 @@ impl ScriptRuntime {
                 let child = self.node_argument(arguments, 0, "replaceChild")?;
                 let old = self.node_argument(arguments, 1, "replaceChild")?;
                 if self.document.borrow().parent(old) != Some(node) {
+                    let checked = self.document.borrow().validate_insertion(node, child, None);
+                    if let Err(error @ crate::dom::DomError::HierarchyRequest) = checked {
+                        return Err(self.dom_error(error));
+                    }
                     return Err(self.throw_value(dom_exception(
                         "NotFoundError",
                         "The node to be replaced is not a child of this node.",
@@ -4411,8 +5388,7 @@ impl ScriptRuntime {
                 self.node_value(created)
             }
             ("elementsFromPoint", Access::Call) => {
-                let x = self.coerce_number(first.clone())?;
-                let y = self.coerce_number(second.clone())?;
+                let (x, y) = self.point_arguments("elementsFromPoint", first, second)?;
                 let elements =
                     match self.in_frame(node, |runtime| runtime.elements_from_point(x, y)) {
                         Some(elements) => elements,
@@ -4475,6 +5451,12 @@ impl ScriptRuntime {
                 let name = self.coerce_string(second.clone())?;
                 let value =
                     self.coerce_string(arguments.get(2).cloned().unwrap_or(Value::Undefined))?;
+                let namespace = match first {
+                    Value::Null | Value::Undefined => None,
+                    other => Some(self.coerce_string(other.clone())?).filter(|uri| !uri.is_empty()),
+                };
+                let failed = "Failed to execute 'setAttributeNS' on 'Element'";
+                self.check_attribute_qualified_name(failed, namespace.as_deref(), &name)?;
                 self.set_element_attribute(handle, &name, value);
                 Value::Undefined
             }
@@ -4586,15 +5568,19 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             (
-                "forms" | "images" | "links" | "scripts" | "embeds" | "plugins" | "anchors",
+                "all" | "forms" | "images" | "links" | "scripts" | "embeds" | "plugins" | "anchors"
+                | "applets",
                 Access::Get,
-            ) if on_document => Value::NodeList(NodeListData::live(LiveQuery::DocumentMember(
+            ) if on_document => Value::NodeList(self.kept_list(LiveQuery::DocumentMember(
                 node,
-                member.name(),
+                match member.name() {
+                    "plugins" => "embeds",
+                    name => name,
+                },
             ))),
             ("getElementsByName", Access::Call) => {
                 let name = self.coerce_string(first.clone())?;
-                Value::NodeList(NodeListData::live(LiveQuery::Name(node, name)))
+                Value::NodeList(self.kept_list(LiveQuery::Name(node, name)))
             }
             _ => return Ok(None),
         };
@@ -4934,8 +5920,7 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             ("elementFromPoint", Access::Call) => {
-                let x = self.coerce_number(first.clone())?;
-                let y = self.coerce_number(second.clone())?;
+                let (x, y) = self.point_arguments("elementFromPoint", first, second)?;
                 let found = match self.in_frame(node, |runtime| runtime.element_from_point(x, y)) {
                     Some(found) => found,
                     None => self.element_from_point(x, y),
@@ -5180,6 +6165,24 @@ impl ScriptRuntime {
     }
 
     // the node behind a value, for methods that compare or take nodes
+    fn point_arguments(
+        &mut self,
+        method: &str,
+        x: &Value,
+        y: &Value,
+    ) -> Result<(f64, f64), ScriptError> {
+        let point = (
+            self.coerce_number(x.clone())?,
+            self.coerce_number(y.clone())?,
+        );
+        if point.0.is_finite() && point.1.is_finite() {
+            return Ok(point);
+        }
+        Err(self.type_error(format!(
+            "Failed to execute '{method}' on 'Document': The provided double value is non-finite."
+        )))
+    }
+
     pub(super) fn node_object_id(&self, value: &Value) -> Option<NodeId> {
         match value.resolve() {
             Value::Element(handle) => Some(handle.id),
@@ -5239,6 +6242,15 @@ impl ScriptRuntime {
                 self.document.borrow_mut().create_comment(text)
             }
             "DocumentFragment" => self.document.borrow_mut().create_fragment(),
+            "Document" => {
+                let root = self.document.borrow_mut().create_document();
+                let facts = super::xml::XmlDocument {
+                    mime: "application/xml".to_string(),
+                    ..Default::default()
+                };
+                self.xml_documents.insert(root, facts);
+                root
+            }
             _ => {
                 return Err(self.type_error(format!(
                     "Failed to construct '{interface}': Illegal constructor"

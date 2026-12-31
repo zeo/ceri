@@ -311,8 +311,8 @@ impl ScriptRuntime {
             None
         };
         if with_namespace {
-            self.check_qualified_name(&failed, namespace.as_deref(), &name)?;
-        } else if !valid_element_local_name(&name) {
+            self.check_attribute_qualified_name(&failed, namespace.as_deref(), &name)?;
+        } else if !valid_attribute_name(&name) {
             return Err(self.throw_value(dom_exception(
                 "InvalidCharacterError",
                 &format!(

@@ -22,8 +22,9 @@ pub(super) enum RegExpMethod {
     Source,
     Flags,
     Flag(char),
+    Compile,
     LastMatch(MatchPart),
-    SetInput,
+    SetLastMatch(MatchPart),
 }
 
 // what a static getter of RegExp such as RegExp.$1 tells of the last match
@@ -256,6 +257,46 @@ impl ScriptRuntime {
                 }))
             }
         }
+    }
+
+    // RegExp.prototype.compile: another expression in the same object
+    fn recompile_regexp(
+        &mut self,
+        this: &Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        self.regexp_data(this, RegExpMethod::Compile)?;
+        let (pattern, flags) = (argument(arguments, 0), argument(arguments, 1));
+        let given = match &pattern {
+            Value::Object(object) => match &object.borrow().class {
+                ObjectClass::RegExp(data) => Some(data.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let data = match given {
+            Some(_) if !matches!(flags, Value::Undefined) => {
+                return Err(self.type_error("Invalid flags supplied to RegExp constructor"));
+            }
+            Some(data) => data,
+            None => {
+                let source = match pattern {
+                    Value::Undefined => JsStr::default(),
+                    other => self.coerce_js_str(other)?,
+                };
+                let flags = match flags {
+                    Value::Undefined => String::new(),
+                    other => self.coerce_string(other)?,
+                };
+                let regex = self.compiled_pattern(&source, &flags)?;
+                Rc::new(RegExpData { source, regex })
+            }
+        };
+        if let Value::Object(object) = this {
+            object.borrow_mut().class = ObjectClass::RegExp(data);
+        }
+        self.set_last_index(this, 0)?;
+        Ok(this.clone())
     }
 
     fn note_match(&mut self, data: &RegExpData, text: &JsStr, start: usize) {
@@ -528,9 +569,13 @@ impl ScriptRuntime {
         match method {
             M::Species => Ok(this),
             M::LastMatch(part) => Ok(Value::String(self.last_match_part(part))),
-            M::SetInput => {
+            M::Compile => self.recompile_regexp(&this, &arguments),
+            // only the text can be set, and setting any other does nothing
+            M::SetLastMatch(part) => {
                 let input = self.coerce_js_str(argument(&arguments, 0))?;
-                self.intrinsics.last_match.input = input;
+                if part == MatchPart::Input {
+                    self.intrinsics.last_match.input = input;
+                }
                 Ok(Value::Undefined)
             }
             M::Constructor => self.call_regexp_constructor(&arguments, new_target),

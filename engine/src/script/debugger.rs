@@ -18,7 +18,7 @@ use std::sync::mpsc::Sender;
 const POLL_STEPS: u32 = 1 << 16;
 const PAUSED_ONLY: &str = "Can only perform operation while paused.";
 // how many frames an error's stack names, as v8 keeps
-const STACK_FRAMES: usize = 10;
+pub(super) const STACK_FRAMES: usize = 10;
 
 static NEXT_SCRIPT: AtomicU64 = AtomicU64::new(1);
 
@@ -477,6 +477,21 @@ impl ScriptRuntime {
         self.write_stack_before(stack, None);
     }
 
+    // Error.stackTraceLimit, which a page can write
+    fn stack_trace_limit(&self) -> usize {
+        let constructor = self.intrinsics.error_prototype.borrow();
+        let limit = match constructor.get("constructor") {
+            Some(Value::Object(constructor)) => {
+                constructor.borrow().get("stackTraceLimit").cloned()
+            }
+            _ => None,
+        };
+        match limit {
+            Some(Value::Number(limit)) => limit.clamp(0.0, 200.0) as usize,
+            _ => 0,
+        }
+    }
+
     pub(super) fn write_stack_before(&self, stack: &mut String, skip: Option<&Value>) {
         let end = match skip {
             Some(function) => self
@@ -486,7 +501,7 @@ impl ScriptRuntime {
                 .unwrap_or(0),
             None => self.frames.len(),
         };
-        for frame in self.frames[..end].iter().rev().take(STACK_FRAMES) {
+        for frame in (self.frames[..end].iter().rev()).take(self.stack_trace_limit()) {
             let code = &frame.code;
             let Place { url, line, column } = self.place_of(code, frame.pc.saturating_sub(1));
             let url = if url.is_empty() { "<anonymous>" } else { &url };

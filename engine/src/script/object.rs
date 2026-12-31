@@ -333,6 +333,8 @@ pub(super) enum ObjectClass {
     MediaMetadata(Rc<super::media_session::Metadata>),
     // a NavigationDestination, NavigationTransition or NavigationActivation and its fields
     Navigation(Rc<(super::navigation_api::NavigationShape, ObjectHandle)>),
+    // an object that is only its attributes: its interface, and what they read
+    Record(Rc<super::records::Record>),
     // a WebGL context, one of its objects, or an extension, active info or precision format
     WebGl(Rc<super::webgl::GlObject>),
     // a value of one of the Temporal types

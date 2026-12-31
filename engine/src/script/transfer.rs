@@ -39,7 +39,13 @@ pub(super) enum TransferMember {
     Type,
     GetAsFile,
     GetAsString,
+    // what the older api of dropped files and folders makes of an item
+    GetAsEntry,
+    EntryFile,
 }
+
+// a file as that api hands it out, without its interface among the page's globals
+pub(super) const FILE_ENTRY: &str = "FileSystemFileEntry";
 
 // what script may do with the data, which narrows as a drag goes on and ends with its event
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
@@ -280,6 +286,7 @@ pub(super) fn define_members(
         (list, "clear", Clear, 0),
         (list, "remove", Remove, 1),
         (item, "getAsFile", GetAsFile, 0),
+        (item, "webkitGetAsEntry", GetAsEntry, 0),
         (item, "getAsString", GetAsString, 1),
     ] {
         method(build, target, key, native(member), length);
@@ -297,6 +304,30 @@ pub(super) fn text_transfer(text: &str) -> Value {
     )))
 }
 
+pub(super) fn file_entry_prototype(
+    build: &Builder,
+    object_prototype: &ObjectHandle,
+) -> ObjectHandle {
+    let prototype = new_object(JsObject::with_prototype(
+        Some(object_prototype.clone()),
+        ObjectClass::Ordinary,
+    ));
+    let names = &["isFile", "isDirectory", "name", "fullPath"];
+    super::records::define_attributes(build, &prototype, FILE_ENTRY, names);
+    build.method(
+        &prototype,
+        "file",
+        Native::Transfer(TransferMember::EntryFile),
+        1,
+    );
+    build.value(
+        &prototype,
+        symbol_key!(toStringTag),
+        Value::String(FILE_ENTRY.into()),
+    );
+    prototype
+}
+
 impl ScriptRuntime {
     // new DataTransfer(): empty, writable and with no drag to have effects
     pub(super) fn new_data_transfer(&self) -> Value {
@@ -312,12 +343,25 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         use TransferMember::*;
+        if matches!(member, EntryFile) {
+            let Some(file) = records::field_of(&this, FILE_ENTRY, "held") else {
+                return Err(self.type_error("Illegal invocation"));
+            };
+            let told = arguments.first().cloned().unwrap_or(Value::Undefined);
+            if !is_callable(&told) {
+                return Err(self.type_error(
+                    "Failed to execute 'file' on 'FileSystemFileEntry': parameter 1 is not of type 'Function'.",
+                ));
+            }
+            self.schedule_callback(told, vec![file]);
+            return Ok(Value::Undefined);
+        }
         let Some(object) = object_of(&this) else {
             return Err(self.type_error("Illegal invocation"));
         };
         let owner = match member {
             Length | Add | Remove | Clear => "DataTransferItemList",
-            Kind | Type | GetAsFile | GetAsString => "DataTransferItem",
+            Kind | Type | GetAsFile | GetAsString | GetAsEntry => "DataTransferItem",
             _ => "DataTransfer",
         };
         if object.interface() != owner {
@@ -475,7 +519,8 @@ impl ScriptRuntime {
                 }
                 Value::Undefined
             }
-            Kind | Type | GetAsFile | GetAsString => {
+            EntryFile => unreachable!("a file entry is no part of a transfer"),
+            Kind | Type | GetAsFile | GetAsString | GetAsEntry => {
                 let TransferObject::Item(_, id) = *object else {
                     return Err(self.type_error("Illegal invocation"));
                 };
@@ -494,7 +539,21 @@ impl ScriptRuntime {
                     (GetAsFile, Some((_, Held::File(file)))) if transfer.allows(Access::Read) => {
                         Value::File(file)
                     }
-                    (GetAsFile, _) => Value::Null,
+                    (GetAsEntry, Some((_, Held::File(file)))) if transfer.allows(Access::Read) => {
+                        let name = Value::String(file.name.as_str().into());
+                        let path = Value::String(format!("/{}", file.name).into());
+                        self.host_record(
+                            FILE_ENTRY,
+                            [
+                                ("isFile", Value::Bool(true)),
+                                ("isDirectory", Value::Bool(false)),
+                                ("name", name),
+                                ("fullPath", path),
+                                ("held", Value::File(file)),
+                            ],
+                        )
+                    }
+                    (GetAsFile | GetAsEntry, _) => Value::Null,
                     (_, held) => {
                         if !matches!(first, Value::Null | Value::Undefined) && !is_callable(&first)
                         {

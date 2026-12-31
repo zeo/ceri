@@ -4,6 +4,7 @@
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::realm::{Builder, Native};
 use super::*;
+use crate::dom::LiveSpot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WalkMember {
@@ -34,9 +35,8 @@ pub(crate) struct WalkState {
     pub(super) filter: Value,
     // the walker's current node, or the iterator's reference node
     pub(super) current: ElementHandle,
-    // an iterator's pointer sits before its reference node
-    before: bool,
-    iterator: bool,
+    // where an iterator is, which the document keeps right as nodes are removed
+    spot: Option<Rc<RefCell<LiveSpot>>>,
 }
 
 pub(super) struct TraversalInterfaces {
@@ -199,6 +199,15 @@ impl ScriptRuntime {
         } else {
             self.intrinsics.traversal.walker.clone()
         };
+        let spot = iterator.then(|| {
+            let spot = Rc::new(RefCell::new(LiveSpot {
+                root: root.id,
+                node: root.id,
+                before: true,
+            }));
+            self.document.borrow_mut().track_spot(&spot);
+            spot
+        });
         Ok(Value::Object(new_object(JsObject::with_prototype(
             Some(prototype),
             ObjectClass::Walk(Rc::new(RefCell::new(WalkState {
@@ -206,8 +215,7 @@ impl ScriptRuntime {
                 what_to_show,
                 filter,
                 current: root,
-                before: true,
-                iterator,
+                spot,
             }))),
         ))))
     }
@@ -458,12 +466,14 @@ impl ScriptRuntime {
     fn iterate(
         &mut self,
         state: &Rc<RefCell<WalkState>>,
+        spot: &RefCell<LiveSpot>,
         next: bool,
     ) -> Result<Option<NodeId>, ScriptError> {
-        let (root, mut node, mut before) = {
-            let state = state.borrow();
-            (state.root.id, state.current.id, state.before)
-        };
+        let LiveSpot {
+            root,
+            mut node,
+            mut before,
+        } = *spot.borrow();
         loop {
             if next {
                 if before {
@@ -486,7 +496,7 @@ impl ScriptRuntime {
                 break;
             }
         }
-        state.borrow_mut().before = before;
+        *spot.borrow_mut() = LiveSpot { root, node, before };
         Ok(Some(node))
     }
 
@@ -506,18 +516,25 @@ impl ScriptRuntime {
         let Some(state) = state else {
             return Err(self.type_error("Illegal invocation"));
         };
-        let iterator = state.borrow().iterator;
+        let spot = state.borrow().spot.clone();
         let found = match member {
             WalkMember::Root => return Ok(self.node_value(state.borrow().root.id)),
             WalkMember::WhatToShow => {
                 return Ok(Value::Number(f64::from(state.borrow().what_to_show)));
             }
             WalkMember::Filter => return Ok(state.borrow().filter.clone()),
-            WalkMember::CurrentNode | WalkMember::ReferenceNode => {
+            WalkMember::CurrentNode => {
                 return Ok(self.node_value(state.borrow().current.id));
             }
-            WalkMember::PointerBeforeReferenceNode => {
-                return Ok(Value::Bool(state.borrow().before));
+            WalkMember::ReferenceNode | WalkMember::PointerBeforeReferenceNode => {
+                let Some(spot) = spot else {
+                    return Err(self.type_error("Illegal invocation"));
+                };
+                let LiveSpot { node, before, .. } = *spot.borrow();
+                return Ok(match member {
+                    WalkMember::ReferenceNode => self.node_value(node),
+                    _ => Value::Bool(before),
+                });
             }
             WalkMember::Detach => return Ok(Value::Undefined),
             WalkMember::SetCurrentNode => {
@@ -525,8 +542,9 @@ impl ScriptRuntime {
                 state.borrow_mut().current = self.node_handle(node);
                 return Ok(Value::Undefined);
             }
-            WalkMember::NextNode if iterator => self.iterate(&state, true)?,
-            WalkMember::PreviousNode if iterator => self.iterate(&state, false)?,
+            WalkMember::NextNode | WalkMember::PreviousNode if let Some(spot) = &spot => {
+                self.iterate(&state, spot, member == WalkMember::NextNode)?
+            }
             WalkMember::ParentNode => self.walk_parent(&state)?,
             WalkMember::FirstChild => self.walk_children(&state, false)?,
             WalkMember::LastChild => self.walk_children(&state, true)?,

@@ -62,7 +62,10 @@ pub(super) fn create(
         ));
         for &(name, method, length) in METHODS {
             // a MutationObserver has no unobserve
-            if kind == ObserverKind::Mutation && method == ObserverMethod::Unobserve {
+            // and a ResizeObserver has no records to take
+            if kind == ObserverKind::Mutation && method == ObserverMethod::Unobserve
+                || kind == ObserverKind::Resize && method == ObserverMethod::TakeRecords
+            {
                 continue;
             }
             let function = build.function(Native::Observer(method), name, length);
@@ -83,6 +86,11 @@ pub(super) fn create(
                 configurable: true,
             },
         );
+        if kind == ObserverKind::Intersection {
+            for name in ["root", "rootMargin", "scrollMargin", "thresholds"] {
+                build.getter(&prototype, name, Native::KeptGetter(name), None);
+            }
+        }
         let constructor = build.constructor(
             Native::ObserverConstructor(kind),
             kind.name(),
@@ -250,14 +258,18 @@ fn padding_box(geometry: &BoxGeometry) -> Rect {
     }
 }
 
-fn size_object(width: f32, height: f32) -> Value {
-    ScriptRuntime::new_array(vec![plain_object([
-        ("inlineSize".to_string(), Value::Number(f64::from(width))),
-        ("blockSize".to_string(), Value::Number(f64::from(height))),
-    ])])
-}
-
 impl ScriptRuntime {
+    fn size_object(&self, width: f32, height: f32) -> Value {
+        let size = self.host_record(
+            "ResizeObserverSize",
+            [
+                ("inlineSize", Value::Number(f64::from(width))),
+                ("blockSize", Value::Number(f64::from(height))),
+            ],
+        );
+        Self::frozen_array(vec![size])
+    }
+
     pub(super) fn construct_observer(
         &mut self,
         kind: ObserverKind,
@@ -296,7 +308,7 @@ impl ScriptRuntime {
                 .map(|&(value, percent)| format!("{}{}", value, if percent { "%" } else { "px" }))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let thresholds = Self::new_array(
+            let thresholds = Self::frozen_array(
                 intersection
                     .thresholds
                     .iter()
@@ -304,12 +316,14 @@ impl ScriptRuntime {
                     .collect(),
             );
             let mut observer = object.borrow_mut();
-            observer.define("root".to_string(), Property::data(root));
-            observer.define(
-                "rootMargin".to_string(),
-                Property::data(Value::String(margin.into())),
-            );
-            observer.define("thresholds".to_string(), Property::data(thresholds));
+            for (name, value) in [
+                ("root", root),
+                ("rootMargin", Value::String(margin.into())),
+                ("scrollMargin", Value::String("0px 0px 0px 0px".into())),
+                ("thresholds", thresholds),
+            ] {
+                observer.define(records::kept_key(name), Property::hidden(value));
+            }
         }
         self.observers.insert(
             id,
@@ -1143,15 +1157,15 @@ impl ScriptRuntime {
                 ("contentRect".to_string(), self.rect_object(sizes.rect)),
                 (
                     "borderBoxSize".to_string(),
-                    size_object(sizes.border.0, sizes.border.1),
+                    self.size_object(sizes.border.0, sizes.border.1),
                 ),
                 (
                     "contentBoxSize".to_string(),
-                    size_object(sizes.content.0, sizes.content.1),
+                    self.size_object(sizes.content.0, sizes.content.1),
                 ),
                 (
                     "devicePixelContentBoxSize".to_string(),
-                    size_object(sizes.physical.0, sizes.physical.1),
+                    self.size_object(sizes.physical.0, sizes.physical.1),
                 ),
             ]);
             entries.push(self.observer_entry("ResizeObserverEntry", entry));

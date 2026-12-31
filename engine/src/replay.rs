@@ -75,6 +75,8 @@ fn replay(html: &str, steps: &str) -> String {
     host.navigate("https://app.ceri.invalid/")
         .expect("the page loads");
     for step in steps.split("; ") {
+        // a user is never so quick that what a step leaves for later waits for the next
+        host.input(InputEvent::AdvanceTime(0)).expect("tasks run");
         let (verb, argument) = step.split_once(' ').unwrap_or((step, ""));
         match verb {
             "key" => press(&mut host, argument),

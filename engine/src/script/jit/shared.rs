@@ -1492,9 +1492,14 @@ impl Asm {
             self.jcc(CC_A, check_r_nullish);
             self.cmp_r8_imm(RCX, VALUE_TAG_NULL);
             self.jcc(CC_BE, ret_true);
+            // document.all is a list that equals both
+            self.cmp_r8_imm(RCX, VALUE_TAG_NODE_LIST);
+            self.jcc(CC_E, slow);
             self.jmp(ret_false);
 
             self.bind(check_r_nullish);
+            self.cmp_r8_imm(RAX, VALUE_TAG_NODE_LIST);
+            self.jcc(CC_E, slow);
             self.cmp_r8_imm(RCX, VALUE_TAG_NULL);
             self.jcc(CC_BE, ret_false);
             self.jmp(slow);

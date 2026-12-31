@@ -105,6 +105,14 @@ impl Mirror {
                 known.value = Some(text.clone());
                 json!({ "nodeType": 8, "nodeName": "#comment", "localName": "", "nodeValue": text })
             }
+            Some(NodeKind::Doctype(doctype)) => json!({
+                "nodeType": 10,
+                "nodeName": doctype.name,
+                "localName": "",
+                "nodeValue": "",
+                "publicId": doctype.public,
+                "systemId": doctype.system,
+            }),
             Some(NodeKind::Fragment) | None => {
                 let mut fragment = json!({
                     "nodeType": 11,

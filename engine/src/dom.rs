@@ -560,10 +560,34 @@ impl FromIterator<(String, String)> for Attributes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeKind {
     Document,
+    Doctype(Doctype),
     Element(Element),
     Text(String),
     Comment(String),
     Fragment,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Doctype {
+    pub name: String,
+    pub public: String,
+    pub system: String,
+}
+
+impl Doctype {
+    pub(crate) fn markup(&self) -> String {
+        let mut text = format!("<!DOCTYPE {}", self.name);
+        if !self.public.is_empty() {
+            text.push_str(&format!(" PUBLIC \"{}\"", self.public));
+        } else if !self.system.is_empty() {
+            text.push_str(" SYSTEM");
+        }
+        if !self.system.is_empty() {
+            text.push_str(&format!(" \"{}\"", self.system));
+        }
+        text.push('>');
+        text
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -708,6 +732,14 @@ impl LiveRange {
 }
 
 pub type SharedRange = Rc<RefCell<LiveRange>>;
+
+// where a NodeIterator is: before or after a node under its root
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LiveSpot {
+    pub(crate) root: NodeId,
+    pub(crate) node: NodeId,
+    pub(crate) before: bool,
+}
 
 // one change to the tree as a MutationObserver sees it
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -959,6 +991,12 @@ pub struct Document {
     quirks_documents: HashSet<NodeId>,
     // the encoding and type of what document nodes were read from, where that is not utf-8 html
     sources: HashMap<NodeId, (Encoding, Option<Box<str>>)>,
+    // documents that never run a script
+    inert_documents: HashSet<NodeId>,
+    // the animation elements of svg made since script last took them up
+    new_animations: Vec<NodeId>,
+    // what the engine itself writes is told to no observer
+    unrecorded: bool,
     // shadow roots by host, and each root's host and whether script may reach it from the host
     shadow_roots: HashMap<NodeId, NodeId>,
     pub(crate) frame_hosts: HashSet<NodeId>,
@@ -970,6 +1008,7 @@ pub struct Document {
     // them
     declared_shadows: Vec<(NodeId, ShadowOptions)>,
     live_ranges: LiveReferences<LiveRange>,
+    live_spots: LiveReferences<LiveSpot>,
     // mutations since the observers last looked, recorded only while something observes
     mutations: Option<MutationJournal>,
     content_journals: LiveReferences<MutationJournal>,
@@ -1121,6 +1160,8 @@ pub struct AccessibilityNode {
 pub enum DomError {
     // the insertion would make an invalid tree, such as a node inside itself
     HierarchyRequest,
+    // the same for a document, whose children are few, with what is wrong
+    DocumentHierarchy(&'static str),
     // the reference child does not belong to the parent
     NotFound,
 }
@@ -1239,6 +1280,9 @@ impl Document {
             parsed_forms: HashMap::default(),
             quirks_documents: HashSet::default(),
             sources: HashMap::default(),
+            inert_documents: HashSet::default(),
+            new_animations: Vec::new(),
+            unrecorded: false,
             shadow_roots: HashMap::default(),
             frame_hosts: HashSet::default(),
             has_iframes: false,
@@ -1247,6 +1291,7 @@ impl Document {
             shadow_hosts: HashMap::default(),
             declared_shadows: Vec::new(),
             live_ranges: LiveReferences(Vec::new()),
+            live_spots: LiveReferences(Vec::new()),
             mutations: None,
             content_journals: LiveReferences(Vec::new()),
             element_changes: None,
@@ -1379,13 +1424,21 @@ impl Document {
     // the same for a document that never runs scripts, as DOMParser makes, in which a
     // noscript holds elements
     pub fn parse_inert_document(&mut self, source: &str) -> NodeId {
-        let root = self.allocate(NodeKind::Document);
+        let root = self.create_document();
         self.parse_into(root, source, Source::Document { scripting: false });
         root
     }
 
     pub(crate) fn create_document(&mut self) -> NodeId {
-        self.allocate(NodeKind::Document)
+        let root = self.allocate(NodeKind::Document);
+        self.inert_documents.insert(root);
+        root
+    }
+
+    // whether scripts run where a node is, which decides what a noscript there holds
+    fn runs_scripts(&self, id: NodeId) -> bool {
+        let root = self.tree_root(id);
+        !self.inert_documents.contains(&root) && self.template_of(root).is_none()
     }
 
     // has styles and layout read the document under a root as the whole one, until it is told
@@ -1442,13 +1495,14 @@ impl Document {
     fn allocate_inner(&mut self, kind: NodeKind, orphan: bool) -> NodeId {
         let mut is_sheet_candidate = false;
         let mut listed = false;
+        let mut animates = false;
         match &kind {
             NodeKind::Text(text) => {
                 if !self.has_bidi_content && text_has_bidi_trigger(text) {
                     self.has_bidi_content = true;
                 }
             }
-            NodeKind::Comment(_) | NodeKind::Fragment => {}
+            NodeKind::Comment(_) | NodeKind::Fragment | NodeKind::Doctype(_) => {}
             NodeKind::Document => {
                 self.selector_version = next_stamp();
             }
@@ -1468,6 +1522,10 @@ impl Document {
                     "select" => self.has_select = true,
                     "bdo" | "bdi" => self.has_bidi_content = true,
                     "style" | "link" => is_sheet_candidate = true,
+                    "animate" | "set" | "animateTransform" | "animatetransform"
+                    | "animateMotion" | "animatemotion" => {
+                        animates = element.namespace == Namespace::Svg;
+                    }
                     _ => {}
                 }
                 if !element.attrs.entries.is_empty() {
@@ -1531,6 +1589,9 @@ impl Document {
             });
             NodeId::new(index, 0)
         };
+        if animates {
+            self.new_animations.push(id);
+        }
         if listed && let Some(nodes) = &mut self.runtime_candidates {
             if nodes.len() < 64 {
                 nodes.push(id);
@@ -1976,6 +2037,7 @@ impl Document {
     fn detach_recorded(&mut self, id: NodeId, record: bool) -> Option<(NodeId, usize)> {
         let parent = self.data(id)?.parent?;
         let index = self.child_index_for_edit(parent, id)?;
+        self.leave_spots(id);
         if record && self.records_mutations() {
             let previous = index
                 .checked_sub(1)
@@ -2822,9 +2884,28 @@ impl Document {
     }
 
     pub(crate) fn records_mutations(&self) -> bool {
-        self.mutations.is_some()
-            || self.element_changes.is_some()
-            || !self.content_journals.0.is_empty()
+        !self.unrecorded
+            && (self.mutations.is_some()
+                || self.element_changes.is_some()
+                || !self.content_journals.0.is_empty())
+    }
+
+    pub(crate) fn has_new_animations(&self) -> bool {
+        !self.new_animations.is_empty()
+    }
+
+    pub(crate) fn take_new_animations(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.new_animations)
+    }
+
+    // writes what an animation shows in an attribute, which is no change the page made
+    pub(crate) fn show_attribute(&mut self, id: NodeId, name: &str, value: Option<String>) {
+        self.unrecorded = true;
+        match value {
+            Some(value) => self.set_attribute(id, name, value),
+            None => self.remove_attribute(id, name),
+        };
+        self.unrecorded = false;
     }
 
     pub fn has_mutations(&self) -> bool {
@@ -3134,6 +3215,49 @@ impl Document {
             })
             .filter_map(|el| el.attr("content").map(str::trim))
             .find(|value| !value.is_empty())
+    }
+
+    pub(crate) fn track_spot(&mut self, spot: &Rc<RefCell<LiveSpot>>) {
+        let spots = &mut self.live_spots.0;
+        spots.retain(|weak| weak.strong_count() != 0);
+        spots.push(Rc::downgrade(spot));
+    }
+
+    // moves the iterators that are at a node about to go, or in it, to where they go on from
+    fn leave_spots(&mut self, gone: NodeId) {
+        if self.live_spots.0.is_empty() {
+            return;
+        }
+        for spot in self.live_spots.0.iter().filter_map(Weak::upgrade) {
+            let mut spot = spot.borrow_mut();
+            if !self.is_inclusive_ancestor(gone, spot.node)
+                || self.is_inclusive_ancestor(gone, spot.root)
+            {
+                continue;
+            }
+            if spot.before {
+                let above = std::iter::once(gone).chain(self.ancestors(gone));
+                let next = above
+                    .take_while(|&node| node != spot.root)
+                    .find_map(|node| self.sibling(node, true));
+                if let Some(next) = next {
+                    spot.node = next;
+                    continue;
+                }
+                spot.before = false;
+            }
+            let last_within = |mut node: NodeId| {
+                while let Some(&last) = self.children(node).last() {
+                    node = last;
+                }
+                node
+            };
+            spot.node = match self.sibling(gone, false) {
+                Some(previous) => last_within(previous),
+                None => self.parent(gone).unwrap_or(spot.root),
+            };
+        }
+        self.live_spots.0.retain(|weak| weak.strong_count() != 0);
     }
 
     pub fn track_range(&mut self, range: &SharedRange) {
@@ -4048,6 +4172,15 @@ impl Document {
         self.allocate(NodeKind::Comment(data.into()))
     }
 
+    pub fn create_doctype(&mut self, doctype: Doctype) -> NodeId {
+        self.allocate(NodeKind::Doctype(doctype))
+    }
+
+    pub fn doctype_of(&self, document: NodeId) -> Option<NodeId> {
+        let is_doctype = |id: &NodeId| matches!(self.kind(*id), Some(NodeKind::Doctype(_)));
+        self.children(document).iter().copied().find(is_doctype)
+    }
+
     pub fn create_fragment(&mut self) -> NodeId {
         self.allocate(NodeKind::Fragment)
     }
@@ -4081,7 +4214,7 @@ impl Document {
         node: NodeId,
         old: NodeId,
     ) -> Result<Vec<NodeId>, DomError> {
-        self.validate_insertion(parent, node, Some(old))?;
+        self.validate_replacement(parent, node, old)?;
         if old == node {
             return self.insert_validated(parent, node, Some(old), true);
         }
@@ -4208,6 +4341,12 @@ impl Document {
         // detach fragment children in one batch to avoid O(n^2) remove(0) shifts
         if from_fragment {
             if !inserted.is_empty() {
+                for spot in self.live_spots.0.iter().filter_map(Weak::upgrade) {
+                    let mut spot = spot.borrow_mut();
+                    if spot.root == node {
+                        (spot.node, spot.before) = (node, false);
+                    }
+                }
                 if !self.live_ranges.0.is_empty() {
                     let removed: crate::hashing::HashSet<NodeId> =
                         inserted.iter().copied().collect();
@@ -4362,6 +4501,85 @@ impl Document {
         {
             return Err(DomError::NotFound);
         }
+        self.validate_document_child(parent, node, reference, None)
+    }
+
+    // the same for a node taking the place of another
+    pub fn validate_replacement(
+        &self,
+        parent: NodeId,
+        node: NodeId,
+        old: NodeId,
+    ) -> Result<(), DomError> {
+        match self.validate_insertion(parent, node, Some(old)) {
+            Err(DomError::DocumentHierarchy(_)) | Ok(()) => {}
+            refused => return refused,
+        }
+        self.validate_document_child(parent, node, self.sibling(old, true), Some(old))
+    }
+
+    // a document has at most one doctype and after it one element, and no text; what is about to
+    // be replaced counts for neither
+    fn validate_document_child(
+        &self,
+        parent: NodeId,
+        node: NodeId,
+        reference: Option<NodeId>,
+        replaced: Option<NodeId>,
+    ) -> Result<(), DomError> {
+        let is_doctype = |id: NodeId| matches!(self.kind(id), Some(NodeKind::Doctype(_)));
+        if !matches!(self.kind(parent), Some(NodeKind::Document)) {
+            return match is_doctype(node) {
+                true => Err(DomError::DocumentHierarchy(
+                    "Nodes of type 'DOCTYPE' may only be inserted inside a document.",
+                )),
+                false => Ok(()),
+            };
+        }
+        let added = match self.kind(node) {
+            Some(NodeKind::Fragment) => self.children(node),
+            _ => std::slice::from_ref(&node),
+        };
+        if added.iter().any(|&id| self.is_text(id)) {
+            return Err(DomError::DocumentHierarchy(
+                "Nodes of type '#text' may not be inserted inside nodes of type '#document'.",
+            ));
+        }
+        let siblings = self.children(parent);
+        let at = reference
+            .and_then(|reference| siblings.iter().position(|&id| id == reference))
+            .unwrap_or(siblings.len());
+        let stays = |id: &NodeId| Some(*id) != replaced && !added.contains(id);
+        let (before, after) = siblings.split_at(at);
+        let elements = added
+            .iter()
+            .filter(|&&id| self.element(id).is_some())
+            .count();
+        if elements > 0 {
+            let held = |id: &NodeId| stays(id) && self.element(*id).is_some();
+            if elements > 1 || siblings.iter().any(held) {
+                return Err(DomError::DocumentHierarchy(
+                    "Only one element on document allowed.",
+                ));
+            }
+            if after.iter().any(|id| stays(id) && is_doctype(*id)) {
+                return Err(DomError::DocumentHierarchy(
+                    "Cannot insert an element before a doctype.",
+                ));
+            }
+        }
+        if added.iter().any(|&id| is_doctype(id)) {
+            if siblings.iter().any(|id| stays(id) && is_doctype(*id)) {
+                return Err(DomError::DocumentHierarchy(
+                    "Only one doctype on document allowed.",
+                ));
+            }
+            if (before.iter()).any(|id| stays(id) && self.element(*id).is_some()) {
+                return Err(DomError::DocumentHierarchy(
+                    "Cannot insert a doctype node after a non-doctype node.",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -4403,6 +4621,7 @@ impl Document {
             self.parsed_forms.remove(&node);
             self.quirks_documents.remove(&node);
             self.sources.remove(&node);
+            self.inert_documents.remove(&node);
             self.frame_policies.remove(&node);
             self.content_css.remove(&node);
             self.adopted_sheets.remove(&node);
@@ -4800,10 +5019,18 @@ impl Document {
 
     pub fn inner_html(&self, id: NodeId) -> String {
         let mut output = String::new();
-        let source = self.template_content(id).unwrap_or(id);
-        let raw = self
-            .element(id)
-            .is_some_and(|element| is_raw_text_element(&element.name));
+        let source = match self.template_content(id) {
+            Some(content) => content,
+            // what was put into a template itself is no part of its markup
+            None if self.elements_named(id, "template") => return output,
+            None => id,
+        };
+        // what is written as text here must read as text when it is parsed again
+        let raw = self.element(id).is_some_and(|element| {
+            element.namespace == Namespace::Html
+                && is_raw_text_element(&element.name)
+                && (element.name != "noscript" || self.runs_scripts(id))
+        });
         for &child in self.children(source) {
             self.serialize(child, raw, &mut output);
         }
@@ -4843,6 +5070,9 @@ impl Document {
                 output.push_str("<!--");
                 output.push_str(text);
                 output.push_str("-->");
+            }
+            Some(NodeKind::Doctype(doctype)) => {
+                output.push_str(&format!("<!DOCTYPE {}>", doctype.name));
             }
             Some(NodeKind::Document | NodeKind::Fragment) => {
                 for &child in self.children(id) {

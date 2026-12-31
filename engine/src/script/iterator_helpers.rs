@@ -26,6 +26,8 @@ pub(super) enum HelperMember {
     From,
     Concat,
     Constructor,
+    Dispose,
+    AsyncDispose,
 }
 
 enum Step {
@@ -105,6 +107,8 @@ pub(super) fn create(
     ] {
         method(iterator_prototype, name, member, length);
     }
+    let dispose = Native::Helper(HelperMember::Dispose);
+    build.method(iterator_prototype, symbol_key!(dispose), dispose, 0);
     let tag = |target: &ObjectHandle, name: &str| {
         target.borrow_mut().define(
             symbol_key!(toStringTag).to_string(),
@@ -273,6 +277,31 @@ impl ScriptRuntime {
                 } else {
                     self.helper_return(&state)
                 };
+            }
+            HelperMember::Dispose => {
+                let end = self.get_property(&this, "return")?;
+                if !matches!(end, Value::Undefined | Value::Null) {
+                    self.call_function(end, this, Vec::new())?;
+                }
+                return Ok(Value::Undefined);
+            }
+            HelperMember::AsyncDispose => {
+                let ended = self.get_property(&this, "return").and_then(|end| {
+                    if matches!(end, Value::Undefined | Value::Null) {
+                        return Ok(Value::Undefined);
+                    }
+                    let ended = self.call_function(end, this, Vec::new())?;
+                    let ended = self.promise_resolve(ended)?;
+                    let nothing = self.native_function(Native::FunctionPrototype, "", 0);
+                    self.promise_then(ended, Some(&nothing), None)
+                });
+                return Ok(match ended {
+                    Ok(ended) => Value::Promise(self.promise_resolve(ended)?),
+                    Err(error) => {
+                        let reason = self.take_thrown(error);
+                        Value::Promise(self.rejected_promise_value(reason))
+                    }
+                });
             }
             HelperMember::From => return self.iterator_from(first.resolve()),
             HelperMember::Concat => return self.iterator_concat(arguments),

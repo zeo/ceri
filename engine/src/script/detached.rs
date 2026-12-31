@@ -300,6 +300,7 @@ impl ScriptRuntime {
                     | Native::TrackLoad(node)
                     | Native::DialogClose(node)
                     | Native::Toggle(node)
+                    | Native::FieldSelected(node)
                     | Native::ScriptElement(node) => {
                         busy.insert(*node);
                     }
