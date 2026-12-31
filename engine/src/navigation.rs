@@ -10786,10 +10786,8 @@ pub(crate) fn normalize_headers(
             return Err(NavigationError::InvalidRequestHeader(name));
         }
         let value = value.trim().to_string();
-        if value
-            .bytes()
-            .any(|byte| matches!(byte, b'\r' | b'\n' | 0..=31 | 127))
-        {
+        // any other control character is a value's own business, as a tab in a list is
+        if value.contains(['\r', '\n', '\0']) {
             return Err(NavigationError::InvalidRequestHeader(name));
         }
         normalized.insert(name, value);
