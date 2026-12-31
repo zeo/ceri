@@ -5313,6 +5313,9 @@ pub(crate) enum AlignEdge {
     SelfEnd,
     FlexStart,
     FlexEnd,
+    // the names that the flex edges have in the content properties, where both stand
+    FlowStart,
+    FlowEnd,
     Center,
     Left,
     Right,
@@ -5366,8 +5369,10 @@ impl Alignment {
                     "end" => End,
                     "self-start" => SelfStart,
                     "self-end" => SelfEnd,
-                    "flex-start" | "flow-start" => FlexStart,
-                    "flex-end" | "flow-end" => FlexEnd,
+                    "flex-start" => FlexStart,
+                    "flex-end" => FlexEnd,
+                    "flow-start" => FlowStart,
+                    "flow-end" => FlowEnd,
                     "center" => Center,
                     "left" => Left,
                     "right" => Right,
@@ -5394,8 +5399,10 @@ impl Alignment {
                     End => "end",
                     SelfStart => "self-start",
                     SelfEnd => "self-end",
-                    FlexStart => "flow-start",
-                    FlexEnd => "flow-end",
+                    FlexStart => "flex-start",
+                    FlexEnd => "flex-end",
+                    FlowStart => "flow-start",
+                    FlowEnd => "flow-end",
                     Center => "center",
                     Left => "left",
                     Right => "right",
@@ -27434,6 +27441,8 @@ fn flip_align(align: Option<Alignment>) -> Option<Alignment> {
             match edge {
                 FlexStart => FlexEnd,
                 FlexEnd => FlexStart,
+                FlowStart => FlowEnd,
+                FlowEnd => FlowStart,
                 Start => End,
                 End => Start,
                 SelfStart => SelfEnd,
@@ -29961,11 +29970,11 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         ),
         "align-items" => (
             2,
-            "baseline center end first flex-end flex-start flow-end flow-start last normal safe self-end self-start start stretch unsafe",
+            "baseline center end first flex-end flex-start last normal safe self-end self-start start stretch unsafe",
         ),
         "align-self" => (
             2,
-            "anchor-center auto baseline center end first flex-end flex-start flow-end flow-start last normal safe self-end self-start start stretch unsafe",
+            "anchor-center auto baseline center end first flex-end flex-start last normal safe self-end self-start start stretch unsafe",
         ),
         "justify-content" => (
             2,
@@ -29973,11 +29982,11 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         ),
         "justify-items" => (
             2,
-            "baseline center end first flex-end flex-start flow-end flow-start last left legacy normal right safe self-end self-start start stretch unsafe",
+            "baseline center end first flex-end flex-start last left legacy normal right safe self-end self-start start stretch unsafe",
         ),
         "justify-self" => (
             2,
-            "anchor-center auto baseline center end first flex-end flex-start flow-end flow-start last left normal right safe self-end self-start start stretch unsafe",
+            "anchor-center auto baseline center end first flex-end flex-start last left normal right safe self-end self-start start stretch unsafe",
         ),
         "place-content" => (
             4,
@@ -29985,11 +29994,11 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
         ),
         "place-items" => (
             4,
-            "baseline center end first flex-end flex-start flow-end flow-start last left legacy normal right safe self-end self-start start stretch unsafe",
+            "baseline center end first flex-end flex-start last left legacy normal right safe self-end self-start start stretch unsafe",
         ),
         "place-self" => (
             4,
-            "anchor-center auto baseline center end first flex-end flex-start flow-end flow-start last left normal right safe self-end self-start start stretch unsafe",
+            "anchor-center auto baseline center end first flex-end flex-start last left normal right safe self-end self-start start stretch unsafe",
         ),
         _ => return None,
     })
@@ -42943,8 +42952,9 @@ mod tests {
         assert_eq!(style.flex_direction, FlexDirection::Column);
         assert_eq!(style.justify_content, Alignment::at(AlignEdge::Center));
         assert_eq!(style.align_items, Alignment::at(AlignEdge::FlexEnd));
-        assert_eq!(style.align_items.name(), "flow-end");
+        assert_eq!(style.align_items.name(), "flex-end");
         assert!(supports_declaration("justify-content", "safe flow-start"));
+        assert!(!supports_declaration("align-items", "flow-start"));
         assert_eq!(style.gap, Length::px(12.0));
         assert_eq!(style.flex_grow, 2.0);
     }

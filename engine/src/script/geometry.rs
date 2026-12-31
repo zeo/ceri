@@ -7046,8 +7046,8 @@ mod tests {
     }
 
     #[test]
-    fn computed_alignment_uses_flow_names_and_keeps_overflow_modifiers() {
-        let document=Rc::new(RefCell::new(Document::parse(r#"<div id="a" style="place-content: safe flex-start;place-self:end safe flex-end;place-items:flow-end start"></div>"#).unwrap()));
+    fn computed_alignment_keeps_its_names_and_overflow_modifiers() {
+        let document=Rc::new(RefCell::new(Document::parse(r#"<div id="a" style="place-content: safe flow-start;place-self:end safe flex-end;place-items:flex-end start"></div>"#).unwrap()));
         let mut runtime = ScriptRuntime::new(document.clone());
         runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
             stylesheet: Rc::new(Stylesheet::parse("").unwrap()),

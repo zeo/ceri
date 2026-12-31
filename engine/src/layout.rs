@@ -14993,7 +14993,7 @@ fn block_content_offset(align: Alignment, free: f32) -> f32 {
         Alignment::SpaceAround
         | Alignment::SpaceEvenly
         | Alignment::Position(AlignEdge::Center, _) => layout_half(free),
-        Alignment::Position(AlignEdge::End | AlignEdge::FlexEnd, _) => free,
+        Alignment::Position(AlignEdge::End | AlignEdge::FlexEnd | AlignEdge::FlowEnd, _) => free,
         _ => 0.0,
     }
 }
@@ -16395,7 +16395,7 @@ fn alignment_start(align: Alignment, free: f32, reverse: bool) -> f32 {
         Alignment::Position(Center, _) => layout_half(free),
         Alignment::Position(End | Right | SelfEnd, _) | Alignment::LastBaseline => free,
         Alignment::Position(Start | Left | SelfStart, _) | Alignment::Baseline => 0.0,
-        Alignment::Position(FlexEnd, _) => {
+        Alignment::Position(FlexEnd | FlowEnd, _) => {
             if reverse {
                 0.0
             } else {
@@ -18493,7 +18493,10 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         style.align_content,
         Alignment::Normal
             | Alignment::Stretch
-            | Alignment::Position(AlignEdge::Start | AlignEdge::FlexStart, _)
+            | Alignment::Position(
+                AlignEdge::Start | AlignEdge::FlexStart | AlignEdge::FlowStart,
+                _
+            )
     ) {
         let mut cursor = 0.0_f32;
         let mut first_open = true;
