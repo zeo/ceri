@@ -38,7 +38,8 @@ pub(super) fn key_id(value: &Value) -> KeyId {
             } else {
                 *number
             };
-            KeyId::Number(normalized.to_bits())
+            // a whole number has only zeros in its low bits, which are the ones a hash mixes best
+            KeyId::Number(normalized.to_bits().rotate_left(32))
         }
         Value::String(text) => KeyId::String(text.clone()),
         Value::Symbol(key) => KeyId::Symbol(key.to_string()),
@@ -105,6 +106,9 @@ pub(super) struct Collection {
     weak: bool,
     // iterations in progress hold positions, so the table only compacts when there are none
     cursors: usize,
+    // the entries before this one are all deleted, as those of a cache are that lets go of its
+    // oldest keys
+    first: usize,
 }
 
 impl Collection {
@@ -174,6 +178,9 @@ impl Collection {
             self.weak_keys[position] = None;
         }
         self.live -= 1;
+        while matches!(self.entries.get(self.first), Some(None)) {
+            self.first += 1;
+        }
         self.compact_if_sparse();
         true
     }
@@ -185,11 +192,12 @@ impl Collection {
         self.index.clear();
         self.weak_keys.iter_mut().for_each(|key| *key = None);
         self.live = 0;
+        self.first = self.entries.len();
     }
 
     // the entry at a cursor position, skipping tombstones; None past the end
     pub(super) fn entry_at(&self, position: usize) -> Option<(usize, Value, Value)> {
-        (position..self.entries.len()).find_map(|index| {
+        (position.max(self.first)..self.entries.len()).find_map(|index| {
             self.entries[index]
                 .as_ref()
                 .map(|(key, value)| (index, key.clone(), value.clone()))
@@ -292,6 +300,7 @@ impl Collection {
             }
         }
         self.entries = entries;
+        self.first = 0;
         self.weak_keys = weak_keys;
         self.index = self
             .entries
@@ -1279,6 +1288,37 @@ impl ScriptRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_numbers_spread_over_the_bits_a_table_indexes_by() {
+        use std::hash::BuildHasher;
+        let state = crate::hashing::FastState::default();
+        let low: std::collections::BTreeSet<u64> = (0..256)
+            .map(|number| state.hash_one(key_id(&Value::Number(f64::from(number)))) & 0xff)
+            .collect();
+        assert!(low.len() > 100, "only {} of 256 places used", low.len());
+    }
+
+    #[test]
+    fn a_map_that_lets_go_of_its_oldest_keys_passes_over_their_places() {
+        let mut map = Collection::new(false);
+        // an iteration that was never finished keeps the table from closing its gaps
+        map.cursors = 1;
+        for number in 0..500 {
+            map.set(Value::Number(f64::from(number)), Value::Undefined);
+            if number >= 10 {
+                let (place, key, _) = map.entry_at(0).expect("ten keys are left");
+                assert_eq!((place, map.first), (number as usize - 10, place));
+                assert!(map.delete(&key));
+            }
+        }
+        map.delete(&Value::Number(495.0));
+        assert_eq!(map.first, 490);
+        map.clear();
+        assert!(map.entry_at(0).is_none());
+        map.set(Value::Null, Value::Bool(true));
+        assert!(matches!(map.entry_at(0), Some((_, Value::Null, _))));
+    }
 
     #[test]
     fn collections_enforce_brand_checks_weak_symbols_and_set_methods() {
