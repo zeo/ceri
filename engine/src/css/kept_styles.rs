@@ -66,6 +66,17 @@ fn differing<'a, K: Ord + Copy, V>(
     gone.chain(new.map(|(key, _)| key)).copied()
 }
 
+// whether the style attribute of something an element holds, or shows in a slot, takes on how the
+// element is painted
+pub(crate) fn paint_is_taken_on(document: &Document, node: NodeId) -> bool {
+    let takes_on = |&node: &NodeId| {
+        let inline = document.attribute(node, "style");
+        inline.is_some_and(|value| contains_ascii_ci(value, b"inherit"))
+    };
+    document.children(node).iter().any(takes_on)
+        || document.has_shadow_roots() && document.flat_children(node).iter().any(takes_on)
+}
+
 // the elements whose styles a change can touch
 #[derive(Default)]
 struct Touched {
@@ -147,10 +158,12 @@ impl KeptStyles {
         }
         let mut touched = Touched::default();
         let paints_below = sheet.inherits_paint_anywhere();
-        for restyled in &found.elements {
-            match restyled.extent == Extent::Paint && !paints_below {
-                true => touched.alone.insert(restyled.node),
-                false => touched.below.insert(restyled.node),
+        for &Restyled { node, extent, .. } in &found.elements {
+            let stays =
+                extent == Extent::Paint && !paints_below && !paint_is_taken_on(document, node);
+            match stays {
+                true => touched.alone.insert(node),
+                false => touched.below.insert(node),
             };
         }
         touched.below.extend(found.whole);
@@ -308,5 +321,59 @@ impl Stylesheet {
             computed = Some(style);
         }
         computed.map(|style| (style, font_size, text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::css::random_pages::page;
+
+    #[test]
+    fn what_takes_on_how_the_element_around_it_is_painted_follows_it() {
+        let mut browser = page(
+            "<div id=p style='background-color: red; outline: 1px solid red'>
+                <b id=c style='background-color: inherit'><i id=d style='background: inherit'></i></b>
+                <x-a id=h><template shadowrootmode=open><style>:host, u { background: inherit }</style>
+                    <u></u><slot style='background: inherit'></slot></template>
+                    <s id=l style='background: INHERIT'></s></x-a></div>",
+        );
+        let look = "[c, d, h, h.shadowRoot.querySelector('u'), l]
+            .map((node) => getComputedStyle(node).backgroundColor).join(' ')";
+        for (script, color) in [
+            ("0", "rgb(255, 0, 0)"),
+            ("p.style.backgroundColor = 'blue'", "rgb(0, 0, 255)"),
+            ("p.style.backgroundColor = 'lime'", "rgb(0, 255, 0)"),
+        ] {
+            browser.evaluate_script(script).unwrap();
+            let seen = browser.evaluate_script(look).unwrap();
+            assert_eq!(seen, [color; 5].join(" "), "after {script}");
+        }
+    }
+
+    #[test]
+    fn the_color_scheme_a_meta_names_is_followed() {
+        let mut browser = page("<p id=p>x</p>");
+        let look =
+            "[document.documentElement, p].map((node) => getComputedStyle(node).color).join(' ')";
+        let light = "rgb(0, 0, 0) rgb(0, 0, 0)";
+        let dark = "rgb(255, 255, 255) rgb(255, 255, 255)";
+        for (script, expected) in [
+            ("document.body.offsetHeight", light),
+            (
+                "var meta = document.createElement('meta'); meta.name = 'color-scheme';
+                    meta.content = 'dark'; document.head.append(meta)",
+                dark,
+            ),
+            ("meta.content = 'normal'", light),
+            ("meta.content = 'dark'", dark),
+            ("meta.remove()", light),
+        ] {
+            browser.evaluate_script(script).unwrap();
+            assert_eq!(
+                browser.evaluate_script(look).unwrap(),
+                expected,
+                "after {script}"
+            );
+        }
     }
 }

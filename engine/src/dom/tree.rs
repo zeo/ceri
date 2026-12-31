@@ -786,6 +786,7 @@ impl<'d> TreeBuilder<'d> {
                 .unwrap_or(data.children.len());
             data.children.insert(index, node);
         }
+        self.document.follow_direction_of(place.parent, &[node]);
     }
 
     fn detach(&mut self, node: NodeId) {
@@ -800,6 +801,7 @@ impl<'d> TreeBuilder<'d> {
         if let Some(data) = self.document.data_mut(node) {
             data.parent = None;
         }
+        self.document.follow_direction_of(parent, &[node]);
     }
 
     fn insert_text(&mut self, text: &str) {
@@ -827,6 +829,7 @@ impl<'d> TreeBuilder<'d> {
             if !self.document.has_bidi_content && super::text_has_bidi_trigger(text) {
                 self.document.has_bidi_content = true;
             }
+            self.document.follow_direction(previous);
             return;
         }
         // a document holds no text of its own
@@ -994,6 +997,8 @@ impl<'d> TreeBuilder<'d> {
                 mentions_bidi |= name == "dir";
                 element.attrs.insert_missing(name, value);
             }
+            let directed = element.is_auto_directed();
+            self.document.has_auto_direction |= directed;
         }
         self.document.has_inline_content_visibility |= mentions_cv;
         self.document.has_inline_scroll_timeline |= mentions_timeline;

@@ -104,6 +104,8 @@ struct Changed {
     // these can set elements in motion or give them custom properties, which is followed for ones
     // that nothing else is kept for
     concerns_all: bool,
+    // the generated boxes and the parts these style
+    pseudos: Vec<PseudoElement>,
     // the shadow roots with another list of linked and scripted sheets
     trees: Vec<NodeId>,
 }
@@ -148,6 +150,12 @@ impl Changed {
                 .any(|kind| declaration.property.starts_with(kind))
         });
         let (slotted, parts) = collect_shadow_selectors(&rules);
+        let selectors = rules.iter().flat_map(|rule| rule.selectors.iter());
+        let mut pseudos: Vec<_> = selectors
+            .filter_map(|selector| selector.parts.last()?.compound.pseudo_element)
+            .collect();
+        pseudos.sort_unstable_by_key(|pseudo| pseudo.packed_key());
+        pseudos.dedup();
         let (old, new) = (before.tree_styles.as_ref(), now.tree_styles.as_ref());
         let roots = old.into_iter().chain(new).flat_map(HashMap::keys);
         let sheets = |of: Option<&HashMap<NodeId, Vec<String>>>, root| of?.get(root).cloned();
@@ -155,6 +163,7 @@ impl Changed {
         Some(Self {
             index: RuleIndex::build(&rules, 0..rules.len()),
             trees: trees.copied().collect(),
+            pseudos,
             keyframes: !joined.keyframes.is_empty(),
             concerns_all,
             reaches_others: runs_on
@@ -237,6 +246,50 @@ impl Stylesheet {
         self.parts.take();
     }
 
+    // whether the element may have the box or the part to show, by its own declarations where
+    // they are known
+    fn may_show(
+        &self,
+        document: &Document,
+        (node, element): (NodeId, &Element),
+        own: Option<&Cascade>,
+        pseudo: PseudoElement,
+        state: &StyleState,
+    ) -> bool {
+        let declares = |name: &str, value: Option<&str>| {
+            own.is_none_or(|own| {
+                own.iter().any(|(property, (.., declared))| {
+                    let says = |value| declared.contains(value) || declared.contains("var(");
+                    property == "all" || property.starts_with(name) && value.is_none_or(says)
+                })
+            })
+        };
+        match pseudo {
+            PseudoElement::Before | PseudoElement::After => {
+                self.may_generate(document, node, pseudo, state)
+            }
+            PseudoElement::Marker => declares("display", Some("list-item")),
+            PseudoElement::Placeholder => matches!(element.name.as_str(), "input" | "textarea"),
+            PseudoElement::SliderTrack | PseudoElement::SliderThumb => element.name == "input",
+            PseudoElement::Selection => !state.text_selections.is_empty(),
+            PseudoElement::Backdrop => state.top_layer.contains(&node),
+            PseudoElement::ScrollbarBase
+            | PseudoElement::Scrollbar
+            | PseudoElement::ScrollbarTrack
+            | PseudoElement::ScrollbarThumb
+            | PseudoElement::ScrollbarCorner => {
+                matches!(element.name.as_str(), "html" | "body") || declares("overflow", None)
+            }
+            PseudoElement::ViewTransition
+            | PseudoElement::ViewTransitionGroup(_)
+            | PseudoElement::ViewTransitionImagePair(_)
+            | PseudoElement::ViewTransitionOld(_)
+            | PseudoElement::ViewTransitionNew(_) => document.view_transition().is_some(),
+            PseudoElement::Unrendered | PseudoElement::Unstyled => false,
+            _ => true,
+        }
+    }
+
     pub(super) fn carry_over(
         &self,
         cascades: &mut Cascades,
@@ -261,13 +314,7 @@ impl Stylesheet {
         before.check_cascades(&mut kept, dropped, document, state, pass);
         let mut pseudos = vec![(pseudo_cache_key(None), None)];
         pseudos.extend(kept.seen_pseudos.iter().map(|&p| (p.packed_key(), Some(p))));
-        let named = |&(node, key): &(NodeId, u32)| {
-            let Some(element) = document.element(node) else {
-                return true;
-            };
-            let Some(&(_, pseudo)) = pseudos.iter().find(|(known, _)| *known == key) else {
-                return true;
-            };
+        let names = |node, element, pseudo| {
             changed.names(CascadeTarget {
                 element,
                 document,
@@ -276,6 +323,13 @@ impl Stylesheet {
                 state,
                 host_only: false,
             })
+        };
+        let named = |&(node, key): &(NodeId, u32)| {
+            let Some(element) = document.element(node) else {
+                return true;
+            };
+            let known = pseudos.iter().find(|(known, _)| *known == key);
+            known.is_none_or(|&(_, pseudo)| names(node, element, pseudo))
         };
         // a page's own rules reach into a tree only by the parts it exposes
         let outside = |node| document.shadow_host(document.tree_root(node)).is_none();
@@ -288,9 +342,33 @@ impl Stylesheet {
             dropped.cascades.extend(entry.map(|entry| (key, entry)));
         }
         dropped.found.keyframes |= changed.keyframes;
+        let taken = dropped.cascades.iter().map(|(key, _)| *key);
+        let taken: crate::hashing::HashSet<_> = taken.collect();
+        // the boxes and parts that no rule gave anything before were not asked for
+        if !changed.pseudos.is_empty() {
+            for (node, element) in document.connected_elements() {
+                let own = (kept.entries.get(&(node, pseudo_cache_key(None))))
+                    .map(|(_, cascade)| &**cascade);
+                let mut new = changed.pseudos.iter().filter(|pseudo| {
+                    let key = (node, pseudo.packed_key());
+                    !kept.entries.contains_key(&key)
+                        && !kept.shadows.entries.contains_key(&key)
+                        && !taken.contains(&key)
+                });
+                if new.any(|&pseudo| {
+                    self.may_show(document, (node, element), own, pseudo, state)
+                        && names(node, element, Some(pseudo))
+                }) {
+                    dropped.found.elements.push(Restyled {
+                        node,
+                        extent: Extent::Contents,
+                        custom: false,
+                        passes_on: false,
+                    });
+                }
+            }
+        }
         if changed.concerns_all {
-            let taken = dropped.cascades.iter().map(|(key, _)| *key);
-            let taken: crate::hashing::HashSet<_> = taken.collect();
             let elements = document.connected_elements().map(|(node, _)| node);
             let unknown = elements.filter(|&node| {
                 let key = (node, pseudo_cache_key(None));
@@ -333,7 +411,7 @@ impl Stylesheet {
 
 #[cfg(test)]
 mod tests {
-    use crate::css::random_pages::{BOXES, Dice, STYLES, on_a_fresh_page, page};
+    use crate::css::random_pages::{BOXES, Dice, on_a_fresh_page, page, seeds, styles};
 
     fn counted(work: impl FnOnce()) -> impl Fn(&str) -> u64 {
         crate::profile::enable(true);
@@ -397,6 +475,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_late_sheet_makes_the_boxes_it_names() {
+        let mut browser = page(
+            "<style>b, i { display: block; height: 4px } .p { top: 1px } .q { top: 1px } .r { top: 1px }
+                li, p { list-style: inside; font-size: 10px }</style>
+            <b id='one'></b><i id='two'></i><div><li id='three'><u id='mark'>x</u></li></div><p id='four'>x</p>
+            <style id='own'>.p { left: 1px } .q { left: 1px } .r { left: 1px } .s { left: 1px }</style>",
+        );
+        let mut heights = |script: &str| {
+            let read = "[one.scrollHeight, two.scrollHeight, four.offsetHeight > 30 || mark.offsetLeft > 90].join()";
+            browser
+                .evaluate_script(&format!("{script}; {read}"))
+                .unwrap()
+        };
+        assert_eq!(heights("0"), "4,4,false");
+        let box_of = "::before { content: ''; display: block; height: 50px }";
+        let late = format!(
+            "var late = document.createElement('style');
+            late.textContent = \"#one{box_of}\"; document.head.append(late)"
+        );
+        assert_eq!(heights(&late), "50,4,false");
+        assert_eq!(heights("late.remove()"), "4,4,false");
+        let rule = format!(
+            "own.sheet.insertRule(\"#two{}\", 0)",
+            box_of.replace("before", "after")
+        );
+        assert_eq!(heights(&rule), "4,50,false");
+        assert_eq!(heights("own.sheet.deleteRule(0)"), "4,4,false");
+        let rule = "own.sheet.insertRule('#three::marker { content: \"mmmmmmmmmmmmmmmmmm\" }', 0)";
+        assert_eq!(heights(rule), "4,4,true");
+        assert_eq!(heights("own.sheet.deleteRule(0)"), "4,4,false");
+        let rule = "own.sheet.insertRule('#four::first-letter { font-size: 60px }', 0)";
+        assert_eq!(heights(rule), "4,4,true");
+    }
+
     fn plain_rule(dice: &mut Dice) -> String {
         let subject = dice.pick(&[
             ".a",
@@ -422,6 +535,13 @@ mod tests {
             "div:nth-child(2) b",
             ":root",
             "body",
+            ".c::before",
+            "b::after",
+            "#n6::before",
+            ".d::first-letter",
+            "p::marker",
+            "u",
+            ":first-child",
         ]);
         let declared = dice.pick(&[
             "width: 11px",
@@ -438,6 +558,7 @@ mod tests {
             "content: 'yy'",
             "width: revert-layer",
             "display: block",
+            "display: list-item",
             "container-type: inline-size",
             "margin: 1px 2px",
             "margin-left: 7px",
@@ -565,7 +686,8 @@ mod tests {
 
     #[test]
     fn pages_whose_sheets_come_and_go_look_like_ones_that_had_them_all_along() {
-        for seed in 1..=6 {
+        for seed in seeds(8) {
+            let styles = styles(seed % 2 == 0);
             let mut dice = Dice(0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed));
             let mut model = Model {
                 sheets: vec![
@@ -591,12 +713,14 @@ mod tests {
                 // sheets can follow each other with nothing, styles or boxes read in between
                 let looks = match dice.below(4) {
                     0 => continue,
-                    1 => [STYLES, BOXES],
-                    2 => [BOXES, STYLES],
-                    _ => [STYLES, STYLES],
+                    1 => [&styles[..], BOXES],
+                    2 => [BOXES, &styles[..]],
+                    _ => [&styles[..], &styles[..]],
                 };
+                let looks = looks.map(str::to_string);
+                let same = looks.clone();
                 let fresh = on_a_fresh_page(model.html(), move |page| {
-                    looks.map(|look| page.evaluate_script(look).unwrap())
+                    same.map(|look| page.evaluate_script(&look).unwrap())
                 });
                 for (look, fresh) in looks.iter().zip(fresh) {
                     let seen = live.evaluate_script(look).unwrap();

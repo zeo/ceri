@@ -2189,13 +2189,14 @@ impl ScriptRuntime {
             ..state.clone()
         };
         let checked = sheet.check_styles(&document, &rooted);
-        let head = head.filter(|&head| sheet.hides_head(&document, head, &rooted));
+        let restyles = sheet.restyled_since(last.checked);
+        let head = head.filter(|&head| sheet.hides_head(&document, head, &rooted, &restyles));
         if head.is_none() && !document.reads_alike_since(last.stamp, None) {
             return false;
         }
         let shown =
             |node| Some(node) != head && !document.ancestors(node).any(|above| Some(above) == head);
-        let Some(repainted) = sheet.restyled_since(last.checked).repaint_only(shown) else {
+        let Some(repainted) = restyles.repaint_only(shown) else {
             return false;
         };
         drop(styles);

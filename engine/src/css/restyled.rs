@@ -128,9 +128,9 @@ impl RestyleLog {
 pub(super) struct Dropped {
     pub(super) found: Restyles,
     pub(super) cascades: Vec<((NodeId, u32), KeptCascade)>,
-    // the elements among those with nothing kept for ::before and ::after, which are asked for
-    // only where a rule may give them content
-    pub(super) plain: Vec<NodeId>,
+    // the elements among those with nothing kept for ::before or ::after, each with that one,
+    // which are asked for only where a rule may give them content
+    pub(super) plain: Vec<(NodeId, PseudoElement)>,
 }
 
 impl Dropped {
@@ -301,10 +301,10 @@ impl Stylesheet {
                     passes_on: false,
                 }));
         }
-        for node in plain {
+        for (node, pseudo) in plain {
             if document.is_connected(node)
                 && !told(node)
-                && self.may_have_generated_content(document, node, state)
+                && self.may_generate(document, node, pseudo, state)
             {
                 found.elements.push(Restyled {
                     node,

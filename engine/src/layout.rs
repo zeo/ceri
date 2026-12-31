@@ -12353,14 +12353,10 @@ fn stands_below(
     {
         return false;
     }
-    let takes_on = |&node: &NodeId| {
-        let inline = document.element(node).and_then(|it| it.attr("style"));
-        inline.is_some_and(|value| value.to_ascii_lowercase().contains("inherit"))
-    };
     let sized = restyled.extent == crate::css::Extent::Size;
     !(sized && (crate::css::sizes_inherited() || stylesheet.reads_container_sizes()))
         && !stylesheet.inherits_paint_anywhere()
-        && !document.children(restyled.node).iter().any(takes_on)
+        && !crate::css::paint_is_taken_on(document, restyled.node)
 }
 
 // adds the boxes the new styles of elements show in: those of their subtrees and of what holds

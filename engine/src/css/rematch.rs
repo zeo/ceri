@@ -253,20 +253,22 @@ impl Cascades {
             }
         };
         let cascades = &mut dropped.cascades;
-        let boxes = [PseudoElement::Before, PseudoElement::After].map(PseudoElement::packed_key);
+        let boxes = [PseudoElement::Before, PseudoElement::After];
+        let box_keys = boxes.map(PseudoElement::packed_key);
         for &node in &rematched.alone {
-            let (mut known, mut generated) = (false, false);
+            let (mut known, mut generated) = (false, [false; 2]);
             take(node, &mut |key, kept| {
-                match key.1 == pseudo_cache_key(None) {
-                    true => known = true,
-                    false => generated |= boxes.contains(&key.1),
+                known |= key.1 == pseudo_cache_key(None);
+                for (generated, box_key) in generated.iter_mut().zip(box_keys) {
+                    *generated |= key.1 == box_key;
                 }
                 cascades.push((key, kept));
             });
-            if !known {
+            if known {
+                let without = boxes.into_iter().zip(generated).filter(|(_, had)| !had);
+                (dropped.plain).extend(without.map(|(pseudo, _)| (node, pseudo)));
+            } else {
                 dropped.found.unknown.push(node);
-            } else if !generated {
-                dropped.plain.push(node);
             }
             // what a selector asks of a host can style the parts its tree exposes
             if let Some(root) = document.shadow_root(node) {
@@ -320,14 +322,17 @@ impl Stylesheet {
         state: &StyleState,
     ) -> Option<Rematched> {
         let replaced = document.replaced_since(since);
-        // what was put into the tree since is matched whatever was done to it then
+        // what was put into the tree since is matched whatever was done to it then, and so are the
+        // elements beside it
         let changes = document
             .selector_changes_since(since)?
-            .filter(|&(node, _)| document.stands_since(node, since))
+            .filter(|&(node, _)| document.keeps_its_place_since(node, since))
             .collect::<Vec<_>>();
         let mut changed = ChangedKeys::default();
         for &(node, keys) in &changes {
-            changed.entry(node).or_default().extend(keys);
+            if document.stands_since(node, since) {
+                changed.entry(node).or_default().extend(keys);
+            }
         }
         // text and the style attribute are written with no change noted, so where a selector
         // reads them a written text node stands for its parent
@@ -348,11 +353,9 @@ impl Stylesheet {
             };
             self.rematch_siblings(ua, document, beside, &mut gathered);
             self.rematch_by_keys(ua, document, &changed, &mut gathered);
-            let key = [VALID_KEY.to_string()];
-            if self.reads_marks()[2] {
-                let valid = revalidated_by_writes(document, written);
-                self.rematch_marked(ua, document, &valid, &key, &mut gathered);
-            }
+            let marks = self.reads_marks();
+            let told = Some((&mut *answers, state));
+            self.rematch_controls(ua, document, written, marks, told, &mut gathered)?;
             if self.selector_reach() == SelectorReach::Anywhere {
                 subjects.extend(written.all());
                 let asked = Asked {
@@ -433,6 +436,11 @@ impl Stylesheet {
                     let hosts = holders.filter(|&node| document.hosts_shadow(node));
                     gathered.whole.extend(hosts);
                 }
+                for (key, nodes) in &keyed {
+                    let changes = nodes.iter().map(|&node| (node, &key[..]));
+                    let below = self.hosts_looking_up(document, &changes.collect::<Vec<_>>());
+                    gathered.whole.extend(below);
+                }
             }
             let asks = |anchor: &HasAnchor| anchor.keys.overlap(&keys);
             if self.has_anchors()?.chain(ua.has_anchors()?).any(asks) {
@@ -467,11 +475,6 @@ impl Stylesheet {
         let mut found = Rematched::default();
         if !document.has_shadow_roots() || written.is_empty() {
             return Some(found);
-        }
-        if (self.shadow_sheets.borrow().values()).any(|sheet| {
-            sheet.asks_around_host == Around::Anything || sheet.has_style_container_queries
-        }) {
-            return None;
         }
         let mut trees: HashMap<NodeId, crate::dom::Written> = HashMap::default();
         for (nodes, part) in [
@@ -520,14 +523,32 @@ impl Stylesheet {
                 found.whole.extend(shown_in_slots(document, host));
             }
         }
-        // the hosts beside a child that came or went, whose sheets may ask for their places
-        for host in (written.relisted.iter()).flat_map(|&parent| document.element_children(parent))
-        {
-            let sheet = document
-                .shadow_root(host)
-                .and_then(|root| self.shadow_sheet(document, root));
-            if sheet.is_some_and(|sheet| sheet.asks_around_host >= Around::Place) {
-                found.whole.push(host);
+        // the hosts and the slotted elements beside a child that came or went, where the sheets of
+        // the trees may ask for their places
+        let asks_place = |sheet: &Stylesheet| sheet.asks_around_host >= Around::Place;
+        let relisted = match (self.shadow_sheets.borrow().values()).any(|sheet| asks_place(sheet)) {
+            true => document.replaced_since(since).relisted,
+            false => Vec::new(),
+        };
+        let mut slots_ask: HashMap<NodeId, bool> = HashMap::default();
+        for child in (relisted.iter()).flat_map(|&parent| document.element_children(parent)) {
+            let hosted = (document.shadow_root(child))
+                .and_then(|root| self.shadow_sheet(document, root))
+                .is_some_and(|sheet| asks_place(&sheet));
+            let mut slots = std::iter::successors(document.assigned_slot(child), |&slot| {
+                document.assigned_slot(slot)
+            });
+            if hosted
+                || slots.any(|slot| {
+                    *slots_ask.entry(slot).or_insert_with(|| {
+                        let sheet = self.shadow_sheet(document, document.tree_root(slot));
+                        sheet.is_some_and(|sheet| {
+                            !sheet.slotted_selectors.is_empty() && asks_place(&sheet)
+                        })
+                    })
+                })
+            {
+                found.whole.push(child);
             }
         }
         // a tree's sheet also styles its host and what its slots show, by their own attributes
@@ -537,14 +558,30 @@ impl Stylesheet {
                     && keys.iter().any(|key| sheet.key_uses(key).next().is_some())
             })
         };
-        for &(node, keys) in changes.values().flatten() {
+        let names_part = |node: NodeId, keys: &[String]| {
+            let element = document.element(node);
+            let trees = element.map(|element| self.trees_naming_part(document, node, element));
+            let mut sheets = trees.into_iter().flatten().filter_map(|tree| tree.sheet);
+            sheets.any(|sheet| {
+                let mut used = keys.iter().flat_map(|key| sheet.key_uses(key));
+                used.any(|used| used.of_parts)
+            })
+        };
+        let changes = changes.into_values().flatten().collect::<Vec<_>>();
+        for &(node, keys) in &changes {
             let mut slots =
                 std::iter::successors(document.assigned_slot(node), |&s| document.assigned_slot(s));
             if (document.shadow_root(node)).is_some_and(|root| reads(root, false, keys))
                 || slots.any(|slot| reads(document.tree_root(slot), true, keys))
+                || names_part(node, keys)
             {
                 found.whole.push(node);
             }
+        }
+        for host in self.hosts_looking_at(document, written, &changes, since) {
+            // with its tree, but not with what its slots show
+            found.alone.push(host);
+            found.alone.extend(shown_in_slots(document, host));
         }
         Some(found)
     }
@@ -574,11 +611,14 @@ impl Stylesheet {
         };
         self.rematch_siblings(&none, document, beside, &mut gathered);
         self.rematch_by_keys(&none, document, &changed, &mut gathered);
-        if self.reads_marks[2] {
-            let valid = revalidated_by_writes(document, written);
-            let key = [VALID_KEY.to_string()];
-            self.rematch_marked(&none, document, &valid, &key, &mut gathered);
-        }
+        self.rematch_controls(
+            &none,
+            document,
+            written,
+            self.reads_marks,
+            None,
+            &mut gathered,
+        )?;
         if self.reach == SelectorReach::Anywhere {
             subjects.extend(written.all());
             let asked = Asked {
@@ -589,6 +629,46 @@ impl Stylesheet {
             self.rematch_by_has(&none, document, asked, None, &mut gathered)?;
         }
         Some(gathered.finish(document, &changed))
+    }
+
+    // the controls that what was written elsewhere in their form can have turned
+    fn rematch_controls<'a>(
+        &'a self,
+        ua: &'a Self,
+        document: &Document,
+        written: &crate::dom::Written,
+        marks: [bool; MARK_KEYS.len()],
+        mut answers: Option<(&mut HasAnswers, &StyleState)>,
+        gathered: &mut Gathered<'a>,
+    ) -> Option<()> {
+        type Turned = fn(&Document, &crate::dom::Written) -> BTreeSet<NodeId>;
+        let turned: [(&str, Turned); 2] = [
+            (VALID_KEY, revalidated_by_writes),
+            (DEFAULT_KEY, resubmitted_by_writes),
+        ];
+        let read = |key| {
+            MARK_KEYS
+                .iter()
+                .zip(marks)
+                .any(|(&mark, read)| read && mark == key)
+        };
+        for (key, turned) in turned.into_iter().filter(|&(key, _)| read(key)) {
+            let nodes = turned(document, written);
+            let key = [key.to_string()];
+            self.rematch_marked(ua, document, &nodes, &key, gathered);
+            if !nodes.is_empty() && self.reach.max(ua.reach) == SelectorReach::Anywhere {
+                let asked = Asked {
+                    written: &nodes.into_iter().collect::<Vec<_>>(),
+                    since: None,
+                    about: Some(&Changed::of(&key)),
+                };
+                let answers = answers
+                    .as_mut()
+                    .map(|(known, state)| (&mut **known, *state));
+                self.rematch_by_has(ua, document, asked, answers, gathered)?;
+            }
+        }
+        Some(())
     }
 
     fn rematch_marked<'a>(
@@ -644,7 +724,9 @@ impl Stylesheet {
                     gathered.add(node, &Subject::Any);
                     continue;
                 }
-                if used.own.iter().any(asks) {
+                if used.own.iter().any(asks)
+                    || used.of_parts && document.attribute(node, "part").is_some()
+                {
                     gathered.add(node, own);
                 }
                 for (styled, _) in used.below.iter().filter(|(_, by)| by.iter().any(asks)) {
@@ -675,16 +757,425 @@ impl Stylesheet {
 
 #[cfg(test)]
 mod tests {
-    use crate::css::random_pages::{BOXES, Dice, STYLES, on_a_fresh_page, page};
+    use crate::css::random_pages::{BOXES, Dice, document, on_a_fresh_page, page, seeds, styles};
     use crate::layout::Size;
     use crate::navigation::Browser;
 
+    // runs each script and compares what the one that looks says after it
+    fn says(browser: &mut Browser, look: &str, steps: &[(&str, &str)]) {
+        for (script, expected) in steps {
+            browser.evaluate_script(script).unwrap();
+            let seen = browser.evaluate_script(look).unwrap();
+            assert_eq!(&seen, expected, "after {script}");
+        }
+    }
+
+    const COLORS: &str = "Array.from(document.querySelectorAll('[id]'),
+        (node) => node.id + ' ' + getComputedStyle(node).color.replace('rgb(0, 0, 0)', '-')
+            .replace('rgb(255, 0, 0)', 'red')).join(', ')";
+
+    #[test]
+    fn a_second_generated_box_is_made_where_the_first_one_stands() {
+        for (one, other) in [("before", "after"), ("after", "before")] {
+            let mut browser = page(&format!(
+                "<style>.tab::{one} {{ content: 'a' }}
+                    .tab.on::{other} {{ content: ''; display: block; height: 50px }}
+                    .tab {{ font-size: 10px; line-height: 10px }}</style>
+                <div id=t class=tab></div>"
+            ));
+            let steps = [
+                ("0", "10"),
+                ("t.className = 'tab on'", "60"),
+                ("t.className = 'tab'", "10"),
+            ];
+            says(&mut browser, "t.offsetHeight", &steps);
+        }
+    }
+
+    #[test]
+    fn a_head_that_was_shown_and_is_hidden_leaves_no_boxes() {
+        for (shown, hide) in [
+            (".dbg head", "document.documentElement.className = ''"),
+            ("head:not([hidden])", "document.head.hidden = true"),
+        ] {
+            let mut browser = document(&format!(
+                "<!doctype html><html class=dbg><head><style>* {{ margin: 0 }}
+                    {shown}, style {{ display: block }}</style></head><body><p id=a>x</p>"
+            ));
+            let look = "a.getBoundingClientRect().top > 0";
+            says(&mut browser, look, &[("0", "true"), (hide, "false")]);
+        }
+    }
+
+    #[test]
+    fn dir_follows_the_text_under_dir_auto() {
+        const RTL: &str = "\\u05e9\\u05dc\\u05d5\\u05dd";
+        let mut browser = page(
+            "<style>:dir(rtl) { color: red } p:dir(rtl) { padding-left: 40px }
+                section:has(> :dir(rtl)) { color: red } p:dir(rtl) + b { color: red }</style>
+            <section id=s><p id=p dir=auto>abc</p><b id=b></b></section>
+            <div id=d dir=auto><span id=n>abc</span><i id=i></i></div>",
+        );
+        let ltr = "s -, p -, b -, d -, n -, i -; 0";
+        let first = "s red, p red, b red, d -, n -, i -; 40";
+        let second = "s -, p -, b -, d red, n red, i red; 0";
+        let look = format!(
+            "{COLORS} + '; ' + (p.getBoundingClientRect(), getComputedStyle(p).paddingLeft.slice(0, -2))"
+        );
+        says(
+            &mut browser,
+            &look,
+            &[
+                ("0", ltr),
+                (&format!("p.firstChild.data = '{RTL}'"), first),
+                ("p.firstChild.data = 'abc'", ltr),
+                (&format!("p.firstChild.insertData(0, '{RTL}')"), first),
+                ("p.firstChild.deleteData(0, 4)", ltr),
+                (&format!("n.textContent = '{RTL}'"), second),
+                ("n.textContent = ''", ltr),
+                (&format!("n.append('{RTL}')"), second),
+                ("n.prepend(new Text('abc'))", ltr),
+                ("n.firstChild.remove()", second),
+                (
+                    &format!("n.replaceChildren('1'); i.innerHTML = '<u>{RTL}</u>'"),
+                    second,
+                ),
+                ("n.innerHTML = '<u>a</u>'", ltr),
+                ("d.dir = ''; n.textContent = ''", ltr),
+                ("d.dir = 'auto'", second),
+                ("n.textContent = 'a'", ltr),
+            ],
+        );
+    }
+
+    #[test]
+    fn an_attribute_that_changes_an_element_whole_reaches_its_siblings() {
+        let mut browser = page(
+            "<style>[hidden] + p, input[disabled] ~ i, svg[viewBox='0 0 2 2'] + b,
+                div:has(> svg[viewBox='0 0 2 2']) { color: red }</style>
+            <section id=d>x</section><p id=p>y</p><input id=n><u id=u></u><i id=i></i>
+            <div id=v><svg id=s viewBox='0 0 1 1'></svg><b id=b></b></div>",
+        );
+        let none = "d -, p -, n -, u -, i -, v -, s -, b -";
+        says(
+            &mut browser,
+            COLORS,
+            &[
+                ("0", none),
+                (
+                    "d.hidden = true",
+                    "d -, p red, n -, u -, i -, v -, s -, b -",
+                ),
+                ("d.hidden = false", none),
+                (
+                    "n.disabled = true",
+                    "d -, p -, n rgb(84, 84, 84), u -, i red, v -, s -, b -",
+                ),
+                ("n.disabled = false", none),
+                (
+                    "s.setAttribute('viewBox', '0 0 2 2')",
+                    "d -, p -, n -, u -, i -, v red, s red, b red",
+                ),
+                ("s.setAttribute('viewBox', '0 0 1 1')", none),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_default_button_follows_the_others_of_its_form() {
+        let mut browser = page(
+            "<style>button { color: black } button:default, form:has(b + button:default) b,
+                button:default + u { color: red }</style>
+            <form id=f><div id=w></div><b id=x></b><button id=b>B</button><u id=u></u></form>",
+        );
+        let own = "f -, w -, x red, b red, u red";
+        let other = "f -, w -, n red, x -, b -, u -";
+        says(
+            &mut browser,
+            COLORS,
+            &[
+                ("0", own),
+                ("w.innerHTML = '<button id=n></button>'", other),
+                ("n.type = 'button'", "f -, w -, n -, x red, b red, u red"),
+                ("n.type = 'submit'", other),
+                ("n.remove()", own),
+            ],
+        );
+    }
+
+    #[test]
+    fn has_invalid_follows_the_ticked_button_of_the_group() {
+        let body = "<form id=f><label id=l><input type=radio name=a required></label>
+            <label id=m><input id=c type=radio name=a checked></label></form>";
+        let css = "input { color: black } label:has(:invalid) { color: red }";
+        for (turn, turned) in [
+            ("m.remove()", "f -, l red"),
+            ("c.removeAttribute('checked')", "f -, l red, m -, c -"),
+        ] {
+            let mut browser = page(&format!("<style>{css}</style>{body}"));
+            says(
+                &mut browser,
+                COLORS,
+                &[("0", "f -, l -, m -, c -"), (turn, turned)],
+            );
+        }
+    }
+
+    #[test]
+    fn a_part_follows_the_pointer_and_what_was_done_to_it() {
+        let viewport = Size {
+            width: 200.0,
+            height: 100.0,
+        };
+        let inner = "<x-b id=o exportparts=btn><template shadowrootmode=open>
+            <button part=btn style='position: absolute; left: 0; top: 0; width: 50px; height: 20px'>go</button>
+            <input type=checkbox part=btn></template></x-b>";
+        let css = "x-b::part(btn) { color: black }
+            x-b::part(btn):hover, x-b::part(btn):focus { color: red }
+            x-b::part(btn):checked { color: red }
+            x-b::part(btn):hover::after { content: 'x' }";
+        let direct = format!("<style>{css}</style>{inner}");
+        let within = format!(
+            "<x-a id=a><template shadowrootmode=open><style>{css}</style>{inner}</template></x-a>"
+        );
+        let forwarded = format!(
+            "<style>{}</style><x-a id=a><template shadowrootmode=open>{}</template></x-a>",
+            css.replace("x-b", "x-a"),
+            inner
+        );
+        for (body, host) in [
+            (direct, "o"),
+            (within, "a.shadowRoot.querySelector('x-b')"),
+            (forwarded, "a.shadowRoot.querySelector('x-b')"),
+        ] {
+            let mut browser = page(&body);
+            let look = format!(
+                "Array.from({host}.shadowRoot.querySelectorAll('[part]'), (part) =>
+                    getComputedStyle(part).color == 'rgb(255, 0, 0)').join()"
+            );
+            says(&mut browser, &look, &[("0", "false,false")]);
+            let state =
+                |browser: &mut Browser, expected: &str| says(browser, &look, &[("0", expected)]);
+            browser
+                .dispatch_at(viewport, 5.0, 5.0, "pointermove")
+                .unwrap();
+            state(&mut browser, "true,false");
+            browser
+                .dispatch_at(viewport, 150.0, 90.0, "pointermove")
+                .unwrap();
+            state(&mut browser, "false,false");
+            let write = |script: &str| {
+                format!("var [go, box] = {host}.shadowRoot.querySelectorAll('[part]'); {script}")
+            };
+            says(
+                &mut browser,
+                &look,
+                &[
+                    (&write("go.focus()"), "true,false"),
+                    (&write("go.blur(); box.checked = true"), "false,true"),
+                    (&write("box.checked = false"), "false,false"),
+                    (&write("box.setAttribute('checked', '')"), "false,false"),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn places_among_the_children_of_a_host_and_beside_it_are_asked_for_again() {
+        let mut browser = page(
+            "<div id=h><template shadowrootmode=open><style>::slotted(:last-child) { color: red }</style>
+                <slot></slot></template><p id=a>a</p></div>
+            <x-o id=o><template shadowrootmode=open><x-i><template shadowrootmode=open>
+                <style>::slotted(:first-child) { color: red }</style><slot></slot></template><b></b><slot></slot></x-i>
+                </template><p id=c>c</p></x-o>
+            <form id=f><x-a id=x><template shadowrootmode=open><style>:host(:first-child) { color: red }</style>
+                x</template></x-a></form>
+            <div id=g><x-a id=y><template shadowrootmode=open><style>:host(:first-child) { color: red }</style>
+                x</template></x-a></div>",
+        );
+        says(
+            &mut browser,
+            COLORS,
+            &[
+                ("0", "h -, a red, o -, c red, f -, x red, g -, y red"),
+                (
+                    "h.append(document.createElement('p'))",
+                    "h -, a -, o -, c red, f -, x red, g -, y red",
+                ),
+                (
+                    "o.prepend(document.createElement('p'))",
+                    "h -, a -, o -, c -, f -, x red, g -, y red",
+                ),
+                (
+                    "f.prepend(document.createElement('p'))",
+                    "h -, a -, o -, c -, f -, x -, g -, y red",
+                ),
+                (
+                    "g.style.top = '1px'; g.prepend(document.createElement('p'))",
+                    "h -, a -, o -, c -, f -, x -, g -, y -",
+                ),
+                (
+                    "h.lastChild.remove()",
+                    "h -, a red, o -, c -, f -, x -, g -, y -",
+                ),
+            ],
+        );
+    }
+
+    fn counted(work: impl FnOnce()) -> impl Fn(&str) -> u64 {
+        crate::profile::enable(true);
+        work();
+        let phases = crate::profile::phases();
+        crate::profile::enable(false);
+        move |name| {
+            let phase = phases.iter().find(|phase| phase.0 == name);
+            phase.map_or(0, |phase| phase.3)
+        }
+    }
+
+    // each selector of a tree's sheet, a write that turns it on, one that turns it off and one
+    // that does not matter to it
+    const AROUND: [(&str, &str, &str, &str); 8] = [
+        (
+            ":host-context(.dark)",
+            "o.className = 'dark'",
+            "o.className = ''",
+            "o.title = 'x'",
+        ),
+        (
+            ":host-context([dir=rtl]) u",
+            "document.body.dir = 'rtl'",
+            "document.body.dir = 'ltr'",
+            "o.className = 'x'",
+        ),
+        (
+            ":host(:not(.off)):has(.on)",
+            "inner.className = 'on'",
+            "inner.className = ''",
+            "inner.className = 'x'",
+        ),
+        (
+            ":host:has(s) u",
+            "tree.append(document.createElement('s'))",
+            "tree.lastElementChild.remove()",
+            "far.append('x')",
+        ),
+        (
+            ":host(:nth-child(1 of .on))",
+            "h.previousElementSibling.className = ''; h.className = 'on'",
+            "h.previousElementSibling.className = 'on'",
+            "h.previousElementSibling.className = ''; far.className = 'x'",
+        ),
+        (
+            "::slotted(:empty)",
+            "light.textContent = ''",
+            "light.textContent = 'x'",
+            "far.textContent = ''",
+        ),
+        (
+            "::slotted([style*=top])",
+            "light.style.top = '1px'",
+            "light.removeAttribute('style')",
+            "far.style.top = '1px'",
+        ),
+        (
+            ":host([style*=top]) u",
+            "h.style.top = '1px'",
+            "h.style.top = ''",
+            "far.style.top = '1px'",
+        ),
+    ];
+
+    #[test]
+    fn a_sheet_that_looks_around_its_host_follows_the_writes_there() {
+        let anywhere = [(
+            ":host-context(main:nth-child(2)) u",
+            "document.body.prepend(document.createElement('p'))",
+            "document.body.firstChild.remove()",
+        )];
+        let around = AROUND.map(|(selector, on, off, _)| (selector, on, off));
+        for (selector, on, off) in around.into_iter().chain(anywhere) {
+            let mut browser = page(&format!(
+                "<main id=o><p></p><p></p><x-h id=h><template shadowrootmode=open><style>
+                    {selector} {{ width: 77px }} u, :host, ::slotted(b) {{ display: block; width: 9px }}</style>
+                    <u></u><slot></slot></template><b id=light>x</b></x-h><p></p></main><p id=far></p>"
+            ));
+            browser
+                .evaluate_script("var tree = h.shadowRoot; var inner = tree.querySelector('u')")
+                .unwrap();
+            let look = "(() => {
+                const [boxes, styles] = [
+                    [h, inner, light].map((node) => node.offsetWidth),
+                    [h, inner, light].map((node) => parseInt(getComputedStyle(node).width)),
+                ];
+                return boxes.join() == styles.join() ? boxes.some((width) => width == 77) : 'apart';
+            })()";
+            says(
+                &mut browser,
+                look,
+                &[("0", "false"), (on, "true"), (off, "false"), (on, "true")],
+            );
+        }
+    }
+
+    #[test]
+    fn a_style_query_in_a_tree_follows_the_properties_around_it() {
+        let mut browser = page(
+            "<main id=o><x-h id=h><template shadowrootmode=open><style>u { width: 9px; display: block }
+                @container style(--on: 1) { u { width: 77px } }</style><u></u></template></x-h></main>",
+        );
+        let look = "h.shadowRoot.querySelector('u').offsetWidth";
+        let steps = [
+            ("0", "9"),
+            ("o.style.setProperty('--on', '1')", "77"),
+            ("o.style.setProperty('--on', '2')", "9"),
+        ];
+        says(&mut browser, look, &steps);
+    }
+
+    #[test]
+    fn what_no_sheet_of_a_tree_looks_at_restyles_none_of_them() {
+        let hosts = |selector: &str, count: usize| {
+            format!(
+                "<x-h><template shadowrootmode=open><style>{selector} {{ width: 7px }}
+                    u {{ color: red }}</style><u></u><u></u><slot></slot></template><b>x</b></x-h>"
+            )
+            .repeat(count)
+        };
+        for (selector, _, _, apart) in AROUND {
+            let mut browser = page(&format!(
+                "<style>.x {{ color: red }}</style><main id=o><p></p><p></p>
+                    <x-h id=h><template shadowrootmode=open><u></u></template></x-h><p></p>
+                    <div>{}</div></main><p id=far></p>",
+                hosts(selector, 40)
+            ));
+            browser
+                .evaluate_script("var inner = h.shadowRoot.querySelector('u'); o.offsetWidth")
+                .unwrap();
+            let calls = counted(|| {
+                let script = format!("{apart}; getComputedStyle(far).color; o.offsetWidth");
+                browser.evaluate_script(&script).unwrap();
+            });
+            assert_eq!(calls("kept: all cascades dropped"), 0, "{selector}");
+            // a recheck build works every kept cascade out again to compare
+            assert!(
+                cfg!(feature = "recheck") || calls("style: cascade") < 20,
+                "{selector} worked out {}",
+                calls("style: cascade")
+            );
+        }
+    }
+
     fn compound(dice: &mut Dice, depth: usize) -> String {
         let mut found = dice
-            .pick(&["", "", "div", "i", "span", "section", "input"])
+            .pick(&[
+                "", "", "div", "i", "span", "section", "input", "button", "x-h", "svg",
+            ])
             .to_string();
         found += dice.pick(&["", "", ".a", ".b", ".c", ".d", ".a.b", ".b.c"]);
         found += dice.pick(&[
+            "",
+            "",
             "",
             "",
             "",
@@ -694,6 +1185,9 @@ mod tests {
             "[class^=a]",
             "[class*=b]",
             "[style*=top]",
+            "[hidden]",
+            "[disabled]",
+            "[viewBox='0 0 2 2']",
         ]);
         if dice.below(2) == 0 {
             let simple = [
@@ -711,6 +1205,11 @@ mod tests {
                 ":focus",
                 ":focus-within",
                 ":checked",
+                ":default",
+                ":invalid",
+                ":disabled",
+                ":dir(rtl)",
+                ":dir(ltr)",
             ];
             let asked = dice.below(simple.len() + 9);
             found += &match asked.checked_sub(simple.len()) {
@@ -741,11 +1240,32 @@ mod tests {
         found
     }
 
-    fn sheet(dice: &mut Dice, rules: usize) -> String {
+    // one that reaches out of the tree its sheet is in or into another
+    fn crossing(dice: &mut Dice, inside: bool) -> String {
+        match dice.below(if inside { 9 } else { 2 }) {
+            0 | 1 => {
+                let state =
+                    dice.pick(&["", ":hover", ":focus", ":checked", ":disabled", ":dir(rtl)"]);
+                format!("{}::part(p){state}", compound(dice, 1))
+            }
+            2 => format!("::slotted({})", compound(dice, 2)),
+            3 => format!(":host({})", compound(dice, 2)),
+            4 => format!(":host({}):has({})", compound(dice, 2), selector(dice, 2)),
+            5 => format!(":host-context({}) {}", compound(dice, 2), compound(dice, 1)),
+            6 => format!("::slotted(:has({}))", selector(dice, 2)),
+            7 => format!(":host(:has({}))", selector(dice, 2)),
+            _ => format!(":host({}) {}", compound(dice, 2), compound(dice, 1)),
+        }
+    }
+
+    fn sheet(dice: &mut Dice, rules: usize, inside: bool) -> String {
         let rule = |n: usize| {
             let part = dice.pick(&["", "", "", "", "::before", "::after"]);
-            let subject = selector(dice, 0);
-            let declared = match dice.below(7) {
+            let subject = match dice.below(if inside { 3 } else { 8 }) {
+                0 => crossing(dice, inside),
+                _ => selector(dice, 0),
+            };
+            let declared = match dice.below(10) {
                 // a box that moves from under the pointer looks as it did before that
                 _ if subject.contains(":hover") => format!("color: rgb({n}, 0, 0)"),
                 0 => format!("color: rgb({n}, 0, 0)"),
@@ -754,6 +1274,8 @@ mod tests {
                 3 => format!("width: {n}px"),
                 4 => format!("--gap: {n}px"),
                 5 => "margin-top: var(--gap)".to_string(),
+                6 => format!("background-color: rgb({n}, 0, 0)"),
+                7 => format!("outline-color: rgb({n}, 0, 0)"),
                 _ => format!("content: '{n}'"),
             };
             format!("{subject}{part} {{ {declared} }}")
@@ -761,9 +1283,10 @@ mod tests {
         (1..=rules).map(rule).collect::<Vec<_>>().join("\n")
     }
 
-    fn markup(dice: &mut Dice, most: usize) -> String {
+    // with shadow trees where they are read from markup, which is not so for what a script inserts
+    fn markup(dice: &mut Dice, most: usize, trees: bool) -> String {
         let attributes = format!(
-            "{}{}{}",
+            "{}{}{}{}",
             dice.pick(&[
                 "",
                 " class=a",
@@ -773,19 +1296,48 @@ mod tests {
                 " class=b"
             ]),
             dice.pick(&["", "", " data-x=one", " data-x=two"]),
-            dice.pick(&["", "", "", " style='top: 1px'"]),
+            dice.pick(&[
+                "",
+                "",
+                "",
+                "",
+                " style='top: 1px'",
+                " style='background-color: inherit'"
+            ]),
+            dice.pick(&["", "", "", "", " dir=auto", " part=p"]),
         );
-        if dice.below(8) == 0 {
-            return format!("<input type=checkbox{attributes}>");
+        match dice.below(16) {
+            0 | 1 => return format!("<input type=checkbox{attributes}>"),
+            2 => {
+                let ticked = dice.pick(&["", " checked"]);
+                return format!("<input type=radio name=r required{ticked}{attributes}>");
+            }
+            3 => return format!("<button{attributes}>b</button>"),
+            4 => {
+                return format!(
+                    "<svg viewBox='0 0 1 1' width=9 height=9{attributes}><g></g></svg>"
+                );
+            }
+            _ => {}
         }
-        let name = dice.pick(&["div", "div", "i", "span", "section"]);
-        let inside: String = match dice.below(4) {
+        let mut inside: String = match dice.below(5) {
             0 => String::new(),
             1 => "text".to_string(),
+            2 => "\u{5e9}\u{5dc}".to_string(),
             _ => (0..dice.below(most + 1))
-                .map(|_| markup(dice, most / 2))
+                .map(|_| markup(dice, most / 2, trees))
                 .collect(),
         };
+        let mut name = dice.pick(&["div", "div", "i", "span", "section", "form"]);
+        if trees && dice.below(4) == 0 {
+            name = "x-h";
+            let css = sheet(dice, 5, true);
+            let tree: String = (0..2).map(|_| markup(dice, most / 2, true)).collect();
+            inside = format!(
+                "<template shadowrootmode=open shadowrootserializable><style>{css}</style>\
+                {tree}<slot></slot></template>{inside}"
+            );
+        }
         format!("<{name} tabindex=0{attributes}>{inside}</{name}>")
     }
 
@@ -793,8 +1345,8 @@ mod tests {
     fn write(dice: &mut Dice) -> String {
         let (some, other) = (dice.below(1 << 20), dice.below(1 << 20));
         let class = dice.pick(&["a", "b", "c", "d", "a b", "b c", ""]);
-        match dice.below(14) {
-            0..3 => format!("pick({some}).className = '{class}'"),
+        match dice.below(20) {
+            0..3 => format!("pick({some}).setAttribute('class', '{class}')"),
             3 => format!(
                 "pick({some}).classList.toggle('{}')",
                 dice.pick(&["a", "b", "c"])
@@ -806,7 +1358,7 @@ mod tests {
                 dice.pick(&["", "1px", "2px"])
             ),
             7 | 8 => {
-                let new = markup(dice, 2);
+                let new = markup(dice, 2, false);
                 format!(
                     "pick({some}).insertAdjacentHTML('{}', `{new}`)",
                     dice.pick(&["beforebegin", "afterend"])
@@ -816,22 +1368,68 @@ mod tests {
                 "{{ const node = pick({some}); if (all().length > 6 && node.parentNode.children[1]) node.remove() }}"
             ),
             10 => format!(
-                "{{ const [a, b] = [pick({some}), pick({other})]; if (!a.contains(b)) b.before(a) }}"
+                "{{ const [a, b] = [pick({some}), pick({other})]; if (!holds(a, b)) b.before(a) }}"
             ),
             // what a control holds is not written out with it
             11 => format!(
                 "{{ const node = pick({some}); if (!('checked' in node)) node.textContent = '{}' }}",
-                dice.pick(&["", "x"])
+                dice.pick(&["", "x", "\u{5e9}"])
             ),
             12 => format!("pick({some}).focus()"),
+            13 => {
+                let data = dice.pick(&["", "x", "\u{5e9}\u{5dc}", "1"]);
+                format!(
+                    "{{ const all = texts(); if (all.length) all[{some} % all.length].data = '{data}' }}"
+                )
+            }
+            14 => format!(
+                "pick({some}).toggleAttribute('{}')",
+                dice.pick(&["hidden", "disabled", "required", "checked"])
+            ),
+            15 => {
+                let (name, value) = [
+                    ("dir", "auto"),
+                    ("dir", "rtl"),
+                    ("dir", ""),
+                    ("part", "p"),
+                    ("part", ""),
+                    ("viewBox", "0 0 2 2"),
+                ][dice.below(6)];
+                format!("pick({some}).setAttribute('{name}', '{value}')")
+            }
+            16 => {
+                let property = dice.pick(&["backgroundColor", "outlineColor"]);
+                let value = dice.pick(&["", "inherit", "red", "blue"]);
+                format!("pick({some}).style.{property} = '{value}'")
+            }
+            17 => {
+                let scheme = dice.pick(&["dark", "light", ""]);
+                format!("document.querySelector('meta').content = '{scheme}'")
+            }
             _ => "for (const box of all()) if ('checked' in box) box.checked = !box.checked"
                 .to_string(),
         }
     }
 
-    const SETUP: &str = "globalThis.all = () => document.querySelectorAll('main *');
+    const SETUP: &str = "globalThis.within = (root) => Array.from(root.querySelectorAll('*'))
+            .filter((node) => node.localName != 'style')
+            .flatMap((node) => node.shadowRoot ? [node, ...within(node.shadowRoot)] : [node]);
+        globalThis.all = () => within(document.querySelector('main'));
         globalThis.pick = (n) => all()[n % all().length];
-        globalThis.inputs = () => Array.from(all()).filter((node) => 'checked' in node);";
+        globalThis.texts = () => all().flatMap((node) => Array.from(node.childNodes))
+            .filter((node) => node.nodeType == 3);
+        globalThis.holds = (one, other) => {
+            for (let at = other; at; at = at.parentNode ?? at.host) if (at == one) return true;
+        };
+        globalThis.inputs = () => all().filter((node) => 'checked' in node);
+        globalThis.focused = () => {
+            let at = document.activeElement;
+            while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
+            return all().indexOf(at);
+        };
+        globalThis.markup = () => document.querySelector('main')
+            .getHTML({ serializableShadowRoots: true });
+        globalThis.scheme = () => document.querySelector('meta').content;";
 
     #[test]
     fn pages_written_to_look_like_ones_that_were_so_from_the_start() {
@@ -839,17 +1437,27 @@ mod tests {
             width: 600.0,
             height: 400.0,
         };
-        for seed in 1..=6 {
+        let (mut looks, mut told_apart) = (0, 0);
+        for seed in seeds(8) {
             let mut dice = Dice(0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed));
-            let css = sheet(&mut dice, 30);
-            let body: String = (0..4).map(|_| markup(&mut dice, 4)).collect();
-            let page_of = |body: &str| format!("<style>{css}</style><main>{body}</main>");
-            let mut live = page(&page_of(&body));
+            let css = sheet(&mut dice, 30, false);
+            let body: String = (0..4)
+                .map(|_| markup(&mut dice, 4, seed % 2 == 0))
+                .collect();
+            let styles = styles(seed % 4 < 2);
+            let page_of = |scheme: &str, body: &str| {
+                format!(
+                    "<meta name=color-scheme content='{scheme}'><style>{css}</style><main>{body}</main>"
+                )
+            };
+            let mut live = page(&page_of("", &body));
             live.evaluate_script(SETUP).unwrap();
             let mut done = Vec::new();
             for _ in 0..40 {
                 done.push(write(&mut dice));
-                live.evaluate_script(done.last().unwrap()).unwrap();
+                // some elements refuse some writes
+                let script = format!("try {{ {} }} catch {{}}", done.last().unwrap());
+                live.evaluate_script(&script).unwrap();
                 // writes can follow each other with nothing, styles or boxes read in between
                 match dice.below(5) {
                     0 | 1 => continue,
@@ -865,43 +1473,52 @@ mod tests {
                     _ => {}
                 }
                 let (x, y) = (dice.below(200) as f32, dice.below(200) as f32);
+                let read = styles.clone();
                 let look = move |page: &mut Browser| {
                     page.dispatch_at(viewport, x, y, "pointermove").unwrap();
-                    let looks = [BOXES, STYLES];
-                    looks
+                    [BOXES, &read[..]]
                         .map(|look| page.evaluate_script(look).unwrap())
                         .join("\n")
                 };
                 let known = live
                     .evaluate_script(
-                        "JSON.stringify([document.querySelector('main').innerHTML,
-                            Array.from(all()).indexOf(document.activeElement),
-                            inputs().map((box) => box.checked)])",
+                        "JSON.stringify([markup(), focused(), inputs().map((box) => box.checked)])",
                     )
                     .unwrap();
-                let body = live
-                    .evaluate_script("document.querySelector('main').innerHTML")
-                    .unwrap();
+                let body = live.evaluate_script("markup()").unwrap();
+                let scheme = live.evaluate_script("scheme()").unwrap();
                 let seen = look(&mut live);
                 let state = known.clone();
-                let fresh = on_a_fresh_page(page_of(&body), move |page| {
+                let written = body.clone();
+                let (read_again, fresh) = on_a_fresh_page(page_of(&scheme, &body), move |page| {
                     page.evaluate_script(SETUP).unwrap();
+                    let read_again = page.evaluate_script("markup()").unwrap();
                     page.evaluate_script(&format!(
                         "{{ const [, focused, checked] = {state};
                             inputs().forEach((box, n) => box.checked = checked[n]);
-                            if (focused >= 0) all()[focused].focus(); }}"
+                            if (focused >= 0) all()[focused]?.focus(); }}"
                     ))
                     .unwrap();
-                    look(page)
+                    (read_again, look(page))
                 });
+                looks += 1;
+                // a tree that no markup makes, as with a form in a form, has no page to be held to
+                if read_again != written {
+                    told_apart += 1;
+                    continue;
+                }
                 for (seen, fresh) in seen.lines().zip(fresh.lines()) {
                     assert_eq!(
                         seen, fresh,
-                        "seed {seed} after {done:#?} at {x} {y}\n{css}\n{known}"
+                        "seed {seed} after {done:#?} at {x} {y} under {scheme}\n{css}\n{known}"
                     );
                 }
                 assert_eq!(seen.lines().count(), fresh.lines().count());
             }
         }
+        assert!(
+            told_apart * 2 < looks,
+            "{told_apart} of {looks} pages had no like"
+        );
     }
 }

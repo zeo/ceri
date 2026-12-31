@@ -98,7 +98,7 @@ struct Place {
 }
 
 // whether it asks of an element more than its own name and attributes
-fn asks_around(selector: &Selector) -> bool {
+pub(super) fn asks_around(selector: &Selector) -> bool {
     match &selector.parts[..] {
         [part] => part.compound.asks_around() != Around::Nothing,
         _ => true,

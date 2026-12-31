@@ -594,6 +594,8 @@ pub struct NodeData {
     // one past the change stamp at which nothing in the subtree was found to order text
     // from right to left
     plain: std::cell::Cell<u64>,
+    // whether dir=auto was last found to order its text from right to left, once that was asked
+    auto_rtl: Option<bool>,
 }
 
 #[derive(Default)]
@@ -772,7 +774,8 @@ impl Clone for Identity {
 // a number no other change to any document has had, so two documents never share one
 // what a selector can tell of an attribute going from one value to another
 fn attribute_change(name: &str, old: Option<&str>, new: Option<&str>) -> Box<[String]> {
-    let mut changed = vec![format!("[{name}]")];
+    // selectors name the attributes of svg elements in lower case too
+    let mut changed = vec![format!("[{}]", name.to_ascii_lowercase())];
     match name {
         "class" => {
             let tokens = |value: Option<&str>| -> HashSet<String> {
@@ -996,6 +999,7 @@ pub struct Document {
     has_inline_content_visibility: bool,
     // true once the document holds rtl/bidi text, dir attributes, bdo/bdi, or inline bidi css
     has_bidi_content: bool,
+    has_auto_direction: bool,
     // true once any element carries an inline scroll/view timeline declaration
     has_inline_scroll_timeline: bool,
     // true once any <q> element is created in the document, avoiding quote walks otherwise
@@ -1261,6 +1265,7 @@ impl Document {
             script_fonts_stamp: 0,
             has_inline_content_visibility: false,
             has_bidi_content: false,
+            has_auto_direction: false,
             has_inline_scroll_timeline: false,
             has_quote_element: false,
             has_base_element: false,
@@ -1470,6 +1475,7 @@ impl Document {
                     let need_cv = !self.has_inline_content_visibility;
                     let need_timeline = !self.has_inline_scroll_timeline;
                     let need_bidi = !self.has_bidi_content;
+                    self.has_auto_direction |= element.is_auto_directed();
                     if (need_cv || need_timeline || need_bidi)
                         && (bloom & STYLE_ATTR_BLOOM) == STYLE_ATTR_BLOOM
                         && let Some(style) = element.attr("style")
@@ -1508,6 +1514,7 @@ impl Document {
             hosts: false,
             slotted: 0,
             plain: std::cell::Cell::default(),
+            auto_rtl: None,
         };
         self.version += 1;
         let id = if let Some(index) = self.free.pop() {
@@ -1641,6 +1648,52 @@ impl Document {
         self.mark(id, part);
         if attribute == "name" {
             self.deal_out_anew(id, &[id]);
+        }
+        if attribute == "dir" {
+            self.has_auto_direction |= self.element(id).is_some_and(Element::is_auto_directed);
+            if let Some(data) = self.slots[id.index()].node.as_mut() {
+                data.auto_rtl = None;
+            }
+        }
+    }
+
+    // whether the text of an element starts out from right to left
+    pub(crate) fn text_leads_rtl(&self, id: NodeId) -> bool {
+        let texts = (self.descendants(id)).filter_map(|node| self.text(node));
+        crate::bidi::first_strong_of(texts.flat_map(str::chars)) == Some(1)
+    }
+
+    // called once text in or under the node was written: where that turns the direction dir=auto
+    // finds, the attribute says something else without having been written
+    fn follow_direction(&mut self, id: NodeId) {
+        if !self.has_auto_direction {
+            return;
+        }
+        let mut around = Some(id);
+        while let Some(node) = around {
+            if self.element(node).is_some_and(Element::is_auto_directed) {
+                let rtl = self.text_leads_rtl(node);
+                let known = self.slots[node.index()].node.as_mut();
+                if known.is_some_and(|data| data.auto_rtl.replace(rtl) != Some(rtl)) {
+                    self.mark(node, Part::Whole);
+                    self.selector_version = next_stamp();
+                    self.note_selector_change(node, Box::new(["[dir]".to_string()]));
+                }
+            }
+            around = self.parent(node);
+        }
+    }
+
+    // the same for children that came to the parent or left it
+    fn follow_direction_of(&mut self, parent: NodeId, children: &[NodeId]) {
+        let turns = |node| {
+            let mut text = self.text(node).unwrap_or_default().chars();
+            text.any(crate::bidi::turns_direction)
+        };
+        if self.has_auto_direction
+            && (children.iter()).any(|&child| turns(child) || self.descendants(child).any(turns))
+        {
+            self.follow_direction(parent);
         }
     }
 
@@ -1847,6 +1900,14 @@ impl Document {
         self.is_connected(id) && self.last_placed_around(id) <= stamp
     }
 
+    // the same of its place alone, whatever attribute of its own was written
+    pub(crate) fn keeps_its_place_since(&self, id: NodeId, stamp: u64) -> bool {
+        self.data(id).is_some_and(|data| data.came <= stamp)
+            && self
+                .composed_parent(id)
+                .is_some_and(|above| self.stands_since(above, stamp))
+    }
+
     fn append_raw(&mut self, parent: NodeId, child: NodeId) {
         let stamp = self.writing_stamp();
         if self.shadow_hosts.is_empty()
@@ -1871,6 +1932,7 @@ impl Document {
             self.slots[child.index()].sibling_index.set(index as u32);
             self.note_child_move(parent, child, index, true);
         }
+        self.follow_direction_of(parent, &[child]);
     }
 
     // called once the list has been marked as written
@@ -1961,6 +2023,7 @@ impl Document {
             self.selector_version = next_stamp();
             self.structural_stamp = self.stamp;
         }
+        self.follow_direction_of(parent, &[id]);
         Some((parent, index))
     }
 
@@ -1990,7 +2053,7 @@ impl Document {
 
     fn bump_view_transition_versions(&mut self) {
         self.version = self.version.saturating_add(1);
-        self.selector_version = self.selector_version.saturating_add(1);
+        self.selector_version = next_stamp();
         self.rules_version = self.rules_version.saturating_add(1);
         self.beside_sheets_version += 1;
     }
@@ -2556,6 +2619,7 @@ impl Document {
         self.runtime_candidates = None;
         self.has_images_or_media = true;
         self.has_select = true;
+        self.has_auto_direction = true;
         match &mut self.data_mut(id)?.kind {
             NodeKind::Element(element) => Some(element),
             _ => None,
@@ -2627,6 +2691,7 @@ impl Document {
                 _ => unreachable!("only character data has text"),
             }
             self.version += 1;
+            self.follow_direction(id);
             return true;
         }
         let length = self.node_length(id);
@@ -2658,6 +2723,7 @@ impl Document {
             _ => unreachable!("only character data has text"),
         }
         self.version += 1;
+        self.follow_direction(id);
         true
     }
 
@@ -2690,6 +2756,7 @@ impl Document {
                 _ => unreachable!("only character data has text"),
             }
             self.version += 1;
+            self.follow_direction(id);
         }
         if !self.live_ranges.0.is_empty() {
             let inserted = data.encode_utf16().count();
@@ -3018,6 +3085,12 @@ impl Document {
     }
 
     // document color-scheme hint from the first <meta name="color-scheme"> in head
+    // whether the head or anything in it was written after the stamp
+    pub(crate) fn head_written_since(&self, stamp: u64) -> bool {
+        let head = self.head().and_then(|head| self.data(head));
+        head.is_none_or(|head| head.written_within > stamp)
+    }
+
     pub(crate) fn meta_color_scheme(&self) -> Option<&str> {
         let root = self.document_element()?;
         let head = self
@@ -3373,6 +3446,11 @@ impl Document {
 
     pub fn has_shadow_roots(&self) -> bool {
         !self.shadow_roots.is_empty()
+    }
+
+    // the elements that host a shadow tree, in the tree or out of it
+    pub(crate) fn hosts(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.shadow_roots.keys().copied()
     }
 
     pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
@@ -4209,6 +4287,7 @@ impl Document {
             self.selector_version = next_stamp();
             self.structural_stamp = self.stamp;
         }
+        self.follow_direction_of(parent, &inserted);
         Ok(inserted)
     }
 
@@ -5325,6 +5404,11 @@ impl Element {
         }
     }
 
+    pub(crate) fn is_auto_directed(&self) -> bool {
+        (self.attrs.attr_bloom & DIR_ATTR_BLOOM) == DIR_ATTR_BLOOM
+            && (self.attr("dir")).is_some_and(|dir| dir.eq_ignore_ascii_case("auto"))
+    }
+
     fn is_image_or_media(&self) -> bool {
         matches!(
             self.name.as_str(),
@@ -5701,6 +5785,29 @@ mod tests {
                     .is_some_and(|element| element.name == name)
             })
             .expect("element should exist")
+    }
+
+    #[test]
+    fn a_write_after_a_view_transition_has_a_selector_version_of_its_own() {
+        for steps in 1..=4 {
+            let mut doc = Document::parse("<p>x</p>").unwrap();
+            let node = element_named(&doc, "p");
+            doc.set_attribute(node, "class", "a".into());
+            doc.start_view_transition(0);
+            if steps > 1 {
+                doc.capture_view_transition_old(Vec::new()).unwrap();
+            }
+            if steps > 2 {
+                doc.activate_view_transition(Vec::new(), 0).unwrap();
+            }
+            if steps > 3 {
+                doc.advance_view_transition(300, 0);
+            }
+            let seen = doc.selector_version();
+            doc.change_stamp();
+            doc.set_attribute(node, "class", "b".into());
+            assert_ne!(doc.selector_version(), seen, "after {steps} steps");
+        }
     }
 
     #[test]

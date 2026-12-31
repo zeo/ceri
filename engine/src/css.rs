@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
 
+mod around_hosts;
 mod kept_styles;
 mod lookup;
 mod names_above;
@@ -21,7 +22,7 @@ mod rematch;
 mod restyled;
 mod siblings;
 mod succession;
-pub(crate) use kept_styles::{KeptStyles, with_kept_styles};
+pub(crate) use kept_styles::{KeptStyles, paint_is_taken_on, with_kept_styles};
 use names_above::{AskedAbove, NamesAbove, names_above};
 use rematch::{Rematched, Subject};
 use restyled::Dropped;
@@ -3365,6 +3366,7 @@ impl Marks {
             within,
             differing(&last.active, &self.active),
             target.filter(|_| last.target != self.target).collect(),
+            Vec::new(),
         ]
     }
 }
@@ -3387,21 +3389,42 @@ fn revalidated(controls: &BTreeSet<NodeId>, document: &Document) -> BTreeSet<Nod
 // what may be valid otherwise after writes inside it: the fieldsets and forms around them, and
 // the radio buttons in those, as one that was ticked may be gone
 fn revalidated_by_writes(document: &Document, written: &crate::dom::Written) -> BTreeSet<NodeId> {
-    let is_group = |node: NodeId| {
+    let groups = around_writes(document, written, &["form", "fieldset"]);
+    let required = |&inner: &NodeId| {
         document
-            .element(node)
-            .is_some_and(|element| matches!(element.name.as_str(), "form" | "fieldset"))
+            .element(inner)
+            .is_some_and(|element| element.name == "input" && element.attr("required").is_some())
     };
+    let inner = (groups.iter()).flat_map(|&group| document.descendants(group).filter(required));
+    let inner = inner.collect::<Vec<_>>();
+    groups.into_iter().chain(inner).collect()
+}
+
+// the buttons that may submit a form by themselves otherwise after writes inside it, as the first
+// one does
+fn resubmitted_by_writes(document: &Document, written: &crate::dom::Written) -> BTreeSet<NodeId> {
+    let submits = |&inner: &NodeId| document.element(inner).is_some_and(is_submit_button);
+    let forms = around_writes(document, written, &["form"]);
+    let buttons = forms.into_iter().map(|form| document.descendants(form));
+    buttons.flat_map(|inner| inner.filter(submits)).collect()
+}
+
+// the elements of these names that were written to or hold what was
+fn around_writes(
+    document: &Document,
+    written: &crate::dom::Written,
+    names: &[&str],
+) -> BTreeSet<NodeId> {
     let mut found = BTreeSet::new();
+    let mut passed = crate::hashing::HashSet::default();
     for node in written.all().filter(|&node| document.is_connected(node)) {
-        let around = std::iter::once(node).chain(document.ancestors(node));
-        for group in around.filter(|&above| is_group(above)) {
-            if found.insert(group) {
-                found.extend(document.descendants(group).filter(|&inner| {
-                    document.element(inner).is_some_and(|element| {
-                        element.name == "input" && element.attr("required").is_some()
-                    })
-                }));
+        for around in std::iter::once(node).chain(document.ancestors(node)) {
+            if !passed.insert(around) {
+                break;
+            }
+            let element = document.element(around);
+            if element.is_some_and(|element| names.contains(&element.name.as_str())) {
+                found.insert(around);
             }
         }
     }
@@ -3415,6 +3438,8 @@ struct Matching {
     inline_style_version: u64,
     rules_version: u64,
     beside_sheets_version: u64,
+    // the color scheme the page names in its head, which its root element takes on
+    page_scheme: Option<String>,
     hovered_part: Option<(NodeId, PseudoElement)>,
     fullscreen: Option<NodeId>,
     marks: Marks,
@@ -3480,6 +3505,7 @@ impl Matching {
             ),
             (
                 self.color_scheme != other.color_scheme
+                    || self.page_scheme != other.page_scheme
                     || self.forced_colors != other.forced_colors
                     || self.reduced_motion != other.reduced_motion,
                 "preferences",
@@ -3503,9 +3529,15 @@ impl Matching {
         }
     }
 
-    fn of(document: &Document, state: &StyleState, sheet: &Stylesheet) -> Self {
+    fn of(
+        document: &Document,
+        state: &StyleState,
+        sheet: &Stylesheet,
+        page_scheme: Option<String>,
+    ) -> Self {
         Self {
             document: document.identity(),
+            page_scheme,
             selector_version: if sheet.follows_versions() {
                 document.selector_version()
             } else {
@@ -9295,6 +9327,7 @@ struct SelectorKeys {
     reads_unversioned: bool,
     unversioned_above: bool,
     asks_around_host: Around,
+    host_looks: around_hosts::Looks,
     marks: [bool; MARK_KEYS.len()],
     reach: SelectorReach,
 }
@@ -9310,6 +9343,7 @@ impl SelectorKeys {
             keys.reads_unversioned = keys.reads_unversioned || selector.reads_unversioned();
             keys.unversioned_above = keys.unversioned_above || selector.reads_unversioned_above();
             keys.asks_around_host = keys.asks_around_host.max(selector.asks_around_host());
+            keys.host_looks.note(selector);
             selector.record_marks(&mut keys.marks);
             keys.reach = keys.reach.max(selector.reach());
         }
@@ -9320,6 +9354,7 @@ impl SelectorKeys {
         for selector in scope_selectors(rules, scope_chains) {
             selector.sibling_uses_within(Some(&SiblingUse::default()), &mut keys.sibling_uses);
         }
+        keys.host_looks.finish();
         keys
     }
 }
@@ -10183,6 +10218,8 @@ struct KeyUse {
     below: HashMap<rematch::Styled, crate::hashing::HashSet<Asker>>,
     // whether it can reach anything below, as through a scope or a value that is inherited
     whole: bool,
+    // whether one asks for it of the parts that a shadow tree exposes
+    of_parts: bool,
 }
 
 // where a key is asked for, by its hash, and what that comes to once it is wanted: few keys of a
@@ -14275,6 +14312,18 @@ impl Stylesheet {
         node: NodeId,
         state: &StyleState,
     ) -> bool {
+        let boxes = [PseudoElement::Before, PseudoElement::After];
+        (boxes.into_iter()).any(|pseudo| self.may_generate(document, node, pseudo, state))
+    }
+
+    // whether a rule may give one of the two boxes content
+    fn may_generate(
+        &self,
+        document: &Document,
+        node: NodeId,
+        pseudo: PseudoElement,
+        state: &StyleState,
+    ) -> bool {
         if is_shadow_participant(document, node) {
             return true;
         }
@@ -14291,16 +14340,12 @@ impl Stylesheet {
         let elem_bloom = element.class_bloom();
         let ancestors = names_above(document, node);
         let active_flags = active_state_flags(state);
-        [PseudoElement::Before, PseudoElement::After]
-            .into_iter()
-            .any(|pseudo| {
-                self.indexes.generated_content_index.any_candidate(
-                    element,
-                    Some(pseudo),
-                    is_root,
-                    |entry| entry.passes_prefilter(elem_bloom, &ancestors, active_flags),
-                )
-            })
+        self.indexes.generated_content_index.any_candidate(
+            element,
+            Some(pseudo),
+            is_root,
+            |entry| entry.passes_prefilter(elem_bloom, &ancestors, active_flags),
+        )
     }
 
     pub(crate) fn has_auto_content_visibility(&self) -> bool {
@@ -14443,6 +14488,9 @@ impl Stylesheet {
                 (context.state.script_animations.is_empty()
                     || !context.state.script_animations.contains_key(&node))
                     && !has_node_transition(context.state, node)
+                    // the root element also takes on the color scheme that the head names
+                    && (context.document.document_element() != Some(node)
+                        || context.document.meta_color_scheme().is_none())
             });
         // one that takes after a parent in motion moves with it, which the same style under a
         // parent that only looks alike does not
@@ -15473,8 +15521,8 @@ impl Stylesheet {
             Some(_) => context.node,
             None => context
                 .document
-                .parent(context.node)
-                .filter(|&parent| context.document.element(parent).is_some())?,
+                .event_ancestors(context.node)
+                .find(|&above| context.document.is_element(above))?,
         };
         let _preserve = ColorSchemePassGuard::preserve();
         let zoom = context.parent_text.zoom;
@@ -16818,16 +16866,17 @@ impl Stylesheet {
         &self.font_faces
     }
 
-    // a head is hidden unless a rule shows it
-    pub(crate) fn hides_head(&self, document: &Document, head: NodeId, state: &StyleState) -> bool {
-        let values = self.cascaded_values(document, head, None, state);
-        let shows = |(name, (.., value)): (&String, &(Specificity, usize, String))| match &name[..]
-        {
-            "display" => value != "none",
-            "all" => true,
-            name => name.starts_with("animation"),
-        };
-        !values.iter().any(shows)
+    // whether the head is hidden, as it is unless a rule shows it, and was before what the checks
+    // found
+    pub(crate) fn hides_head(
+        &self,
+        document: &Document,
+        head: NodeId,
+        state: &StyleState,
+        found: &Restyles,
+    ) -> bool {
+        hides(&self.cascaded_values(document, head, None, state))
+            && (found.before.get(&head)).is_none_or(|before| hides(before))
     }
 
     // whether attr() gives any value something else since, for all that is known
@@ -16894,6 +16943,7 @@ impl Stylesheet {
             within,
             active,
             target,
+            _,
         ] = self.reads_marks();
         if !defined {
             marks.defined = Shared::default();
@@ -17041,7 +17091,10 @@ impl Stylesheet {
             about,
         } = asked;
         {
-            let anchors: Vec<_> = self.has_anchors()?.chain(ua.has_anchors()?).collect();
+            let anchors: Vec<_> = self
+                .has_anchors()?
+                .chain(ua.has_anchors().into_iter().flatten())
+                .collect();
             if anchors.is_empty() || written.is_empty() {
                 return Some(());
             }
@@ -17305,7 +17358,10 @@ impl Stylesheet {
     }
 
     pub(crate) fn inherits_paint_anywhere(&self) -> bool {
-        self.inherits_paint() || with_user_agent_sheet(Self::inherits_paint)
+        let shadows = self.shadow_sheets.borrow();
+        self.inherits_paint()
+            || with_user_agent_sheet(Self::inherits_paint)
+            || shadows.values().any(|sheet| sheet.inherits_paint())
     }
 
     fn inherits_paint(&self) -> bool {
@@ -17338,13 +17394,15 @@ impl Stylesheet {
         for (rule, found) in self.rules[group.rules.clone()].iter().enumerate() {
             for (index, selector) in found.selectors.iter().enumerate() {
                 let place = (rule as u32, index as u32);
+                let mut note = |key: Key<'_>| {
+                    let known = &mut places.entry(key.hash()).or_default().selectors;
+                    if known.last() != Some(&place) {
+                        known.push(place);
+                    }
+                };
                 for part in &selector.parts {
-                    compound_keys(&part.compound, &mut |key| {
-                        let known = &mut places.entry(key.hash()).or_default().selectors;
-                        if known.last() != Some(&place) {
-                            known.push(place);
-                        }
-                    });
+                    compound_keys(&part.compound, &mut note);
+                    part_keys(&part.compound, &mut note);
                 }
             }
         }
@@ -17732,7 +17790,14 @@ impl Stylesheet {
         state: &StyleState,
         pass: u64,
     ) {
-        let matching = Matching::of(document, state, self);
+        let last = cascades.matching.as_ref().filter(|last| {
+            last.document == document.identity() && !document.head_written_since(cascades.since)
+        });
+        let page_scheme = match last {
+            Some(last) => last.page_scheme.clone(),
+            None => document.meta_color_scheme().map(str::to_string),
+        };
+        let matching = Matching::of(document, state, self, page_scheme);
         if cascades.matching.is_none() && self.carry_over(cascades, dropped, document, state, pass)
         {
             cascades.matching = Some(matching.clone());
@@ -18477,6 +18542,16 @@ pub(crate) fn is_shadow_participant(document: &Document, node: NodeId) -> bool {
         && (document.shadow_root(node).is_some()
             || document.assigned_slot(node).is_some()
             || document.shadow_host(document.tree_root(node)).is_some())
+}
+
+// whether declarations leave an element that has no display of its own without a box
+fn hides(values: &Cascade) -> bool {
+    let shows = |(name, (.., value)): (&String, &(Specificity, usize, String))| match &name[..] {
+        "display" => value != "none",
+        "all" => true,
+        name => name.starts_with("animation"),
+    };
+    !values.iter().any(shows)
 }
 
 // the children of a host, with those of the hosts whose slots they are, which slots show
@@ -20199,7 +20274,7 @@ fn element_is_rtl(document: &Document, node: NodeId) -> bool {
             return false;
         }
         if dir.eq_ignore_ascii_case("auto") {
-            return crate::bidi::first_strong_direction(&document.text_content(id)) == Some(1);
+            return document.text_leads_rtl(id);
         }
     }
     false
@@ -20742,14 +20817,16 @@ const FOCUS_KEY: &str = ":focus";
 const FOCUS_WITHIN_KEY: &str = ":focus-within";
 const ACTIVE_KEY: &str = ":active";
 const TARGET_KEY: &str = ":target";
+const DEFAULT_KEY: &str = ":default";
 // stands for what no write to an element changes, as where the focus is
 const STATE_KEY: &str = ":state";
 const HOVER_KEY: &str = ":hover";
 
 // what selectors ask of the marks: whether a custom element was set up, whether a control is
 // ticked, whether it or what holds it is valid, as a required one is once ticked, what its value
-// is, whether it is on, and where the focus, the press and the address point
-const MARK_KEYS: [&str; 9] = [
+// is, whether it is on, and where the focus, the press and the address point. which button submits
+// its form is told by the writes in that alone
+const MARK_KEYS: [&str; 10] = [
     DEFINED_KEY,
     CHECKED_KEY,
     VALID_KEY,
@@ -20759,6 +20836,7 @@ const MARK_KEYS: [&str; 9] = [
     FOCUS_WITHIN_KEY,
     ACTIVE_KEY,
     TARGET_KEY,
+    DEFAULT_KEY,
 ];
 
 fn compound_keys<'a>(compound: &'a CompoundSelector, found: &mut dyn FnMut(Key<'a>)) {
@@ -20774,7 +20852,18 @@ fn compound_keys<'a>(compound: &'a CompoundSelector, found: &mut dyn FnMut(Key<'
         let (AttributeSelector::Exists(name) | AttributeSelector::Match { name, .. }) = attribute;
         found(Key::Attribute(name));
     }
-    for class in &compound.pseudo_classes {
+    class_keys(&compound.pseudo_classes, found);
+}
+
+// the same for what a compound asks of the part it names, which is not the element it matches
+fn part_keys<'a>(compound: &'a CompoundSelector, found: &mut dyn FnMut(Key<'a>)) {
+    if let Some(ShadowPseudo::Part { pseudo_classes, .. }) = &compound.shadow_pseudo {
+        class_keys(pseudo_classes, found);
+    }
+}
+
+fn class_keys<'a>(classes: &'a [PseudoClass], found: &mut dyn FnMut(Key<'a>)) {
+    for class in classes {
         match class {
             PseudoClass::Root
             | PseudoClass::Scope
@@ -20951,6 +21040,7 @@ impl Selector {
             let compound = &part.compound;
             let mut asks = false;
             compound_keys(compound, &mut |found| asks |= found.is(key));
+            part_keys(compound, &mut |found| used.of_parts |= found.is(key));
             // an argument with a combinator asks for its keys of an element above too
             if asks && compound.has_complex_argument() {
                 above.push((Asker::default(), index));
@@ -21049,7 +21139,11 @@ impl Selector {
 
     fn record_marks(&self, marks: &mut [bool; MARK_KEYS.len()]) {
         for part in &self.parts {
-            for class in &part.compound.pseudo_classes {
+            let of_part = match &part.compound.shadow_pseudo {
+                Some(ShadowPseudo::Part { pseudo_classes, .. }) => &pseudo_classes[..],
+                _ => &[],
+            };
+            for class in part.compound.pseudo_classes.iter().chain(of_part) {
                 if let Some(key) = class.mark_key()
                     && let Some(index) = MARK_KEYS.iter().position(|&mark| mark == key)
                 {
@@ -21248,6 +21342,7 @@ impl PseudoClass {
             Self::FocusWithin => Some(FOCUS_WITHIN_KEY),
             Self::Active => Some(ACTIVE_KEY),
             Self::Target => Some(TARGET_KEY),
+            Self::Default => Some(DEFAULT_KEY),
             _ => None,
         }
     }

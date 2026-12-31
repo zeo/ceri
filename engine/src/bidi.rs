@@ -90,9 +90,9 @@ fn removed_by_x9(class: BidiClass) -> bool {
 }
 
 // the first strong direction in a range, skipping isolates (P2), as a level
-fn first_strong(classes: &[BidiClass]) -> Option<u8> {
+fn first_strong(classes: impl IntoIterator<Item = BidiClass>) -> Option<u8> {
     let mut depth = 0_usize;
-    for &class in classes {
+    for class in classes {
         match class {
             Lri | Rli | Fsi => depth += 1,
             Pdi if depth > 0 => depth -= 1,
@@ -107,8 +107,16 @@ fn first_strong(classes: &[BidiClass]) -> Option<u8> {
 
 // the first strong direction in text, skipping isolates (p2), as a level
 pub(crate) fn first_strong_direction(text: &str) -> Option<u8> {
-    let classes: Vec<BidiClass> = text.chars().map(bidi_class).collect();
-    first_strong(&classes)
+    first_strong_of(text.chars())
+}
+
+pub(crate) fn first_strong_of(characters: impl Iterator<Item = char>) -> Option<u8> {
+    first_strong(characters.map(bidi_class))
+}
+
+// whether the character can have a say in the first strong direction of a text it is in
+pub(crate) fn turns_direction(character: char) -> bool {
+    matches!(bidi_class(character), L | R | AL | Pdi) || is_isolate_initiator(bidi_class(character))
 }
 
 // the paragraph's embedding level and each character's resolved level; base is the paragraph
@@ -123,7 +131,7 @@ pub(crate) fn resolve_levels_chars(characters: &[char], base: Option<u8>) -> (u8
         .iter()
         .map(|&character| bidi_class(character))
         .collect::<Vec<_>>();
-    let paragraph = base.unwrap_or_else(|| first_strong(&original).unwrap_or(0));
+    let paragraph = base.unwrap_or_else(|| first_strong(original.iter().copied()).unwrap_or(0));
     if !original
         .iter()
         .any(|class| matches!(class, R | AL | AN | Rle | Rlo | Rli | Lre | Lro | Lri | Fsi))
@@ -167,7 +175,7 @@ pub(crate) fn resolve_levels_chars(characters: &[char], base: Option<u8>) -> (u8
                     Rle | Rlo | Rli => true,
                     Fsi => {
                         let end = matching_pdi(&original, index);
-                        first_strong(&original[index + 1..end]) == Some(1)
+                        first_strong(original[index + 1..end].iter().copied()) == Some(1)
                     }
                     _ => false,
                 };
