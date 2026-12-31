@@ -403,6 +403,8 @@ pub(super) struct Regex {
     ascii_split: std::cell::OnceCell<Option<(AsciiSplit, bool)>>,
     // pre-classified ascii fast replace/search pattern
     ascii_fast: std::cell::OnceCell<Option<AsciiFast>>,
+    // whether every way through the program begins by asking for the start of the text
+    anchored: std::cell::OnceCell<bool>,
 }
 
 // the start and end of each group, group 0 first
@@ -2208,6 +2210,7 @@ impl Regex {
             ascii_units: std::cell::OnceCell::new(),
             ascii_split: std::cell::OnceCell::new(),
             ascii_fast: std::cell::OnceCell::new(),
+            anchored: std::cell::OnceCell::new(),
         };
         regex.class_ascii = regex
             .classes
@@ -2405,6 +2408,31 @@ impl Regex {
         })
     }
 
+    // a search with such a pattern need not try any place but the first
+    fn anchored(&self) -> bool {
+        *self.anchored.get_or_init(|| {
+            let mut seen = Vec::new();
+            let mut waiting = vec![0];
+            while let Some(pc) = waiting.pop() {
+                if seen.contains(&pc) {
+                    continue;
+                }
+                if seen.len() == 64 {
+                    return false;
+                }
+                seen.push(pc);
+                match self.program[pc] {
+                    Inst::Start(false) => {}
+                    Inst::Save(_) | Inst::Clear(..) | Inst::Mark(_) => waiting.push(pc + 1),
+                    Inst::Split(first, second) => waiting.extend([first, second]),
+                    Inst::Jump(target) => waiting.push(target),
+                    _ => return false,
+                }
+            }
+            true
+        })
+    }
+
     // follows every way through the program from a step to the next character it reads
     fn lead(&self, from: usize) -> Lead {
         let mut lead = Lead::default();
@@ -2475,6 +2503,7 @@ impl Regex {
         let mut position = start;
         let mut state = take_scratch_state(self.groups * 2, self.marks);
         let lead = self.leads().first().map_or(Lead::ANY, |[lead, _]| *lead);
+        let sticky = sticky || self.anchored();
         let result = (|| {
             while position <= subject.len() {
                 if lead.allows(subject.get(position))
@@ -3468,6 +3497,26 @@ pub(super) struct RegExpData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patterns_bound_to_the_start_are_tried_nowhere_else() {
+        for (pattern, flags, bound) in [
+            ("^a", "", true),
+            ("(^a|(?:^b)c)", "", true),
+            ("(?:^)+x", "", true),
+            ("^a", "m", false),
+            ("^a|b", "", false),
+            ("(?:^a)?", "", false),
+            ("a^", "", false),
+            ("(?=^a)", "", false),
+        ] {
+            let regex = Regex::new(pattern, Flags::parse(flags).unwrap()).unwrap();
+            assert_eq!(regex.anchored(), bound, "/{pattern}/{flags}");
+        }
+        assert_eq!(first("^b", "", "ab"), None);
+        assert_eq!(first("^b", "m", "a\nb"), Some(vec![Some("b".into())]));
+        assert_eq!(first("^(a|b)", "", "b"), Some(vec![Some("b".into()); 2]));
+    }
 
     fn first(pattern: &str, flags: &str, subject: &str) -> Option<Vec<Option<String>>> {
         let regex = Regex::new(pattern, Flags::parse(flags).unwrap()).unwrap();
