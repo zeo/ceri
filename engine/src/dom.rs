@@ -5216,7 +5216,7 @@ impl Element {
             "canvas" => Some(2),
             "video" => Some(3),
             "img" => Some(4),
-            "image" if self.namespace == Namespace::Svg => Some(4),
+            "image" | "use" if self.namespace == Namespace::Svg => Some(4),
             "frame" | "iframe" if self.namespace == Namespace::Html => Some(5),
             _ => None,
         }
@@ -5225,7 +5225,7 @@ impl Element {
     fn is_image_or_media(&self) -> bool {
         matches!(
             self.name.as_str(),
-            "img" | "image" | "audio" | "video" | "track"
+            "img" | "image" | "use" | "audio" | "video" | "track"
         )
     }
 

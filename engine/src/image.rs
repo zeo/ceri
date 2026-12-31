@@ -64,7 +64,42 @@ pub(crate) struct Vector {
     natural: Natural,
 }
 
+// an svg file read once for all the elements that draw parts of it again
+pub(crate) struct Drawing {
+    pub(crate) document: Box<Document>,
+    pub(crate) root: crate::dom::NodeId,
+    pub(crate) stylesheet: Box<crate::css::Stylesheet>,
+}
+
+thread_local! {
+    static DRAWINGS: std::cell::RefCell<Vec<(std::sync::Weak<Vector>, Rc<Drawing>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl Vector {
+    pub(crate) fn drawing(self: &Arc<Self>) -> Option<Rc<Drawing>> {
+        let kept = DRAWINGS.with_borrow(|drawings| {
+            drawings
+                .iter()
+                .find(|(of, _)| std::ptr::eq(of.as_ptr(), Arc::as_ptr(self)))
+                .map(|(_, drawing)| drawing.clone())
+        });
+        kept.or_else(|| {
+            let (document, root) = svg_document(&self.source).ok()?;
+            let stylesheet = svg_stylesheet(&document, root).ok()?;
+            let drawing = Rc::new(Drawing {
+                document,
+                root,
+                stylesheet,
+            });
+            DRAWINGS.with_borrow_mut(|drawings| {
+                drawings.retain(|(of, _)| of.strong_count() > 0);
+                drawings.push((Arc::downgrade(self), drawing.clone()));
+            });
+            Some(drawing)
+        })
+    }
+
     // what the svg draws in a viewport of this size, and nothing outside it
     pub(crate) fn scene(&self, (width, height): (f32, f32)) -> Option<crate::svg::Scene> {
         let (document, root) = svg_document(&self.source).ok()?;

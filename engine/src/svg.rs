@@ -2886,6 +2886,27 @@ pub(crate) type ForeignLayout<'a> =
 
 pub(crate) type Pictures<'a> = &'a dyn Fn(NodeId) -> Option<Picture>;
 
+// what a use element draws again: something of its own document, or of the file it names
+pub(crate) trait Reuse {
+    // hands over the document, the target or the root of the file, and the styles there as the
+    // use element passes its own down. false when they are no other than where the target stands,
+    // or there is no file
+    fn draw(
+        &self,
+        node: NodeId,
+        target: Option<NodeId>,
+        draw: &mut dyn FnMut(&Document, NodeId, StyleOfRc<'_>, &dyn Reuse),
+    ) -> bool;
+}
+
+// what a drawing takes from outside itself
+pub(crate) struct Sources<'a> {
+    pub(crate) foreign_layout: Option<ForeignLayout<'a>>,
+    pub(crate) pictures: Pictures<'a>,
+    // none in an image, which reads no other file
+    pub(crate) reuse: Option<&'a dyn Reuse>,
+}
+
 #[derive(Clone, Copy)]
 struct Frame {
     transform: Affine,
@@ -2899,6 +2920,7 @@ struct Walk<'a> {
     style_of: StyleOfRc<'a>,
     foreign_layout: Option<ForeignLayout<'a>>,
     pictures: Pictures<'a>,
+    reuse: Option<&'a dyn Reuse>,
     budget: usize,
     // use targets being expanded, so a reference back into itself stops
     using: Vec<NodeId>,
@@ -3033,8 +3055,11 @@ pub(crate) fn build(
         (style, &root_text, root_style.1),
         viewport,
         &adapter,
-        None,
-        &|node| own_picture(document, node),
+        Sources {
+            foreign_layout: None,
+            pictures: &|node| own_picture(document, node),
+            reuse: None,
+        },
     );
     // an image has no box of its own to fade or fill: its root fades what it draws, and gives
     // its background to the whole canvas
@@ -3062,8 +3087,7 @@ pub(crate) fn build_with_foreign(
     root_style: (&Style, &SharedText, f32),
     viewport: (f32, f32, f32, f32),
     style_of: StyleOfRc<'_>,
-    foreign_layout: Option<ForeignLayout<'_>>,
-    pictures: Pictures<'_>,
+    sources: Sources<'_>,
 ) -> Scene {
     let mut items = Vec::new();
     let mut extents = Vec::new();
@@ -3088,8 +3112,9 @@ pub(crate) fn build_with_foreign(
         let mut walk = Walk {
             document,
             style_of,
-            foreign_layout,
-            pictures,
+            foreign_layout: sources.foreign_layout,
+            pictures: sources.pictures,
+            reuse: sources.reuse,
             budget: MAX_SCENE_ELEMENTS,
             using: Vec::new(),
             patterns: Vec::new(),
@@ -3326,7 +3351,7 @@ fn render(
             let child_text = parent.1.child(&style);
             let extent = render_use(
                 walk,
-                element,
+                (node, element),
                 (&style, &child_text, font_size),
                 frame,
                 target,
@@ -4593,19 +4618,97 @@ pub(crate) fn note_reference_read() {
     REFERENCE_READS.with(|reads| reads.set(reads.get() + 1));
 }
 
+// the address of the file a use element draws from, and what in it, for one that names another
+// file than its own
+pub(crate) fn reused_file(element: &Element) -> Option<(&str, Option<&str>)> {
+    if element.name != "use" || element.namespace != Namespace::Svg {
+        return None;
+    }
+    let reference = href(element)?.trim();
+    let (file, id) = match reference.split_once('#') {
+        Some((file, id)) => (file, Some(id)),
+        None => (reference, None),
+    };
+    (!file.is_empty()).then_some((file, id))
+}
+
 fn render_use(
     walk: &mut Walk<'_>,
+    (node, element): (NodeId, &Element),
+    style: (&Style, &SharedText, f32),
+    frame: Frame,
+    items: &mut Vec<Item>,
+) -> Option<Extent> {
+    let file = reused_file(element);
+    let target = if file.is_some() {
+        None
+    } else {
+        note_reference_read();
+        let id = href(element)?.trim().strip_prefix('#')?;
+        Some(walk.document.find_element_by_id(id)?)
+    };
+    let reuse = walk.reuse;
+    let mut extent = None;
+    let mut draw = |document: &Document, root, style_of: StyleOfRc<'_>, nested: &dyn Reuse| {
+        let from = match file {
+            Some((_, Some(id))) => document.find_element_by_id(id),
+            _ => Some(root),
+        };
+        let Some(from) = from else {
+            return;
+        };
+        let held = |node| own_picture(document, node);
+        let own = file.is_none();
+        let mut inner = Walk {
+            document,
+            style_of,
+            foreign_layout: walk.foreign_layout.filter(|_| own),
+            pictures: if own { walk.pictures } else { &held },
+            reuse: Some(nested),
+            budget: walk.budget,
+            using: Vec::new(),
+            patterns: Vec::new(),
+            markers: Vec::new(),
+            extents: Vec::new(),
+            frames: Vec::new(),
+            outlines: Vec::new(),
+            characters: Vec::new(),
+            foreign_objects: Vec::new(),
+            hits: Vec::new(),
+            use_owner: walk.use_owner,
+            measuring: None,
+            boxes: Default::default(),
+        };
+        if own {
+            inner.using.append(&mut walk.using);
+            inner.patterns.append(&mut walk.patterns);
+            inner.markers.append(&mut walk.markers);
+        }
+        extent = render_copy(&mut inner, element, from, style, frame, items);
+        if own {
+            walk.using = inner.using;
+            walk.patterns = inner.patterns;
+            walk.markers = inner.markers;
+        }
+        walk.budget = inner.budget;
+        walk.outlines.append(&mut inner.outlines);
+        walk.hits.append(&mut inner.hits);
+    };
+    if reuse.is_some_and(|reuse| reuse.draw(node, target, &mut draw)) {
+        return extent;
+    }
+    render_copy(walk, element, target?, style, frame, items)
+}
+
+fn render_copy(
+    walk: &mut Walk<'_>,
     element: &Element,
+    target: NodeId,
     style: (&Style, &SharedText, f32),
     frame: Frame,
     items: &mut Vec<Item>,
 ) -> Option<Extent> {
     let document = walk.document;
-    note_reference_read();
-    let target = svg_attr(element, "href")
-        .or_else(|| svg_attr(element, "xlink:href"))
-        .and_then(|href| href.trim().strip_prefix('#'))
-        .and_then(|id| document.find_element_by_id(id))?;
     if walk.using.contains(&target) {
         return None;
     }
@@ -5719,6 +5822,7 @@ pub(crate) fn build_html_mask(
         style_of,
         foreign_layout: None,
         pictures,
+        reuse: None,
         budget: MAX_SCENE_ELEMENTS,
         using: vec![mask_node],
         patterns: Vec::new(),

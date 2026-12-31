@@ -13783,6 +13783,36 @@ impl Stylesheet {
         self.populate_custom_properties_from(document, state, PopulatedCustom::default(), None)
     }
 
+    // the custom properties of the page with an element, and what it holds, taking them from
+    // somewhere else than where it stands
+    pub(crate) fn custom_properties_of_copy(
+        &self,
+        document: &Document,
+        target: NodeId,
+        inherited: &CustomMap,
+        state: &StyleState,
+    ) -> HashMap<NodeId, CustomMap> {
+        let mut maps = HashMap::clone(&state.custom_properties);
+        let mut waiting = vec![(target, inherited.clone())];
+        while let Some((node, inherited)) = waiting.pop() {
+            let own = document
+                .element(node)
+                .filter(|element| self.may_declare_custom_property(document, node, element, state))
+                .and_then(|_| {
+                    let cascaded = self.cascaded_values(document, node, None, state);
+                    custom_map(&inherited, &declared_custom_properties(Some(&cascaded)))
+                });
+            maps.remove(&node);
+            let properties = own.clone().unwrap_or(inherited);
+            if own.is_some() || node == target {
+                maps.insert(node, properties.clone());
+            }
+            let children = document.element_children(node);
+            waiting.extend(children.map(|child| (child, properties.clone())));
+        }
+        maps
+    }
+
     // works out again only what a write reached, and takes the rest from the last pass
     fn populate_custom_properties_within(
         &self,

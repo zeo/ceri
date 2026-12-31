@@ -40562,6 +40562,91 @@ thread_local! {
         });
 }
 
+// what a use element draws inherits from that element, custom properties too, and is styled by the
+// rules of the file it is from
+struct Reused<'a> {
+    document: &'a Document,
+    stylesheet: &'a Stylesheet,
+    style_state: &'a StyleState,
+}
+
+impl crate::svg::Reuse for Reused<'_> {
+    fn draw(
+        &self,
+        node: NodeId,
+        target: Option<NodeId>,
+        draw: &mut dyn FnMut(&Document, NodeId, crate::svg::StyleOfRc<'_>, &dyn crate::svg::Reuse),
+    ) -> bool {
+        let Self {
+            document,
+            stylesheet,
+            style_state,
+        } = *self;
+        let custom = crate::css::inherited_custom_map(style_state, document, node);
+        let drawing;
+        let (document, stylesheet, root, state) = match target {
+            Some(target) => {
+                let there = (document.parent(target)).and_then(|above| {
+                    crate::css::inherited_custom_map(style_state, document, above)
+                });
+                if custom == there {
+                    return false;
+                }
+                let mut state = style_state.clone();
+                let custom = custom.cloned().unwrap_or_default();
+                state.custom_properties = Shared::from_value(stylesheet.custom_properties_of_copy(
+                    document,
+                    target,
+                    &custom,
+                    style_state,
+                ));
+                (document, stylesheet, target, state)
+            }
+            None => {
+                let Some(found) = (style_state.pictures.get(&node))
+                    .and_then(|picture| picture.0.vector.as_ref()?.drawing())
+                else {
+                    return false;
+                };
+                drawing = found;
+                let mut state = StyleState {
+                    viewport_width: style_state.viewport_width,
+                    viewport_height: style_state.viewport_height,
+                    color_scheme: style_state.color_scheme,
+                    ..StyleState::default()
+                };
+                if let Some(custom) = custom {
+                    state.custom_properties =
+                        Shared::from_value(HashMap::from_iter([(drawing.root, custom.clone())]));
+                }
+                (
+                    &*drawing.document,
+                    &*drawing.stylesheet,
+                    drawing.root,
+                    state,
+                )
+            }
+        };
+        let style_of = |child, parent: &Style, parent_text: &SharedText, parent_font_size| {
+            stylesheet.child_style_rc(
+                document,
+                child,
+                parent,
+                parent_text,
+                parent_font_size,
+                &state,
+            )
+        };
+        let nested = Reused {
+            document,
+            stylesheet,
+            style_state: &state,
+        };
+        draw(document, root, &style_of, &nested);
+        true
+    }
+}
+
 fn build_svg_scene_cached(
     document: &Document,
     node: NodeId,
@@ -40595,15 +40680,19 @@ fn build_svg_scene_cached(
             )
         };
     let pictures = |node| style_state.pictures.get(&node).cloned();
+    let reused = Reused {
+        document,
+        stylesheet,
+        style_state,
+    };
+    let sources = crate::svg::Sources {
+        foreign_layout: Some(&foreign_layout),
+        pictures: &pictures,
+        reuse: Some(&reused),
+    };
     if !Stylesheet::in_style_pass() {
         return Rc::new(crate::svg::build_with_foreign(
-            document,
-            node,
-            root_style,
-            viewport,
-            &style_of,
-            Some(&foreign_layout),
-            &pictures,
+            document, node, root_style, viewport, &style_of, sources,
         ));
     }
     const MAX_SVG_CACHE: usize = 512;
@@ -40648,13 +40737,7 @@ fn build_svg_scene_cached(
     // whatever moves in it, drawing it again is all that takes
     let around = crate::css::push_motion();
     let scene = Rc::new(crate::svg::build_with_foreign(
-        document,
-        node,
-        root_style,
-        viewport,
-        &style_of,
-        Some(&foreign_layout),
-        &pictures,
+        document, node, root_style, viewport, &style_of, sources,
     ));
     crate::css::note_moving_scene(node, around);
     let had_ref_reads = crate::svg::reference_reads() != reads_before;

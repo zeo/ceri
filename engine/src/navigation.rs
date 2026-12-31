@@ -7508,7 +7508,7 @@ impl Browser {
                         let policy = crate::script::asked_policy(&document, node);
                         self.image_under(page, &base, policies, source, policy)?
                     });
-                    if crate::script::is_drawn_image(&document, node) {
+                    if crate::script::is_svg_picture(&document, node) {
                         if let Some(image) = image {
                             pictures.insert(node, crate::image::Picture(image));
                         }
@@ -24476,6 +24476,72 @@ b</code></pre>
             bottom.2 == 255 && (126..=129).contains(&bottom.0),
             "{bottom:?}"
         );
+    }
+
+    #[test]
+    fn a_use_draws_what_another_file_of_its_origin_holds() {
+        const SPRITE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0">
+            <style>.dim{fill:#00f}</style>
+            <linearGradient id="lime"><stop stop-color="#0f0"/></linearGradient>
+            <symbol id="own" viewBox="0 0 10 10"><rect width="10" height="10"/></symbol>
+            <symbol id="dim" viewBox="0 0 10 10"><rect class="dim" width="10" height="10"/></symbol>
+            <symbol id="set" viewBox="0 0 10 10"><rect width="10" height="10" fill="var(--set)"/></symbol>
+            <g id="far"><rect width="20" height="20" fill="url(#lime)"/></g></svg>"##;
+        let source = r##"<style>*{margin:0}svg{display:block;width:20px;height:20px;fill:currentColor}
+            body{color:#f00;--set:#ff0}</style>
+            <svg><use href="/parts.svg#own"/></svg><svg><use xlink:href="parts.svg?2#dim"/></svg>
+            <svg><use href="/parts.svg#far"/></svg><svg><use href="/parts.svg#set"/></svg>
+            <svg><use href="/parts.svg#none"/></svg><svg><use id=away href="https://else.test/parts.svg#own"/></svg>
+            <svg><use id=late href="#here"/><symbol id=here><rect width=20 height=20 fill="#0ff"/></symbol></svg>"##;
+        let mut resources = image_bundle(source);
+        resources
+            .insert("/parts.svg", "image/svg+xml", SPRITE)
+            .expect("the parts should be accepted");
+        let mut browser = Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let viewport = Size {
+            width: 40.0,
+            height: 140.0,
+        };
+        let shown = |browser: &mut Browser| {
+            browser.advance_time(50).expect("time should pass");
+            let canvas = browser.paint(viewport).expect("page should paint");
+            (0..7)
+                .map(|row| pixel_at(&canvas, 10, 10 + 20 * row))
+                .map(|[red, green, blue, _]| [red, green, blue])
+                .collect::<Vec<_>>()
+        };
+        const WHITE: [u8; 3] = [255; 3];
+        let (red, blue, lime) = ([255, 0, 0], [0, 0, 255], [0, 255, 0]);
+        let (yellow, aqua) = ([255, 255, 0], [0, 255, 255]);
+        assert_eq!(
+            shown(&mut browser),
+            [red, blue, lime, yellow, WHITE, WHITE, aqua]
+        );
+        browser
+            .evaluate_script("late.setAttribute('href', '/parts.svg#dim')")
+            .expect("script should run");
+        assert_eq!(shown(&mut browser)[6], blue);
+        browser
+            .evaluate_script("late.setAttribute('href', '#here')")
+            .expect("script should run");
+        assert_eq!(shown(&mut browser)[6], aqua);
+    }
+
+    #[test]
+    fn a_copy_takes_its_custom_properties_from_its_use() {
+        let source = r##"<style>*{margin:0}svg{display:block}:root{--b:#00f}.lime{--c:#0f0}</style>
+            <svg width=0 height=0 style="--c:#000"><symbol id=two><use href="#one"/></symbol>
+            <symbol id=one><rect width=20 height=10 fill="var(--c)"/><g style="--d:var(--c)">
+            <rect y=10 width=20 height=10 fill="var(--d)"/></g><rect y=20 width=20 height=10 fill="var(--b)"/></symbol></svg>
+            <svg width=20 height=30 style="--c:#f00"><use href="#one"/></svg>
+            <svg width=20 height=30><use class=lime href="#two"/></svg>"##;
+        let (_, _, canvas) = image_page(source, 20.0, 60.0);
+        let shown = [5, 15, 25, 35, 45, 55].map(|y| pixel_at(&canvas, 10, y));
+        let (red, lime, blue) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]);
+        assert_eq!(shown, [red, red, blue, lime, lime, blue]);
     }
 
     #[test]

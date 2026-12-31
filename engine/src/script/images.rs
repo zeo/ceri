@@ -290,7 +290,7 @@ impl ScriptRuntime {
 
     // runs when src is set, even to the value it had, or removed
     pub(super) fn update_image(&mut self, node: NodeId) {
-        if !is_image(&self.document.borrow(), node) {
+        if !is_image(&self.document.borrow(), node) && !self.image_loads.contains_key(&node) {
             return;
         }
         let chosen = self.select_image_source(node);
@@ -485,7 +485,7 @@ impl ScriptRuntime {
     }
 
     fn note_image(&self, node: NodeId, image: &Arc<Image>, density: f32) {
-        if !is_drawn_image(&self.document.borrow(), node) {
+        if !is_svg_picture(&self.document.borrow(), node) {
             self.note_natural_size(node, image.natural(density));
         } else if let Some(inputs) = &self.layout_inputs {
             let mut inputs = inputs.borrow_mut();
@@ -495,7 +495,7 @@ impl ScriptRuntime {
     }
 
     fn note_missing_image(&self, node: NodeId) {
-        if is_drawn_image(&self.document.borrow(), node) {
+        if is_svg_picture(&self.document.borrow(), node) {
             if let Some(inputs) = &self.layout_inputs {
                 let mut inputs = inputs.borrow_mut();
                 inputs.extras.pictures.make_mut().remove(&node);
@@ -536,7 +536,7 @@ impl ScriptRuntime {
             .iter()
             .filter_map(|&node| {
                 let load = self.image_loads.get(&node)?;
-                if load.natural.is_none() || !is_drawn_image(&document, node) {
+                if load.natural.is_none() || !is_svg_picture(&document, node) {
                     return None;
                 }
                 let image = decoded.get(load.url.as_ref()?)?.clone()?;
@@ -980,7 +980,13 @@ impl ScriptRuntime {
     // and the density it is drawn at
     pub(crate) fn select_image_source(&self, node: NodeId) -> Option<(String, f32)> {
         let document = self.document.borrow();
-        if is_drawn_image(&document, node) {
+        if let Some((file, _)) = document.element(node).and_then(crate::svg::reused_file) {
+            // only a file of the page's own origin is drawn from
+            let address = self.node_base(node)?.resolve(file).ok()?;
+            let (page, _) = self.client(self.frame_around(node));
+            return (address.origin() == page.origin()).then(|| (file.to_string(), 1.0));
+        }
+        if is_svg_picture(&document, node) {
             return image_reference(&document, node).map(|(href, _)| (href.to_string(), 1.0));
         }
         let parent = document
@@ -1144,7 +1150,7 @@ impl ScriptRuntime {
             return;
         }
         if matches!(name, "href" | "xlink:href") {
-            if is_drawn_image(&self.document.borrow(), node) {
+            if is_image(&self.document.borrow(), node) || self.image_loads.contains_key(&node) {
                 self.update_image(node);
             }
             return;
@@ -1184,10 +1190,19 @@ pub(crate) fn is_drawn_image(document: &Document, node: NodeId) -> bool {
         .is_some_and(|element| element.name == "image" && element.namespace == Namespace::Svg)
 }
 
+// what draws a picture inside an svg: an image, or a use of something in another file
+pub(crate) fn is_svg_picture(document: &Document, node: NodeId) -> bool {
+    is_drawn_image(document, node)
+        || document
+            .element(node)
+            .is_some_and(|element| element.name == "use" && element.namespace == Namespace::Svg)
+}
+
 // the picture an element names itself, before anything is chosen for it
 pub(crate) fn image_reference(document: &Document, node: NodeId) -> Option<(&str, f32)> {
     let element = document.element(node)?;
     let reference = match element.namespace {
+        Namespace::Svg if element.name == "use" => None,
         Namespace::Svg => crate::svg::href(element),
         _ => element.attr("src"),
     };
@@ -1208,7 +1223,11 @@ fn is_html(document: &Document, node: NodeId, name: &str) -> bool {
 }
 
 fn is_image(document: &Document, node: NodeId) -> bool {
-    is_html(document, node, "img") || is_drawn_image(document, node)
+    is_html(document, node, "img")
+        || is_drawn_image(document, node)
+        || document
+            .element(node)
+            .is_some_and(|element| crate::svg::reused_file(element).is_some())
 }
 
 #[cfg(test)]
