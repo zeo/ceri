@@ -7068,7 +7068,7 @@ mod tests {
         "#).unwrap();
         assert_eq!(
             result,
-            "safe flow-start|end safe flow-end|flow-end start|safe flow-start|safe flow-start|end|safe flow-end|flow-end|start"
+            "safe flow-start|end safe flex-end|flex-end start|safe flow-start|safe flow-start|end|safe flex-end|flex-end|start"
         );
     }
 

@@ -13954,7 +13954,7 @@ impl Stylesheet {
                     node,
                     &initial_map,
                     &regs,
-                    16.0,
+                    None,
                     true,
                     state,
                     shadows,
@@ -13989,7 +13989,7 @@ impl Stylesheet {
         node: NodeId,
         inherited: &CustomMap,
         regs: &BTreeMap<&str, &PropertyRegistration>,
-        parent_font_size: f32,
+        above: Option<&FontAbove<'_>>,
         is_top: bool,
         state: &StyleState,
         shadows: bool,
@@ -14009,42 +14009,56 @@ impl Stylesheet {
             let memo_live = STYLE_MEMO.with(|memo| memo.borrow().is_some());
             self.cascaded_values_with_memo(document, node, None, state, memo_live, Some(inherited))
         });
+        let font_size_raw = cascaded
+            .as_deref()
+            .and_then(|cascaded| cascaded.get("font-size").or_else(|| cascaded.get("font")))
+            .map(|(_, _, raw)| raw.as_str());
+        let declared_custom = declared_custom_properties(cascaded.as_deref());
+        let font_size = cascaded
+            .as_deref()
+            .filter(|_| {
+                declared_custom.iter().any(|&(property, raw)| {
+                    regs.get(property).is_some_and(|registered| {
+                        registered.syntax != PropertySyntax::Universal && may_count_in_font(raw)
+                    })
+                })
+            })
+            .map(|cascaded| {
+                let over = staged_properties(inherited, regs, font_size_raw, &declared_custom);
+                let properties = CustomPropsRef::Overlay {
+                    base: inherited,
+                    over: &over,
+                };
+                let parent = self.inherited_font(document, state, above);
+                self.font_under(document, node, state, parent, cascaded, properties)
+                    .1
+            });
         if container_queries_asked() != asked || check && self.kept_cascade_asked_container(node) {
             custom.sized_by_containers.insert(node);
         }
-        let font_size_raw = cascaded
-            .as_deref()
-            .and_then(|cascaded| cascaded.get("font-size"))
-            .map(|(_, _, raw)| raw.as_str());
-        let declared_custom = declared_custom_properties(cascaded.as_deref());
-        let make = || {
+        // a declared registered value is checked against the font size and the viewport, so
+        // only an element declaring none shares
+        let sized = declared_custom
+            .iter()
+            .any(|&(property, _)| regs.contains_key(property))
+            .then(|| SizedBy::new(font_size_raw, font_size));
+        let own = kept_custom_map(inherited, &declared_custom, is_top, sized, || {
             registered_custom_map(
                 inherited,
                 regs,
-                parent_font_size,
+                font_size.unwrap_or(16.0),
                 is_top,
                 font_size_raw,
                 &declared_custom,
             )
-        };
-        // a declared registered value is checked against the font size and the viewport, so
-        // only an element declaring none shares, and its font size reads the map it ends with
-        let shares = !declared_custom
-            .iter()
-            .any(|&(property, _)| regs.contains_key(property));
-        let (own, font_size) = if shares {
-            let (own, _) = kept_custom_map(inherited, &declared_custom, is_top, None, make);
-            let font_size = custom_font_size(
-                font_size_raw,
-                CustomPropsRef::Props(own.as_deref().unwrap_or(inherited)),
-                parent_font_size,
-            );
-            (own, font_size)
-        } else {
-            let sized = SizedBy::new(font_size_raw, parent_font_size);
-            kept_custom_map(inherited, &declared_custom, is_top, Some(sized), make)
-        };
+        });
         let properties = own.as_ref().unwrap_or(inherited);
+        let above = FontAbove {
+            node,
+            properties,
+            above,
+            font: std::cell::OnceCell::new(),
+        };
         let _populating = self
             .has_style_container_queries
             .then(|| PopulatingAncestorGuard::push(node, properties.clone()));
@@ -14055,13 +14069,110 @@ impl Stylesheet {
         };
         for &child in children.iter().filter(|&&id| document.is_element(id)) {
             self.populate_element_custom_properties_registered(
-                document, child, properties, regs, font_size, false, state, shadows, within, custom,
+                document,
+                child,
+                properties,
+                regs,
+                Some(&above),
+                false,
+                state,
+                shadows,
+                within,
+                custom,
             );
         }
         drop(_populating);
         if let Some(own) = own {
             custom.maps.insert(node, own);
         }
+    }
+
+    // the font an element's children inherit, and its size in pixels
+    fn inherited_font(
+        &self,
+        document: &Document,
+        state: &StyleState,
+        above: Option<&FontAbove<'_>>,
+    ) -> (SharedText, f32) {
+        let Some(above) = above else {
+            return (SharedText::default(), 16.0);
+        };
+        above
+            .font
+            .get_or_init(|| {
+                let memo_live = STYLE_MEMO.with(|memo| memo.borrow().is_some());
+                let cascaded = self.cascaded_values_with_memo(
+                    document,
+                    above.node,
+                    None,
+                    state,
+                    memo_live,
+                    Some(above.properties),
+                );
+                let parent = self.inherited_font(document, state, above.above);
+                let properties = CustomPropsRef::Props(above.properties);
+                self.font_under(document, above.node, state, parent, &cascaded, properties)
+            })
+            .clone()
+    }
+
+    // an element's font and its size in pixels under the font of its parent
+    fn font_under(
+        &self,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+        (parent_text, parent_font_size): (SharedText, f32),
+        cascaded: &Cascade,
+        properties: CustomPropsRef<'_>,
+    ) -> (SharedText, f32) {
+        let context = StyleContext {
+            document,
+            node,
+            pseudo: None,
+            parent_font_size,
+            parent_color: Color::BLACK,
+            parent_weight: FontWeight::NORMAL,
+            parent_text,
+            state,
+        };
+        let name = document
+            .element(node)
+            .map_or("", |element| element.name.as_str());
+        let mut style = Style::default_for(
+            name,
+            parent_font_size,
+            context.parent_color,
+            context.parent_weight,
+            *context.parent_text,
+        );
+        let mut fonts = cascaded
+            .iter()
+            .map(|(property, (rank, order, value))| (*rank, *order, property.as_str(), value))
+            .filter(|(.., property, _)| {
+                matches!(*property, "all" | "font" | "font-family" | "font-size")
+            })
+            .collect::<Vec<_>>();
+        fonts.sort_unstable_by_key(|&(rank, order, ..)| (rank, order));
+        for (.., property, value) in fonts {
+            let Some(value) = resolve_custom_value(value, properties) else {
+                continue;
+            };
+            // of what all resets only the font counts here
+            let property = if property == "all" { "font" } else { property };
+            if let Some(keyword) = css_wide_keyword(&value) {
+                self.apply_css_wide_keyword(&mut style, name, false, &context, property, keyword);
+            } else {
+                apply_declaration(&mut style, property, &value);
+            }
+        }
+        settle_font_size(&mut style, parent_font_size, &context.parent_text);
+        let size = style
+            .font_size
+            .resolve(parent_font_size, parent_font_size)
+            .unwrap_or(parent_font_size)
+            .max(0.0);
+        (context.parent_text.child_uncached(&style), size)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -14096,9 +14207,8 @@ impl Stylesheet {
             None
         } else {
             kept_custom_map(inherited, &declared_custom, false, None, || {
-                (custom_map(inherited, &declared_custom), 0.0)
+                custom_map(inherited, &declared_custom)
             })
-            .0
         };
         let properties = own.as_ref().unwrap_or(inherited);
         let _populating = self
@@ -36098,34 +36208,14 @@ struct InheritedCustomCache {
 fn registered_custom_map(
     inherited: &CustomMap,
     regs: &BTreeMap<&str, &PropertyRegistration>,
-    parent_font_size: f32,
+    font_size: f32,
     is_top: bool,
     font_size_raw: Option<&str>,
     declared_custom: &[(&str, &str)],
-) -> (Option<CustomMap>, f32) {
-    let mut resets: Vec<(&str, Option<&str>)> = Vec::new();
-    // reset non-inherited registered properties to their initial value unless parent already matches
-    for (&name, &reg) in regs {
-        if reg.inherits {
-            continue;
-        }
-        let parent_val = inherited.get(name);
-        let init_val = reg.initial_value.as_deref();
-        if parent_val != init_val {
-            resets.push((name, init_val));
-        }
-    }
+) -> Option<CustomMap> {
+    let resets = reset_properties(inherited, regs);
     if declared_custom.is_empty() {
-        let props = if resets.is_empty() {
-            CustomPropsRef::Props(inherited)
-        } else {
-            CustomPropsRef::Overlay {
-                base: inherited,
-                over: &resets,
-            }
-        };
-        let font_size = custom_font_size(font_size_raw, props, parent_font_size);
-        let own = if !resets.is_empty() {
+        return if !resets.is_empty() {
             CustomProps::layer(
                 inherited,
                 resets
@@ -36138,57 +36228,11 @@ fn registered_custom_map(
         } else {
             None
         };
-        return (own, font_size);
     }
-    let fallback_for = |prop: &str| -> Option<String> {
-        if let Some(&reg) = regs.get(prop) {
-            if reg.inherits {
-                inherited
-                    .get(prop)
-                    .map(str::to_string)
-                    .or_else(|| reg.initial_value.clone())
-            } else {
-                reg.initial_value.clone()
-            }
-        } else {
-            inherited.get(prop).map(str::to_string)
-        }
-    };
-    // what a declaration leaves a property at before a registered one is checked
-    fn declared_value_ref<'a>(
-        inherited: &'a CustomProps,
-        regs: &'a BTreeMap<&str, &PropertyRegistration>,
-        prop: &str,
-        raw: &'a str,
-    ) -> Option<&'a str> {
-        let keyword = raw.trim();
-        if keyword.eq_ignore_ascii_case("initial") {
-            regs.get(prop).and_then(|reg| reg.initial_value.as_deref())
-        } else if keyword.eq_ignore_ascii_case("inherit") {
-            inherited.get(prop)
-        } else if keyword.eq_ignore_ascii_case("unset") {
-            if let Some(&reg) = regs.get(prop) {
-                if reg.inherits {
-                    inherited.get(prop).or(reg.initial_value.as_deref())
-                } else {
-                    reg.initial_value.as_deref()
-                }
-            } else {
-                inherited.get(prop)
-            }
-        } else {
-            Some(raw)
-        }
-    }
+    let fallback_for =
+        |prop: &str| fallback_property(inherited, regs, prop).map(str::to_string);
     let declared_value = |prop: &str, raw: &str| -> Option<String> {
-        declared_value_ref(inherited, regs, prop, raw).map(str::to_string)
-    };
-    // a font size that reads a registered property written in the font's own units reads
-    // itself, so both fall back
-    let cyclic = |prop: &str, raw: &str| {
-        regs.contains_key(prop)
-            && font_size_raw.is_some_and(|font| reads_var(font, prop))
-            && font_relative(raw)
+        declared_property(inherited, regs, prop, raw).map(str::to_string)
     };
     let base_ref = if resets.is_empty() {
         CustomPropsRef::Props(inherited)
@@ -36199,19 +36243,18 @@ fn registered_custom_map(
         }
     };
     // stage raw declarations only when sibling var(--other) resolution needs a changed value
-    let needs_stage = font_size_raw.is_some_and(|raw| find_var_function(raw).is_some())
-        || declared_custom
-            .iter()
-            .any(|&(prop, raw)| regs.contains_key(prop) && find_var_function(raw).is_some());
+    let needs_stage = declared_custom
+        .iter()
+        .any(|&(prop, raw)| regs.contains_key(prop) && find_var_function(raw).is_some());
     let staged: Option<Vec<(&str, Option<&str>)>> = (needs_stage
         && declared_custom.iter().any(|&(prop, raw)| {
-            base_ref.get(prop) != declared_value_ref(inherited, regs, prop, raw)
+            base_ref.get(prop) != declared_property(inherited, regs, prop, raw)
         }))
     .then(|| {
         let mut over = Vec::with_capacity(resets.len() + declared_custom.len());
         over.extend_from_slice(&resets);
         for &(prop, raw) in declared_custom {
-            over.push((prop, declared_value_ref(inherited, regs, prop, raw)));
+            over.push((prop, declared_property(inherited, regs, prop, raw)));
         }
         over
     });
@@ -36221,11 +36264,6 @@ fn registered_custom_map(
             over,
         },
         None => base_ref,
-    };
-    let font_size = if declared_custom.iter().any(|&(prop, raw)| cyclic(prop, raw)) {
-        parent_font_size
-    } else {
-        custom_font_size(font_size_raw, stage_ref, parent_font_size)
     };
     let mut changes: Vec<(String, Option<String>)> = resets
         .iter()
@@ -36239,7 +36277,7 @@ fn registered_custom_map(
                 .any(|wide| keyword.eq_ignore_ascii_case(wide))
         });
         let value = match checked {
-            _ if cyclic(prop, raw) => fallback_for(prop),
+            _ if sizes_itself(regs, font_size_raw, prop, raw) => fallback_for(prop),
             Some(reg) => resolve_custom_value(raw, stage_ref)
                 .as_deref()
                 .and_then(|sub| validate_registered_value(&reg.syntax, sub, false, font_size))
@@ -36262,8 +36300,99 @@ fn registered_custom_map(
     } else {
         None
     };
-    let own = own.or_else(|| (is_top && !inherited.is_empty()).then(|| inherited.clone()));
-    (own, font_size)
+    own.or_else(|| (is_top && !inherited.is_empty()).then(|| inherited.clone()))
+}
+
+// the registered properties that do not inherit back at their initial values, but for those the
+// parent has there too
+fn reset_properties<'a>(
+    inherited: &CustomProps,
+    regs: &'a BTreeMap<&str, &PropertyRegistration>,
+) -> Vec<(&'a str, Option<&'a str>)> {
+    regs.iter()
+        .filter(|(_, registered)| !registered.inherits)
+        .map(|(&name, registered)| (name, registered.initial_value.as_deref()))
+        .filter(|&(name, initial)| inherited.get(name) != initial)
+        .collect()
+}
+
+// what a property is without a declaration of its own
+fn fallback_property<'a>(
+    inherited: &'a CustomProps,
+    regs: &'a BTreeMap<&str, &PropertyRegistration>,
+    prop: &str,
+) -> Option<&'a str> {
+    match regs.get(prop) {
+        Some(registered) if registered.inherits => inherited
+            .get(prop)
+            .or(registered.initial_value.as_deref()),
+        Some(registered) => registered.initial_value.as_deref(),
+        None => inherited.get(prop),
+    }
+}
+
+// what a declaration leaves a property at before a registered one is checked
+fn declared_property<'a>(
+    inherited: &'a CustomProps,
+    regs: &'a BTreeMap<&str, &PropertyRegistration>,
+    prop: &str,
+    raw: &'a str,
+) -> Option<&'a str> {
+    let keyword = raw.trim();
+    if keyword.eq_ignore_ascii_case("initial") {
+        regs.get(prop).and_then(|reg| reg.initial_value.as_deref())
+    } else if keyword.eq_ignore_ascii_case("inherit") {
+        inherited.get(prop)
+    } else if keyword.eq_ignore_ascii_case("unset") {
+        fallback_property(inherited, regs, prop)
+    } else {
+        Some(raw)
+    }
+}
+
+// whether the font size reads a registered property written in the font's own units, and so
+// reads itself, for which both fall back
+fn sizes_itself(
+    regs: &BTreeMap<&str, &PropertyRegistration>,
+    font_size: Option<&str>,
+    prop: &str,
+    raw: &str,
+) -> bool {
+    regs.contains_key(prop)
+        && font_size.is_some_and(|font| reads_var(font, prop))
+        && font_relative(raw)
+}
+
+// the properties an element's font size reads, over those it inherits
+fn staged_properties<'a>(
+    inherited: &'a CustomProps,
+    regs: &'a BTreeMap<&str, &PropertyRegistration>,
+    font_size: Option<&str>,
+    declared: &[(&'a str, &'a str)],
+) -> Vec<(&'a str, Option<&'a str>)> {
+    let mut over = reset_properties(inherited, regs);
+    over.extend(declared.iter().map(|&(prop, raw)| {
+        let value = match sizes_itself(regs, font_size, prop, raw) {
+            true => fallback_property(inherited, regs, prop),
+            false => declared_property(inherited, regs, prop, raw),
+        };
+        (prop, value)
+    }));
+    over
+}
+
+// whether a value may count in units of the element's font, as one it takes from a variable may
+fn may_count_in_font(value: &str) -> bool {
+    find_var_function(value).is_some()
+        || value
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+            .any(|word| {
+                let unit = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+                unit.len() < word.len()
+                    && ["em", "ex", "ch", "cap", "ic", "lh"]
+                        .iter()
+                        .any(|font| unit.eq_ignore_ascii_case(font))
+            })
 }
 
 // whether a value names a custom property in one of its var()s
@@ -36291,19 +36420,6 @@ fn font_relative(value: &str) -> bool {
             .iter()
             .any(|&units| units != 0.0)
         })
-}
-
-// the font size an element's registered lengths resolve against
-fn custom_font_size(
-    raw: Option<&str>,
-    properties: CustomPropsRef<'_>,
-    parent_font_size: f32,
-) -> f32 {
-    raw.and_then(|raw| resolve_custom_value(raw, properties))
-        .and_then(|resolved| parse_length(&resolved))
-        .and_then(|length| length.resolve(parent_font_size, parent_font_size))
-        .filter(|&px| px > 0.0)
-        .unwrap_or(parent_font_size)
 }
 
 // an element's own map where no property is registered
@@ -36625,25 +36741,34 @@ struct MadeCustomMap {
     is_top: bool,
     sized: Option<SizedBy>,
     own: Option<CustomMap>,
-    font_size: f32,
 }
 
-// what an element declaring a registered property checks its values against: its font size
-// as written, its parent's, and the viewport, root and container sizes a length may name
+// an element on the way down to one whose registered properties are worked out, with the font
+// its children inherit once a value counts in it
+struct FontAbove<'a> {
+    node: NodeId,
+    properties: &'a CustomMap,
+    above: Option<&'a FontAbove<'a>>,
+    font: std::cell::OnceCell<(SharedText, f32)>,
+}
+
+// what an element declaring a registered property checks its values against: its font size as
+// written and, where a value counts in it, in pixels, and the viewport, root and container
+// sizes a length may name
 #[derive(Hash, PartialEq)]
 struct SizedBy {
     font_size: Option<Box<str>>,
-    parent_font_size: u32,
+    pixels: Option<u32>,
     environment: [u32; 8],
 }
 
 impl SizedBy {
-    fn new(font_size: Option<&str>, parent_font_size: f32) -> Self {
+    fn new(font_size: Option<&str>, pixels: Option<f32>) -> Self {
         let environment = layout_environment();
         let (width, height, inline, block) = active_container_axes(environment);
         Self {
             font_size: font_size.map(Into::into),
-            parent_font_size: parent_font_size.to_bits(),
+            pixels: pixels.map(f32::to_bits),
             environment: [
                 environment.viewport.width,
                 environment.viewport.height,
@@ -36726,8 +36851,8 @@ fn kept_custom_map(
     declared: &[(&str, &str)],
     is_top: bool,
     sized: Option<SizedBy>,
-    make: impl FnOnce() -> (Option<CustomMap>, f32),
-) -> (Option<CustomMap>, f32) {
+    make: impl FnOnce() -> Option<CustomMap>,
+) -> Option<CustomMap> {
     use std::hash::{Hash, Hasher};
     let mut hasher = crate::hashing::Fast::default();
     Rc::as_ptr(inherited).hash(&mut hasher);
@@ -36750,27 +36875,19 @@ fn kept_custom_map(
                     .all(|((property, value), declared)| (&**property, &**value) == *declared)
         })?;
         made.pass = pass;
-        Some((made.own.clone(), made.font_size))
+        Some(made.own.clone())
     });
     if let Some(kept) = kept {
         if cfg!(feature = "recheck") {
-            let (own, font_size) = make();
             assert_eq!(
-                kept.0.as_deref(),
-                own.as_deref(),
+                kept.as_deref(),
+                make().as_deref(),
                 "a kept custom property map went stale"
             );
-            if sized.is_some() {
-                assert_eq!(
-                    kept.1.to_bits(),
-                    font_size.to_bits(),
-                    "a kept font size went stale"
-                );
-            }
         }
         return kept;
     }
-    let (own, font_size) = make();
+    let own = make();
     if own.is_some() {
         crate::profile::count("style: custom property map made");
     }
@@ -36787,10 +36904,9 @@ fn kept_custom_map(
             is_top,
             sized,
             own: own.clone(),
-            font_size,
         });
     });
-    (own, font_size)
+    own
 }
 
 // animated custom properties and what they move
@@ -42171,6 +42287,7 @@ mod tests {
             "\"Arial Black\", Foo, sans-serif, \"serif\", \"mono space\""
         );
         assert_eq!(declared("font-family", "inherit"), "inherit");
+        assert_eq!(declared("width", "calc(1px + (2px"), "calc(1px + (2px))");
         assert_eq!(
             declared("font-family", "var(--f), serif"),
             "var(--f), serif"
@@ -45364,7 +45481,7 @@ mod tests {
         // is_top entry where own is Rc::clone(&inherited) must not stay pinned by self-ref
         let under = (9_999_999, 9_999_999, 0);
         let init = begin_custom_maps(under, BTreeMap::from([("--r".into(), "1".into())]));
-        let (own, _) = kept_custom_map(&init, &[], true, None, || (Some(init.clone()), 16.0));
+        let own = kept_custom_map(&init, &[], true, None, || Some(init.clone()));
         assert!(Rc::ptr_eq(own.as_ref().unwrap(), &init));
         drop(own);
         // simulate next partial pass without touching this entry
