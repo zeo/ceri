@@ -22436,6 +22436,26 @@ b</code></pre>
     }
 
     #[test]
+    fn a_lazy_image_shown_right_after_a_look_is_looked_for_again() {
+        let mut resources =
+            bundle("<div id=panel hidden><img id=pic loading=lazy src=pic.png></div>");
+        let picture = crate::png::encode_png(4, 3, 4, &[255; 4 * 3 * 4]);
+        resources.insert("/pic.png", "image/png", picture).unwrap();
+        let mut browser = Browser::new(resources);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        browser.advance_tick(1000).unwrap();
+        browser.evaluate_script("panel.hidden = false").unwrap();
+        browser.advance_tick(2).unwrap();
+        let mut waited = 0;
+        while let Some(delay) = browser.next_wake() {
+            waited += delay;
+            assert!(waited < 1000, "the page never rests");
+            browser.advance_tick(delay).unwrap();
+        }
+        assert_eq!(browser.evaluate_script("pic.naturalWidth").unwrap(), "4");
+    }
+
+    #[test]
     fn sizes_take_exponents_refuse_negative_lengths_and_read_keywords_without_a_box() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 }</style>

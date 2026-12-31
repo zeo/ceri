@@ -7538,7 +7538,7 @@ impl ScriptRuntime {
                 self.run_layout_observers()?;
             }
             match soon {
-                Some(due) => self.lazy_due = self.lazy_due.map(|other| other.max(due)),
+                Some(due) => self.put_off_lazy_images(due),
                 None => self.start_lazy_images(),
             }
         }

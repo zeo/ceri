@@ -615,6 +615,13 @@ impl ScriptRuntime {
         }
     }
 
+    // looks for them later, as what came since the last look may have brought one into reach
+    pub(super) fn put_off_lazy_images(&mut self, due: u64) {
+        let waits = self.image_loads.values().any(|load| load.deferred);
+        let due = self.lazy_due.map_or(due, |other| other.max(due));
+        self.lazy_due = waits.then_some(due);
+    }
+
     // a frame does not scroll, so what it holds counts as in reach
     fn near_viewport(&self, node: NodeId) -> bool {
         if self.frame_of_node(node).is_some() {
