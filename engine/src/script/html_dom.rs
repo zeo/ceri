@@ -34,7 +34,7 @@ impl HtmlDom {
 }
 
 // the integer an attribute's value starts with, past white space
-fn leading_integer(value: &str) -> Option<i64> {
+pub(crate) fn leading_integer(value: &str) -> Option<i64> {
     let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let (sign, digits) = match value.strip_prefix('-') {
         Some(digits) => (-1, digits),

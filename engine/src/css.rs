@@ -15367,6 +15367,9 @@ impl Stylesheet {
         if own.is_some() && name == "audio" {
             style.natural = Some((300.0 * zoom, 54.0 * zoom));
         }
+        if own.is_some() && name == "iframe" {
+            style.natural = Some((300.0 * zoom, 150.0 * zoom));
+        }
         // a picture with a ratio alone takes its width from the room there is, one with neither a
         // size nor a ratio is 300 by 150, and one that has not loaded is empty
         if let Some(node) = own
@@ -18854,6 +18857,12 @@ fn html_hints<'a>(document: &Document, node: NodeId, element: &'a Element) -> Hi
                         value,
                     );
                 }
+            }
+            if tag == "iframe"
+                && let Some(border) = attr("frameborder")
+                && crate::script::html_dom::leading_integer(border).unwrap_or(0) == 0
+            {
+                hint(&mut hints, "border-width", "0".to_string());
             }
             // the size written on an image or a video gives its ratio until one loads
             if matches!(tag, "img" | "video" | "input")

@@ -97,7 +97,7 @@ mod editing;
 mod filesystem;
 mod heap;
 mod highlights;
-mod html_dom;
+pub(crate) mod html_dom;
 #[cfg(all(
     target_arch = "x86_64",
     any(target_os = "windows", target_os = "linux")
