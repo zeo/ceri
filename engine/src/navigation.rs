@@ -4053,6 +4053,7 @@ impl Browser {
             "frameCount": self.frame_count.get(),
             "zoom": self.zoom,
             "playingAudio": self.is_playing_audio(),
+            "runMs": crate::thread_run_ms(),
         })
         .to_string()
     }

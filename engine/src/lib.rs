@@ -301,6 +301,30 @@ pub(crate) fn trim_idle_memory() {
     }
 }
 
+// the milliseconds the calling thread has run for, without those it waited, where the system tells
+pub(crate) fn thread_run_ms() -> Option<f64> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+        // safety: the handle stands for the calling thread, and each time is written in place
+        unsafe {
+            let thread = GetCurrentThread();
+            GetThreadTimes(thread, &mut created, &mut exited, &mut kernel, &mut user).ok()?;
+        }
+        let ticks =
+            |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        Some((ticks(kernel) + ticks(user)) as f64 / 10_000.0)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let run = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        let nanoseconds: f64 = run.split_whitespace().next()?.parse().ok()?;
+        Some(nanoseconds / 1_000_000.0)
+    }
+}
+
 mod animated;
 mod audio;
 mod autohint;
