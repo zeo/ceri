@@ -2785,7 +2785,6 @@ struct CascadeStyleKey {
     default_display: Display,
     default_tag: u8,
     // the ratio of an outer svg's viewBox, by its bits
-    drawn_ratio: Option<u32>,
     natural: Option<crate::image::Natural>,
     hidden: bool,
     color_scheme: ColorScheme,
@@ -2806,7 +2805,6 @@ impl CascadeStyleKey {
         (self.custom_properties as usize).hash(&mut hasher);
         std::mem::discriminant(&self.default_display).hash(&mut hasher);
         self.default_tag.hash(&mut hasher);
-        self.drawn_ratio.hash(&mut hasher);
         if let Some(natural) = self.natural {
             let bits = |value: f32| (value + 0.0).to_bits();
             natural
@@ -2836,13 +2834,6 @@ pub(crate) fn inside_drawing(document: &Document, node: NodeId) -> bool {
             .parent(node)
             .and_then(drawn)
             .is_some_and(|parent| !parent.name.eq_ignore_ascii_case("foreignobject"))
-}
-
-// the natural ratio an outer svg takes from its viewBox
-fn drawn_ratio(element: &Element) -> Option<f32> {
-    crate::svg::view_box(element)
-        .map(|view| view.2 / view.3)
-        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
 }
 
 fn default_tag_kind(name: &str) -> u8 {
@@ -14353,9 +14344,15 @@ impl Stylesheet {
         let own_custom_properties = context.pseudo.and_then(|_| {
             with_own_custom_properties(&cascaded, custom_map, context.state.custom_properties.id())
         });
-        let natural = own
-            .filter(|_| matches!(name, "img" | "canvas" | "video"))
-            .and_then(|node| context.state.image_sizes.get(&node).copied());
+        let natural = match name {
+            "img" | "canvas" | "video" => {
+                own.and_then(|node| context.state.image_sizes.get(&node).copied())
+            }
+            "svg" => element
+                .filter(|element| element.namespace == Namespace::Svg)
+                .map(|element| crate::image::svg_natural(element, 16.0)),
+            _ => None,
+        };
         // a missing picture can read the element's own alternative text
         let eligible = context.state.forced_colors.is_none()
             && !natural.is_some_and(|size| size.failed)
@@ -14384,10 +14381,6 @@ impl Stylesheet {
                     Some(element) if name == "input" => input_kind(element),
                     _ => default_tag_kind(name),
                 },
-                drawn_ratio: element
-                    .filter(|element| name == "svg" && element.namespace == Namespace::Svg)
-                    .and_then(drawn_ratio)
-                    .map(f32::to_bits),
                 natural,
                 hidden,
                 color_scheme: context.state.color_scheme,
@@ -15163,19 +15156,25 @@ impl Stylesheet {
                 .map(|(width, height)| (width * zoom, height * zoom));
             style.replaced_by = Some(image);
         }
-        // an outer svg takes its natural ratio from the viewBox, and without one an auto side
-        // takes the default 300 by 150
+        // the attributes of an outer svg give it a natural size whatever its rules say, and its
+        // viewBox a ratio; without either an auto side takes the default 300 by 150
         if let Some(element) = own.and_then(|node| document.element(node))
             && name == "svg"
             && element.namespace == Namespace::Svg
         {
-            if let Some(ratio) = drawn_ratio(element) {
-                if style.size_containment() == [false; 2] {
-                    style.aspect_ratio.get_or_insert(ratio);
-                }
-            } else {
-                style.natural = Some((300.0 * zoom, 150.0 * zoom));
+            let font_size = style.font_size.resolve(parent_font_size, parent_font_size);
+            let natural = crate::image::svg_natural(element, font_size.unwrap_or(16.0) / zoom);
+            if let Some(ratio) = natural.ratio
+                && (style.aspect_ratio_auto || style.aspect_ratio.is_none())
+                && style.size_containment() == [false; 2]
+            {
+                style.aspect_ratio = Some(ratio);
             }
+            let default = natural.ratio.is_none().then_some((300.0, 150.0));
+            style.natural = natural
+                .size
+                .or(default)
+                .map(|(width, height)| (width * zoom, height * zoom));
         }
         if style.clamped_lines().is_some() && style.display == Display::Block {
             style.display = Display::FlowRoot;

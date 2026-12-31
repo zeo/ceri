@@ -24479,6 +24479,27 @@ b</code></pre>
     }
 
     #[test]
+    fn an_svg_keeps_the_natural_size_its_attributes_give_it() {
+        let source = r##"<style>*{margin:0}div{width:200px}svg{display:block}</style><body><script>
+            const say = (style, attributes) => { const div = document.createElement('div');
+                div.innerHTML = `<svg style="${style}" ${attributes}></svg>`; document.body.append(div);
+                const box = div.firstChild.getBoundingClientRect();
+                console.log(box.width + 'x' + box.height); };
+            for (const style of ['height:auto', 'height:100%', 'width:auto;height:auto', 'width:50px;height:auto', 'width:auto;height:50px'])
+                for (const attributes of ['width=24 height=24', 'width=24 height=12 viewBox="0 0 48 48"', 'height=24',
+                    'height=24 viewBox="0 0 48 24"', 'viewBox="0 0 48 24"', ''])
+                    say(style, attributes);</script>"##;
+        let (browser, _, _) = image_page(source, 400.0, 300.0);
+        let expected = [
+            "24x24", "24x12", "300x24", "48x24", "200x100", "300x150", "24x24", "24x12", "300x24",
+            "48x24", "200x100", "300x150", "24x24", "24x12", "300x24", "48x24", "200x100",
+            "300x150", "50x50", "50x25", "50x24", "50x25", "50x25", "50x150", "50x50", "100x50",
+            "300x50", "100x50", "100x50", "300x50",
+        ];
+        assert_eq!(logs(&browser), expected);
+    }
+
+    #[test]
     fn an_svg_image_loads_and_measures_as_the_picture_it_shows() {
         let source = format!(
             r##"<style>*{{margin:0}}</style><svg width=400 height=300>

@@ -494,8 +494,10 @@ fn svg_document(source: &str) -> Result<(Box<Document>, crate::dom::NodeId), Ima
         .element(root_node)
         .expect("the svg root is an element");
     if root.attr("viewBox").is_none()
-        && let (Some(width), Some(height)) =
-            (root_length(root, "width"), root_length(root, "height"))
+        && let (Some(width), Some(height)) = (
+            root_length(root, "width", 16.0),
+            root_length(root, "height", 16.0),
+        )
     {
         document.set_attribute(root_node, "viewBox", format!("0 0 {width} {height}"));
         document.set_attribute(root_node, "preserveAspectRatio", "none".to_string());
@@ -504,42 +506,55 @@ fn svg_document(source: &str) -> Result<(Box<Document>, crate::dom::NodeId), Ima
 }
 
 // a side the svg root gives itself, which a percentage leaves to its user
-fn root_length(root: &crate::dom::Element, name: &str) -> Option<f32> {
+fn root_length(root: &crate::dom::Element, name: &str, font_size: f32) -> Option<f32> {
     let value = root.attr(name)?.trim();
     if let Ok(number) = value.parse::<f32>() {
         return Some(number).filter(|number| number.is_finite());
     }
     let length = crate::css::parse_length(value)?;
     (!length.has_percent())
-        .then(|| length.resolve(0.0, 16.0))
+        .then(|| length.resolve(0.0, font_size))
         .flatten()
         .filter(|length| length.is_finite())
+}
+
+// what the attributes of an svg root give it for a size and a ratio
+pub(crate) fn svg_natural(root: &crate::dom::Element, font_size: f32) -> Natural {
+    let side = |name| root_length(root, name, font_size).filter(|&side| side >= 0.0);
+    let sides = (side("width"), side("height"));
+    let ratio = match sides {
+        (Some(width), Some(height)) if width > 0.0 && height > 0.0 => Some(width / height),
+        _ => crate::svg::view_box(root)
+            .map(|(_, _, width, height)| width / height)
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
+    };
+    // a side the root leaves out follows the other through the ratio
+    let size = match (sides, ratio) {
+        ((Some(width), Some(height)), _) => Some((width, height)),
+        ((Some(width), None), Some(ratio)) => Some((width, width / ratio)),
+        ((None, Some(height)), Some(ratio)) => Some((height * ratio, height)),
+        ((None, None), _) => None,
+        ((width, height), None) => Some((width.unwrap_or(300.0), height.unwrap_or(150.0))),
+    };
+    Natural {
+        size,
+        ratio,
+        failed: false,
+    }
 }
 
 // the natural size of an svg, and the pixels its picture is kept at
 fn svg_size(root: &crate::dom::Element) -> Result<(Natural, u32, u32), ImageError> {
     let view_box = crate::svg::view_box(root);
-    if view_box.is_some_and(|(_, _, width, height)| {
-        !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0
-    }) {
-        return Err(ImageError(
-            "SVG view box must be positive and finite".to_string(),
-        ));
+    if view_box.is_some_and(|(_, _, width, height)| !width.is_finite() || !height.is_finite()) {
+        return Err(ImageError("SVG view box must be finite".to_string()));
     }
-    let ratio = view_box.map(|(_, _, width, height)| width / height);
-    // a side the root leaves out follows the other through the view box's ratio
-    let size = match (
-        root_length(root, "width"),
-        root_length(root, "height"),
-        ratio,
-    ) {
-        (Some(width), Some(height), _) => Some((width, height)),
-        (Some(width), None, Some(ratio)) => Some((width, width / ratio)),
-        (None, Some(height), Some(ratio)) => Some((height * ratio, height)),
-        (Some(width), None, None) => Some((width, 150.0)),
-        (None, Some(height), None) => Some((300.0, height)),
-        (None, None, _) => None,
-    };
+    // a file of parts to draw elsewhere often shows nothing itself
+    let Natural { size, ratio, .. } = svg_natural(root, 16.0);
+    let empty = |(width, height): (f32, f32)| width <= 0.0 || height <= 0.0;
+    if size.is_some_and(empty) || view_box.is_some_and(|area| empty((area.2, area.3))) {
+        return Ok((Natural::of((0, 0)), 1, 1));
+    }
     // without a size, the picture is the largest of its ratio in the default 300 by 150
     let (mut width, mut height) = size.unwrap_or(match ratio {
         Some(ratio) if ratio > 2.0 => (300.0, 300.0 / ratio),
