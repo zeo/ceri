@@ -800,7 +800,7 @@ fn codec_allowed_in_container(essence: &str, codec: MediaCodec) -> bool {
     match lower.as_str() {
         "video/mp4" => !matches!(codec, MediaCodec::Vp8 | MediaCodec::Vorbis),
         "video/x-matroska" => true,
-        "audio/mp4" => matches!(codec, MediaCodec::Aac | MediaCodec::Opus),
+        "audio/mp4" | "audio/x-m4a" => matches!(codec, MediaCodec::Aac | MediaCodec::Opus),
         "video/webm" => matches!(
             codec,
             MediaCodec::Vp8
@@ -811,7 +811,7 @@ fn codec_allowed_in_container(essence: &str, codec: MediaCodec) -> bool {
         ),
         "audio/webm" => matches!(codec, MediaCodec::Opus | MediaCodec::Vorbis),
         "video/ogg" | "audio/ogg" | "application/ogg" => {
-            matches!(codec, MediaCodec::Opus)
+            matches!(codec, MediaCodec::Opus | MediaCodec::Vorbis)
         }
         "audio/aac" => matches!(codec, MediaCodec::Aac),
         _ => false,
@@ -845,7 +845,18 @@ pub fn can_play_mime_with(
     if unquoted.is_empty() {
         return "";
     }
+    // every host reads mp3 files, and only here does a type name the codec beside them
+    let mp3 = ["audio/mpeg", "audio/mp3", "audio/x-mp3"]
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(essence));
     for token in unquoted.split(',') {
+        if mp3
+            && ["mp3", "mp4a.69", "mp4a.6b"]
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(token.trim()))
+        {
+            continue;
+        }
         let Some(codec) = MediaCodec::from_rfc6381(token) else {
             return "";
         };
@@ -9943,13 +9954,16 @@ mod tests {
 
     #[test]
     fn bare_containers_and_invalid_codecs_do_not_query_the_system() {
-        let containers = &["video/mp4"];
+        let containers = &["video/mp4", "audio/mpeg"];
         for (mime, expected) in [
             ("video/mp4", "maybe"),
             ("video/mp4; other=1", "maybe"),
             ("video/x-unknown; codecs=avc1.42E01E", ""),
             ("video/mp4; codecs=vp8", ""),
             ("video/mp4; codecs=unknown", ""),
+            ("video/mp4; codecs=mp3", ""),
+            ("audio/mpeg; codecs=\"mp3\"", "probably"),
+            ("audio/mpeg; codecs=\"mp4a.40.2\"", ""),
         ] {
             assert_eq!(
                 can_play_mime_with(mime, containers, |_| panic!("{mime}")),

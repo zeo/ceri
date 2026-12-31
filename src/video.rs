@@ -20,14 +20,18 @@ pub(crate) fn warm_gpu() {
 
 impl MediaDecoder for DesktopVideo {
     fn open(&self, source: &MediaSource) -> Result<Box<dyn VideoReader>, String> {
+        #[cfg(not(target_os = "windows"))]
+        let source = &source.settled()?;
         Ok(Box::new(platform::Reader::open(source)?))
     }
 
     fn open_audio(&self, source: &MediaSource) -> Result<Box<dyn AudioReader>, String> {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
-        if let Some(reader) = source.open_ogg_opus(self)? {
+        if let Some(reader) = source.open_ogg(self)? {
             return Ok(reader);
         }
+        #[cfg(not(target_os = "windows"))]
+        let source = &source.settled()?;
         Ok(Box::new(platform::Sound::open(source)?))
     }
 
@@ -1337,7 +1341,10 @@ mod platform {
         "video/webm",
         "video/x-matroska",
         "audio/mp4",
+        "audio/x-m4a",
         "audio/mpeg",
+        "audio/mp3",
+        "audio/x-mp3",
         "audio/aac",
         "audio/webm",
         "audio/ogg",
@@ -10427,7 +10434,31 @@ mod tests {
             assert!(loudness(&before, 0.15, 0.45) < 0.02);
         }
         assert_eq!(DesktopVideo.can_play(mime), "probably");
-        assert_eq!(DesktopVideo.can_play("audio/ogg; codecs=vorbis"), "");
+    }
+
+    #[test]
+    fn ogg_vorbis_decodes_from_its_start_and_from_where_it_seeks() {
+        let has_vorbis = DesktopVideo.codec_capabilities().vorbis;
+        let answer = DesktopVideo.can_play("audio/ogg; codecs=vorbis");
+        assert_eq!(answer, if has_vorbis { "probably" } else { "" });
+        if !has_vorbis {
+            return;
+        }
+        let source = MediaSource::Bytes {
+            body: ceri_engine::MediaBytes::Static(include_bytes!("../tests/fixtures/vorbis.ogg")),
+            mime_type: "audio/ogg".into(),
+        };
+        let mut reader = DesktopVideo.open_audio(&source).expect("open Ogg Vorbis");
+        let info = reader.info();
+        assert_eq!((info.rate, info.channels), (44_100, 1));
+        assert!((info.duration - 1.0).abs() < 0.01, "{info:?}");
+        let whole = timed(&mut *reader);
+        assert!(loudness(&whole, 0.0, 0.45) < 0.02);
+        assert!((loudness(&whole, 0.55, 0.95) - 0.354).abs() < 0.06);
+        reader.seek(0.7).unwrap();
+        assert!((loudness(&timed(&mut *reader), 0.7, 0.9) - 0.354).abs() < 0.06);
+        reader.seek(0.15).unwrap();
+        assert!(loudness(&timed(&mut *reader), 0.15, 0.45) < 0.02);
     }
 
     #[test]
