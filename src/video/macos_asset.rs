@@ -133,6 +133,7 @@ impl Input {
                 });
             }
             MediaSource::Bytes { body, mime_type } => (body, mime_type),
+            MediaSource::Remote { .. } => return Err("the source has not settled".to_string()),
         };
         // the name says the type, which avfoundation asks for before it looks inside
         let extension = match mime_type.split(';').next().unwrap_or_default().trim() {

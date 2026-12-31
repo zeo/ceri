@@ -79,7 +79,7 @@ fn webm(source: &MediaSource) -> Result<Option<ceri_engine::DemuxedMedia>, Strin
         MediaSource::Bytes { body, .. } if body.starts_with(&EBML) => {
             MediaSource::demux_bytes(body).map(Some)
         }
-        MediaSource::Bytes { .. } => Ok(None),
+        MediaSource::Bytes { .. } | MediaSource::Remote { .. } => Ok(None),
         MediaSource::File(path) => {
             let failed = |error| format!("could not read {}: {error}", path.display());
             let mut file = std::fs::File::open(path).map_err(failed)?;

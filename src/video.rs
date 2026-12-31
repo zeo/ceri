@@ -1083,7 +1083,7 @@ mod platform {
         MediaInfo, MediaSource, VideoDecoderConfig, VideoEncodeOptions, VideoEncoderConfig,
         VideoFrame, VideoPacketDecoder, VideoPacketEncoder, VideoReader,
     };
-    use ceri_engine::{MediaBytes, Nv12SurfaceInfo, VideoColorSpace, VideoSurface};
+    use ceri_engine::{MediaBytes, Nv12SurfaceInfo, RemoteBody, VideoColorSpace, VideoSurface};
     use std::ffi::c_void;
     use std::mem::ManuallyDrop;
     use std::os::windows::ffi::OsStrExt;
@@ -1093,6 +1093,7 @@ mod platform {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, RECT};
     use windows::Win32::Foundation::{
         E_NOTIMPL, E_POINTER, S_FALSE, S_OK, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
+        STG_E_READFAULT,
     };
     use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D;
     use windows::Win32::Graphics::Direct3D::{
@@ -1617,7 +1618,7 @@ mod platform {
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         }
-        Ok(Box::new(decoder))
+        Ok(decoder)
     }
 
     impl MfPacketDecoder {
@@ -4521,8 +4522,23 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
     // a stream over bytes the media already holds, so every reader shares them uncopied
     #[implement(IStream)]
     struct Held {
-        body: MediaBytes,
+        body: HeldBody,
         at: AtomicU64,
+    }
+
+    #[derive(Clone)]
+    enum HeldBody {
+        Whole(MediaBytes),
+        Remote(Arc<RemoteBody>),
+    }
+
+    impl HeldBody {
+        fn len(&self) -> usize {
+            match self {
+                Self::Whole(body) => body.len(),
+                Self::Remote(body) => body.len(),
+            }
+        }
     }
 
     impl ISequentialStream_Impl for Held_Impl {
@@ -4532,7 +4548,19 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             // SAFETY: the caller hands a buffer of at least the wanted length, and the count
             // stays inside both it and the body
             unsafe {
-                std::ptr::copy_nonoverlapping(self.body.as_ptr().add(start), into.cast(), count);
+                match &self.body {
+                    HeldBody::Whole(body) => {
+                        std::ptr::copy_nonoverlapping(body.as_ptr().add(start), into.cast(), count);
+                    }
+                    HeldBody::Remote(body) => {
+                        // the caller's buffer may never have been written, and a slice must have been
+                        into.cast::<u8>().write_bytes(0, count);
+                        let into = std::slice::from_raw_parts_mut(into.cast::<u8>(), count);
+                        if body.read_at(start, into).is_err() {
+                            return STG_E_READFAULT;
+                        }
+                    }
+                }
                 if !read.is_null() {
                     *read = count as u32;
                 }
@@ -4646,9 +4674,13 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
                     let path = wide(&resolvable(path));
                     (rw.from_url)(PCWSTR(path.as_ptr()), raw_attributes, &mut raw_reader).ok()
                 }
-                MediaSource::Bytes { body, mime_type } => {
+                MediaSource::Bytes { mime_type, .. } | MediaSource::Remote { mime_type, .. } => {
                     let stream: IStream = Held {
-                        body: body.clone(),
+                        body: match source {
+                            MediaSource::Remote { body, .. } => HeldBody::Remote(body.clone()),
+                            MediaSource::Bytes { body, .. } => HeldBody::Whole(body.clone()),
+                            MediaSource::File(_) => unreachable!("matched above"),
+                        },
                         at: AtomicU64::new(0),
                     }
                     .into();
@@ -5439,7 +5471,7 @@ mod mp4 {
         // a header this large is none worth reading whole
         const LIMIT: u64 = 64 << 20;
 
-        fn walk(mut file: impl Read + Seek) -> Vec<([u8; 4], Vec<u8>)> {
+        fn walk(mut file: impl Read + Seek, whole: bool) -> Vec<([u8; 4], Vec<u8>)> {
             let mut found = Vec::new();
             let mut next = || -> Option<()> {
                 let mut head = [0; 8];
@@ -5461,7 +5493,9 @@ mod mp4 {
                     let mut data = vec![0; body as usize];
                     file.read_exact(&mut data).ok()?;
                     // a non-fragmented movie has no mvex child and carries no moof boxes after moov
-                    let stop = kind == *b"moov" && child(&data, b"mvex").is_none();
+                    // and the fragments of a file still on its server are too far apart to visit
+                    let stop =
+                        kind == *b"moov" && (!whole || child(&data, b"mvex").is_none());
                     found.push((kind, data));
                     if stop {
                         return None;
@@ -5477,8 +5511,9 @@ mod mp4 {
         }
 
         match source {
-            MediaSource::File(path) => std::fs::File::open(path).map_or_else(|_| Vec::new(), walk),
-            MediaSource::Bytes { body, .. } => walk(Cursor::new(&body[..])),
+            MediaSource::File(path) => std::fs::File::open(path).map_or_else(|_| Vec::new(), |file| walk(file, true)),
+            MediaSource::Bytes { body, .. } => walk(Cursor::new(&body[..]), true),
+            MediaSource::Remote { body, .. } => walk(body.reader(), false),
         }
     }
 
@@ -5970,6 +6005,7 @@ mod platform {
                     None,
                 ),
                 MediaSource::Bytes { body, .. } => ("giostreamsrc", None, Some(body.clone())),
+                MediaSource::Remote { .. } => return Err("the source has not settled".to_string()),
             };
             let stream = match &held {
                 Some(_) => Some(memory_stream()?),
@@ -9191,6 +9227,9 @@ mod platform {
                             if status < 0 || demux.fmt.is_null() {
                                 return Err(format!("ffmpeg could not open media ({status})"));
                             }
+                        }
+                        MediaSource::Remote { .. } => {
+                            return Err("the source has not settled".to_string());
                         }
                         MediaSource::Bytes { body, .. } => {
                             demux.fmt = (ff.avformat_alloc_context)();

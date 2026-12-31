@@ -11,14 +11,33 @@ use crate::css::Color;
 use crate::image::Image;
 use crate::sound::{AudioChunk, AudioReader};
 
+#[cfg_attr(not(feature = "media"), allow(dead_code))]
+pub(crate) mod remote;
 #[cfg(feature = "media")]
 pub(crate) mod segments;
+
+pub use remote::RemoteBody;
 
 #[derive(Clone)]
 pub enum MediaSource {
     // a file the decoder reads in place
     File(PathBuf),
     Bytes { body: MediaBytes, mime_type: String },
+    // a file on a server, of which a read waits for the part it needs
+    Remote { body: Arc<RemoteBody>, mime_type: String },
+}
+
+impl MediaSource {
+    // the source for a decoder that takes a file or bytes only, once all of it has come
+    pub fn settled(&self) -> Result<Self, String> {
+        Ok(match self {
+            Self::Remote { body, mime_type } => Self::Bytes {
+                body: body.read_all().map_err(|error| error.to_string())?.into(),
+                mime_type: mime_type.clone(),
+            },
+            held => held.clone(),
+        })
+    }
 }
 
 // media held in memory, which every reader of it shares: a fetched body, or a file compiled into
@@ -3373,6 +3392,15 @@ impl TrackState {
 
     pub(crate) fn exhausted(&self) -> bool {
         self.wanted.is_none() && self.ended && self.frames.is_empty()
+    }
+
+    // whether the frame last taken is the one for time, with none before it still to decode
+    pub(crate) fn caught_up(&self, time: f64) -> bool {
+        self.wanted.is_none()
+            && match self.frames.front() {
+                Some((at, _)) => *at > time + NEAR,
+                None => self.ended,
+            }
     }
 }
 

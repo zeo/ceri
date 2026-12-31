@@ -13,9 +13,10 @@ use crate::image::Image;
 use crate::layout::ImageLayer;
 use crate::media_controls::{Action, Display as ControlDisplay, Kind as ControlKind};
 use crate::sound::{AudioChunk, AudioInfo, AudioReader, Sound};
+use crate::video::remote;
 use crate::video::{
-    MediaBytes, MediaDecoder, MediaEncoder, MediaInfo, MediaSource, Picture, PlaybackClock, Track,
-    VideoFrame, VideoReader, VideoSurface,
+    MediaBytes, MediaDecoder, MediaEncoder, MediaInfo, MediaSource, Picture, PlaybackClock,
+    RemoteBody, Track, VideoFrame, VideoReader, VideoSurface,
 };
 
 mod hls;
@@ -351,6 +352,7 @@ fn metadata_decoder_for(source: &MediaSource) -> Option<Arc<dyn MediaDecoder>> {
                 None
             }
         }
+        MediaSource::Remote { .. } => None,
     }?;
     Some(Arc::new(ContainerMetadataDecoder(info)))
 }
@@ -374,6 +376,8 @@ impl StreamWindow<'_> {
     }
 }
 
+type Pieces = (Arc<dyn ResourceProvider + Send + Sync>, crate::navigation::Referral);
+
 struct MediaElement {
     // runs of the load algorithm; a task queued for an older one does nothing
     generation: u64,
@@ -382,6 +386,10 @@ struct MediaElement {
     // a selected url waiting for playback or a change to the preload hint
     preload_suspended: bool,
     source: Option<MediaSource>,
+    // how the rest of a file is asked for once its first piece shows there is more
+    pieces: Option<Pieces>,
+    // the pieces told of by the last progress event, and when that was
+    progress: (usize, u64),
     stream: Option<Box<mse::Playback>>,
     hls: Option<Box<hls::Playback>>,
     loading_playlist: Option<Box<hls::Loading>>,
@@ -447,6 +455,8 @@ impl MediaElement {
             candidate: None,
             preload_suspended: false,
             source: None,
+            pieces: None,
+            progress: (0, 0),
             stream: None,
             hls: None,
             loading_playlist: None,
@@ -496,6 +506,13 @@ impl MediaElement {
             .as_ref()
             .map(|s| s.window())
             .or_else(|| self.hls.as_ref().map(|p| p.window()))
+    }
+
+    fn remote(&self) -> Option<&RemoteBody> {
+        match &self.source {
+            Some(MediaSource::Remote { body, .. }) => Some(body.as_ref()),
+            _ => None,
+        }
     }
 
     fn duration(&self) -> f64 {
@@ -701,10 +718,10 @@ impl MediaElement {
                 .extend([Cue::Event("durationchange"), Cue::Event("loadedmetadata")]);
         }
         let time = self.current_time(now);
-        let stalled = self.window().is_some_and(|stream| {
+        let mut stalled = self.window().is_some_and(|stream| {
             time >= stream.limit(self.position) && !(stream.ended && time >= stream.duration)
         });
-        let (mut exhausted, mut landed) = (true, true);
+        let (mut exhausted, mut landed, mut caught_up) = (true, true, true);
         let mut video_end = Some(0.0_f64);
         let mut audio_end = Some(0.0_f64);
         let mut drop_track = false;
@@ -724,6 +741,7 @@ impl MediaElement {
                 drop_track = true;
             } else {
                 let mut done = false;
+                caught_up = false;
                 video_end = (state.reached == self.seek && state.ended).then_some(state.end_time);
                 if state.reached == self.seek {
                     if (!stalled || self.shown)
@@ -746,16 +764,18 @@ impl MediaElement {
                         step.frames += 1;
                     }
                     done = state.exhausted();
+                    caught_up = state.caught_up(time);
                 }
                 self.dropped += std::mem::take(&mut state.dropped);
                 exhausted &= done;
-                landed &= self.shown || done;
+                landed &= self.shown && caught_up || done;
             }
         }
         if drop_track {
             self.track = None;
         }
         let mut drop_sound = false;
+        let mut heard = true;
         if let Some(sound) = &self.sound {
             let state = sound.lock();
             if matches!(state.opened, Some(Err(_))) {
@@ -763,7 +783,9 @@ impl MediaElement {
             } else {
                 exhausted &= state.exhausted();
                 audio_end = state.decoded_end();
-                landed &= state.ready(self.seek);
+                let ready = state.ready(self.seek);
+                heard = ready && state.reaches(time);
+                landed &= ready;
             }
         }
         if drop_sound {
@@ -783,6 +805,21 @@ impl MediaElement {
         if let Some(start) = self.start_at.take() {
             step.cues.extend(self.begin_seek(now, start));
             return step;
+        }
+        if let Some(body) = self.remote() {
+            // the clock waits with the decoders for the part of the file they are at
+            stalled |= body.starves() && !(caught_up && heard);
+            let (failed, arrived) = (body.failed(), body.arrived());
+            if failed && exhausted && time < self.duration() {
+                step.lost = true;
+                return step;
+            }
+            if arrived != self.progress.0
+                && now.saturating_sub(self.progress.1) >= PROGRESS_INTERVAL
+            {
+                self.progress = (arrived, now);
+                step.cues.push(Cue::Event("progress"));
+            }
         }
         if stalled {
             step.cues.extend(self.wait_for_data(time));
@@ -811,13 +848,15 @@ impl MediaElement {
         if self.anchor.is_some() {
             let time = self.current_time(now);
             let duration = self.duration();
-            let at_end = if let Some(stream) = self.window() {
-                stream.ended && time >= duration
-            } else if duration.is_finite() && duration > 0.0 {
-                time >= duration
-            } else {
-                exhausted && time >= self.frame_time
-            };
+            // the clock may reach the end while the decoder is still behind it
+            let at_end = caught_up
+                && if let Some(stream) = self.window() {
+                    stream.ended && time >= duration
+                } else if duration.is_finite() && duration > 0.0 {
+                    time >= duration
+                } else {
+                    exhausted && time >= self.frame_time
+                };
             if at_end && looped {
                 step.cues.extend(self.begin_seek(now, 0.0));
             } else if at_end {
@@ -884,6 +923,8 @@ struct Advance {
     cues: Vec<Cue>,
     frames: usize,
     failed: bool,
+    // the server stopped sending the file
+    lost: bool,
     // pending play() promises are rejected
     aborted: bool,
     // a previously connected element left the document
@@ -932,6 +973,12 @@ fn is_source(document: &Document, node: NodeId) -> bool {
     document
         .element(node)
         .is_some_and(|el| el.namespace == Namespace::Html && el.name == "source")
+}
+
+// whether a server said anything but that there is no such file
+fn answered(outcome: &PromiseOutcome) -> bool {
+    matches!(outcome, PromiseOutcome::Fulfilled(Value::Response(response))
+        if matches!(response.status, 200..300 | 416))
 }
 
 fn media_answer(
@@ -1836,7 +1883,10 @@ impl ScriptRuntime {
             Some(url) => match self.held_media(url, None) {
                 Some(held) => held,
                 None => {
-                    let answer = self.fetch_media(node, url, None, false);
+                    let pieces = self.pieces_of(url);
+                    let first = pieces.is_some().then_some(0..remote::PIECE);
+                    self.media.elements.get_mut(&node).expect("loading").pieces = pieces;
+                    let answer = self.fetch_media(node, url, first.as_ref(), false);
                     if matches!(answer.borrow().outcome, PromiseOutcome::Pending) {
                         return Ok(Value::Undefined);
                     }
@@ -1865,7 +1915,98 @@ impl ScriptRuntime {
             self.answer_playlist(node, *load, &answer);
             return;
         }
-        self.open_media(node, generation, media_answer(&answer, None));
+        let source = match element.pieces.take() {
+            None => media_answer(&answer, None),
+            Some(pieces) => match self.first_piece(&answer, pieces) {
+                Some(source) => Some(source),
+                None if !answered(&answer) => None,
+                None => {
+                    // a server that makes nothing of the range sends the whole file
+                    let url = self.media.elements[&node].url.clone().unwrap_or_default();
+                    let whole = self.fetch_media(node, &url, None, false);
+                    if matches!(whole.borrow().outcome, PromiseOutcome::Pending) {
+                        return;
+                    }
+                    media_answer(&whole.borrow().outcome, None)
+                }
+            },
+        };
+        self.open_media(node, generation, source);
+    }
+
+    // what sends for the pieces of a file, where the page's requests run on other threads
+    fn pieces_of(&self, url: &str) -> Option<Pieces> {
+        let web = url.starts_with("https://") || url.starts_with("http://");
+        let provider = self.provider_in(self.script_frame()).filter(|_| web && self.web_mode)?;
+        Some((provider.shared()?, self.fetch_referral(&cors::RequestPolicy::default())))
+    }
+
+    // the source behind the answer to a request for a file's first piece, or none where the
+    // file has to be asked for as a whole
+    fn first_piece(
+        &self,
+        outcome: &PromiseOutcome,
+        (provider, referral): Pieces,
+    ) -> Option<(String, MediaSource)> {
+        use crate::video::HttpContentRange::Satisfied;
+        let PromiseOutcome::Fulfilled(Value::Response(response)) = outcome else {
+            return None;
+        };
+        if response.status != 206 {
+            return media_answer(outcome, None);
+        }
+        let range = response.headers.borrow().values.get("content-range").cloned()?;
+        let Ok(Satisfied { start: 0, total, .. }) = MediaSource::parse_content_range(&range) else {
+            return None;
+        };
+        let total = usize::try_from(total?).ok()?;
+        let first = response.body.borrow().bytes.as_slice().to_vec();
+        if first.len() == total {
+            return media_answer(outcome, None);
+        }
+        if first.starts_with(b"#EXTM3U") {
+            return None;
+        }
+        let url = AppUrl::parse_web(&response.url).ok()?;
+        let fetch = move |range: std::ops::Range<usize>| {
+            let bytes = format!("bytes={}-{}", range.start, range.end - 1);
+            let headers = BTreeMap::from([("range".to_string(), bytes)]);
+            let request = ResourceRequest::new(url.clone(), "GET", headers, Vec::<u8>::new())
+                .ok()?
+                .with_destination(ResourceDestination::Media)
+                .referred_by(referral.clone())
+                .accepting("*/*");
+            let sending = netfetch::Sending {
+                resources: ResourceBundle::default(),
+                request,
+                redirect: FetchRedirectMode::Follow,
+                web: None,
+                kind: "Media",
+            };
+            let answer = sending.send(Some(&*provider)).resolved.ok()??;
+            // a piece of another origin's file is not to pass for one of this
+            if answer.url.origin() != url.origin() {
+                return None;
+            }
+            let response = answer.response;
+            let sent = response.headers().get("content-range")?;
+            let Ok(Satisfied { start, total: Some(size), .. }) = MediaSource::parse_content_range(sent)
+            else {
+                return None;
+            };
+            // another length is another file
+            let same = start == range.start as u64 && size == total as u64;
+            (response.status() == 206 && same).then(|| response.into_body())
+        };
+        let waker = self.media.waker.clone();
+        let body = RemoteBody::open(first, total, waker, fetch)?;
+        Some((
+            response.url.clone(),
+            MediaSource::Remote {
+                body: Arc::new(body),
+                mime_type: response.mime_type.clone(),
+            },
+        ))
     }
 
     // an element plays another origin's file without cors, but script may only read what the
@@ -2222,6 +2363,9 @@ impl ScriptRuntime {
             }
             if step.failed {
                 self.fail_media(node);
+            }
+            if step.lost {
+                self.fail_stream(node, MEDIA_ERR_NETWORK);
             }
             if step.aborted {
                 self.reject_waiters(node, || {
@@ -3748,6 +3892,179 @@ mod tests {
         }
     }
 
+    // ten frames a second, of which only as many decode as the gate lets through
+    #[derive(Clone, Default)]
+    struct Gate(Arc<(std::sync::Mutex<Option<usize>>, std::sync::Condvar)>);
+
+    impl Gate {
+        fn allow(&self, frames: Option<usize>) {
+            *self.0.0.lock().unwrap() = frames;
+            self.0.1.notify_all();
+        }
+
+        fn pass(&self) {
+            let waiting = self.0.0.lock().unwrap();
+            let mut left = self.0.1.wait_while(waiting, |left| *left == Some(0)).unwrap();
+            *left = left.map(|left| left - 1);
+        }
+    }
+
+    struct GatedVideo(Gate, usize);
+
+    fn gated_frame(time: f64) -> VideoFrame {
+        VideoFrame {
+            time,
+            width: 4,
+            height: 4,
+            bgra: vec![255; 64],
+            surface: None,
+        }
+    }
+
+    impl VideoReader for GatedVideo {
+        fn info(&self) -> MediaInfo {
+            MediaInfo {
+                duration: 1.0,
+                width: 4,
+                height: 4,
+            }
+        }
+
+        fn seek(&mut self, seconds: f64) -> Result<(), String> {
+            self.1 = (seconds * 10.0) as usize;
+            Ok(())
+        }
+
+        fn read(&mut self) -> Result<Option<VideoFrame>, String> {
+            if self.1 == 10 {
+                return Ok(None);
+            }
+            self.0.pass();
+            self.1 += 1;
+            Ok(Some(gated_frame((self.1 - 1) as f64 / 10.0)))
+        }
+    }
+
+    impl crate::video::VideoPacketDecoder for Gate {
+        fn decode(
+            &mut self,
+            chunk: &crate::video::EncodedVideoChunk,
+        ) -> Result<Vec<crate::video::DecodedVideoFrame>, String> {
+            self.pass();
+            Ok(vec![crate::video::DecodedVideoFrame {
+                timestamp_us: chunk.timestamp_us,
+                duration_us: chunk.duration_us,
+                frame: gated_frame(chunk.timestamp_us as f64 / 1e6),
+            }])
+        }
+
+        fn flush(&mut self) -> Result<Vec<crate::video::DecodedVideoFrame>, String> {
+            Ok(Vec::new())
+        }
+
+        fn reset(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl MediaDecoder for Gate {
+        fn can_play(&self, mime: &str) -> &'static str {
+            if mime.starts_with("video/mp4") {
+                "probably"
+            } else {
+                ""
+            }
+        }
+
+        fn open(&self, _source: &MediaSource) -> Result<Box<dyn VideoReader>, String> {
+            Ok(Box::new(GatedVideo(self.clone(), 0)))
+        }
+
+        fn open_video_decoder(
+            &self,
+            _config: &crate::video::VideoDecoderConfig,
+        ) -> Result<Box<dyn crate::video::VideoPacketDecoder>, String> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    fn gated_page(script: &str) -> (ScriptRuntime, NodeId, Gate) {
+        let document = Document::parse("<video id=v muted></video>").unwrap();
+        let node = document.find_element_by_id("v").unwrap();
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert("/clip.mp4", "video/mp4", b"clip".to_vec())
+            .unwrap();
+        let base = AppUrl::parse("https://app.ceri.invalid/").unwrap();
+        let mut rt =
+            ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), resources, base);
+        let gate = Gate::default();
+        rt.set_media_decoder(Some(Arc::new(gate.clone())), None);
+        rt.execute(
+            "const seen = [], v = document.getElementById('v');
+            for (const name of ['loadeddata', 'seeked', 'ended'])
+                v.addEventListener(name, () => seen.push(name));",
+        )
+        .unwrap();
+        rt.execute(script).unwrap();
+        (rt, node, gate)
+    }
+
+    fn seen(rt: &mut ScriptRuntime) -> String {
+        rt.evaluate_script("seen.join()").unwrap()
+    }
+
+    // lets the page's clock run far past what the decoder was allowed to deliver
+    fn run_ahead(rt: &mut ScriptRuntime) {
+        for _ in 0..200 {
+            rt.pump().unwrap();
+            rt.advance_time(16).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_video_ends_once_its_last_frame_shows_however_late_it_decodes() {
+        let (mut rt, node, gate) = gated_page("v.src = '/clip.mp4'");
+        pump_until(&mut rt, |rt| seen(rt) == "loadeddata");
+        gate.allow(Some(0));
+        rt.execute("v.play()").unwrap();
+        run_ahead(&mut rt);
+        assert_eq!(rt.evaluate_script("v.currentTime").unwrap(), "1");
+        assert!(rt.media.elements[&node].frame_time < 0.8);
+        assert_eq!(seen(&mut rt), "loadeddata");
+        assert_eq!(rt.evaluate_script("v.ended || v.paused").unwrap(), "false");
+        gate.allow(None);
+        pump_until(&mut rt, |rt| seen(rt) == "loadeddata,ended");
+        assert_eq!(rt.media.elements[&node].frame_time, 0.9);
+    }
+
+    #[test]
+    fn a_seek_past_the_buffer_lands_on_its_own_frame_and_not_on_the_last_one_decoded() {
+        let bytes = include_bytes!("../../../tests/fixtures/fragmented.mp4");
+        let (mut rt, node, gate) = gated_page(&format!(
+            "const bytes = new Uint8Array({bytes:?}), source = new MediaSource();
+            let buffer;
+            source.onsourceopen = () => {{
+                buffer = source.addSourceBuffer('video/mp4; codecs=\"avc1.42C00A\"');
+                buffer.appendBuffer(bytes.subarray(0, 1857));
+            }};
+            v.src = URL.createObjectURL(source);"
+        ));
+        pump_until(&mut rt, |rt| seen(rt) == "loadeddata");
+        rt.execute("v.currentTime = 0.65").unwrap();
+        run_ahead(&mut rt);
+        assert_eq!(seen(&mut rt), "loadeddata");
+        gate.allow(Some(1));
+        rt.execute("buffer.appendBuffer(bytes.subarray(1857))").unwrap();
+        run_ahead(&mut rt);
+        assert_eq!(seen(&mut rt), "loadeddata");
+        gate.allow(None);
+        pump_until(&mut rt, |rt| seen(rt) == "loadeddata,seeked");
+        let shown = rt.media.elements[&node].frame_time;
+        assert!((shown - 0.6).abs() < 0.01, "{shown}");
+    }
+
     fn silent_clip() -> Vec<u8> {
         let mut wave = MediaSource::wav_muxer(8_000, 1, false).unwrap();
         wave.write_interleaved_f32(&[0.0; 800]).unwrap();
@@ -3809,6 +4126,138 @@ mod tests {
             };
             Ok(Some(Resource::new(mime, data.to_vec())))
         }
+    }
+
+    // four seconds of silence in 3 MB, sent in ranges and only as far as the gate is open
+    #[derive(Clone)]
+    struct LongFile {
+        body: Arc<Vec<u8>>,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+        open_to: Arc<AtomicUsize>,
+        ranges: bool,
+        // where the server sends those who ask for any piece but the first
+        rest: Option<&'static str>,
+    }
+
+    impl ResourceProvider for LongFile {
+        fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+            Some(Arc::new(self.clone()))
+        }
+
+        fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            Ok(None)
+        }
+
+        fn provide_response(
+            &self,
+            request: &ResourceRequest,
+        ) -> Result<Option<ResourceResponse>, NavigationError> {
+            let range = request.headers().get("range").cloned().unwrap_or_default();
+            self.asked.lock().unwrap().push(range.clone());
+            let span = range
+                .strip_prefix("bytes=")
+                .and_then(|span| span.split_once('-'))
+                .filter(|_| self.ranges);
+            let Some((start, end)) = span else {
+                return ResourceResponse::new(200, "audio/wav", BTreeMap::new(), self.body.to_vec())
+                    .map(Some);
+            };
+            let start: usize = start.parse().unwrap();
+            let end = (end.parse::<usize>().unwrap() + 1).min(self.body.len());
+            if let Some(rest) = self.rest.filter(|rest| start > 0 && request.url().to_string() != *rest) {
+                let headers = BTreeMap::from([("location".to_string(), rest.to_string())]);
+                return ResourceResponse::new(302, "text/plain", headers, Vec::new()).map(Some);
+            }
+            while start >= self.open_to.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let sent = format!("bytes {start}-{}/{}", end - 1, self.body.len());
+            let headers = BTreeMap::from([("content-range".to_string(), sent)]);
+            ResourceResponse::new(206, "audio/wav", headers, &self.body[start..end]).map(Some)
+        }
+    }
+
+    // the page's clock keeps the time that sound without speakers goes by
+    fn play_until(rt: &mut ScriptRuntime, script: &str) {
+        let start = std::time::Instant::now();
+        let mut told = 0;
+        while rt.evaluate_script(script).as_deref() != Ok("true") {
+            let now = start.elapsed().as_millis() as u64;
+            assert!(now < 15_000, "timed out waiting for {script}");
+            rt.pump().unwrap();
+            rt.advance_time(now - told).unwrap();
+            told = now;
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    }
+
+    fn long_page(ranges: bool, rest: Option<&'static str>) -> (ScriptRuntime, LongFile) {
+        let mut wave = MediaSource::wav_muxer(48_000, 8, false).unwrap();
+        wave.write_interleaved_i16(&vec![0; 48_000 * 8 * 4]).unwrap();
+        let file = LongFile {
+            body: Arc::new(wave.finish().unwrap()),
+            asked: Arc::default(),
+            open_to: Arc::new(AtomicUsize::new(2 * remote::PIECE)),
+            ranges,
+            rest,
+        };
+        let mut rt = audio_page("<audio id=a muted preload=auto></audio>");
+        rt.base_url = Some(AppUrl::parse_web("https://media.test/").unwrap());
+        rt.set_web_policy(crate::navigation::isolation::PagePolicy::default(), true);
+        rt.resource_provider = Some(Rc::new(file.clone()));
+        rt.execute("const a = document.getElementById('a'); a.src = '/long.wav'; a.play()")
+            .unwrap();
+        (rt, file)
+    }
+
+    #[test]
+    fn a_long_file_plays_from_its_first_pieces_and_waits_for_the_part_it_seeks_to() {
+        let (mut rt, file) = long_page(true, None);
+        play_until(&mut rt, "a.currentTime > 0.2");
+        let read = "a.duration + ',' + (a.buffered.end(0) < 2)";
+        assert_eq!(rt.evaluate_script(read).as_deref(), Ok("4,true"));
+        rt.execute("a.currentTime = 3").unwrap();
+        play_until(&mut rt, "performance.now() > 700");
+        let read = "a.seeking + ',' + a.currentTime";
+        assert_eq!(rt.evaluate_script(read).as_deref(), Ok("true,3"));
+        file.open_to.store(usize::MAX, Ordering::Relaxed);
+        play_until(&mut rt, "a.currentTime > 3.2");
+        assert_eq!(file.asked.lock().unwrap()[0], "bytes=0-524287");
+    }
+
+    #[test]
+    fn a_file_whose_part_does_not_come_holds_the_clock() {
+        let (mut rt, file) = long_page(true, None);
+        play_until(&mut rt, "a.readyState === 2 && !a.paused");
+        let at: f64 = rt.evaluate_script("a.currentTime").unwrap().parse().unwrap();
+        // two pieces hold just under 1.4 seconds
+        assert!((1.1..1.4).contains(&at), "{at}");
+        rt.execute("var then = performance.now()").unwrap();
+        play_until(&mut rt, "performance.now() > then + 300");
+        let still = rt.evaluate_script("a.currentTime").unwrap();
+        assert_eq!(still.parse::<f64>(), Ok(at));
+        file.open_to.store(usize::MAX, Ordering::Relaxed);
+        play_until(&mut rt, "a.currentTime > 1.6");
+    }
+
+    #[test]
+    fn a_piece_may_come_from_another_address_of_the_same_origin_only() {
+        for (rest, plays) in [("https://media.test/2.wav", true), ("https://other.test/2.wav", false)] {
+            let (mut rt, file) = long_page(true, Some(rest));
+            file.open_to.store(usize::MAX, Ordering::Relaxed);
+            play_until(&mut rt, "a.currentTime > 0.8 || !!a.error");
+            let outcome = "a.error ? 'error ' + a.error.code : 'plays'";
+            let outcome = rt.evaluate_script(outcome).unwrap();
+            assert_eq!(outcome, if plays { "plays" } else { "error 2" }, "{rest}");
+        }
+    }
+
+    #[test]
+    fn a_server_without_ranges_sends_the_whole_file_once() {
+        let (mut rt, file) = long_page(false, None);
+        play_until(&mut rt, "a.currentTime > 0.2");
+        assert_eq!(rt.evaluate_script("a.buffered.end(0)").as_deref(), Ok("4"));
+        assert_eq!(file.asked.lock().unwrap().len(), 1);
     }
 
     fn playlist_page() -> (ScriptRuntime, NodeId, PlaylistProvider) {

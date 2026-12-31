@@ -507,6 +507,15 @@ impl ScriptRuntime {
             return self.ranges(stream.buffered);
         }
         let duration = el.duration();
+        if !seekable
+            && let Some(body) = el.remote()
+            && duration.is_finite()
+        {
+            // no reader says where in the file a time is, so an even spread stands for it
+            let loaded = body.loaded().into_iter();
+            let loaded: Vec<_> = loaded.map(|(a, b)| (a * duration, b * duration)).collect();
+            return self.ranges(&loaded);
+        }
         if duration > 0.0 {
             self.ranges(&[(0.0, duration)])
         } else {

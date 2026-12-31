@@ -495,7 +495,7 @@ pub use video::{
     EncodedAudioChunk, EncodedAudioPacket, EncodedChunkKind, EncodedVideoChunk, EncodedVideoPacket,
     EncoderQueueMetrics, EncoderQueueState, HardwareAcceleration, MediaBytes, MediaCodec,
     MediaDecoder, MediaEncoder, MediaInfo, MediaSource, Nv12SurfaceInfo, PictureInPictureAction,
-    PictureInPictureFrame, VideoColorSpace, VideoDecoderConfig, VideoDecoderQueue,
+    PictureInPictureFrame, RemoteBody, VideoColorSpace, VideoDecoderConfig, VideoDecoderQueue,
     VideoDecoderSupport, VideoEncodeOptions, VideoEncoderConfig, VideoEncoderHost,
     VideoEncoderSupport, VideoFrame, VideoPacketDecoder, VideoPacketEncoder, VideoReader,
     VideoSurface, can_play_mime, can_play_mime_with, check_audio_decoder_support,

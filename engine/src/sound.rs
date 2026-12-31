@@ -147,6 +147,11 @@ impl SoundState {
         self.reached == seek && self.wanted.is_none() && (self.ended || !self.queue.is_empty())
     }
 
+    // whether the sound due at a time has been decoded, or there is none left to come
+    pub(crate) fn reaches(&self, time: f64) -> bool {
+        self.wanted.is_none() && (self.ended || self.end_time > time)
+    }
+
     pub(crate) fn decoded_end(&self) -> Option<f64> {
         (self.wanted.is_none() && self.ended).then_some(self.end_time)
     }
@@ -673,6 +678,7 @@ fn input(source: &MediaSource) -> std::io::Result<Box<dyn Source>> {
     Ok(match source {
         MediaSource::File(path) => Box::new(BufReader::new(File::open(path)?)),
         MediaSource::Bytes { body, .. } => Box::new(Cursor::new(body.clone())),
+        MediaSource::Remote { body, .. } => Box::new(BufReader::new(body.reader())),
     })
 }
 
