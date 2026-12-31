@@ -3900,6 +3900,22 @@ fn argument(arguments: &[Value], index: usize) -> Value {
     arguments.get(index).cloned().unwrap_or(Value::Undefined)
 }
 
+// how a function of the engine reads as text, which has to parse as javascript
+fn native_source(name: &str) -> String {
+    let (accessor, own) = match name.split_once(' ') {
+        Some((kind @ ("get" | "set"), own)) => (format!("{kind} "), own),
+        _ => (String::new(), name),
+    };
+    let identifier = own.starts_with(super::lexer::is_identifier_start)
+        && own.chars().all(super::lexer::is_identifier_part);
+    // a symbol is in brackets already, where any other name that is no identifier belongs too
+    if own.is_empty() || own.starts_with('[') || identifier {
+        format!("function {accessor}{own}() {{ [native code] }}")
+    } else {
+        format!("function {accessor}[{own:?}]() {{ [native code] }}")
+    }
+}
+
 impl ScriptRuntime {
     fn check_string_compilation(&mut self) -> Result<(), ScriptError> {
         if self.is_extension() {
@@ -5316,12 +5332,12 @@ impl ScriptRuntime {
                         return source[*start..*end].to_string();
                     }
                 }
-                ObjectClass::Native(_) | ObjectClass::Bound(_) => {
+                ObjectClass::Native(_) => {
                     let name = match borrowed.get("name") {
                         Some(Value::String(name)) => name.to_string(),
                         _ => String::new(),
                     };
-                    return format!("function {name}() {{ [native code] }}");
+                    return native_source(&name);
                 }
                 _ => {}
             }

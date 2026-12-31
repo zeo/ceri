@@ -1821,4 +1821,29 @@ mod tests {
             ))
         );
     }
+    #[test]
+    fn functions_of_the_engine_read_as_text_that_parses() {
+        let document =
+            crate::dom::Document::parse(r#"<p id="out"></p>"#).expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const getter = (of, name) => Object.getOwnPropertyDescriptor(of, name).get;
+                document.getElementById("out").textContent = [
+                    getter(RegExp, "$&"), getter(RegExp, "$1"), getter(RegExp, Symbol.species),
+                    getter(Map.prototype, "size"), Math.max, function a() {}.bind(),
+                ].join().replaceAll(" { [native code] }", "");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "function get [\"$&\"](),function get $1(),function get [Symbol.species](),function get size(),function max(),function ()"
+            )
+        );
+    }
 }

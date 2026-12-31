@@ -1990,7 +1990,7 @@ impl ScriptRuntime {
             return None;
         };
         let total = usize::try_from(total?).ok()?;
-        let first = response.body.borrow().bytes.as_slice().to_vec();
+        let first = response.body.borrow().bytes.to_vec();
         if first.len() == total {
             return media_answer(outcome, None);
         }
