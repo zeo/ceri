@@ -2581,6 +2581,17 @@ struct HistoryData {
     frame: Option<(NodeId, u32)>,
 }
 
+// a storage directory with links in its path followed. windows tells a process in an app container
+// no final name unless it may read every folder above, so there the path stands as it was given
+pub(crate) fn storage_root(directory: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(directory) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            std::path::absolute(directory)
+        }
+        resolved => resolved,
+    }
+}
+
 // starts the localStorage of a storage directory that has none yet with what another browser
 // kept, so the entries are read only once; entries past the limits setItem holds pages to are
 // left behind, and it says whether it seeded
@@ -2644,7 +2655,7 @@ impl StorageData {
     pub(crate) fn load_from_directory(directory: impl AsRef<Path>) -> io::Result<Self> {
         let directory = directory.as_ref();
         fs::create_dir_all(directory)?;
-        let directory = fs::canonicalize(directory)?;
+        let directory = storage_root(directory)?;
         if !fs::metadata(&directory)?.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

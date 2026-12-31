@@ -3500,7 +3500,7 @@ impl Browser {
     pub fn with_storage_directory(mut self, directory: impl AsRef<Path>) -> io::Result<Self> {
         let directory = directory.as_ref();
         self.local_storage = Rc::new(RefCell::new(StorageData::load_from_directory(directory)?));
-        self.storage_directory = Some(fs::canonicalize(directory)?);
+        self.storage_directory = Some(crate::script::storage_root(directory)?);
         Ok(self)
     }
 
