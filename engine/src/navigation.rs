@@ -9894,6 +9894,24 @@ fn begin_sheet(
                 policies,
             )
         }
+        StylesheetSource::External(reference) if is_data(reference.trim_start()) => {
+            let reference = reference.trim();
+            if !policies.permits(policies.url(Directive::StyleElem, reference, element)) {
+                return Ok(None);
+            }
+            let resource = Resource::held_in(reference)
+                .ok_or_else(|| NavigationError::InvalidUrl(reference.to_string()))?;
+            asks.admit(base, &resource.body)
+                .map_err(NavigationError::Refused)?;
+            if !is_css(&resource) {
+                return Err(NavigationError::UnsupportedMimeType {
+                    path: "data:".to_string(),
+                    mime_type: resource.mime_type,
+                });
+            }
+            let (text, encoding) = resource.sheet_text(asks.encoding());
+            SheetImports::parse(text, base, asks.within(encoding), 0, &[], policies)
+        }
         StylesheetSource::External(reference) => {
             let url = base.resolve(reference)?;
             if !policies.permits(policies.url(Directive::StyleElem, &url.to_string(), element)) {
@@ -10178,7 +10196,7 @@ fn find_subresource_in(
     }
 }
 
-fn inline_font(url: &str) -> bool {
+fn is_data(url: &str) -> bool {
     url.get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
 }
@@ -10194,7 +10212,7 @@ pub(crate) fn font_sources(
             FontFaceSource::Local(_) => Some(source.clone()),
             FontFaceSource::Url(url) => {
                 let url = url.trim();
-                let url = if inline_font(url) {
+                let url = if is_data(url) {
                     url.to_string()
                 } else {
                     base?.resolve(url).ok()?.to_string()
@@ -10219,7 +10237,7 @@ fn read_font(
             }
             face.data().to_vec()
         }
-        FontFaceSource::Url(url) if inline_font(url) => crate::image::decode_data_url(url)?.1,
+        FontFaceSource::Url(url) if is_data(url) => crate::image::decode_data_url(url)?.1,
         FontFaceSource::Url(url) => fetch(url)?,
     };
     let face = crate::font::FontFace::parse(bytes).ok()?;
@@ -10244,7 +10262,7 @@ pub(crate) fn web_font_source(
         loader: Box::new(move |sender| {
             while let Some(source) = sources.get(next.get()) {
                 let request = outstanding.take().or_else(|| match source {
-                    FontFaceSource::Url(url) if !inline_font(url) => sender?(url),
+                    FontFaceSource::Url(url) if !is_data(url) => sender?(url),
                     _ => None,
                 });
                 if sender.is_some() && request.as_ref().is_some_and(|r| (r.pending)()) {
@@ -10280,7 +10298,7 @@ fn load_web_fonts(
             policies.permits(policies.url(Directive::Font, url, Initiator::default()))
         });
         let (family, ranges) = (&rule.family, rule.ranges.clone());
-        let inline = matches!(sources.as_slice(), [FontFaceSource::Url(url)] if inline_font(url));
+        let inline = matches!(sources.as_slice(), [FontFaceSource::Url(url)] if is_data(url));
         let source = if let Some(fetch) = fetcher.clone().filter(|_| !inline) {
             web_font_source(fonts, sources, rule.adjust, base.origin(), fetch)
         } else {
