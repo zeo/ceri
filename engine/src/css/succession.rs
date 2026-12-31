@@ -406,22 +406,7 @@ impl Stylesheet {
 
 #[cfg(test)]
 mod tests {
-    use crate::navigation::{Browser, ResourceBundle};
-
-    fn page(body: &str) -> Browser {
-        let mut resources = ResourceBundle::default();
-        // the text of a sheet stays as it was when script writes into it
-        let reset = "body { margin: 0 } head, style { display: none !important }";
-        let page = format!("<!doctype html><style>{reset}</style>{body}");
-        resources
-            .insert("/index.html", "text/html; charset=utf-8", page.into_bytes())
-            .expect("the page should be accepted");
-        let mut browser = Browser::new(resources);
-        browser
-            .navigate("https://app.ceri.invalid/")
-            .expect("the page should load");
-        browser
-    }
+    use crate::css::random_pages::{Dice, STYLES, on_a_fresh_page, page};
 
     fn counted(work: impl FnOnce()) -> impl Fn(&str) -> u64 {
         crate::profile::enable(true);
@@ -483,21 +468,6 @@ mod tests {
             "worked out {}",
             calls("style: cascade")
         );
-    }
-
-    struct Dice(u64);
-
-    impl Dice {
-        fn below(&mut self, sides: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 % sides as u64) as usize
-        }
-
-        fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
-            from[self.below(from.len())]
-        }
     }
 
     fn plain_rule(dice: &mut Dice) -> String {
@@ -666,38 +636,10 @@ mod tests {
         }
     }
 
-    const STYLES: &str = "(() => {
-        const seen = [];
-        const read = (node, pseudo) => {
-            const style = getComputedStyle(node, pseudo);
-            const names = ['width', 'height', 'color', 'padding-left', 'content', 'display',
-                'margin-left', 'margin-top', '--gap', 'container-type', 'animation-name', 'top'];
-            seen.push((node.id || node.localName) + (pseudo || '') + ' '
-                + names.map(name => style.getPropertyValue(name)).join('|'));
-        };
-        for (const node of document.querySelectorAll('html, body, main, main *')) {
-            read(node); read(node, '::before'); read(node, '::after');
-            if (node.shadowRoot) for (const inner of node.shadowRoot.querySelectorAll('u')) read(inner);
-        }
-        seen.push('moving ' + document.getAnimations().length);
-        return seen.join('\\n');
-    })()";
-
     const BOXES: &str = "Array.from(document.querySelectorAll('body, main, main *'), node => {
         const { x, y, width, height } = node.getBoundingClientRect();
         return [node.id || node.localName, x, y, width, height].join(' ');
     }).join('\\n')";
-
-    // what fresh pages look like, each laid out on a thread that keeps nothing of the others
-    fn fresh_looks(html: String, looks: [&'static str; 2]) -> [String; 2] {
-        let looking = std::thread::Builder::new()
-            .stack_size(16 << 20)
-            .spawn(move || {
-                let mut page = page(&html);
-                looks.map(|look| page.evaluate_script(look).unwrap())
-            });
-        looking.unwrap().join().unwrap()
-    }
 
     #[test]
     fn pages_whose_sheets_come_and_go_look_like_ones_that_had_them_all_along() {
@@ -731,7 +673,9 @@ mod tests {
                     2 => [BOXES, STYLES],
                     _ => [STYLES, STYLES],
                 };
-                let fresh = fresh_looks(model.html(), looks);
+                let fresh = on_a_fresh_page(model.html(), move |page| {
+                    looks.map(|look| page.evaluate_script(look).unwrap())
+                });
                 for (look, fresh) in looks.iter().zip(fresh) {
                     let seen = live.evaluate_script(look).unwrap();
                     for (seen, known) in seen.lines().zip(fresh.lines()) {

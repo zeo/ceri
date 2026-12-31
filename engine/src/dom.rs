@@ -584,6 +584,11 @@ pub struct NodeData {
     // anything beneath it was
     written: u64,
     written_within: u64,
+    // when a write to it last changed what selectors read of everything below it, as putting it
+    // into the tree does
+    placed: u64,
+    // when it was made or last given a parent
+    came: u64,
     // when nothing but its list of children last was
     relisted: u64,
     // when an attribute that matters to selectors alone last was
@@ -619,12 +624,52 @@ impl Written {
     }
 }
 
+// a child that came into the list of a parent or went from it
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChildMove {
+    stamp: u64,
+    pub(crate) parent: NodeId,
+    pub(crate) child: NodeId,
+    pub(crate) index: usize,
+    pub(crate) came: bool,
+    // of an element, which may be gone for good since
+    pub(crate) kind: Option<ElementKind>,
+}
+
+// two elements of one kind have the same name, as :first-of-type and the like compare it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ElementKind(u64, Namespace);
+
+impl ElementKind {
+    pub(crate) fn of(element: &Element) -> Self {
+        use std::hash::Hasher;
+        let mut hasher = crate::hashing::Fast::default();
+        hasher.write(element.name.as_bytes());
+        Self(hasher.finish(), element.namespace)
+    }
+}
+
 // what of a node was written
 #[derive(Clone, Copy)]
 enum Part {
     Whole,
     Children,
+    // the same where everything in the node lays out by which children it has
+    ChildrenLaidOut,
     Attribute,
+    // one that more than selectors read, which changes the rules of no element below but by
+    // the selectors that name it
+    OwnAttribute,
+}
+
+// where writes since a stamp can have changed which rules apply
+#[derive(Default)]
+pub(crate) struct Replaced {
+    // the outermost nodes that everything below was written with
+    pub(crate) placed: Vec<NodeId>,
+    // those an attribute of was written that more than selectors read
+    pub(crate) own: Vec<NodeId>,
+    pub(crate) relisted: Vec<NodeId>,
 }
 
 #[derive(Debug)]
@@ -878,6 +923,10 @@ pub struct Document {
     // for an attribute, "*" for anything. bounded, so changes older than the oldest kept
     // after the stamp in `changes_lost` are unknown
     selector_changes: std::collections::VecDeque<(u64, NodeId, Box<[String]>)>,
+    // the last children that came and went, but for those of parents that were new themselves
+    child_moves: std::collections::VecDeque<ChildMove>,
+    // the stamp of the last one no longer known
+    child_moves_lost: u64,
     changes_lost: u64,
     // latest write stamp that changed tree structure rather than attributes alone
     structural_stamp: u64,
@@ -1157,6 +1206,8 @@ impl Document {
             custom_style_version: 0,
             inline_style_version: 0,
             selector_changes: std::collections::VecDeque::new(),
+            child_moves: std::collections::VecDeque::new(),
+            child_moves_lost: 0,
             changes_lost: 0,
             structural_stamp: 0,
             sheet_candidates: Vec::new(),
@@ -1420,6 +1471,8 @@ impl Document {
             children: Vec::new(),
             written: stamp,
             written_within: stamp,
+            placed: stamp,
+            came: stamp,
             relisted: 0,
             attributed: 0,
             hosts: false,
@@ -1488,7 +1541,7 @@ impl Document {
     fn listing_mut(&mut self, id: NodeId) -> Option<&mut NodeData> {
         let part = match self.children_stand_apart(id) {
             true => Part::Children,
-            false => Part::Whole,
+            false => Part::ChildrenLaidOut,
         };
         self.mark(id, part)?;
         self.runtime_list_version += 1;
@@ -1549,9 +1602,12 @@ impl Document {
     }
 
     fn mark_attribute(&mut self, id: NodeId, attribute: &str) {
-        let part = match self.matters_to_selectors_alone(id, attribute) {
-            true => Part::Attribute,
-            false => Part::Whole,
+        let part = match attribute {
+            _ if self.matters_to_selectors_alone(id, attribute) => Part::Attribute,
+            "style" | "id" | "tabindex" | "title" | "alt" | "src" | "srcset" | "href" => {
+                Part::OwnAttribute
+            }
+            _ => Part::Whole,
         };
         self.mark(id, part);
         if attribute == "name" {
@@ -1600,9 +1656,17 @@ impl Document {
         let mut in_light = parent.is_some();
         let data = self.slots[id.index()].node.as_mut()?;
         match part {
-            Part::Whole => data.written = stamp,
+            Part::Whole => {
+                data.written = stamp;
+                data.placed = stamp;
+            }
             Part::Children => data.relisted = stamp,
+            Part::ChildrenLaidOut => {
+                data.written = stamp;
+                data.relisted = stamp;
+            }
             Part::Attribute => data.attributed = stamp,
+            Part::OwnAttribute => data.written = stamp,
         }
         // a chain already stamped at this stamp was stamped all the way up
         if std::mem::replace(&mut data.written_within, stamp) != stamp {
@@ -1746,24 +1810,9 @@ impl Document {
             .last()
     }
 
-    // whether neither the node itself nor any ancestor was written after the stamp: what an
-    // element's cascade hangs on once :has() is accounted for separately
-    pub(crate) fn unwritten_chain_since(&self, id: NodeId, stamp: u64) -> bool {
-        let Some(mut data) = self.data(id) else {
-            return false;
-        };
-        loop {
-            if data.written > stamp {
-                return false;
-            }
-            let Some(parent) = data.parent else {
-                return true;
-            };
-            let Some(next) = self.data(parent) else {
-                return false;
-            };
-            data = next;
-        }
+    // whether the node is in the tree and was in this place there at the stamp
+    pub(crate) fn stands_since(&self, id: NodeId, stamp: u64) -> bool {
+        self.is_connected(id) && self.last_placed_around(id) <= stamp
     }
 
     fn append_raw(&mut self, parent: NodeId, child: NodeId) {
@@ -1775,16 +1824,52 @@ impl Document {
             && data.parent.is_none()
         {
             data.written = stamp;
+            data.placed = stamp;
             data.written_within = stamp;
+            data.came = stamp;
             data.parent = Some(parent);
         } else if let Some(data) = self.data_mut(child) {
+            data.came = data.placed;
             data.parent = Some(parent);
         }
         if let Some(data) = self.listing_mut(parent) {
             let index = data.children.len();
             data.children.push(child);
             self.slots[child.index()].sibling_index.set(index as u32);
+            self.note_child_move(parent, child, index, true);
         }
+    }
+
+    // called once the list has been marked as written
+    fn note_child_move(&mut self, parent: NodeId, child: NodeId, index: usize, came: bool) {
+        const KEPT_MOVES: usize = 4096;
+        // what a parent that came at this stamp holds is new to whoever asks later
+        let new = |data: &NodeData| data.came == self.stamp;
+        if self.data(parent).is_none_or(new) {
+            return;
+        }
+        if self.child_moves.len() == KEPT_MOVES
+            && let Some(lost) = self.child_moves.pop_front()
+        {
+            self.child_moves_lost = lost.stamp;
+        }
+        self.child_moves.push_back(ChildMove {
+            stamp: self.stamp,
+            parent,
+            child,
+            index,
+            came,
+            kind: self.element(child).map(ElementKind::of),
+        });
+    }
+
+    // the children that came and went after the stamp, the last first, or none where some are no
+    // longer known
+    pub(crate) fn child_moves_since(&self, stamp: u64) -> Option<impl Iterator<Item = &ChildMove>> {
+        (self.child_moves_lost <= stamp).then(|| {
+            let moves = self.child_moves.iter().rev();
+            moves.take_while(move |moved| moved.stamp > stamp)
+        })
     }
 
     // unlinks a node from its parent, returning the parent and the index it had; live range
@@ -1827,6 +1912,7 @@ impl Document {
         if let Some(&next) = siblings.get(index) {
             self.slots[next.index()].sibling_index.set(index as u32);
         }
+        self.note_child_move(parent, id, index, false);
         self.data_mut(id)?.parent = None;
         // removing an ancestor also destroys the browsing contexts in its shadow trees
         if !self.frame_hosts.is_empty() && !self.is_character_data(id) {
@@ -2221,7 +2307,11 @@ impl Document {
     }
 
     fn note_selector_change(&mut self, id: NodeId, changed: Box<[String]>) {
-        const KEPT_CHANGES: usize = 1024;
+        const KEPT_CHANGES: usize = 4096;
+        // one that came at this stamp is new to whoever asks later
+        if self.data(id).is_some_and(|data| data.came == self.stamp) {
+            return;
+        }
         if self.selector_changes.len() == KEPT_CHANGES
             && let Some((stamp, ..)) = self.selector_changes.pop_front()
         {
@@ -2299,14 +2389,40 @@ impl Document {
         written
     }
 
+    // the same for which rules apply; what lies below a placed node is not listed apart
+    pub(crate) fn replaced_since(&self, stamp: u64) -> Replaced {
+        let mut replaced = Replaced::default();
+        let mut pending = vec![self.root.get()];
+        while let Some(node) = pending.pop() {
+            let Some(data) = self.data(node).filter(|data| data.written_within > stamp) else {
+                continue;
+            };
+            if data.placed > stamp {
+                replaced.placed.push(node);
+                continue;
+            }
+            if data.relisted > stamp {
+                replaced.relisted.push(node);
+            }
+            if data.written > stamp {
+                replaced.own.push(node);
+            }
+            pending.extend(data.children.iter().copied());
+            if data.hosts {
+                pending.extend(self.shadow_root(node));
+            }
+        }
+        replaced
+    }
+
     // the stamp of the last write to the node or to one it lies in, its shadow hosts included,
     // that reached everything below, as putting it into the tree does
-    pub(crate) fn last_written_around(&self, node: NodeId) -> u64 {
+    pub(crate) fn last_placed_around(&self, node: NodeId) -> u64 {
         let mut last = 0;
         let mut around = Some(node);
         while let Some(data) = around.and_then(|node| self.data(node).map(|data| (node, data))) {
             let (node, data) = data;
-            last = last.max(data.written);
+            last = last.max(data.placed);
             around = data
                 .parent
                 .or_else(|| self.shadow_hosts.get(&node).map(|&(host, _)| host));
@@ -3892,7 +4008,9 @@ impl Document {
                     {
                         debug_assert_eq!(data.parent, Some(node));
                         data.written = stamp;
+                        data.placed = stamp;
                         data.written_within = stamp;
+                        data.came = stamp;
                         data.parent = Some(parent);
                         slot.sibling_index.set((index + offset) as u32);
                     }
@@ -3900,6 +4018,7 @@ impl Document {
             } else {
                 for (offset, &child) in inserted.iter().enumerate() {
                     if let Some(data) = self.data_mut(child) {
+                        data.came = data.placed;
                         data.parent = Some(parent);
                         self.slots[child.index()]
                             .sibling_index
@@ -3916,6 +4035,9 @@ impl Document {
                 let next = index + inserted.len();
                 let anchor = data.children[next];
                 self.slots[anchor.index()].sibling_index.set(next as u32);
+            }
+            for (offset, &child) in inserted.iter().enumerate() {
+                self.note_child_move(parent, child, index + offset, true);
             }
         }
         self.deal_out_anew(parent, &inserted);
