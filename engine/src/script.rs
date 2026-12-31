@@ -35,6 +35,7 @@ mod compiler;
 mod console;
 mod content;
 pub(crate) use content::new_document_id;
+pub use cookies::PageCookie;
 mod cookies;
 mod crypto_keys;
 mod extension_fetch;
@@ -2191,6 +2192,7 @@ pub struct ScriptRuntime {
     // scrolled by script to where it was going, told of it after the frame's scroll events
     scroll_ended: Vec<NodeId>,
     cookies: Rc<RefCell<cookies::CookieJar>>,
+    read_cookies: cookies::ReadCookies,
     // changes the page's cookieStore has yet to tell of
     cookie_changes: VecDeque<cookies::CookieChange>,
     cookie_store: Option<ObjectHandle>,
@@ -3779,6 +3781,7 @@ impl ScriptRuntime {
             files: filesystem::FileAccess::new(local_storage.borrow().files.clone()),
             caches: local_storage.borrow().caches.clone(),
             cookies: local_storage.borrow().cookies.clone(),
+            read_cookies: Rc::default(),
             cookie_changes: VecDeque::new(),
             cookie_store: None,
             clipboard_provider: None,
@@ -14770,6 +14773,7 @@ impl ScriptRuntime {
         self.report_unhandled_rejections();
         self.sync_selection_change()?;
         self.kept_objects.clear();
+        self.read_cookies.take();
         self.indexed_db.settle();
         if self.outermost() && heap::gc_due(self.heap_id) {
             self.collect_and_release();
@@ -20575,6 +20579,7 @@ impl ScriptRuntime {
             smooth_scrolls: _,
             scroll_ended: _,
             cookies: _,
+            read_cookies: _,
             cookie_changes: _,
             cookie_store: _,
             viewport: _,

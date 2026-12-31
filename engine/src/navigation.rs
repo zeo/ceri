@@ -12,8 +12,8 @@ use crate::paint::Canvas;
 use crate::script::cors::ElementLoad;
 use crate::script::{
     Arrival, EntryRecord, HistoryState, HostRuntimeInfo, ImportKind, KeyModifiers, LayoutInputs,
-    Load, LoadLog, ModuleDownloads, ModuleSourceLoader, NavigationRequest, Referring, ScriptBase,
-    ScriptRuntime, StorageData, StorageHandle, ViewportMetrics, runtime_error,
+    Load, LoadLog, ModuleDownloads, ModuleSourceLoader, NavigationRequest, PageCookie, Referring,
+    ScriptBase, ScriptRuntime, StorageData, StorageHandle, ViewportMetrics, runtime_error,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -1189,6 +1189,18 @@ pub trait ResourceProvider {
         self.provide_response(request)
     }
 
+    // the cookies script may read on the page at a request's address, in the order they are sent;
+    // none leaves the page to a jar of the engine's own
+    fn page_cookies(&self, _page: &ResourceRequest) -> Option<Vec<PageCookie>> {
+        None
+    }
+
+    // keeps a cookie that script sets on that page, or drops the one it replaces when it has
+    // expired; false leaves it to the engine's jar
+    fn set_page_cookie(&self, _page: &ResourceRequest, _cookie: &PageCookie) -> bool {
+        false
+    }
+
     // what an audio or video URL names as a decoder reads it, a file in place or bytes the app
     // already holds; none fetches it
     fn media(&self, _url: &AppUrl) -> Option<crate::MediaSource> {
@@ -1310,6 +1322,16 @@ impl ResourceProvider for LocalFiles {
         self.inner
             .as_ref()
             .map_or(Ok(None), |inner| inner.provide_document(request, on_head))
+    }
+
+    fn page_cookies(&self, page: &ResourceRequest) -> Option<Vec<PageCookie>> {
+        self.inner.as_ref()?.page_cookies(page)
+    }
+
+    fn set_page_cookie(&self, page: &ResourceRequest, cookie: &PageCookie) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.set_page_cookie(page, cookie))
     }
 
     fn media(&self, url: &AppUrl) -> Option<crate::MediaSource> {

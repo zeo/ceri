@@ -25,20 +25,27 @@ pub(super) enum CookieMember {
     Announce,
 }
 
-#[derive(Clone, PartialEq)]
-struct Cookie {
-    name: String,
-    value: String,
+// a cookie as script sets and reads it; none of these are HttpOnly
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageCookie {
+    pub name: String,
+    pub value: String,
     // only for a cookie that names its domain
-    domain: Option<String>,
-    path: String,
-    expires: Option<f64>,
-    same_site: Option<&'static str>,
-    secure: bool,
-    partitioned: bool,
+    pub domain: Option<String>,
+    pub path: String,
+    // in milliseconds since 1970
+    pub expires: Option<f64>,
+    // strict, lax or none
+    pub same_site: Option<&'static str>,
+    pub secure: bool,
+    pub partitioned: bool,
 }
 
-impl Cookie {
+// what a page last read from the browser's jar, by its address. it holds until the script that
+// read it is done or a request has been answered
+pub(super) type ReadCookies = Rc<RefCell<Option<(String, Vec<PageCookie>)>>>;
+
+impl PageCookie {
     fn replaces(&self, other: &Self) -> bool {
         self.name == other.name
             && self.domain == other.domain
@@ -72,7 +79,7 @@ impl Cookie {
 }
 
 pub(super) struct CookieChange {
-    cookie: Cookie,
+    cookie: PageCookie,
     deleted: bool,
 }
 
@@ -111,7 +118,7 @@ impl CookiePage {
 #[derive(Default)]
 pub(super) struct CookieJar {
     // in the order they were first set
-    cookies: Vec<Cookie>,
+    cookies: Vec<PageCookie>,
     file: Option<PathBuf>,
     stored: Vec<u8>,
 }
@@ -149,7 +156,7 @@ impl CookieJar {
         Ok(())
     }
 
-    fn put(&mut self, cookie: Cookie, now: f64) -> Option<CookieChange> {
+    fn put(&mut self, cookie: PageCookie, now: f64) -> Option<CookieChange> {
         self.drop_expired(now);
         let existing = self.cookies.iter().position(|old| cookie.replaces(old));
         if cookie.expires.is_some_and(|expires| expires <= now) {
@@ -181,7 +188,7 @@ impl CookieJar {
     }
 
     // the cookies a page sees, those of the longest path first
-    fn visible(&mut self, path: &str, now: f64) -> Vec<Cookie> {
+    fn visible(&mut self, path: &str, now: f64) -> Vec<PageCookie> {
         self.drop_expired(now);
         let mut cookies: Vec<_> = self
             .cookies
@@ -194,7 +201,7 @@ impl CookieJar {
     }
 }
 
-fn encode(cookies: &[(&Cookie, f64)]) -> io::Result<Vec<u8>> {
+fn encode(cookies: &[(&PageCookie, f64)]) -> io::Result<Vec<u8>> {
     let mut writer = StorageWriter::new();
     writer.bytes.extend_from_slice(COOKIES_MAGIC);
     writer.write_u32(COOKIES_FORMAT_VERSION);
@@ -216,7 +223,7 @@ fn encode(cookies: &[(&Cookie, f64)]) -> io::Result<Vec<u8>> {
     Ok(writer.bytes)
 }
 
-fn decode(bytes: &[u8]) -> io::Result<Vec<Cookie>> {
+fn decode(bytes: &[u8]) -> io::Result<Vec<PageCookie>> {
     let mut reader = StorageReader::new(bytes);
     if reader.take(COOKIES_MAGIC.len())? != COOKIES_MAGIC
         || reader.read_u32()? != COOKIES_FORMAT_VERSION
@@ -225,7 +232,7 @@ fn decode(bytes: &[u8]) -> io::Result<Vec<Cookie>> {
     }
     (0..reader.read_count(MAX_COOKIES, "cookies")?)
         .map(|_| {
-            Ok(Cookie {
+            Ok(PageCookie {
                 name: reader.read_string(MAX_PAIR_BYTES, "cookie name")?,
                 value: reader.read_string(MAX_PAIR_BYTES, "cookie value")?,
                 domain: reader.read_optional_string(MAX_ATTRIBUTE_BYTES, "cookie domain")?,
@@ -269,13 +276,20 @@ impl ScriptRuntime {
         }
     }
 
+    // the browser's jar holds the cookies of a page on the web, along with what servers set
+    fn cookies_in_reach(&self) -> Vec<PageCookie> {
+        if let Some(provider) = &self.resource_provider {
+            let page = ResourceRequest::get(self.location.borrow().clone());
+            if let Some(cookies) = provider.page_cookies(&page) {
+                return cookies;
+            }
+        }
+        let (path, now) = (self.cookie_page().path, self.now_milliseconds());
+        self.cookies.borrow_mut().visible(&path, now)
+    }
+
     pub(super) fn document_cookie(&self) -> String {
-        let now = self.now_milliseconds();
-        let cookies = self
-            .cookies
-            .borrow_mut()
-            .visible(&self.cookie_page().path, now);
-        cookies
+        self.cookies_in_reach()
             .into_iter()
             .map(|cookie| match cookie.name.as_str() {
                 "" => cookie.value,
@@ -295,7 +309,7 @@ impl ScriptRuntime {
         let mut parts = text.split(';');
         let pair = parts.next().unwrap_or_default();
         let (name, value) = pair.split_once('=').unwrap_or(("", pair));
-        let mut cookie = Cookie {
+        let mut cookie = PageCookie {
             name: trimmed(name).to_string(),
             value: trimmed(value).to_string(),
             domain: None,
@@ -358,14 +372,46 @@ impl ScriptRuntime {
         }
     }
 
-    fn put_cookie(&mut self, cookie: Cookie, page: &CookiePage, now: f64) {
-        let change = self.cookies.borrow_mut().put(cookie, now);
+    fn put_cookie(&mut self, cookie: PageCookie, page: &CookiePage, now: f64) {
+        let change = match self.keep_in_browser(&cookie) {
+            Some(change) => change,
+            None => self.cookies.borrow_mut().put(cookie, now),
+        };
         if let Some(change) = change.filter(|change| change.cookie.is_visible_at(&page.path)) {
             self.cookie_changes.push_back(change);
             self.schedule_native_task(
                 navigator_apis::NavFunction::Cookies(CookieMember::Announce).into(),
             );
         }
+    }
+
+    // none where the browser keeps no cookies for the page, else what changed for a cookieStore
+    fn keep_in_browser(&self, cookie: &PageCookie) -> Option<Option<CookieChange>> {
+        let provider = self.resource_provider.as_ref()?;
+        let request = ResourceRequest::get(self.location.borrow().clone());
+        let held = |cookies: Vec<PageCookie>| cookies.into_iter().find(|old| cookie.replaces(old));
+        let store = self.cookie_store.clone().map(Value::Object);
+        let heard = store
+            .and_then(|store| self.listener_target(&store))
+            .and_then(|target| self.event_listeners.get(&target))
+            .is_some_and(|listeners| !listeners.is_empty());
+        if !heard {
+            return provider.set_page_cookie(&request, cookie).then_some(None);
+        }
+        let before = held(provider.page_cookies(&request)?);
+        provider.set_page_cookie(&request, cookie);
+        let after = held(provider.page_cookies(&request)?);
+        Some(match (before, after) {
+            (before, Some(cookie)) if before.as_ref() != Some(&cookie) => Some(CookieChange {
+                cookie,
+                deleted: false,
+            }),
+            (Some(cookie), None) => Some(CookieChange {
+                cookie,
+                deleted: true,
+            }),
+            _ => None,
+        })
     }
 
     pub(super) fn call_cookie_store(
@@ -416,7 +462,7 @@ impl ScriptRuntime {
         Ok(Value::Promise(promise))
     }
 
-    fn cookie_item(&self, cookie: &Cookie, deleted: bool) -> Value {
+    fn cookie_item(&self, cookie: &PageCookie, deleted: bool) -> Value {
         let text = |text: &str| Value::String(text.into());
         let mut entries = vec![("domain", cookie.domain.as_deref().map_or(Value::Null, text))];
         if !deleted {
@@ -454,7 +500,7 @@ impl ScriptRuntime {
         failed: &str,
         arguments: &[Value],
         one: bool,
-    ) -> Result<Vec<Cookie>, ScriptError> {
+    ) -> Result<Vec<PageCookie>, ScriptError> {
         let (name, url) = match arguments.first() {
             None | Some(Value::Undefined | Value::Null) => (None, None),
             Some(name) if is_primitive(name) => {
@@ -476,8 +522,7 @@ impl ScriptRuntime {
                 return Err(self.type_error(format!("{failed}URL must match the document URL")));
             }
         }
-        let (path, now) = (self.cookie_page().path, self.now_milliseconds());
-        let mut cookies = self.cookies.borrow_mut().visible(&path, now);
+        let mut cookies = self.cookies_in_reach();
         if let Some(name) = name {
             cookies.retain(|cookie| cookie.name == trimmed(&name));
         }
@@ -555,7 +600,7 @@ impl ScriptRuntime {
             if expires.is_some() && max_age.is_some() {
                 return Err("Cookie expires and maxAge cannot both be specified");
             }
-            let cookie = Cookie {
+            let cookie = PageCookie {
                 expires: max_age
                     .map(|seconds| now + seconds * 1000.0)
                     .or(expires)
@@ -578,7 +623,7 @@ impl ScriptRuntime {
 
     fn delete_cookie(&mut self, failed: &str, arguments: &[Value]) -> Result<Value, ScriptError> {
         let page = self.cookie_page();
-        let mut cookie = Cookie {
+        let mut cookie = PageCookie {
             name: String::new(),
             value: String::new(),
             domain: None,
@@ -667,7 +712,7 @@ fn new_cookie(
     domain: Option<&str>,
     path: Option<String>,
     page: &CookiePage,
-) -> Result<Cookie, &'static str> {
+) -> Result<PageCookie, &'static str> {
     let (name, value) = (trimmed(name), trimmed(value));
     if name.contains('=') {
         return Err("Cookie name cannot contain '='");
@@ -698,7 +743,7 @@ fn new_cookie(
     if [name, value, &path].into_iter().any(broken) || path.len() > MAX_ATTRIBUTE_BYTES {
         return Err(MALFORMED);
     }
-    Ok(Cookie {
+    Ok(PageCookie {
         name: name.to_string(),
         value: value.to_string(),
         domain,
@@ -796,6 +841,77 @@ mod tests {
             let address = format!("http://www.app.test/{path}");
             assert_eq!(ran(&mut page(&storage, &address), read), [seen], "{path}");
         }
+    }
+
+    // a browser that keeps the cookies of its pages itself, one server's among them
+    #[derive(Default)]
+    struct Kept(RefCell<Vec<PageCookie>>, Cell<usize>);
+
+    impl ResourceProvider for Kept {
+        fn provide(&self, _: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+            self.0.borrow_mut()[0].value.push('+');
+            Ok(None)
+        }
+
+        fn page_cookies(&self, page: &ResourceRequest) -> Option<Vec<PageCookie>> {
+            assert_eq!(page.url().to_string(), "https://app.test/");
+            self.1.set(self.1.get() + 1);
+            Some(self.0.borrow().clone())
+        }
+
+        fn set_page_cookie(&self, _: &ResourceRequest, cookie: &PageCookie) -> bool {
+            let mut kept = self.0.borrow_mut();
+            kept.retain(|old| !cookie.replaces(old));
+            if !cookie.value.is_empty() {
+                kept.push(cookie.clone());
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn a_page_shares_its_cookies_with_the_browser() {
+        let kept = Rc::new(Kept::default());
+        kept.0.borrow_mut().push(PageCookie {
+            name: "server".to_string(),
+            value: "1".to_string(),
+            domain: None,
+            path: "/".to_string(),
+            expires: None,
+            same_site: None,
+            secure: false,
+            partitioned: false,
+        });
+        let storage: StorageHandle = Rc::new(RefCell::new(StorageData::new()));
+        let mut page = page(&storage, "https://app.test/");
+        page.resource_provider = Some(kept.clone());
+        page.base_url = Some(AppUrl::parse_web("https://app.test/").unwrap());
+        page.web_mode = true;
+        page.name_referrers();
+        ran(
+            &mut page,
+            "document.cookie = 'token=a:b=; path=/; secure'; for (let i = 0; i < 9; i++) document.cookie;",
+        );
+        assert_eq!(kept.1.get(), 1);
+        assert_eq!(kept.0.borrow()[1].value, "a:b=");
+        assert!(storage.borrow().cookies.borrow().cookies.is_empty());
+        let seen = ran(
+            &mut page,
+            "console.log(document.cookie);
+            const x = new XMLHttpRequest(); x.open('GET', '/more', false); try { x.send(); } catch {}
+            console.log(document.cookie);
+            cookieStore.onchange = e => console.log(JSON.stringify([...e.changed, ...e.deleted].map(c => c.name)), e.deleted.length);
+            document.cookie = 'token=2; path=/'; document.cookie = 'token=2; path=/'; document.cookie = 'token=; path=/; max-age=0';",
+        );
+        assert_eq!(
+            seen,
+            [
+                "server=1; token=a:b=",
+                "server=1+; token=a:b=",
+                r#"["token"] 0"#,
+                r#"["token"] 1"#,
+            ]
+        );
     }
 
     // the wording and the events are Edge's

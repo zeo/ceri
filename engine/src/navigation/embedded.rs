@@ -228,6 +228,14 @@ impl ResourceProvider for Framed {
         self.inner.provide_response(&request)
     }
 
+    fn page_cookies(&self, page: &ResourceRequest) -> Option<Vec<crate::PageCookie>> {
+        self.inner.page_cookies(&self.frame(page))
+    }
+
+    fn set_page_cookie(&self, page: &ResourceRequest, cookie: &crate::PageCookie) -> bool {
+        self.inner.set_page_cookie(&self.frame(page), cookie)
+    }
+
     fn media(&self, url: &AppUrl) -> Option<crate::MediaSource> {
         self.inner.media(url)
     }

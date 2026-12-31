@@ -123,6 +123,7 @@ pub(crate) struct Referring {
     origin_policy: PagePolicy,
     inner: Rc<dyn ResourceProvider>,
     ahead: Rc<ahead::Ahead>,
+    cookies: cookies::ReadCookies,
     page: LocationHandle,
     document: Rc<RefCell<Document>>,
     policy: Rc<Cell<&'static str>>,
@@ -143,6 +144,7 @@ impl Referring {
             inner,
             origin_policy,
             ahead,
+            cookies: Rc::default(),
             page: Rc::new(RefCell::new(page)),
             document,
             policy: Referrer::new(String::new(), policy).policy,
@@ -246,7 +248,22 @@ impl ResourceProvider for Referring {
         &self,
         request: &ExternalRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
+        self.cookies.take();
         self.inner.provide_external(request)
+    }
+
+    fn page_cookies(&self, page: &ResourceRequest) -> Option<Vec<PageCookie>> {
+        let address = page.url().to_string();
+        let mut read = self.cookies.borrow_mut();
+        if read.as_ref().is_none_or(|(at, _)| *at != address) {
+            *read = Some((address, self.inner.page_cookies(page)?));
+        }
+        read.as_ref().map(|(_, cookies)| cookies.clone())
+    }
+
+    fn set_page_cookie(&self, page: &ResourceRequest, cookie: &PageCookie) -> bool {
+        self.cookies.take();
+        self.inner.set_page_cookie(page, cookie)
     }
 
     fn spawn_external(&self, request: &ExternalRequest, report: ExternalReport) -> bool {
@@ -286,6 +303,7 @@ impl ResourceProvider for Referring {
         &self,
         request: &ResourceRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
+        self.cookies.take();
         let signed = self.signed(request);
         let request = signed.as_ref().unwrap_or(request);
         let reply = match self.ahead.take(request) {
@@ -329,6 +347,7 @@ impl ScriptRuntime {
             Rc::new(Referring {
                 inner,
                 ahead: self.ahead.clone(),
+                cookies: self.read_cookies.clone(),
                 origin_policy: self.policy.clone(),
                 page: self.location.clone(),
                 document: self.document.clone(),
