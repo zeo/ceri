@@ -177,8 +177,9 @@ impl KeptStyles {
             touched.alone.is_empty() && touched.below.is_empty() && written.relisted.is_empty();
         let sheet = std::ptr::from_ref(sheet);
         entries.retain(|&(node, _), slot| {
-            let moving =
-                |(_, _, wake, moving): &MemoizedStyle| *moving != Moves::Nothing || wake.is_some();
+            let moving = |(_, _, wake, moving, _): &MemoizedStyle| {
+                *moving != Moves::Nothing || wake.is_some()
+            };
             if moved && slot.as_slice().iter().any(moving) || !untouched && !stands(node) {
                 return false;
             }

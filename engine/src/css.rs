@@ -2941,8 +2941,9 @@ fn has_node_transition(state: &StyleState, node: NodeId) -> bool {
     })
 }
 
-// a style worked out under some inputs, with when it next changes and whether it moves
-type MemoizedStyle = (StyleInputs, Rc<Style>, Option<u64>, Moves);
+// a style worked out under some inputs, with when it next changes, whether it moves and what it
+// noted of that
+type MemoizedStyle = (StyleInputs, Rc<Style>, Option<u64>, Moves, Option<Noted>);
 
 // a style and the key it was worked out under; the cascade, the parent's style and the custom
 // properties are held so that their addresses in the key stay theirs
@@ -4046,8 +4047,17 @@ pub(crate) struct Motion {
     relayout: bool,
 }
 
+// what one style adds to the record of the motion around it
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Noted {
+    moves: bool,
+    relayout: bool,
+}
+
 thread_local! {
     static MOTION: RefCell<Option<Motion>> = const { RefCell::new(None) };
+    // what the style being worked out noted, which each later use of it notes again
+    static NOTED: std::cell::Cell<Option<Noted>> = const { std::cell::Cell::new(None) };
 }
 
 // properties whose motion repaints a box without moving, resizing or restacking anything
@@ -4139,6 +4149,23 @@ fn note_motion<'a>(
         true => Moves::Content,
         false => Moves::Looks,
     });
+    let mut noted = Noted::default();
+    for property in properties {
+        match property {
+            _ if REPAINT_ONLY.contains(&property) => {}
+            _ if TRANSFORMS.contains(&property) => noted.moves = true,
+            _ => noted.relayout = true,
+        }
+    }
+    note_again(node, pseudo, noted);
+    let earlier = NOTED.get().unwrap_or_default();
+    NOTED.set(Some(Noted {
+        moves: earlier.moves || noted.moves,
+        relayout: earlier.relayout || noted.relayout,
+    }));
+}
+
+fn note_again(node: NodeId, pseudo: Option<PseudoElement>, noted: Noted) {
     MOTION.with(|motion| {
         if let Some(motion) = motion.borrow_mut().as_mut() {
             match pseudo {
@@ -4147,15 +4174,28 @@ fn note_motion<'a>(
                 Some(PseudoElement::After) => motion.generated[1].insert(node),
                 Some(_) => std::mem::replace(&mut motion.relayout, true),
             };
-            for property in properties {
-                match property {
-                    _ if REPAINT_ONLY.contains(&property) => {}
-                    _ if TRANSFORMS.contains(&property) => motion.moves = true,
-                    _ => motion.relayout = true,
-                }
-            }
+            motion.moves |= noted.moves;
+            motion.relayout |= noted.relayout;
         }
     });
+}
+
+// what an element that inherits a property moves with where its parent is in motion. the parent
+// itself has the motion of any other property laid out
+fn moves_as_inherited(property: &str) -> Option<&str> {
+    match property {
+        "all" => Some(property),
+        _ if property.starts_with("background") => Some("background-color"),
+        "outline" | "outline-color" => Some("outline-color"),
+        "box-shadow" | "opacity" => Some(property),
+        _ if TRANSFORMS.contains(&property) => Some(property),
+        _ if property.starts_with("border") => {
+            let other = ["radius", "width", "style", "image", "spacing", "collapse"];
+            let other = other.iter().any(|part| property.contains(part));
+            (!other).then_some("border-color")
+        }
+        _ => None,
+    }
 }
 
 thread_local! {
@@ -14330,7 +14370,7 @@ impl Stylesheet {
             Some(memo.entries.get(&key).and_then(|slot| {
                 slot.as_slice()
                     .iter()
-                    .find(|(seen, _, _, _)| {
+                    .find(|(seen, ..)| {
                         seen.stylesheet == self
                             && seen.document == context.document
                             && seen.state == context.state
@@ -14342,19 +14382,22 @@ impl Stylesheet {
                             && seen.zero_font == zero_font
                             && seen.container == container_environment_id()
                     })
-                    .map(|(_, style, wake, moving)| (style.clone(), *wake, *moving))
+                    .map(|(_, style, wake, moving, noted)| (style.clone(), *wake, *moving, *noted))
             }))
         });
         let Some(known) = lookup else {
             return Rc::new(self.compute_style(context));
         };
-        if let Some((style, wake, moving)) = known {
+        if let Some((style, wake, moving, noted)) = known {
             if let Some(delay) = wake {
                 note_animation_wake(delay);
             }
             // a style is only moving through what it sampled of motion, which reads the clock
             if moving != Moves::Nothing {
                 report_clock_read(moving);
+            }
+            if let Some(noted) = noted {
+                note_again(context.node, context.pseudo, noted);
             }
             return style;
         }
@@ -14401,11 +14444,20 @@ impl Stylesheet {
                     || !context.state.script_animations.contains_key(&node))
                     && !has_node_transition(context.state, node)
             });
-        // whether the style moves with the parent's is known once it has been worked out
+        // one that takes after a parent in motion moves with it, which the same style under a
+        // parent that only looks alike does not
+        let mut moves = false;
         let inherited = (eligible && takes_from_parent(&cascaded))
-            .then(|| without_reports(|| self.parent_style(&context)))
+            .then(|| {
+                without_reports(|| {
+                    let reported = moment_reports();
+                    let parent = self.parent_style(&context);
+                    moves = moment_reports() != reported;
+                    parent
+                })
+            })
             .flatten();
-        let cascade_key = eligible.then(|| {
+        let cascade_key = (eligible && !moves).then(|| {
             let key = CascadeStyleKey {
                 stylesheet: self.identity,
                 document: context.document.identity(),
@@ -14466,7 +14518,7 @@ impl Stylesheet {
                 };
                 STYLE_MEMO.with(|memo| {
                     if let Some(memo) = memo.borrow_mut().as_mut() {
-                        let item = (inputs, shared.clone(), None, Moves::Nothing);
+                        let item = (inputs, shared.clone(), None, Moves::Nothing, None);
                         match memo.entries.entry(key) {
                             std::collections::hash_map::Entry::Occupied(mut entry) => {
                                 entry.get_mut().push(item);
@@ -14481,6 +14533,7 @@ impl Stylesheet {
             }
         }
         let outer = ANIMATION_WAKE.with(std::cell::Cell::take);
+        let outer_noted = NOTED.take();
         let reported = (moment_reports(), content_moments());
         let mut shareable = cascade_key.is_some();
         let style = self.compute_style_with(
@@ -14506,6 +14559,7 @@ impl Stylesheet {
             container: input_container,
         };
         let moving = Moves::since(reported);
+        let noted = NOTED.replace(outer_noted);
         let wake = ANIMATION_WAKE.with(|current| current.replace(outer));
         if let Some(delay) = wake {
             note_animation_wake(delay);
@@ -14514,7 +14568,7 @@ impl Stylesheet {
             if let Some(memo) = memo.borrow_mut().as_mut() {
                 let shared = memo.share(style);
                 // most elements are styled under one set of inputs a pass
-                let item = (inputs, shared.clone(), wake, moving);
+                let item = (inputs, shared.clone(), wake, moving, noted);
                 match memo.entries.entry(key) {
                     std::collections::hash_map::Entry::Occupied(mut entry) => {
                         entry.get_mut().push(item);
@@ -14617,7 +14671,14 @@ impl Stylesheet {
                     if names_a_size(property) {
                         SIZES_INHERITED.with(|inherited| inherited.set(true));
                     }
-                    self.parent_style(context).map(|parent| *parent)
+                    let reported = moment_reports();
+                    let parent = self.parent_style(context).map(|parent| *parent);
+                    if moment_reports() != reported
+                        && let Some(moving) = moves_as_inherited(property)
+                    {
+                        note_motion(context.node, context.pseudo, std::iter::once(moving));
+                    }
+                    parent
                 }
                 "revert" | "revert-layer" => Some(from),
                 _ => Some(initial()),
