@@ -672,7 +672,10 @@ mod tests {
         for seconds in [0.0, 0.3, 0.77] {
             let chunks = heard(seconds);
             let first = chunks[0].0;
-            assert!((first - seconds).abs() < 1.0 / 44_100.0, "{seconds}: {first}");
+            assert!(
+                (first - seconds).abs() < 1.0 / 44_100.0,
+                "{seconds}: {first}"
+            );
             let total: usize = chunks.iter().map(|chunk| chunk.1).sum();
             let left = counted - (seconds * 44_100.0).round() as u64;
             assert_eq!(total as u64, left, "{seconds}");

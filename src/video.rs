@@ -1151,8 +1151,8 @@ mod platform {
         MF_MT_MAJOR_TYPE, MF_MT_MAX_LUMINANCE_LEVEL, MF_MT_MAX_MASTERING_LUMINANCE,
         MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
         MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE,
-        MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SA_D3D11_AWARE,
-        MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+        MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+        MF_SA_D3D11_AWARE, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
         MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
         MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
         MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
@@ -1733,9 +1733,7 @@ mod platform {
                 let on_gpu = sample
                     .GetBufferByIndex(0)
                     .is_ok_and(|buffer| buffer.cast::<IMFDXGIBuffer>().is_ok());
-                on_gpu
-                    .then(|| converter.convert(gpu, sample))
-                    .transpose()
+                on_gpu.then(|| converter.convert(gpu, sample)).transpose()
             }
         }
 
@@ -1891,7 +1889,8 @@ mod platform {
                                         width: self.picture.width,
                                         height: self.picture.height,
                                         bgra,
-                                        surface: surface.map(|picture| picture as Arc<dyn VideoSurface>),
+                                        surface: surface
+                                            .map(|picture| picture as Arc<dyn VideoSurface>),
                                     },
                                 });
                             }
@@ -5494,8 +5493,7 @@ mod mp4 {
                     file.read_exact(&mut data).ok()?;
                     // a non-fragmented movie has no mvex child and carries no moof boxes after moov
                     // and the fragments of a file still on its server are too far apart to visit
-                    let stop =
-                        kind == *b"moov" && (!whole || child(&data, b"mvex").is_none());
+                    let stop = kind == *b"moov" && (!whole || child(&data, b"mvex").is_none());
                     found.push((kind, data));
                     if stop {
                         return None;
@@ -5511,7 +5509,9 @@ mod mp4 {
         }
 
         match source {
-            MediaSource::File(path) => std::fs::File::open(path).map_or_else(|_| Vec::new(), |file| walk(file, true)),
+            MediaSource::File(path) => {
+                std::fs::File::open(path).map_or_else(|_| Vec::new(), |file| walk(file, true))
+            }
             MediaSource::Bytes { body, .. } => walk(Cursor::new(&body[..]), true),
             MediaSource::Remote { body, .. } => walk(body.reader(), false),
         }
@@ -12047,7 +12047,9 @@ clip.mp4
         for (gpu, cpu) in shown.into_iter().zip(plain) {
             assert_eq!(gpu.timestamp_us, cpu.timestamp_us);
             let (gpu, cpu) = (rows(gpu.frame), rows(cpu.frame));
-            let apart = (gpu.iter().zip(&cpu)).enumerate().filter(|(at, _)| at % 4 != 3);
+            let apart = (gpu.iter().zip(&cpu))
+                .enumerate()
+                .filter(|(at, _)| at % 4 != 3);
             let apart = apart.map(|(_, (a, b))| a.abs_diff(*b)).max();
             assert!(apart <= Some(2), "{apart:?}");
         }

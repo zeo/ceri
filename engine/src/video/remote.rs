@@ -166,11 +166,7 @@ impl Drop for RemoteBody {
     }
 }
 
-fn load(
-    shared: &Shared,
-    waker: Option<&Waker>,
-    fetch: impl Fn(Range<usize>) -> Option<Vec<u8>>,
-) {
+fn load(shared: &Shared, waker: Option<&Waker>, fetch: impl Fn(Range<usize>) -> Option<Vec<u8>>) {
     let mut tries = 0;
     loop {
         let piece = {
@@ -247,7 +243,9 @@ mod tests {
 
     type Asked = Arc<Mutex<Vec<usize>>>;
 
-    fn served(answer: impl Fn(&[u8], usize) -> Option<Vec<u8>> + Send + 'static) -> (RemoteBody, Asked) {
+    fn served(
+        answer: impl Fn(&[u8], usize) -> Option<Vec<u8>> + Send + 'static,
+    ) -> (RemoteBody, Asked) {
         let file = file();
         let asked = Asked::default();
         let log = asked.clone();

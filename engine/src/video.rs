@@ -22,9 +22,15 @@ pub use remote::RemoteBody;
 pub enum MediaSource {
     // a file the decoder reads in place
     File(PathBuf),
-    Bytes { body: MediaBytes, mime_type: String },
+    Bytes {
+        body: MediaBytes,
+        mime_type: String,
+    },
     // a file on a server, of which a read waits for the part it needs
-    Remote { body: Arc<RemoteBody>, mime_type: String },
+    Remote {
+        body: Arc<RemoteBody>,
+        mime_type: String,
+    },
 }
 
 impl MediaSource {
