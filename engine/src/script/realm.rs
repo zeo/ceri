@@ -3898,7 +3898,7 @@ impl ScriptRuntime {
     }
 
     // eval and the Function constructors, which a policy without 'unsafe-eval' turns off
-    fn check_eval_policy(&mut self) -> Result<(), ScriptError> {
+    pub(super) fn check_eval_policy(&mut self) -> Result<(), ScriptError> {
         if let Err(message) = self.content_security_policy().eval() {
             self.report(message.clone());
             return Err(self.throw_error("EvalError", message));
@@ -3933,7 +3933,7 @@ impl ScriptRuntime {
     }
 
     // an indirect eval: its source runs as sloppy global code
-    fn evaluate_indirect(&mut self, source: &JsStr) -> Result<Value, ScriptError> {
+    pub(super) fn evaluate_indirect(&mut self, source: &JsStr) -> Result<Value, ScriptError> {
         let (code, scope) = self.instantiate_eval(source, false, EvalContext::default(), None)?;
         self.run_eval_code(code, scope)
     }

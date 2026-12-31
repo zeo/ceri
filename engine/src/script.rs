@@ -7456,10 +7456,12 @@ impl ScriptRuntime {
                 TaskKind::Scroll | TaskKind::SmoothScroll | TaskKind::Refresh(_) => Vec::new(),
             };
             let callback = task.callback.clone();
-            let receiver = match task.handle {
-                Some(TaskHandle::Timer(owner)) => self.realm_this_value(owner),
-                _ => Value::Undefined,
+            let task_realm = match task.handle {
+                Some(TaskHandle::Timer(owner)) => Some(owner),
+                _ => None,
             };
+            let receiver =
+                task_realm.map_or(Value::Undefined, |owner| self.realm_this_value(owner));
             let idle = matches!(task.kind, TaskKind::Idle(_));
             if let TaskKind::Interval(period) = task.kind {
                 let period = period.max(1);
@@ -7479,7 +7481,12 @@ impl ScriptRuntime {
             let prev_gc = self.gc_safepoint_allowed;
             self.gc_safepoint_allowed = self.outermost();
             self.in_idle_callback = idle;
-            let outcome = self.call_function(callback, receiver, arguments);
+            let outcome = match (&callback, task_realm) {
+                (Value::String(source), Some(realm)) => {
+                    self.with_realm(realm, |runtime| runtime.evaluate_indirect(source))
+                }
+                _ => self.call_function(callback, receiver, arguments),
+            };
             self.gc_safepoint_allowed = prev_gc;
             if let Err(error) = outcome {
                 self.report_exception(error);
@@ -15166,9 +15173,17 @@ impl ScriptRuntime {
         mut kind: TaskKind,
     ) -> Result<Value, ScriptError> {
         let mut arguments = arguments.into_iter();
-        let callback = arguments.next().unwrap_or(Value::Undefined);
+        let mut callback = arguments.next().unwrap_or(Value::Undefined);
         if !is_callable(&callback) {
-            return Err(runtime_error("scheduled task must be a function"));
+            if !matches!(kind, TaskKind::Timeout | TaskKind::Interval(_)) {
+                return Err(runtime_error("scheduled task must be a function"));
+            }
+            // a timer takes anything else as the text of a script
+            callback = Value::String(self.coerce_string(callback)?.into());
+            if let Err(error) = self.check_eval_policy() {
+                self.take_thrown(error);
+                return Ok(Value::Number(0.0));
+            }
         }
         let realm = self.active_realm;
         let (due, handle, arguments) = match kind {
