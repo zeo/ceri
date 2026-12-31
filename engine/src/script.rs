@@ -1911,6 +1911,7 @@ pub struct ScriptRuntime {
     // navigator.clipboard, mediaDevices and serviceWorker, which hold listeners
     clipboard: Option<ObjectHandle>,
     media_devices: Option<ObjectHandle>,
+    connection: Option<ObjectHandle>,
     service_workers: Option<ObjectHandle>,
     // the view transition under way and the object script holds for it
     view_transition: Option<(Value, Rc<viewtransitions::ViewTransition>)>,
@@ -3569,6 +3570,7 @@ impl ScriptRuntime {
             visual_viewport: None,
             clipboard: None,
             media_devices: None,
+            connection: None,
             service_workers: None,
             view_transition: None,
             reported_viewport: None,
@@ -3870,6 +3872,8 @@ impl ScriptRuntime {
         self.clipboard = Some(self.new_event_target(prototype));
         let prototype = self.intrinsics.navigator_apis.media_devices.clone();
         self.media_devices = Some(self.new_event_target(prototype));
+        let prototype = self.intrinsics.navigator_apis.connection.clone();
+        self.connection = Some(self.new_event_target(prototype));
         let prototype = self.intrinsics.navigator_apis.cookie_store.clone();
         self.cookie_store = Some(self.new_event_target(prototype));
         let prototype = self.intrinsics.navigator_apis.service_workers.clone();
@@ -7797,6 +7801,7 @@ impl ScriptRuntime {
             "storage" => Value::Object(self.intrinsics.navigator_apis.storage.clone()),
             "locks" => Value::Object(self.intrinsics.navigator_apis.locks.clone()),
             "mediaDevices" => Value::Object(self.media_devices.clone()?),
+            "connection" => Value::Object(self.connection.clone()?),
             "serviceWorker" => Value::Object(self.service_workers.clone()?),
             #[cfg(feature = "webgpu")]
             "gpu" => Value::Object(self.intrinsics.webgpu.gpu_instance.clone()),
@@ -20102,6 +20107,7 @@ impl ScriptRuntime {
             visual_viewport: _,
             clipboard: _,
             media_devices: _,
+            connection: _,
             service_workers: _,
             view_transition: _,
             reported_viewport: _,
@@ -20491,6 +20497,9 @@ impl ScriptRuntime {
             tracer.mark_object(obj.clone());
         }
         if let Some(obj) = &self.media_devices {
+            tracer.mark_object(obj.clone());
+        }
+        if let Some(obj) = &self.connection {
             tracer.mark_object(obj.clone());
         }
         if let Some(obj) = &self.cookie_store {

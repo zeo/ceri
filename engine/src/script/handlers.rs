@@ -36,6 +36,7 @@ const HANDLERS: &[(&str, &[&str])] = &[
         &["onloading", "onloadingdone", "onloadingerror"],
     ),
     ("MediaDevices", &["ondevicechange"]),
+    ("NetworkInformation", &["onchange"]),
     (
         "IDBDatabase",
         &["onabort", "onclose", "onerror", "onversionchange"],

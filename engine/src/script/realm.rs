@@ -485,6 +485,7 @@ const NAVIGATOR_GETTERS: &[&str] = &[
     "maxTouchPoints",
     "hardwareConcurrency",
     "clipboard",
+    "connection",
     #[cfg(feature = "webgpu")]
     "gpu",
     "locks",

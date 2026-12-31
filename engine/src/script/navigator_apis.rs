@@ -38,6 +38,7 @@ pub(super) enum NavFunction {
     IsActive,
     SendBeacon,
     JavaEnabled,
+    Connection(&'static str),
     MediaError(&'static str),
     DeviceField(&'static str),
     DeviceJson,
@@ -112,6 +113,7 @@ pub(super) struct NavigatorInterfaces {
     pub(super) user_activation: ObjectHandle,
     permission_status: ObjectHandle,
     pub(super) media_devices: ObjectHandle,
+    pub(super) connection: ObjectHandle,
     #[cfg_attr(not(feature = "media"), allow(dead_code))]
     input_device_info: ObjectHandle,
     pub(super) overconstrained_error: ObjectHandle,
@@ -228,6 +230,15 @@ pub(super) fn create(
         globals.push((name, Value::Object(own)));
     }
     let permission_status = plain(event_target, "PermissionStatus");
+    let connection = plain(event_target, "NetworkInformation");
+    for name in ["effectiveType", "rtt", "downlink", "saveData"] {
+        build.getter(
+            &connection,
+            name,
+            native(NavFunction::Connection(name)),
+            None,
+        );
+    }
     let media_devices = plain(event_target, "MediaDevices");
     method(
         &media_devices,
@@ -471,6 +482,7 @@ pub(super) fn create(
         (&wake_lock_sentinel, "WakeLockSentinel"),
         (&picture_in_picture_window, "PictureInPictureWindow"),
         (&media_devices, "MediaDevices"),
+        (&connection, "NetworkInformation"),
         (&cookie_store, "CookieStore"),
         (&service_workers, "ServiceWorkerContainer"),
         (&permission_status, "PermissionStatus"),
@@ -507,6 +519,7 @@ pub(super) fn create(
         user_activation: super::wake_lock::instance(&user_activation),
         permission_status,
         media_devices,
+        connection,
         input_device_info,
         overconstrained_error,
         cookie_store,
@@ -1077,6 +1090,13 @@ impl ScriptRuntime {
                 self.settle_promise(&request.result, outcome);
                 Ok(Value::Undefined)
             }
+            // every page is told of the same fast connection: a measured one would tell people apart
+            NavFunction::Connection(name) => Ok(match name {
+                "effectiveType" => Value::String("4g".into()),
+                "rtt" => Value::Number(50.0),
+                "downlink" => Value::Number(10.0),
+                _ => Value::Bool(false),
+            }),
             NavFunction::HasBeenActive => Ok(Value::Bool(self.activated_at.is_some())),
             NavFunction::IsActive => {
                 Ok(Value::Bool(self.activated_at.is_some_and(|at| {
@@ -1247,6 +1267,34 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some("true,true")
+        );
+    }
+
+    #[test]
+    fn the_connection_tells_every_page_the_same() {
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(
+            Document::parse("<p></p>").expect("document should parse"),
+        )));
+        runtime
+            .execute(
+                r#"
+                const { connection } = navigator;
+                console.log(connection instanceof NetworkInformation, connection instanceof EventTarget, String(connection));
+                console.log(connection.effectiveType, connection.rtt, connection.downlink, connection.saveData, connection.onchange);
+                console.log(connection === navigator.connection, "connection" in navigator);
+                try { Object.getOwnPropertyDescriptor(NetworkInformation.prototype, "saveData").get.call({}); }
+                catch (error) { console.log(error.name); }
+                "#,
+            )
+            .expect("script should run");
+        assert_eq!(
+            runtime.logs(),
+            [
+                "true true [object NetworkInformation]",
+                "4g 50 10 false null",
+                "true true",
+                "TypeError"
+            ]
         );
     }
 }

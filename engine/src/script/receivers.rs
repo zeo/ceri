@@ -108,6 +108,7 @@ impl Native {
                 Nav::HasBeenActive | Nav::IsActive => {
                     Only(|realm| Some(&realm.navigator_apis.user_activation))
                 }
+                Nav::Connection(_) => Inherits(|realm| Some(&realm.navigator_apis.connection)),
                 Nav::NoPlugins { mimes: false, .. } => {
                     Only(|realm| Some(&realm.navigator_apis.plugins))
                 }
@@ -151,6 +152,7 @@ impl Native {
                     | Nav::NoPlugins { .. }
                     | Nav::SupportedConstraints
                     | Nav::BarVisible
+                    | Nav::Connection(_)
             ),
             _ => false,
         }
