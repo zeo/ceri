@@ -50,6 +50,14 @@ impl MediaDecoder for DesktopVideo {
         platform::open_video_decoder(config)
     }
 
+    #[cfg(target_os = "windows")]
+    fn open_playback_decoder(
+        &self,
+        config: &VideoDecoderConfig,
+    ) -> Result<Box<dyn VideoPacketDecoder>, String> {
+        platform::open_playback_decoder(config)
+    }
+
     fn open_audio_decoder(
         &self,
         config: &AudioDecoderConfig,
@@ -1142,7 +1150,7 @@ mod platform {
         MF_MT_MAJOR_TYPE, MF_MT_MAX_LUMINANCE_LEVEL, MF_MT_MAX_MASTERING_LUMINANCE,
         MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
         MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE,
-        MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+        MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SA_D3D11_AWARE,
         MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
         MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
         MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
@@ -1154,7 +1162,7 @@ mod platform {
         MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
         MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
         MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
         MFT_REGISTER_TYPE_INFO, MFVideoArea, MFVideoFormat_AV1, MFVideoFormat_H264,
         MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32,
@@ -1448,6 +1456,9 @@ mod platform {
         stride: i32,
         picture: Area,
         cpu_unpack: Option<CpuUnpack>,
+        // set while the decoder works on the gpu, whose frames stay there
+        gpu: Option<&'static Gpu>,
+        converter: Option<Converter>,
         provides_samples: bool,
         min_output_bytes: u32,
         // declared last so the com transform drops before co-uninitialize
@@ -1460,6 +1471,23 @@ mod platform {
     pub(super) fn open_video_decoder(
         config: &VideoDecoderConfig,
     ) -> Result<Box<dyn VideoPacketDecoder>, String> {
+        Ok(Box::new(packet_decoder(config, None)?))
+    }
+
+    pub(super) fn open_playback_decoder(
+        config: &VideoDecoderConfig,
+    ) -> Result<Box<dyn VideoPacketDecoder>, String> {
+        let on_gpu = gpu().and_then(|gpu| packet_decoder(config, Some(gpu)).ok());
+        match on_gpu {
+            Some(decoder) => Ok(Box::new(decoder)),
+            None => open_video_decoder(config),
+        }
+    }
+
+    fn packet_decoder(
+        config: &VideoDecoderConfig,
+        gpu: Option<&'static Gpu>,
+    ) -> Result<MfPacketDecoder, String> {
         let codec = MediaCodec::from_rfc6381(&config.codec)
             .filter(|codec| codec.is_video())
             .ok_or_else(|| format!("unsupported video codec: {}", config.codec))?;
@@ -1533,6 +1561,17 @@ mod platform {
 
         // safety: transform is newly activated on the current mta thread
         unsafe {
+            if let Some(gpu) = gpu {
+                let aware = transform
+                    .GetAttributes()
+                    .and_then(|attributes| attributes.GetUINT32(&MF_SA_D3D11_AWARE));
+                if aware != Ok(1) {
+                    return Err(format!("the {codec:?} decoder works without direct3d 11"));
+                }
+                transform
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu.manager.as_raw() as usize)
+                    .map_err(text)?;
+            }
             let mut raw_input: *mut c_void = std::ptr::null_mut();
             (mf.create_media_type)(&mut raw_input).ok().map_err(text)?;
             let input_type = (!raw_input.is_null())
@@ -1562,6 +1601,8 @@ mod platform {
                 height: 0,
             },
             cpu_unpack: None,
+            gpu,
+            converter: None,
             provides_samples: false,
             min_output_bytes: 0,
             _apartment,
@@ -1585,6 +1626,7 @@ mod platform {
             unsafe {
                 let mut rgb_candidate = None;
                 let mut nv12_candidate = None;
+                let mut deep_candidate = None;
                 for index in 0..64u32 {
                     let Ok(candidate) = self.transform.GetOutputAvailableType(0, index) else {
                         break;
@@ -1598,9 +1640,12 @@ mod platform {
                     }
                     if subtype == MFVideoFormat_RGB32 && rgb_candidate.is_none() {
                         rgb_candidate = Some(candidate);
+                    } else if subtype == MFVideoFormat_P010 && self.gpu.is_some() {
+                        deep_candidate = Some(candidate);
                     }
                 }
                 let chosen = nv12_candidate
+                    .or(deep_candidate)
                     .or(rgb_candidate)
                     .ok_or("media foundation decoder exposed neither nv12 nor rgb32 output")?;
                 self.transform.SetOutputType(0, &chosen, 0).map_err(text)?;
@@ -1637,6 +1682,12 @@ mod platform {
                 } else {
                     self.cpu_unpack = None;
                 }
+                self.converter = match self.gpu {
+                    Some(gpu) if self.picture.width > 0 && self.picture.height > 0 => Some(
+                        Converter::new(gpu, current, None, self.picture, self.coded)?,
+                    ),
+                    _ => None,
+                };
             }
             Ok(())
         }
@@ -1666,6 +1717,24 @@ mod platform {
                     .ok_or("MFCreateMemoryBuffer returned null")?;
                 sample.AddBuffer(&buffer).map_err(text)?;
                 Ok((sample, buffer))
+            }
+        }
+
+        // a decoder told of the gpu still answers in system memory for a stream the gpu cannot
+        // decode
+        fn frame_on_gpu(&mut self, sample: &IMFSample) -> Result<Option<Arc<Picture>>, String> {
+            let (Some(gpu), Some(converter)) = (self.gpu, self.converter.as_mut()) else {
+                return Ok(None);
+            };
+            // safety: the sample is held by the caller, and the converter takes its surface only
+            // where it has one
+            unsafe {
+                let on_gpu = sample
+                    .GetBufferByIndex(0)
+                    .is_ok_and(|buffer| buffer.cast::<IMFDXGIBuffer>().is_ok());
+                on_gpu
+                    .then(|| converter.convert(gpu, sample))
+                    .transpose()
             }
         }
 
@@ -1789,8 +1858,8 @@ mod platform {
                 match result {
                     Ok(()) => {
                         if let Some(sample) = sample {
-                            // safety: sample is owned locally and converted to a contiguous buffer for copy
-                            let (ts_us, dur_us, contiguous) = unsafe {
+                            // safety: reads the times of a sample owned locally
+                            let (ts_us, dur_us) = unsafe {
                                 let ts = sample
                                     .GetSampleTime()
                                     .map(|ticks| ticks / 10)
@@ -1801,12 +1870,18 @@ mod platform {
                                     .filter(|ticks| *ticks > 0)
                                     .map(|ticks| (ticks / 10) as u64)
                                     .or(fallback_duration);
-                                let contiguous =
-                                    sample.ConvertToContiguousBuffer().map_err(text)?;
-                                (ts, dur, contiguous)
+                                (ts, dur)
                             };
                             if self.picture.width > 0 && self.picture.height > 0 {
-                                let bgra = self.copy_sample_bgra(&contiguous)?;
+                                let surface = self.frame_on_gpu(&sample)?;
+                                let bgra = if surface.is_some() {
+                                    Vec::new()
+                                } else {
+                                    // safety: the sample is still held
+                                    let contiguous = unsafe { sample.ConvertToContiguousBuffer() }
+                                        .map_err(text)?;
+                                    self.copy_sample_bgra(&contiguous)?
+                                };
                                 out.push(DecodedVideoFrame {
                                     timestamp_us: ts_us,
                                     duration_us: dur_us,
@@ -1815,7 +1890,7 @@ mod platform {
                                         width: self.picture.width,
                                         height: self.picture.height,
                                         bgra,
-                                        surface: None,
+                                        surface: surface.map(|picture| picture as Arc<dyn VideoSurface>),
                                     },
                                 });
                             }
@@ -11907,6 +11982,35 @@ clip.mp4
                 .max()
                 .unwrap_or(u8::MAX);
             assert!(apart <= 2, "{time}: {apart}");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_streams_frames_stay_on_the_gpu_and_match_the_software_decoder() {
+        let bytes = std::fs::read(reel()).expect("the fixture should be there");
+        let media = MediaSource::demux_bytes(&bytes).expect("the fixture should demux");
+        let config = media.video_config.expect("the fixture has pictures");
+        let decode = |mut decoder: Box<dyn ceri_engine::VideoPacketDecoder>| {
+            let mut frames = Vec::new();
+            for chunk in &media.video_chunks {
+                frames.extend(decoder.decode(chunk).expect("a chunk should decode"));
+            }
+            frames.extend(decoder.flush().expect("the rest should come out"));
+            frames
+        };
+        let shown = decode(DesktopVideo.open_playback_decoder(&config).unwrap());
+        let plain = decode(DesktopVideo.open_video_decoder(&config).unwrap());
+        assert!(plain.iter().all(|frame| frame.frame.surface.is_none()));
+        let aware = super::platform::gpu().is_some();
+        assert!(shown.iter().all(|frame| frame.frame.surface.is_some()) || !aware);
+        assert_eq!(shown.len(), plain.len());
+        for (gpu, cpu) in shown.into_iter().zip(plain) {
+            assert_eq!(gpu.timestamp_us, cpu.timestamp_us);
+            let (gpu, cpu) = (rows(gpu.frame), rows(cpu.frame));
+            let apart = (gpu.iter().zip(&cpu)).enumerate().filter(|(at, _)| at % 4 != 3);
+            let apart = apart.map(|(_, (a, b))| a.abs_diff(*b)).max();
+            assert!(apart <= Some(2), "{apart:?}");
         }
     }
 
