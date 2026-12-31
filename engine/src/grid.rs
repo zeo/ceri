@@ -206,8 +206,8 @@ impl Areas {
             .split(['"', '\''])
             .skip(1)
             .step_by(2)
-            .map(|row| row.split_ascii_whitespace().collect::<Vec<_>>())
-            .collect::<Vec<_>>();
+            .map(area_cells)
+            .collect::<Option<Vec<_>>>()?;
         let columns = rows.first()?.len();
         if columns == 0 || rows.iter().any(|row| row.len() != columns) {
             return None;
@@ -233,6 +233,16 @@ impl Areas {
                 }
             }
         }
+        // an area is one filled rectangle
+        let filled = |area: &NamedArea| {
+            rows[area.rows.0..area.rows.1]
+                .iter()
+                .flat_map(|row| &row[area.columns.0..area.columns.1])
+                .all(|cell| *cell == area.name)
+        };
+        if !areas.iter().all(filled) {
+            return None;
+        }
         let map = AreaMap {
             areas,
             rows: rows.len(),
@@ -241,6 +251,24 @@ impl Areas {
         let id = AREA_MAPS.with(|maps| maps.borrow_mut().insert(key, Rc::new(map)));
         Some(Self(id.wrapping_add(1)))
     }
+}
+
+// the cells of a row, where dots need no space around them to stand apart from a name
+fn area_cells(row: &str) -> Option<Vec<&str>> {
+    let mut cells = Vec::new();
+    let mut rest = row.trim_start();
+    while let Some(first) = rest.chars().next() {
+        let named = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii();
+        let end = match first {
+            '.' => rest.find(|c| c != '.'),
+            _ if named(first) => rest.find(|c| !named(c)),
+            _ => return None,
+        };
+        let (cell, after) = rest.split_at(end.unwrap_or(rest.len()));
+        cells.push(cell);
+        rest = after.trim_start();
+    }
+    Some(cells)
 }
 
 // a container's name, whose id parsed sheets keep, so it always stands for the same name
@@ -723,6 +751,20 @@ mod tests {
                 columns: (0, 2),
             }
         );
+        let touching = Areas::parse("\"nav head head.\" \"nav main...side\"")
+            .expect("dots apart from names")
+            .map();
+        assert_eq!(touching.columns, 4);
+        assert_eq!(touching.areas[1].columns, (1, 3));
+        assert_eq!(touching.areas[3].columns, (3, 4));
+        for invalid in [
+            "\"a b\" \"a\"",
+            "\"a b\" \"b a\"",
+            "\"a b a\"",
+            "\"a / b\"",
+        ] {
+            assert_eq!(Areas::parse(invalid), None, "should reject {invalid}");
+        }
         assert_eq!(
             parse_placement("2 / span 3"),
             Some(GridPlacement {

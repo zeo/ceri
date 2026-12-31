@@ -30072,6 +30072,7 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
                 || matches!(split_words(value).as_slice(), [thumb,track] if is_color(thumb) && is_color(track))
         }
         "all" => false,
+        "grid-template-areas" => Areas::parse(value).is_some(),
         "display" => Display::parse(&lower).is_some(),
         "-webkit-line-clamp" => parse_line_clamp(value).is_some(),
         "position" => matches!(
