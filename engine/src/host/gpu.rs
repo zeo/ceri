@@ -12544,23 +12544,24 @@ mod d3d11 {
         D3D11_COMPARISON_NOT_EQUAL, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         D3D11_CREATE_DEVICE_FLAG, D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC,
         D3D11_DEPTH_STENCIL_VIEW_DESC, D3D11_DEPTH_STENCIL_VIEW_DESC_0, D3D11_DEPTH_STENCILOP_DESC,
-        D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_DSV_DIMENSION_TEXTURE2DMS,
-        D3D11_FILL_SOLID, D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT,
-        D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_FILTER_MIN_MAG_MIP_POINT,
-        D3D11_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT, D3D11_INPUT_ELEMENT_DESC,
-        D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_QUERY_DATA_PIPELINE_STATISTICS, D3D11_QUERY_DATA_TIMESTAMP_DISJOINT,
-        D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION, D3D11_QUERY_PIPELINE_STATISTICS,
-        D3D11_QUERY_TIMESTAMP, D3D11_QUERY_TIMESTAMP_DISJOINT, D3D11_RASTERIZER_DESC,
-        D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RENDER_TARGET_VIEW_DESC,
+        D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO,
+        D3D11_DSV_DIMENSION_TEXTURE2DARRAY, D3D11_DSV_DIMENSION_TEXTURE2DMS, D3D11_FILL_SOLID,
+        D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT, D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+        D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT,
+        D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_READ,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DATA_PIPELINE_STATISTICS,
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION,
+        D3D11_QUERY_PIPELINE_STATISTICS, D3D11_QUERY_TIMESTAMP, D3D11_QUERY_TIMESTAMP_DISJOINT,
+        D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RENDER_TARGET_VIEW_DESC,
         D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
         D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, D3D11_RESOURCE_MISC_TEXTURECUBE,
-        D3D11_RTV_DIMENSION_TEXTURE2DMS, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+        D3D11_RTV_DIMENSION_TEXTURE2DARRAY, D3D11_RTV_DIMENSION_TEXTURE2DMS, D3D11_SAMPLER_DESC,
+        D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
         D3D11_STANDARD_MULTISAMPLE_PATTERN, D3D11_STENCIL_OP, D3D11_STENCIL_OP_DECR,
         D3D11_STENCIL_OP_DECR_SAT, D3D11_STENCIL_OP_INCR, D3D11_STENCIL_OP_INCR_SAT,
         D3D11_STENCIL_OP_INVERT, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_REPLACE,
-        D3D11_STENCIL_OP_ZERO, D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV,
+        D3D11_STENCIL_OP_ZERO, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_ARRAY_DSV,
+        D3D11_TEX2D_ARRAY_RTV, D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV,
         D3D11_TEX2DMS_DSV, D3D11_TEX2DMS_RTV, D3D11_TEX2DMS_SRV, D3D11_TEX3D_SRV, D3D11_TEX3D_UAV,
         D3D11_TEXCUBE_SRV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MIRROR,
         D3D11_TEXTURE_ADDRESS_MODE, D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE2D_DESC,
@@ -13520,6 +13521,105 @@ mod d3d11 {
         }
     }
 
+    impl D3d11Backend {
+        // every part of a new texture is zero, where the driver leaves what its memory last held
+        fn clear_new_texture(&mut self, id: u64) -> Result<(), String> {
+            let tex =
+                (self.textures.get(&id)).ok_or_else(|| format!("unknown gpu texture {id}"))?;
+            let (mips, layers, volume) = (
+                tex.mip_level_count,
+                tex.array_layers,
+                tex.view_dimension == GpuTextureViewDimension::D3,
+            );
+            let multisampled = tex.sample_count > 1;
+            let depth_flags = D3D11_CLEAR_DEPTH.0 | D3D11_CLEAR_STENCIL.0;
+            if multisampled {
+                // safety: the views were made with the texture and cover all of it
+                unsafe {
+                    if let Some(view) = &tex.dsv {
+                        self.context
+                            .ClearDepthStencilView(view, depth_flags, 0.0, 0);
+                    }
+                    if let Some(view) = &tex.rtv {
+                        self.context.ClearRenderTargetView(view, &[0.0; 4]);
+                    }
+                }
+                return Ok(());
+            }
+            let format = dxgi_format(tex.format);
+            let resource = tex.resource.as_resource()?;
+            if tex.format.is_depth() {
+                for mip in 0..mips {
+                    let desc = D3D11_DEPTH_STENCIL_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D11_DSV_DIMENSION_TEXTURE2DARRAY,
+                        Flags: 0,
+                        Anonymous: D3D11_DEPTH_STENCIL_VIEW_DESC_0 {
+                            Texture2DArray: D3D11_TEX2D_ARRAY_DSV {
+                                MipSlice: mip,
+                                FirstArraySlice: 0,
+                                ArraySize: layers,
+                            },
+                        },
+                    };
+                    let mut view = None;
+                    // safety: the texture is live, has the depth_stencil bind flag and this level
+                    unsafe {
+                        self.device
+                            .CreateDepthStencilView(&resource, Some(&desc), Some(&mut view))
+                    }
+                    .map_err(|e| format!("d3d11 CreateDepthStencilView failed: {e}"))?;
+                    let view = view.ok_or("d3d11 made no depth view")?;
+                    // safety: the view was just made on this device
+                    unsafe {
+                        self.context
+                            .ClearDepthStencilView(&view, depth_flags, 0.0, 0);
+                    }
+                }
+                return Ok(());
+            }
+            if !volume && tex.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
+                for mip in 0..mips {
+                    let desc = D3D11_RENDER_TARGET_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2DARRAY,
+                        Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture2DArray: D3D11_TEX2D_ARRAY_RTV {
+                                MipSlice: mip,
+                                FirstArraySlice: 0,
+                                ArraySize: layers,
+                            },
+                        },
+                    };
+                    let mut view = None;
+                    // safety: the texture is live, has the render_target bind flag and this level
+                    unsafe {
+                        self.device
+                            .CreateRenderTargetView(&resource, Some(&desc), Some(&mut view))
+                    }
+                    .map_err(|e| format!("d3d11 CreateRenderTargetView failed: {e}"))?;
+                    let view = view.ok_or("d3d11 made no render target view")?;
+                    // safety: the view was just made on this device
+                    unsafe { self.context.ClearRenderTargetView(&view, &[0.0; 4]) };
+                }
+                return Ok(());
+            }
+            let row = tex.width as usize * tex.format.bytes_per_pixel() as usize;
+            let zeros = vec![0u8; row * tex.height as usize];
+            for mip in 0..mips {
+                let slices = if volume {
+                    (layers >> mip).max(1)
+                } else {
+                    layers
+                };
+                for slice in 0..slices {
+                    self.write_texture_subresource(id, mip, slice, &zeros, 0)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
     impl GpuBackend for D3d11Backend {
         fn create_buffer(&mut self, id: u64, desc: &GpuBufferDescriptor) -> Result<(), String> {
             let raw_len = u32::try_from(desc.size.max(4))
@@ -13592,11 +13692,18 @@ mod d3d11 {
                 MiscFlags: misc_flags,
                 StructureByteStride: 0,
             };
+            // a new buffer holds zeros, where the driver leaves what its memory last held
+            let zeros = (!is_storage).then(|| vec![0u8; byte_width as usize]);
+            let initial = zeros.as_ref().map(|zeros| D3D11_SUBRESOURCE_DATA {
+                pSysMem: zeros.as_ptr().cast(),
+                ..Default::default()
+            });
+            let initial = initial.as_ref().map(|data| data as *const _);
             let mut resource = None;
-            // safety: creates buffer matching validated d3d11 constraints
+            // safety: creates buffer matching validated d3d11 constraints from as many zeros
             unsafe {
                 self.device
-                    .CreateBuffer(&buf_desc, None, Some(&mut resource))
+                    .CreateBuffer(&buf_desc, initial, Some(&mut resource))
             }
             .map_err(|e| format!("d3d11 CreateBuffer failed: {e}"))?;
             let resource = resource.ok_or("d3d11 CreateBuffer returned none")?;
@@ -13624,6 +13731,9 @@ mod d3d11 {
                     )
                 }
                 .map_err(|e| format!("d3d11 CreateUnorderedAccessView failed: {e}"))?;
+                let view = (uav_out.as_ref()).ok_or("d3d11 made no unordered access view")?;
+                // safety: the view covers the whole raw buffer
+                unsafe { self.context.ClearUnorderedAccessViewUint(view, &[0; 4]) };
 
                 let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_TYPELESS,
@@ -13900,7 +14010,7 @@ mod d3d11 {
                         shared_export: None,
                     },
                 );
-                return Ok(());
+                return self.clear_new_texture(id);
             }
             let mut bind_flags = 0u32;
             if is_depth {
@@ -14125,7 +14235,7 @@ mod d3d11 {
                     shared_export: None,
                 },
             );
-            Ok(())
+            self.clear_new_texture(id)
         }
 
         fn destroy_texture(&mut self, id: u64) {
@@ -19829,6 +19939,104 @@ mod tests {
                     warp_rgba[at + c],
                     sw_rgba[at + c]
                 );
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn what_was_never_written_reads_as_zeros_and_not_as_what_was_there_before() {
+        const SIDE: u32 = 64;
+        const BYTES: u64 = (SIDE * SIDE * 4) as u64;
+        let adapter = HostGpu::request_adapter(&GpuAdapterOptions::warp()).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+        let buffer = |usage| {
+            device
+                .create_buffer(&GpuBufferDescriptor {
+                    label: None,
+                    size: BYTES,
+                    usage,
+                    mapped_at_creation: false,
+                })
+                .expect("a buffer")
+        };
+        let readback = |fill: &dyn Fn(&mut GpuCommandEncoder, GpuBuffer)| {
+            let into = buffer(GpuBufferUsage::COPY_DST | GpuBufferUsage::MAP_READ);
+            let mut encoder = device.create_command_encoder();
+            fill(&mut encoder, into);
+            queue.submit(&[encoder.finish()]).expect("a copy");
+            let bytes = device.read_buffer(into, 0, BYTES).expect("the bytes");
+            device.destroy_buffer(into);
+            bytes
+        };
+        let secret = vec![0xa5u8; BYTES as usize];
+        let copies = GpuBufferUsage::COPY_SRC | GpuBufferUsage::COPY_DST;
+        for usage in [
+            copies,
+            copies | GpuBufferUsage::STORAGE,
+            copies | GpuBufferUsage::VERTEX,
+            copies | GpuBufferUsage::UNIFORM,
+        ] {
+            for _ in 0..8 {
+                let before = buffer(usage);
+                queue.write_buffer(before, 0, &secret).expect("a write");
+                device.destroy_buffer(before);
+                let after = buffer(usage);
+                let bytes = readback(&|encoder, into| {
+                    encoder.copy_buffer_to_buffer(after, 0, into, 0, BYTES);
+                });
+                assert!(bytes.iter().all(|byte| *byte == 0), "{usage:?}");
+                device.destroy_buffer(after);
+            }
+        }
+        let copies = GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST;
+        for usage in [
+            copies,
+            copies | GpuTextureUsage::TEXTURE_BINDING,
+            copies | GpuTextureUsage::RENDER_ATTACHMENT,
+        ] {
+            let desc = GpuTextureExDescriptor::d2_array(
+                SIDE,
+                SIDE,
+                2,
+                2,
+                GpuTextureFormat::Rgba8Unorm,
+                usage,
+            );
+            for _ in 0..8 {
+                let before = device.create_texture_ex(&desc).expect("a texture");
+                for layer in 0..2 {
+                    queue
+                        .write_texture_subresource(before, 0, layer, &secret, SIDE * 4)
+                        .expect("a write");
+                }
+                device.destroy_texture(before);
+                let after = device.create_texture_ex(&desc).expect("a texture");
+                for (mip_level, layer) in [(0, 0), (0, 1), (1, 1)] {
+                    let side = SIDE >> mip_level;
+                    let bytes = readback(&|encoder, into| {
+                        encoder.copy_texture_to_buffer_ex(
+                            GpuTexelCopyTextureInfo {
+                                texture: after,
+                                mip_level,
+                                origin: [0, 0, layer],
+                            },
+                            into,
+                            GpuTexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: SIDE * 4,
+                                rows_per_image: Some(side),
+                            },
+                            GpuExtent3d {
+                                width: side,
+                                height: side,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    });
+                    assert!(bytes.iter().all(|byte| *byte == 0), "{usage:?} {mip_level}");
+                }
+                device.destroy_texture(after);
             }
         }
     }
