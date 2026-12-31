@@ -193,7 +193,10 @@ pub(super) fn utf16_length(text: &str) -> usize {
     if text.is_ascii() {
         text.len()
     } else {
-        text.encode_utf16().count()
+        // every character begins with one byte that continues none, and one of four bytes takes
+        // two units
+        let units = |byte: &u8| usize::from(byte & 0xc0 != 0x80) + usize::from(*byte >= 0xf0);
+        text.as_bytes().iter().map(units).sum()
     }
 }
 
@@ -1397,6 +1400,21 @@ mod tests {
             )
             .expect("template should expand");
         assert_eq!(from_units(&output), "[$|b|a|c|x|$9]");
+    }
+
+    #[test]
+    fn long_text_is_read_by_index_through_units_made_once() {
+        let text = JsStr::from("日本é\u{1f600}".repeat(40).as_str());
+        let units = text.to_utf16();
+        assert_eq!(text.utf16_len(), units.len());
+        assert!(text.cached_units().is_none());
+        for (index, &unit) in units.iter().enumerate() {
+            let read = unit_at(&text, index).expect("an index within the text");
+            assert!(matches!(&read, Value::String(read) if read.to_utf16() == [unit]));
+        }
+        assert!(unit_at(&text, units.len()).is_none());
+        assert!(text.cached_units().is_some());
+        assert_eq!(text.utf16_len(), units.len());
     }
 
     #[test]

@@ -255,14 +255,10 @@ thread_local! {
         let s = unsafe { std::str::from_utf8_unchecked(&buf) };
         JsStr::alloc_bytes(s, ASCII_YES)
     });
-    // 4-slot cache for strings > SMALL64_CAP so Header stays 16 bytes (JIT offsets 0/8/16)
-    static STR_CACHE: std::cell::RefCell<[CachedWideStr; 4]> = const {
-        std::cell::RefCell::new([
-            CachedWideStr { ptr: 0, units: None },
-            CachedWideStr { ptr: 0, units: None },
-            CachedWideStr { ptr: 0, units: None },
-            CachedWideStr { ptr: 0, units: None },
-        ])
+    // the units of the last strings > SMALL64_CAP read by index, apart from them so Header
+    // stays 16 bytes (JIT offsets 0/8/16)
+    static STR_CACHE: std::cell::RefCell<[CachedWideStr; 16]> = const {
+        std::cell::RefCell::new([const { CachedWideStr { ptr: 0, units: None } }; 16])
     };
 }
 
@@ -660,9 +656,9 @@ impl JsStr {
             self.header().len
         } else if let Some(units) = self.surrogate_units() {
             units.len()
-        } else if self.header().len > SMALL64_CAP {
+        } else if let Some(units) = self.cached_units() {
             // a scanner reading a long string a unit at a time asks for its length each time
-            self.utf16_shared().len()
+            units.len()
         } else {
             super::strings::utf16_length(self.as_str())
         }
@@ -715,6 +711,25 @@ impl JsStr {
         f(&self.utf16_shared())
     }
 
+    // the units utf16_shared made for this string, while it still holds them
+    pub(crate) fn cached_units(&self) -> Option<std::rc::Rc<[u16]>> {
+        if self.header().len <= SMALL64_CAP {
+            return None;
+        }
+        let key = self.0.as_ptr() as usize;
+        STR_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            cache.iter().find(|kept| kept.ptr == key)?.units.clone()
+        })
+    }
+
+    fn encode_units(&self) -> std::rc::Rc<[u16]> {
+        if self.is_ascii_fast() {
+            return self.as_bytes().iter().map(|&b| u16::from(b)).collect();
+        }
+        self.as_str().encode_utf16().collect()
+    }
+
     // the utf-16 units of a string, kept for the last few long strings read so a loop over one
     // subject encodes it once; the handle outlives any call made while it is held
     pub(crate) fn utf16_shared(&self) -> std::rc::Rc<[u16]> {
@@ -722,7 +737,7 @@ impl JsStr {
             return units.into();
         }
         if self.header().len <= SMALL64_CAP {
-            return self.as_str().encode_utf16().collect();
+            return self.encode_units();
         }
         let key = self.0.as_ptr() as usize;
         STR_CACHE.with(|cell| {
@@ -733,7 +748,7 @@ impl JsStr {
                 cache.rotate_right(1);
                 cache[0] = CachedWideStr {
                     ptr: key,
-                    units: Some(self.as_str().encode_utf16().collect()),
+                    units: Some(self.encode_units()),
                 };
             }
             cache[0].units.clone().expect("units populated")
