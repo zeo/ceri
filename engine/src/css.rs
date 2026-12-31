@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
 
+mod kept_styles;
 mod lookup;
 mod names_above;
 #[cfg(test)]
@@ -20,6 +21,7 @@ mod rematch;
 mod restyled;
 mod siblings;
 mod succession;
+pub(crate) use kept_styles::{KeptStyles, with_kept_styles};
 use names_above::{AskedAbove, NamesAbove, names_above};
 use rematch::{Rematched, Subject};
 use restyled::Dropped;
@@ -3052,6 +3054,13 @@ impl MemoSlot {
         }
     }
 
+    fn as_mut_slice(&mut self) -> &mut [MemoizedStyle] {
+        match self {
+            Self::One(one) => std::slice::from_mut(one),
+            Self::Many(many) => many,
+        }
+    }
+
     #[inline]
     fn push(&mut self, item: MemoizedStyle) {
         match self {
@@ -3097,6 +3106,7 @@ impl StyleSlot {
 #[derive(Default)]
 struct StyleMemo {
     entries: HashMap<(NodeId, u32), MemoSlot>,
+    known: HashMap<NodeId, kept_styles::Known>,
     // the distinct styles of the pass by a hash of a few fields, so the many elements a page
     // styles alike hold one style between them
     shared: HashMap<u64, StyleSlot>,
@@ -3913,29 +3923,6 @@ impl Drop for MemoizedStyles {
         STYLE_MEMO.with(|memo| *memo.borrow_mut() = self.previous.0.take());
         CONTENT_MEMO.with(|memo| *memo.borrow_mut() = self.previous.1.take());
     }
-}
-
-// the styles one caller worked out, kept by it between calls while the document, sheet and
-// state it styled stay the same
-#[derive(Default)]
-pub(crate) struct KeptStyles(StyleMemo, ContentMemo);
-
-// runs with the kept styles as the memo and keeps what the run adds; the caller drops them
-// whenever the document, sheet or state changes, and hands the same state each run, as the
-// memo knows a state by its address
-pub(crate) fn with_kept_styles<R>(kept: &mut KeptStyles, run: impl FnOnce() -> R) -> R {
-    let guard = memoize_styles();
-    STYLE_MEMO.with(|memo| *memo.borrow_mut() = Some(std::mem::take(&mut kept.0)));
-    CONTENT_MEMO.with(|memo| *memo.borrow_mut() = Some(std::mem::take(&mut kept.1)));
-    let result = run();
-    kept.0 = STYLE_MEMO
-        .with(|memo| memo.borrow_mut().take())
-        .unwrap_or_default();
-    kept.1 = CONTENT_MEMO
-        .with(|memo| memo.borrow_mut().take())
-        .unwrap_or_default();
-    drop(guard);
-    result
 }
 
 // the document, stylesheet and state must stay unchanged while the guard lives
@@ -15310,52 +15297,6 @@ impl Stylesheet {
             pseudo: None,
             ..context.clone()
         }))
-    }
-
-    // an element's style with the inherited values of its ancestors, as layout computes it,
-    // and its font size in pixels
-    pub(crate) fn computed_style(
-        &self,
-        document: &Document,
-        node: NodeId,
-        state: &StyleState,
-    ) -> Option<(Style, f32)> {
-        document.element(node)?;
-        // a shadow tree inherits from its host, and a slotted element from its slot
-        let mut chain = std::iter::once(node)
-            .chain(document.event_ancestors(node))
-            .filter(|&current| document.element(current).is_some())
-            .collect::<Vec<_>>();
-        chain.reverse();
-        let mut font_size = 16.0;
-        let mut color = Color::BLACK;
-        let mut weight = FontWeight::NORMAL;
-        let mut text = SharedText::default();
-        let mut computed = None;
-        for current in chain {
-            let _containers =
-                push_container_env_from_map(document.ancestors(current), &state.container_sizes);
-            let style = self.style_for(StyleContext {
-                document,
-                node: current,
-                pseudo: None,
-                parent_font_size: font_size,
-                parent_color: color,
-                parent_weight: weight,
-                parent_text: text.clone(),
-                state,
-            });
-            font_size = style
-                .font_size
-                .resolve(font_size, font_size)
-                .unwrap_or(font_size)
-                .max(0.0);
-            color = style.color;
-            weight = style.font_weight;
-            text = text.child(&style);
-            computed = Some((style, font_size));
-        }
-        computed
     }
 
     // a pseudo-element's style under its element's, and its font size in pixels

@@ -501,15 +501,22 @@ impl Motion {
         }
         let mut changed = pass.changed;
         if cfg!(feature = "recheck") && incremental {
-            let full = collect_candidates(stylesheet, &state, document);
-            assert_eq!(
-                self.nodes.len(),
-                full.len(),
-                "incremental motion scan candidate count drifted"
+            let full: HashSet<NodeId> = collect_candidates(stylesheet, &state, document)
+                .into_iter()
+                .collect();
+            assert!(
+                self.nodes.keys().all(|node| full.contains(node)),
+                "an element that cannot move any more is still followed"
             );
+            // a rule that would move it can match and be overruled, which changes nothing
+            let moves = |cascade: Rc<crate::css::Cascade>| {
+                let mut names = cascade.keys();
+                names.any(|name| name.starts_with("animation") || name.starts_with("transition"))
+            };
             for node in full {
                 assert!(
-                    self.nodes.contains_key(&node),
+                    self.nodes.contains_key(&node)
+                        || !stylesheet.kept_cascade(node).is_some_and(moves),
                     "incremental motion scan missed candidate {node:?}"
                 );
             }

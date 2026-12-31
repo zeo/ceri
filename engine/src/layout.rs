@@ -7723,6 +7723,25 @@ pub(crate) struct BoxGeometry {
     // part of a line, which has no client or scroll size
     pub(crate) inline: bool,
     pub(crate) zoom: f32,
+    // the used padding and whether lines run downwards, for the one box of an element
+    pub(crate) content: Option<(ResolvedEdges, bool)>,
+}
+
+// none where the padding is told only by more than the box, as the root's or a unit font
+fn content_of(layout: &LayoutBox) -> Option<(ResolvedEdges, bool)> {
+    let style = (layout.anchor_style.as_ref()).filter(|_| !layout.inline)?;
+    let Edges {
+        top,
+        right,
+        bottom,
+        left,
+    } = style.padding;
+    let told = |edge: &Length| matches!(edge, Length::Px(_) | Length::Percent(_) | Length::Em(_));
+    let base = layout.edge_base().unwrap_or(0.0);
+    ([top, right, bottom, left].iter().all(told)).then(|| {
+        let padding = resolve_edges(style.padding, base, layout.font_size);
+        (padding, style.writing_mode.is_vertical())
+    })
 }
 
 fn cut_axes(layout: &LayoutBox) -> [bool; 2] {
@@ -7755,6 +7774,7 @@ impl BoxGeometry {
             edge_base: None,
             inline: true,
             zoom,
+            content: None,
         }
     }
 
@@ -9824,6 +9844,7 @@ fn walk_boxes(
                 edge_base: layout.edge_base(),
                 inline: layout.inline,
                 zoom: layout.zoom,
+                content: content_of(layout),
             },
         );
     }
@@ -9935,6 +9956,7 @@ fn find_pseudo_box(
             edge_base: layout.edge_base(),
             inline: layout.inline,
             zoom: layout.zoom,
+            content: content_of(layout),
         });
     }
     layout
@@ -33888,7 +33910,7 @@ impl ScrollAnchorStyle {
         let style = Self {
             inset: s.inset,
             margin: s.margin,
-            padding: s.padding,
+            padding: s.used_padding(),
             sizes: [
                 s.width,
                 s.height,
@@ -39808,6 +39830,18 @@ fn flow_top_info(
 
 fn collapse_margins(first: f32, second: f32) -> f32 {
     first.max(second).max(0.0) + first.min(second).min(0.0)
+}
+
+// ch, ex, cap and lh measure the font and line of the element whose lengths resolve
+pub(crate) fn use_unit_font(
+    style: &crate::css::Style,
+    font_size: f32,
+) -> crate::css::ActiveZeroFont {
+    crate::css::use_zero_font(
+        style.font_family,
+        crate::layout::font_style(style, font_size),
+        crate::layout::used_line_height(style, font_size),
+    )
 }
 
 #[inline]

@@ -30432,6 +30432,11 @@ rustup</i></span></p>
                 "document.head.lastChild.textContent = 'p { height: 90px !important }'",
                 "97",
             ),
+            (
+                "document.head.lastChild.textContent = `body { container-type: inline-size }
+                    @container (min-width: 9px) { p { height: 30px !important } }`",
+                "37",
+            ),
         ] {
             assert!(!stands(script, height), "{script}");
         }

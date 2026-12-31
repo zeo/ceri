@@ -12,8 +12,8 @@ use crate::css::{
 };
 use crate::font::FontSet;
 use crate::layout::{
-    BoxGeometry, LayoutDocument, Rect, Size, layout_for_scroll, resolve_edges, resolve_margins,
-    used_border,
+    BoxGeometry, LayoutDocument, Rect, ResolvedEdges, Size, layout_for_scroll, resolve_edges,
+    resolve_margins, use_unit_font, used_border,
 };
 
 // what the embedder adds to a layout beyond the document and the runtime's own state
@@ -2157,8 +2157,11 @@ impl ScriptRuntime {
         };
         let head = document.plain_head();
         let Some(last) = measured.as_mut().filter(|last| {
+            let before = last.stylesheet.sheet();
             (last.version != version || last.stylesheet != stylesheet)
-                && last.stylesheet.sheet().lineage() == sheet.lineage()
+                && before.lineage() == sheet.lineage()
+                // the sizes of query containers are written down only where the sheet asks
+                && (before.reads_container_sizes() || !sheet.reads_container_sizes())
                 && last.faces == inputs.fonts.web_face_changes()
                 && !last.sizes_dirty
                 && document.reads_alike_since(last.stamp, head)
@@ -2742,6 +2745,7 @@ impl ScriptRuntime {
                         edge_base: None,
                         inline: true,
                         zoom: part.zoom,
+                        content: None,
                     });
                 }
             }
@@ -3188,6 +3192,32 @@ impl ScriptRuntime {
         Some(around.unwrap_or(first))
     }
 
+    // the used padding and whether lines run downwards, of an element with sizes to observe
+    fn content_as_styled(&mut self, node: NodeId, edge_base: f32) -> Option<(ResolvedEdges, bool)> {
+        self.with_styles_as_laid_out(|sheet, document, state| {
+            let (style, font_size) = sheet.computed_style(document, node, state)?;
+            if matches!(
+                style.display,
+                crate::Display::None | crate::Display::Contents
+            ) {
+                return None;
+            }
+            if style.display == crate::Display::Inline
+                && style.replaced_by.is_none()
+                && !takes_size(document, node, &style, false)
+                && style.float == crate::css::Float::None
+                && !style.position.is_out_of_flow()
+                && document.document_element() != Some(node)
+                && !is_flex_or_grid(parent_display(sheet, document, node, state))
+            {
+                return None;
+            }
+            let _unit_font = use_unit_font(&style, font_size);
+            let padding = resolve_edges(style.used_padding(), edge_base, font_size);
+            Some((padding, style.writing_mode.is_vertical()))
+        })
+    }
+
     // an element's border box, and its content box relative to the padding edge as
     // ResizeObserver reports it
     pub(super) fn resize_sizes(&mut self, node: NodeId) -> Option<ResizeSizes> {
@@ -3217,32 +3247,18 @@ impl ScriptRuntime {
             .measure()?
             .lookup_boxes(&self.document.borrow(), node)
             .first()?;
-        let (padding, vertical) = self.with_styles_as_laid_out(|sheet, document, state| {
-            let (style, font_size) = sheet.computed_style(document, node, state)?;
-            if matches!(
-                style.display,
-                crate::Display::None | crate::Display::Contents
-            ) {
-                return None;
-            }
-            if style.display == crate::Display::Inline
-                && style.replaced_by.is_none()
-                && !takes_size(document, node, &style, false)
-                && style.float == crate::css::Float::None
-                && !style.position.is_out_of_flow()
-                && document.document_element() != Some(node)
-                && !is_flex_or_grid(parent_display(sheet, document, node, state))
-            {
-                return None;
-            }
-            let _unit_font = use_unit_font(&style, font_size);
-            let padding = resolve_edges(
-                style.used_padding(),
-                geometry.edge_base.unwrap_or(0.0),
-                font_size,
+        let (padding, vertical) = match geometry.content {
+            Some(known) => known,
+            None => self.content_as_styled(node, geometry.edge_base.unwrap_or(0.0))?,
+        };
+        if cfg!(feature = "recheck") {
+            let styled = self.content_as_styled(node, geometry.edge_base.unwrap_or(0.0));
+            assert_eq!(
+                styled,
+                Some((padding, vertical)),
+                "a box has another padding"
             );
-            Some((padding, style.writing_mode.is_vertical()))
-        })?;
+        }
         let BoxGeometry {
             rect,
             pixel_origin,
@@ -3810,7 +3826,8 @@ impl ScriptRuntime {
         let progress = crate::layout::last_scroll_progress(&self.document.borrow());
         let progress_id = progress.as_ref().map(|progress| progress.id());
         let _environment = self.use_viewport_environment(INITIAL_ROOT);
-        let kept = self.computed_styles.take().filter(|kept| {
+        let mut kept = self.computed_styles.take();
+        let stands = kept.as_ref().is_some_and(|kept| {
             // custom properties follow from the rest of what is compared
             state.custom_properties = kept.state.custom_properties.clone();
             state.root = kept.state.root;
@@ -3819,26 +3836,52 @@ impl ScriptRuntime {
                 && kept.scrolled == progress_id
                 && *kept.state == state
         });
-        if kept.is_none() && self.settle_motion_for_read() {
-            state = self.layout_state(&inputs_cell.borrow());
+        if !stands {
+            (state.custom_properties, state.root) = (Shared::default(), None);
+            if self.settle_motion_for_read() {
+                state = self.layout_state(&inputs_cell.borrow());
+            }
         }
         let _scrolled = progress.map(crate::css::ScrollTimelineGuard::install);
         let inputs = inputs_cell.borrow();
         let document = self.document.borrow();
-        let mut kept = kept.unwrap_or_else(|| {
-            inputs
-                .stylesheet
-                .populate_custom_properties(&document, &mut state);
-            KeptComputed {
+        if !stands {
+            let stylesheet = &inputs.stylesheet;
+            stylesheet.populate_custom_properties(&document, &mut state);
+            state.root = (state.root).or_else(|| crate::css::root_element(&document));
+            let checked = {
+                let _styles = crate::css::memoize_styles();
+                stylesheet.check_styles(&document, &state)
+            };
+            let last = kept.take().filter(|last| {
+                last.scrolled == progress_id && last.sheet.sheet().lineage() == stylesheet.lineage()
+            });
+            let followed = last.and_then(|mut last| {
+                let since = (last.checked, last.stamp);
+                let states = [&*last.state, &state];
+                let follows = last.styles.follow(stylesheet, &document, states, since);
+                #[cfg(feature = "recheck")]
+                if follows {
+                    last.styles.recheck(stylesheet, &document, &state);
+                }
+                *last.state = state.clone();
+                follows.then_some((last.state, last.styles))
+            });
+            let (state, styles) =
+                followed.unwrap_or_else(|| (Box::new(state), crate::css::KeptStyles::default()));
+            kept = Some(KeptComputed {
                 version,
+                checked,
+                stamp: document.change_stamp(),
                 sheet,
                 scrolled: progress_id,
-                state: Box::new(state),
-                styles: crate::css::KeptStyles::default(),
+                state,
+                styles,
                 pseudo_values: HashMap::default(),
                 root: None,
-            }
-        });
+            });
+        }
+        let mut kept = kept?;
         let KeptComputed {
             state,
             styles,
@@ -6136,6 +6179,9 @@ struct ComputedStamp {
 
 pub(super) struct KeptComputed {
     version: (u64, u64, u64, u64),
+    // the last check of the cascades, and the stamp of the writes so far
+    checked: u64,
+    stamp: u64,
     sheet: crate::navigation::SheetIdentity,
     // the scroll driven animations the styles were worked out with
     scrolled: Option<u64>,
@@ -6148,15 +6194,6 @@ pub(super) struct KeptComputed {
 }
 
 const INITIAL_ROOT: (f32, f32) = (16.0, crate::css::INITIAL_LINE_HEIGHT);
-
-// ch, ex, cap and lh measure the font and line of the element whose lengths resolve
-fn use_unit_font(style: &crate::css::Style, font_size: f32) -> crate::css::ActiveZeroFont {
-    crate::css::use_zero_font(
-        style.font_family,
-        crate::layout::font_style(style, font_size),
-        crate::layout::used_line_height(style, font_size),
-    )
-}
 
 enum Rendered<'a> {
     Text(&'a str),
