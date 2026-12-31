@@ -15,6 +15,10 @@ use std::rc::Rc;
 
 type Moved = (NodeId, AnimatableProperty);
 
+// what a look read: the document identity, its rules versions, the sum of its selector and inline
+// style versions, the sheet, the state without the clock and the marks, and those
+type Read = (u64, (u64, u64), u64, SheetIdentity, StyleState, Marks);
+
 #[derive(Default)]
 pub(crate) struct Motion {
     transitions: Shared<BTreeMap<Moved, TransitionState>>,
@@ -28,10 +32,8 @@ pub(crate) struct Motion {
     begun: u64,
     // script moved, stopped or changed one since the last frame
     steered: bool,
-    // what the last look read: the document identity, its rules version, the sum of its
-    // selector and inline style versions, the sheet, the state without the clock and the marks,
-    // and those
-    read: Option<(u64, u64, u64, SheetIdentity, StyleState, Marks)>,
+    // what the last look read
+    read: Option<Read>,
     // the document's change and structure stamps at the last look
     since: u64,
     // what each :has() answered for an element when a write last reached it
@@ -381,7 +383,7 @@ impl Motion {
         state.clock = 0;
         let read = (
             document.identity(),
-            document.rules_version(),
+            (document.rules_version(), document.beside_sheets_version()),
             // both only grow, so their sum moves when either does
             document.selector_version() + document.inline_style_version(),
             SheetIdentity::of(stylesheet),
@@ -398,10 +400,22 @@ impl Motion {
         }
         let earlier = self.read.replace(read);
         let since = std::mem::replace(&mut self.since, document.change_stamp());
+        // what a change reaches is told by the sheet the motion was worked out under
+        let succession = (earlier.as_ref())
+            .filter(|read| read.3.sheet().identity() != stylesheet.identity())
+            .and_then(|read| stylesheet.succeeded(read.3.sheet().identity()));
+        let restyled = (succession.as_ref())
+            .filter(|sheets| !sheets.changes_keyframes())
+            .and_then(|sheets| sheets.restyled(document, &state));
+        let frames_changed = succession.is_some() && restyled.is_none();
         let incremental = since != 0
             && earlier.as_ref().zip(self.read.as_ref()).is_some_and(
                 |((document, rules, _, sheet, state, _), now)| {
-                    *document == now.0 && *rules == now.1 && *sheet == now.3 && *state == now.4
+                    let sheets = match restyled.is_some() {
+                        true => rules.1 == now.1.1,
+                        false => *rules == now.1 && *sheet == now.3,
+                    };
+                    *document == now.0 && sheets && *state == now.4
                 },
             );
         let dirty = incremental
@@ -418,17 +432,20 @@ impl Motion {
                 }
                 let marks = (earlier.as_ref().map(|read| &read.5))
                     .zip(self.read.as_ref().map(|read| &read.5));
+                let last = succession.as_ref().map(|sheets| sheets.before());
                 dirty_elements(
                     document,
-                    stylesheet,
+                    last.unwrap_or(stylesheet),
                     &state,
                     since,
                     marks,
                     &mut self.has_answers,
+                    restyled.unwrap_or_default(),
                 )
             })
             .flatten();
-        if dirty.is_none() {
+        if dirty.is_none() || succession.is_some() {
+            // these go by the places of one sheet's selectors
             self.has_answers.clear();
         }
 
@@ -485,6 +502,7 @@ impl Motion {
                 ..StyleState::default()
             },
             custom_unchanged,
+            frames_changed,
             clock,
             shown: HashMap::default(),
             colors: HashMap::default(),
@@ -565,6 +583,7 @@ impl Motion {
         // the same kept cascade under the same custom properties declares the same values
         let same = last.as_ref().is_some_and(|last| {
             pass.custom_unchanged
+                && !pass.frames_changed
                 && last.inherited_color.is_none()
                 && last.cascade == cascade
                 && last.shown == shown
@@ -943,6 +962,8 @@ struct Pass<'a> {
     // with the custom properties of the last look
     last_state: &'a StyleState,
     custom_unchanged: bool,
+    // the same declared values may call for other keyframes
+    frames_changed: bool,
     clock: u64,
     // whether an element generates a box
     shown: HashMap<NodeId, bool>,
@@ -1097,6 +1118,7 @@ fn dirty_elements(
     since: u64,
     marks: Option<(&Marks, &Marks)>,
     has_answers: &mut crate::css::HasAnswers,
+    restyled: Vec<NodeId>,
 ) -> Option<Vec<NodeId>> {
     let written = document.written_since(since);
     let marked = match marks {
@@ -1105,7 +1127,7 @@ fn dirty_elements(
         }
         _ => Vec::new(),
     };
-    if written.is_empty() && marked.is_empty() {
+    if written.is_empty() && marked.is_empty() && restyled.is_empty() {
         return Some(Vec::new());
     }
     let subjects = stylesheet.unversioned_subjects(document, &written.nodes, since);
@@ -1121,6 +1143,7 @@ fn dirty_elements(
     roots.extend(stylesheet.restyled_by_shadow_sheets(document, &written, since)?);
     roots.extend(subjects);
     roots.extend(marked);
+    roots.extend(restyled);
     roots.extend(written.nodes);
     let mut dirty = HashSet::default();
     let mut elements = Vec::new();

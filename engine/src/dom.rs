@@ -867,6 +867,8 @@ pub struct Document {
     // renewed with the selector version where no node is written for the change: which sheets
     // and style attributes apply
     rules_version: u64,
+    // renewed with the rules version where it moves for something else than a sheet
+    beside_sheets_version: u64,
     // renewed when an inline style attribute mentioning a custom property changes
     custom_style_version: u64,
     // renewed when any inline style attribute changes, leaving text-only edits untouched
@@ -1151,6 +1153,7 @@ impl Document {
             stamp_read: std::cell::Cell::new(false),
             selector_version: next_stamp(),
             rules_version: 0,
+            beside_sheets_version: 0,
             custom_style_version: 0,
             inline_style_version: 0,
             selector_changes: std::collections::VecDeque::new(),
@@ -1867,6 +1870,7 @@ impl Document {
         self.version = self.version.saturating_add(1);
         self.selector_version = self.selector_version.saturating_add(1);
         self.rules_version = self.rules_version.saturating_add(1);
+        self.beside_sheets_version += 1;
     }
 
     pub fn start_view_transition(&mut self, clock_ms: u64) -> u64 {
@@ -2146,6 +2150,10 @@ impl Document {
         self.rules_version
     }
 
+    pub(crate) fn beside_sheets_version(&self) -> u64 {
+        self.beside_sheets_version
+    }
+
     pub(crate) fn custom_style_version(&self) -> u64 {
         self.custom_style_version
     }
@@ -2198,6 +2206,7 @@ impl Document {
         self.version += 1;
         self.selector_version = next_stamp();
         self.rules_version += 1;
+        self.beside_sheets_version += 1;
         self.custom_style_version = next_stamp();
         Ok(())
     }
@@ -2772,6 +2781,7 @@ impl Document {
         // which style attributes apply is no node's own write
         self.selector_version = next_stamp();
         self.rules_version += 1;
+        self.beside_sheets_version += 1;
     }
 
     pub(crate) fn style_blocked(&self, node: NodeId) -> bool {

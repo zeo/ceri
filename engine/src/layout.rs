@@ -11645,6 +11645,7 @@ struct KeptUnder {
     document: u64,
     // a change to the sheets, unlike one to an element, leaves no node written
     rules_version: u64,
+    beside_sheets_version: u64,
     fonts: (*const crate::font::FontSet, u64),
     scale: u32,
     // without the clock, which only motion reads, the custom properties, which follow from
@@ -12193,6 +12194,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
             stylesheet: stylesheet.identity(),
             document: document.identity(),
             rules_version: document.rules_version(),
+            beside_sheets_version: document.beside_sheets_version(),
             fonts: (Rc::as_ptr(&fonts), fonts.web_face_changes()),
             scale: crate::font::device_scale().to_bits(),
             state: StyleState {
@@ -12210,6 +12212,26 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                 ..crate::css::Marks::default().put(state.clone())
             },
         });
+        let succession = match (&mut kept.under, &under) {
+            (Some((last, _)), Some(now)) if last.stylesheet == now.stylesheet => {
+                stylesheet.forget_before();
+                None
+            }
+            (Some((last, _)), Some(now))
+                if last.beside_sheets_version == now.beside_sheets_version =>
+            {
+                let succession = stylesheet.succeeded(last.stylesheet);
+                succession
+                    .and_then(|sheets| Some((sheets.restyled(document, state)?, sheets)))
+                    .inspect(|_| {
+                        last.stylesheet = now.stylesheet;
+                        last.rules_version = now.rules_version;
+                    })
+            }
+            _ => None,
+        };
+        // what a change reaches is told by the sheet the answers were worked out under
+        let sheet = (succession.as_ref()).map_or(stylesheet, |(_, sheets)| sheets.before());
         if under.is_none() || kept.under.as_ref().map(|(under, _)| under) != under.as_ref() {
             crate::profile::count("kept: all answers dropped");
             kept.clear();
@@ -12228,7 +12250,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                     .flatten()
                     .copied()
                     .filter(|&node| document.hosts_shadow(node));
-                stylesheet
+                sheet
                     .hover_reach(document, &kept.hovered, &hovered_chain)
                     .map(|roots| roots.into_iter().chain(hosts).collect())
             };
@@ -12237,7 +12259,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
             let marked = if marks == now {
                 Some((Vec::new(), Vec::new()))
             } else {
-                stylesheet
+                sheet
                     .restyled_by_marks_with_paint(document, &marks, &now, answers, state)
                     .map(|(mut roots, mut painted)| {
                         // a ticked or written control is drawn otherwise whatever the sheets
@@ -12250,6 +12272,7 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
             match hovered.zip(marked) {
                 Some((mut roots, (marked, painted))) => {
                     roots.extend(marked);
+                    roots.extend(succession.iter().flat_map(|(restyled, _)| restyled));
                     // slots tie a shadow tree to what its host holds
                     let (apart, tied): (Vec<NodeId>, Vec<NodeId>) = (painted.into_iter())
                         .filter(|&node| document.contains(node))
@@ -12307,7 +12330,11 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
             kept.forget_referring();
         }
         if kept.under.is_some() {
-            drop_reached_answers(&mut kept, document, stylesheet, state);
+            drop_reached_answers(&mut kept, document, sheet, state);
+        }
+        if succession.is_some() {
+            // these go by the places of the last sheet's selectors
+            kept.has_answers.clear();
         }
         if kept.under.is_some() {
             stylesheet.seed_has_answers(&mut kept.has_answers, document, state);

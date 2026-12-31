@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
 
+mod succession;
+pub(crate) use succession::{Succession, rule_runs};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Display {
     Block,
@@ -3382,6 +3385,7 @@ struct Matching {
     document: u64,
     selector_version: u64,
     rules_version: u64,
+    beside_sheets_version: u64,
     hovered_part: Option<(NodeId, PseudoElement)>,
     fullscreen: Option<NodeId>,
     marks: Marks,
@@ -3479,6 +3483,7 @@ impl Matching {
                 document.version()
             },
             rules_version: document.rules_version(),
+            beside_sheets_version: document.beside_sheets_version(),
             hovered_part: state.hovered_part,
             fullscreen: state.fullscreen,
             marks: sheet.known_marks(document, state),
@@ -3548,7 +3553,7 @@ struct Cascades {
     // what asked a container query, among those kept and maybe others
     sized_by_containers: crate::hashing::HashSet<(NodeId, u32)>,
     // pseudo-elements present in entries, so localized invalidation removes them without scanning
-    seen_pseudos: Vec<u32>,
+    seen_pseudos: Vec<PseudoElement>,
     // the distinct cascades kept, by a hash of their declarations, so the many elements a
     // page styles alike hold one between them
     shared: HashMap<u64, Vec<std::rc::Weak<Cascade>>>,
@@ -3590,7 +3595,7 @@ struct HasAnswer {
 }
 
 impl ShadowCascades {
-    fn forget(&mut self, document: &Document, seen_pseudos: &[u32], roots: &[NodeId]) {
+    fn forget(&mut self, document: &Document, seen_pseudos: &[PseudoElement], roots: &[NodeId]) {
         let mut visited = crate::hashing::HashSet::default();
         for &root in roots {
             document.walk_subtree(root, |node| {
@@ -3598,8 +3603,8 @@ impl ShadowCascades {
                     return false;
                 }
                 self.entries.remove(&(node, 0));
-                for &pseudo_key in seen_pseudos {
-                    self.entries.remove(&(node, pseudo_key));
+                for pseudo in seen_pseudos {
+                    self.entries.remove(&(node, pseudo.packed_key()));
                 }
                 true
             });
@@ -3985,6 +3990,7 @@ struct CustomPropertyPass {
     sheet: u64,
     document: u64,
     rules_version: u64,
+    beside_sheets_version: u64,
     version: (u64, u64),
     since: u64,
     // without the marks, which stand beside it
@@ -9533,6 +9539,10 @@ struct ShadowSheet {
 
 #[derive(Clone, Debug, Default)]
 pub struct Stylesheet {
+    // the texts it was made of, in order
+    parts: RefCell<succession::Parts>,
+    // the sheet it took the place of, while something may be kept from that one
+    before: RefCell<Option<Rc<Succession>>>,
     rules: Vec<Rule>,
     keyframes: Vec<Keyframes>,
     // shared immutable rule indexes so stylesheet stays small on the stack and cheap to clone
@@ -12206,6 +12216,8 @@ impl Stylesheet {
             }
         }
         Self {
+            parts: RefCell::default(),
+            before: RefCell::default(),
             identity: next_identity(),
             media: media_lists(&rules),
             reads_unversioned,
@@ -12289,17 +12301,23 @@ impl Stylesheet {
             offset += text.len() + 1;
             kept.push(part);
         }
-        let known = KEPT_INDEXES.with(|indexes| indexes.borrow().find(&kept));
+        (Self::of_parts(sheet, kept), dropped)
+    }
+
+    fn of_parts(joined: ParsedSheet, parts: Vec<Rc<ParsedSheet>>) -> Self {
+        let known = KEPT_INDEXES.with(|indexes| indexes.borrow().find(&parts));
         let fresh = known.is_none();
-        let sheet = Self::from_parsed_with(sheet, known, &kept);
+        let made_of = succession::Parts::of(&joined, parts.clone());
+        let mut sheet = Self::from_parsed_with(joined, known, &parts);
         if fresh {
             KEPT_INDEXES.with(|indexes| {
                 indexes
                     .borrow_mut()
-                    .insert(&kept, sheet.rules.len(), sheet.indexes.clone());
+                    .insert(&parts, sheet.rules.len(), sheet.indexes.clone());
             });
         }
-        (sheet, dropped)
+        sheet.parts = made_of.into();
+        sheet
     }
 
     pub fn register_property(
@@ -13095,27 +13113,38 @@ impl Stylesheet {
             state.root = root;
             return;
         }
+        let beside_sheets_version = document.beside_sheets_version();
         let mut has_answers = None;
         // when only selector_version moved, reuse the last pass if nothing written or reached
         // could add, remove, or change any element's custom properties
         if versioned {
             let candidate = CUSTOM_PROPERTY_PASSES.with(|passes| {
                 let passes = passes.borrow();
+                let stands = |pass: &CustomPropertyPass| match pass.sheet == self.identity {
+                    true => pass.rules_version == rules_version,
+                    false => {
+                        pass.beside_sheets_version == beside_sheets_version
+                            && self.succeeded(pass.sheet).is_some()
+                    }
+                };
                 let find = |fits: &dyn Fn(&CustomPropertyPass) -> bool| {
                     passes.iter().position(|pass| {
-                        pass.sheet == self.identity
-                            && pass.document == doc_id
-                            && pass.rules_version == rules_version
-                            && pass.since != 0
-                            && fits(pass)
+                        pass.document == doc_id && pass.since != 0 && stands(pass) && fits(pass)
                     })
                 };
                 let index = find(&|pass| pass.state == state_key && pass.marks == marks)
                     .or_else(|| find(&|pass| pass.is_near(&state_key)))?;
                 let pass = &passes[index];
-                Some((index, pass.since, pass.properties.clone(), pass.root))
+                let handed = self.succeeded(pass.sheet);
+                Some((
+                    index,
+                    pass.since,
+                    pass.properties.clone(),
+                    pass.root,
+                    handed,
+                ))
             });
-            if let Some((index, since, properties, root)) = candidate {
+            if let Some((index, since, properties, root, handed)) = candidate {
                 let (mut answers, last, mut sized) = CUSTOM_PROPERTY_PASSES.with(|passes| {
                     let pass = &mut passes.borrow_mut()[index];
                     (
@@ -13133,11 +13162,17 @@ impl Stylesheet {
                     document,
                     state,
                     since,
+                    handed.as_deref(),
                     moved,
                     root,
                     &properties,
                     &mut answers,
                 );
+                if handed.is_some() {
+                    // they go by the places of the last sheet's selectors
+                    answers.clear();
+                    self.seed_has_answers(&mut answers, document, state);
+                }
                 // answers taken now hold for the document as it is, which is what the pass
                 // stands for from here whether it is kept or worked out again
                 has_answers = Some(answers);
@@ -13165,6 +13200,8 @@ impl Stylesheet {
                     let stamp = document.change_stamp();
                     CUSTOM_PROPERTY_PASSES.with(|passes| {
                         if let Some(pass) = passes.borrow_mut().get_mut(index) {
+                            pass.sheet = self.identity;
+                            pass.rules_version = rules_version;
                             pass.version = document_key;
                             pass.since = stamp;
                             pass.state = state_key.clone();
@@ -13205,6 +13242,7 @@ impl Stylesheet {
                     sheet: self.identity,
                     document: doc_id,
                     rules_version,
+                    beside_sheets_version,
                     version: document_key,
                     since: stamp,
                     state: state_key,
@@ -13246,11 +13284,13 @@ impl Stylesheet {
         document: &Document,
         state: &mut StyleState,
         since: u64,
+        handed: Option<&Succession>,
         (resized, (marks, now_marks)): MovedState<'_>,
         cached_root: Option<NodeId>,
         cached: &HashMap<NodeId, CustomMap>,
         answers: &mut HasAnswers,
     ) -> ReachedCustomProperties {
+        let sheet = handed.map_or(self, Succession::before);
         let written = document.written_since(since);
         let mut roots = resized
             .into_iter()
@@ -13258,9 +13298,18 @@ impl Stylesheet {
             .copied()
             .filter(|&node| document.is_connected(node))
             .collect::<Vec<_>>();
+        if let Some(handed) = handed {
+            let saved_root = std::mem::replace(&mut state.root, cached_root);
+            let restyled = handed.custom_properties_restyled(document, state);
+            state.root = saved_root;
+            let Some(restyled) = restyled else {
+                return ReachedCustomProperties::Everything;
+            };
+            roots.extend(restyled);
+        }
         if marks != now_marks {
             let saved_root = std::mem::replace(&mut state.root, cached_root);
-            let marked = self.restyled_by_marks(document, marks, now_marks, answers, state);
+            let marked = sheet.restyled_by_marks(document, marks, now_marks, answers, state);
             state.root = saved_root;
             let Some(marked) = marked else {
                 return ReachedCustomProperties::Everything;
@@ -13280,14 +13329,14 @@ impl Stylesheet {
             };
         }
         // only the rules that declare a custom property decide where one is declared
-        let reach = self
+        let reach = sheet
             .custom_props_reach
             .max(with_user_agent_sheet(|ua| ua.custom_props_reach));
         // text and the style attribute are written with no selector version moving, so where
         // such a rule reads them a written text node stands for its parent
         let mut subjects = Vec::new();
-        if !self.custom_props_follow_versions() {
-            subjects = self.unversioned_subjects(document, &written.nodes, since);
+        if !sheet.custom_props_follow_versions() {
+            subjects = sheet.unversioned_subjects(document, &written.nodes, since);
             roots.extend(&subjects);
         }
         let elements = written
@@ -13298,7 +13347,7 @@ impl Stylesheet {
             answers.forget_removed(document);
             let saved_root = state.root;
             state.root = cached_root;
-            let has_roots = self.has_reach_internal(
+            let has_roots = sheet.has_reach_internal(
                 document,
                 &elements,
                 Some(since),
@@ -13311,7 +13360,7 @@ impl Stylesheet {
             roots.extend(has_roots);
         }
         // after :has(), whose answers have to follow every write
-        let Some(siblings) = self.restyled_by_selectors(document, &subjects, &written, since)
+        let Some(siblings) = sheet.restyled_by_selectors(document, &subjects, &written, since)
         else {
             return ReachedCustomProperties::Everything;
         };
@@ -13320,7 +13369,7 @@ impl Stylesheet {
         let shadows = document.has_shadow_roots();
         if shadows {
             let written = document.written_since(since);
-            let Some(reached) = self.restyled_by_shadow_sheets(document, &written, since) else {
+            let Some(reached) = sheet.restyled_by_shadow_sheets(document, &written, since) else {
                 return ReachedCustomProperties::Everything;
             };
             roots.extend(reached);
@@ -17131,7 +17180,7 @@ impl Stylesheet {
     fn drop_reached_cascades(
         &self,
         entries: &mut HashMap<(NodeId, u32), KeptCascade>,
-        seen_pseudos: &[u32],
+        seen_pseudos: &[PseudoElement],
         answers: &mut HasAnswers,
         document: &Document,
         state: &StyleState,
@@ -17187,8 +17236,8 @@ impl Stylesheet {
                         return false;
                     }
                     entries.remove(&(node, 0));
-                    for &pseudo_key in seen_pseudos {
-                        entries.remove(&(node, pseudo_key));
+                    for pseudo in seen_pseudos {
+                        entries.remove(&(node, pseudo.packed_key()));
                     }
                     true
                 });
@@ -18290,6 +18339,7 @@ impl Stylesheet {
     }
 
     pub(crate) fn forget_cascades(&self) {
+        self.forget_succession();
         let mut cascades = self.cascades.borrow_mut();
         let mut entries = std::mem::take(&mut cascades.entries);
         entries.retain(|&(_, pseudo), _| pseudo == pseudo_cache_key(None));
@@ -18421,75 +18471,7 @@ impl Stylesheet {
             let mut cascades = self.cascades.borrow_mut();
             let pass = STYLE_PASS.with(std::cell::Cell::get);
             if cascades.pass != pass {
-                let matching = Matching::of(document, state, self);
-                self.drop_cascades_of_moved_state(&mut cascades, &matching, document, state);
-                let written_only = cascades.matching.as_ref().is_some_and(|kept| {
-                    *kept
-                        == Matching {
-                            selector_version: kept.selector_version,
-                            ..matching.clone()
-                        }
-                });
-                if written_only && cascades.matching.as_ref() != Some(&matching) {
-                    // writes to the tree restyle what they reach, not the whole document
-                    let since = cascades.since;
-                    let Cascades {
-                        entries,
-                        shadows,
-                        seen_pseudos,
-                        has_answers,
-                        ..
-                    } = &mut *cascades;
-                    let reached = self.drop_reached_cascades(
-                        entries,
-                        seen_pseudos,
-                        has_answers,
-                        document,
-                        state,
-                        since,
-                    );
-                    match reached {
-                        Some(roots) => shadows.forget(document, seen_pseudos, &roots),
-                        None => shadows.entries.clear(),
-                    }
-                    cascades.matching = Some(matching);
-                } else if cascades.matching.as_ref() != Some(&matching) {
-                    crate::profile::count("kept: all cascades dropped");
-                    if let Some(kept) = &cascades.matching {
-                        kept.count_differences(&matching);
-                    }
-                    cascades.entries.clear();
-                    cascades.shadows.entries.clear();
-                    cascades.sized_by_containers.clear();
-                    cascades.seen_pseudos.clear();
-                    cascades.has_answers.clear();
-                    cascades.matching = Some(matching);
-                }
-                let hovered = state.hovered_chain(document);
-                if cascades.hovered != hovered {
-                    cascades.has_answers.clear();
-                    cascades.shadows.entries.clear();
-                    match self.hover_reach(document, &cascades.hovered, &hovered) {
-                        Some(roots) => {
-                            let restyled = roots
-                                .iter()
-                                .flat_map(|&root| document.subtree(root))
-                                .collect::<crate::hashing::HashSet<_>>();
-                            cascades
-                                .entries
-                                .retain(|(node, _), _| !restyled.contains(node));
-                        }
-                        None => {
-                            cascades.entries.clear();
-                            cascades.seen_pseudos.clear();
-                        }
-                    }
-                }
-                self.seed_has_answers(&mut cascades.has_answers, document, state);
-                self.drop_reached_shadow_cascades(&mut cascades, document, state);
-                cascades.hovered = hovered;
-                cascades.pass = pass;
-                cascades.since = document.change_stamp();
+                self.check_cascades(&mut cascades, document, state, pass);
             }
             if in_shadows && cascades.shadows.version != document.version() {
                 // written within the pass that checked them
@@ -18507,7 +18489,9 @@ impl Stylesheet {
         };
         if let Some(values) = cached {
             if cfg!(feature = "recheck") {
-                assert_eq!(values, cascade(), "a kept cascade went stale");
+                let now = cascade();
+                let same = succession::alike(&values, &now);
+                assert!(same, "a kept cascade went stale: {values:?} for {now:?}");
             }
             return resolve(values);
         }
@@ -18517,8 +18501,10 @@ impl Stylesheet {
         if container_queries_asked() != asked {
             cascades.sized_by_containers.insert(key);
         }
-        if pseudo_key != 0 && !cascades.seen_pseudos.contains(&pseudo_key) {
-            cascades.seen_pseudos.push(pseudo_key);
+        if let Some(pseudo) = pseudo
+            && !(cascades.seen_pseudos.iter()).any(|seen| seen.packed_key() == pseudo_key)
+        {
+            cascades.seen_pseudos.push(pseudo);
         }
         let entries = match in_shadows {
             true => &mut cascades.shadows.entries,
@@ -18527,6 +18513,88 @@ impl Stylesheet {
         entries.insert(key, (inline.map(str::to_string), values.clone()));
         drop(cascades);
         resolve(values)
+    }
+
+    // brings the kept cascades up to date with what selectors read now, once in a style pass
+    fn check_cascades(
+        &self,
+        cascades: &mut Cascades,
+        document: &Document,
+        state: &StyleState,
+        pass: u64,
+    ) {
+        let matching = Matching::of(document, state, self);
+        if cascades.matching.is_none() && self.carry_over(cascades, document, state, pass) {
+            cascades.matching = Some(matching.clone());
+        }
+        self.drop_cascades_of_moved_state(cascades, &matching, document, state);
+        let written_only = cascades.matching.as_ref().is_some_and(|kept| {
+            *kept
+                == Matching {
+                    selector_version: kept.selector_version,
+                    ..matching.clone()
+                }
+        });
+        if written_only && cascades.matching.as_ref() != Some(&matching) {
+            // writes to the tree restyle what they reach, not the whole document
+            let since = cascades.since;
+            let Cascades {
+                entries,
+                shadows,
+                seen_pseudos,
+                has_answers,
+                ..
+            } = &mut *cascades;
+            let reached = self.drop_reached_cascades(
+                entries,
+                seen_pseudos,
+                has_answers,
+                document,
+                state,
+                since,
+            );
+            match reached {
+                Some(roots) => shadows.forget(document, seen_pseudos, &roots),
+                None => shadows.entries.clear(),
+            }
+            cascades.matching = Some(matching);
+        } else if cascades.matching.as_ref() != Some(&matching) {
+            crate::profile::count("kept: all cascades dropped");
+            if let Some(kept) = &cascades.matching {
+                kept.count_differences(&matching);
+            }
+            cascades.entries.clear();
+            cascades.shadows.entries.clear();
+            cascades.sized_by_containers.clear();
+            cascades.seen_pseudos.clear();
+            cascades.has_answers.clear();
+            cascades.matching = Some(matching);
+        }
+        let hovered = state.hovered_chain(document);
+        if cascades.hovered != hovered {
+            cascades.has_answers.clear();
+            cascades.shadows.entries.clear();
+            match self.hover_reach(document, &cascades.hovered, &hovered) {
+                Some(roots) => {
+                    let restyled = roots
+                        .iter()
+                        .flat_map(|&root| document.subtree(root))
+                        .collect::<crate::hashing::HashSet<_>>();
+                    cascades
+                        .entries
+                        .retain(|(node, _), _| !restyled.contains(node));
+                }
+                None => {
+                    cascades.entries.clear();
+                    cascades.seen_pseudos.clear();
+                }
+            }
+        }
+        self.seed_has_answers(&mut cascades.has_answers, document, state);
+        self.drop_reached_shadow_cascades(cascades, document, state);
+        cascades.hovered = hovered;
+        cascades.pass = pass;
+        cascades.since = document.change_stamp();
     }
 
     #[cold]

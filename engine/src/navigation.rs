@@ -4200,6 +4200,7 @@ impl Browser {
                 self.user_stylesheet.as_deref(),
             );
             let merged = Rc::new(parsed);
+            merged.succeed(&inputs.stylesheet);
             inputs.stylesheet = merged.clone();
             *page.applied_user_stylesheet.borrow_mut() = self
                 .user_stylesheet
@@ -4961,6 +4962,7 @@ impl Browser {
                 self.user_stylesheet.as_deref(),
             );
             let merged = Rc::new(parsed);
+            merged.succeed(&inputs.stylesheet);
             inputs.stylesheet = merged.clone();
             *page.applied_user_stylesheet.borrow_mut() = self
                 .user_stylesheet
@@ -9797,7 +9799,11 @@ fn page_sheet(
             .iter()
             .map(|css| css.as_str().into())
             .chain(sheet_parts(sheets))
-            .chain(user_css.map(Into::into)),
+            .chain(
+                (user_css.into_iter())
+                    .flat_map(crate::css::rule_runs)
+                    .map(Into::into),
+            ),
     );
     stylesheet.set_tree_styles(sheets.iter().filter_map(
         |((_, _, media, root, _, active), text)| {
@@ -9826,14 +9832,21 @@ fn sheet_parts(
     sheets
         .iter()
         .filter(|(source, text)| source.5 && !text.is_empty())
-        .filter_map(|((_, _, media, scoped, _, _), text)| {
-            // a shadow tree's sheet still names keyframes and fonts for the page and tells
-            // it what moves, while its style rules are held to a scope nothing is in
-            let text: std::borrow::Cow<'_, str> = match scoped {
-                Some(_) => format!("@scope {} {{\n{text}\n}}", crate::css::SHADOW_SCOPE).into(),
-                None => text.as_str().into(),
+        .flat_map(|((_, source, media, scoped, _, _), text)| {
+            let runs = match source {
+                // script goes on writing into these
+                StylesheetSource::Cssom(_) if scoped.is_none() => crate::css::rule_runs(text),
+                _ => vec![text.as_str()],
             };
-            under_media(media.as_deref(), text)
+            runs.into_iter().filter_map(|text| {
+                // a shadow tree's sheet still names keyframes and fonts for the page and tells
+                // it what moves, while its style rules are held to a scope nothing is in
+                let text: std::borrow::Cow<'_, str> = match scoped {
+                    Some(_) => format!("@scope {} {{\n{text}\n}}", crate::css::SHADOW_SCOPE).into(),
+                    None => text.into(),
+                };
+                under_media(media.as_deref(), text)
+            })
         })
 }
 
@@ -10250,6 +10263,7 @@ pub(crate) fn refresh_stylesheet(
     if sheets_changed || fonts_changed {
         set_script_fonts(document, &mut inputs, stylesheet.font_faces().len());
     }
+    stylesheet.succeed(&inputs.stylesheet);
     inputs.stylesheet = Rc::new(stylesheet);
     let before = std::mem::replace(&mut inputs.sheets, sheets);
     if let Some(unparsed) = &mut inputs.unparsed_sheets {
