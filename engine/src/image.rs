@@ -528,7 +528,8 @@ fn svg_document(source: &str) -> Result<(Box<Document>, crate::dom::NodeId), Ima
     let root = document
         .element(root_node)
         .expect("the svg root is an element");
-    if root.attr("viewBox").is_none()
+    // a viewBox that does not parse counts as none
+    if crate::svg::view_box(root).is_none()
         && let (Some(width), Some(height)) = (
             root_length(root, "width", 16.0),
             root_length(root, "height", 16.0),
@@ -849,6 +850,21 @@ mod tests {
             size(r#"<svg width="1in" height="2em" viewBox="0 0 48 24"></svg>"#),
             sized(96, 32)
         );
+    }
+
+    #[test]
+    fn an_svg_whose_view_box_does_not_parse_stretches_over_its_picture() {
+        let image = parse_svg(
+            r##"<svg width="40px" height="20px" viewBox="0 0 40px 20"><rect width="40" height="20" fill="#f00"/></svg>"##,
+        )
+        .expect("svg should parse");
+        let whole = parse_svg(
+            r##"<svg width="40px" height="20px" viewBox="0 0 40 20" preserveAspectRatio="none"><rect width="40" height="20" fill="#f00"/></svg>"##,
+        )
+        .expect("svg should parse");
+        let halved = |image: &Image| image.vector.as_ref()?.scene((20.0, 10.0));
+        assert!(halved(&image).is_some());
+        assert_eq!(halved(&image), halved(&whole));
     }
 
     #[test]
