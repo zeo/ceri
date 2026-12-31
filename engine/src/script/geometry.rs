@@ -153,34 +153,47 @@ impl MeasuredLayout {
     // the outermost boxes inside a node, in the order of the document
     fn boxes_inside(&self, document: &Document, node: NodeId) -> Vec<BoxGeometry> {
         let mut cache = self.boxes.borrow_mut();
-        let inside = document.descendants(node);
+        let inside = shown_inside(document, node);
         let inside = inside.take(BoxCache::MOST_INSIDE + 1).collect::<Vec<_>>();
         if inside.len() > BoxCache::MOST_INSIDE {
             cache.index(&self.layout);
         }
         if cache.whole {
-            return outermost_boxes(document, document.descendants(node), &cache.found);
+            return outermost_boxes(shown_inside(document, node), &cache.found);
         }
-        let wanted = inside.iter().copied().collect();
+        let wanted = inside.iter().map(|&(node, _)| node).collect();
         let boxes = self.layout.boxes_of(document, node, &wanted);
-        outermost_boxes(document, inside.into_iter(), &boxes)
+        outermost_boxes(inside.into_iter(), &boxes)
     }
 }
 
-// the boxes of these nodes, in the order of the document, that are in no other of them
+// what is laid out inside a node, shadow trees and what their slots take included, each with how
+// deep it is
+fn shown_inside(document: &Document, node: NodeId) -> impl Iterator<Item = (NodeId, usize)> {
+    let mut waiting = vec![(node, 0)];
+    std::iter::from_fn(move || {
+        let (node, depth) = waiting.pop()?;
+        let children = document.flat_children(node);
+        waiting.extend(children.iter().rev().map(|&child| (child, depth + 1)));
+        Some((node, depth))
+    })
+    .skip(1)
+}
+
+// the boxes of these nodes, in the order they are shown, that are in no other of them
 fn outermost_boxes(
-    document: &Document,
-    nodes: impl Iterator<Item = NodeId>,
+    nodes: impl Iterator<Item = (NodeId, usize)>,
     boxes: &HashMap<NodeId, Vec<BoxGeometry>>,
 ) -> Vec<BoxGeometry> {
     let mut outer = None;
     let mut found = Vec::new();
-    for node in nodes {
-        let Some(own) = boxes.get(&node).filter(|own| !own.is_empty()) else {
+    for (node, depth) in nodes {
+        if outer.is_some_and(|outer| depth > outer) {
             continue;
-        };
-        if outer.is_none_or(|outer| !document.is_inclusive_ancestor(outer, node)) {
-            outer = Some(node);
+        }
+        outer = None;
+        if let Some(own) = boxes.get(&node).filter(|own| !own.is_empty()) {
+            outer = Some(depth);
             found.extend_from_slice(own);
         }
     }

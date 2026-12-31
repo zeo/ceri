@@ -24479,6 +24479,18 @@ b</code></pre>
     }
 
     #[test]
+    fn an_inline_host_is_as_large_as_what_its_shadow_tree_shows() {
+        let source = "<style>body{margin:0;width:200px}div{height:30px}</style><x-a id=a></x-a>\
+            <x-a id=b><div></div></x-a><script>\
+            a.attachShadow({mode:'open'}).innerHTML='<div style=\"height:20px\"></div>';\
+            b.attachShadow({mode:'open'}).innerHTML='<p><slot></slot></p>';\
+            for (const host of [a, b]) { const box = host.getBoundingClientRect();\
+                console.log(box.y, box.width, box.height, host.offsetHeight); }</script>";
+        let (browser, _, _) = image_page(source, 200.0, 100.0);
+        assert_eq!(logs(&browser), ["0 200 20 20", "36 200 30 30"]);
+    }
+
+    #[test]
     fn an_empty_paint_attribute_says_nothing() {
         let source = r##"<style>*{margin:0}svg{display:block;fill:#f00}</style>
             <svg width=20 height=20><rect width=20 height=20 fill=""></rect></svg>
