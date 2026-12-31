@@ -150,6 +150,51 @@ impl Browser {
         self
     }
 
+    // takes up the lines that a page in another process had to other windows
+    pub(super) fn take_windows(
+        &mut self,
+        name: Option<String>,
+        by_script: bool,
+        opener: Option<WindowLine>,
+        opened: Vec<(String, WindowLine)>,
+    ) {
+        let ours = self.windows.link.clone();
+        self.windows.by_script = by_script;
+        ours.forget_opener();
+        if let Some(name) = name {
+            ours.rename(name);
+        }
+        if let Some(line) = opener {
+            let far = FarSide::new("", None);
+            ours.open_from(&ours.name(), far.window.clone());
+            self.windows.pairs.push(Pair {
+                line,
+                far,
+                ours: ours.clone(),
+                opened: false,
+                told: Vec::new(),
+            });
+        }
+        for (name, line) in opened {
+            self.windows.pairs.push(Pair {
+                line,
+                far: FarSide::new(&name, Some(ours.clone())),
+                ours: ours.clone(),
+                opened: true,
+                told: Vec::new(),
+            });
+        }
+        self.wake_windows();
+    }
+
+    // the host carries the lines on to the next process, so nobody is told that they end here
+    pub(super) fn leave_windows(&mut self) -> String {
+        self.windows.pairs.clear();
+        self.windows.closing = false;
+        self.windows.link.renew(None);
+        self.windows.link.name()
+    }
+
     // lets go of windows that the policy of the page about to show keeps out of its reach
     pub(super) fn meet_opener_policy(
         &mut self,

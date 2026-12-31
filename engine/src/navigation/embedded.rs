@@ -103,6 +103,12 @@ impl Framed {
         if !request.framing().is_empty() {
             return request.clone();
         }
+        // the document that asks may have been left since, for another one in the same frame
+        if request.frame_context() != 0
+            && request.destination() != super::ResourceDestination::Frame
+        {
+            return request.clone().framed_by(self.link.origins());
+        }
         // a new document inherits its parent's filters but the old page still initiates the navigation
         let context = if request.destination() == super::ResourceDestination::Frame {
             self.link.parent().map_or(0, |p| p.frame_context())
@@ -118,10 +124,14 @@ impl Framed {
         if !request.framing().is_empty() {
             return request.clone();
         }
+        let context = match request.frame_context() {
+            0 => self.link.frame_context(),
+            context => context,
+        };
         request
             .clone()
             .framed_by(self.link.origins())
-            .with_frame_context(self.link.frame_context())
+            .with_frame_context(context)
     }
 
     // a page further in has already named the ones around it, and this one with them
@@ -146,9 +156,13 @@ impl SharedFramed {
             [] => request
                 .clone()
                 .framed_by(self.around.clone())
-                .with_frame_context(self.context),
+                .with_frame_context(self.context_of(request.frame_context())),
             _ => request.clone(),
         }
+    }
+
+    fn context_of(&self, named: u64) -> u64 {
+        if named == 0 { self.context } else { named }
     }
 }
 
@@ -166,7 +180,7 @@ impl ResourceProvider for SharedFramed {
                 &request
                     .clone()
                     .framed_by(self.around.clone())
-                    .with_frame_context(self.context),
+                    .with_frame_context(self.context_of(request.frame_context())),
             ),
             _ => self.inner.provide_external(request),
         }
@@ -246,8 +260,21 @@ impl ResourceProvider for Framed {
     }
 
     fn connect_framed_socket(&self, url: &str, framing: &[String]) -> Option<SocketConnector> {
+        self.connect_socket_from(url, framing, 0)
+    }
+
+    fn connect_socket_from(
+        &self,
+        url: &str,
+        framing: &[String],
+        context: u64,
+    ) -> Option<SocketConnector> {
+        let context = match context {
+            0 => self.link.frame_context(),
+            context => context,
+        };
         self.inner
-            .connect_framed_socket(url, &self.framing(framing))
+            .connect_socket_from(url, &self.framing(framing), context)
     }
 }
 

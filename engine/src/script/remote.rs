@@ -169,7 +169,7 @@ impl WindowLink {
         self.id.0
     }
 
-    pub(super) fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         self.name.borrow().clone()
     }
 
@@ -177,7 +177,7 @@ impl WindowLink {
         !name.is_empty() && *self.name.borrow() == name
     }
 
-    pub(super) fn rename(&self, name: String) {
+    pub(crate) fn rename(&self, name: String) {
         self.name.replace(name);
     }
 

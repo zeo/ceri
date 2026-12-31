@@ -2811,6 +2811,7 @@ impl AppWindow {
                 | EngineWorkerEvent::NavigationFailure { .. }
                 | EngineWorkerEvent::Evaluated { .. }
                 | EngineWorkerEvent::NavigationChanged { .. }
+                | EngineWorkerEvent::Departed(_)
                 | EngineWorkerEvent::PageLoading(_)
                 | EngineWorkerEvent::Console { .. }
                 | EngineWorkerEvent::Metrics { .. }

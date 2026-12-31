@@ -492,6 +492,7 @@ pub use presenter::{
     VideoOverlayBlend, VideoOverlayFallback, VideoOverlayRect, VideoOverlayResult,
     WindowD3d11Presenter, convert_nv12_to_bgra_cpu, convert_p010_to_bgra_cpu,
 };
+pub use script::{ArrivingPacket, WindowSide, arriving_packet, leaving_packet, opener_policy};
 pub use script::{
     ExtensionWorker, HostBridge, HostRuntimeInfo, LEAVE_QUESTION, LoginFieldKind, NetworkRegex,
     NetworkRegexError, PageCookie, ScriptError, ScriptRuntime, SocketAnswer, TimeZone, accept_key,

@@ -2,7 +2,8 @@ use crate::AccessibilityNode;
 use crate::bridge::Waker;
 use crate::layout::Size;
 use crate::navigation::{
-    Browser, LastFrame, NavigationError, NavigationFailure, NavigationStatus, UserPreferences,
+    Browser, Departure, Entrance, HistoryPlace, LastFrame, NavigationError, NavigationFailure,
+    NavigationStatus, UserPreferences,
 };
 use crate::paint::Canvas;
 pub use crate::script::KeyModifiers;
@@ -867,7 +868,10 @@ pub enum EngineWorkerEvent {
         can_back: bool,
         can_forward: bool,
         scroll: (f32, f32),
+        place: HistoryPlace,
     },
+    // the page was left for one in another process
+    Departed(Box<Departure>),
     Console {
         level: String,
         message: String,
@@ -913,6 +917,13 @@ pub(crate) enum EngineWorkerCommand {
         request_id: u64,
     },
     Reload {
+        request_id: u64,
+    },
+    Enter {
+        request_id: u64,
+        entrance: Box<Entrance>,
+    },
+    Depart {
         request_id: u64,
     },
     SetUserCss {
@@ -1004,6 +1015,8 @@ impl EngineWorkerCommand {
             | Self::GoBack { request_id }
             | Self::GoForward { request_id }
             | Self::Reload { request_id }
+            | Self::Enter { request_id, .. }
+            | Self::Depart { request_id }
             | Self::ConfirmClose { request_id, .. }
             | Self::StopLoading { request_id } => Some(request_id),
             _ => None,
@@ -1251,6 +1264,22 @@ impl EngineWorker {
         let request_id = self.next_request();
         self.queue(EngineWorkerCommand::Reload { request_id })?;
         Ok(request_id)
+    }
+
+    // shows a page after one that another process showed in the same tab
+    pub fn enter(&mut self, entrance: Entrance) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::Enter {
+            request_id,
+            entrance: Box::new(entrance),
+        })?;
+        Ok(request_id)
+    }
+
+    // has the page make way for one in another process, which Departed answers
+    pub fn depart(&mut self) -> Result<(), String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::Depart { request_id })
     }
 
     pub fn set_user_css(&mut self, css: Option<String>) -> Result<u64, String> {
@@ -1516,14 +1545,15 @@ impl NavTracker {
 
     fn changes(
         &mut self,
-        host: &EngineHost,
+        host: &mut EngineHost,
         force: bool,
-    ) -> impl Iterator<Item = EngineWorkerEvent> {
+    ) -> impl Iterator<Item = EngineWorkerEvent> + use<> {
         let next = Self::capture(host);
         let differs = next.url != self.url
             || next.title != self.title
             || next.can_back != self.can_back
-            || next.can_forward != self.can_forward;
+            || next.can_forward != self.can_forward
+            || host.browser.has_moved();
         let loading = (force || self.loading != next.loading)
             .then_some(EngineWorkerEvent::PageLoading(next.loading));
         *self = next;
@@ -1533,6 +1563,7 @@ impl NavTracker {
             can_back: self.can_back,
             can_forward: self.can_forward,
             scroll: host.browser.document_scroll_offset(),
+            place: host.browser.history_place(),
         });
         nav.into_iter().chain(loading)
     }
@@ -1566,6 +1597,7 @@ fn run_engine_worker(
             EngineWorkerCommand::GoBack { .. }
                 | EngineWorkerCommand::GoForward { .. }
                 | EngineWorkerCommand::Reload { .. }
+                | EngineWorkerCommand::Enter { .. }
         ) || (host.browser.is_web_mode()
             && matches!(command, EngineWorkerCommand::Navigate { .. }));
         let event = answer(host, command, &accessibility, &send);
@@ -1830,6 +1862,8 @@ fn run_live_engine_worker(
                 | EngineWorkerCommand::GoBack { .. }
                 | EngineWorkerCommand::GoForward { .. }
                 | EngineWorkerCommand::Reload { .. }
+                | EngineWorkerCommand::Enter { .. }
+                | EngineWorkerCommand::Depart { .. }
                 | EngineWorkerCommand::StopLoading { .. }
                 | EngineWorkerCommand::ConfirmClose { .. }
                 | EngineWorkerCommand::Shutdown,
@@ -1972,6 +2006,7 @@ fn run_live_engine_worker(
                     | EngineWorkerCommand::GoBack { .. }
                     | EngineWorkerCommand::GoForward { .. }
                     | EngineWorkerCommand::Reload { .. }
+                    | EngineWorkerCommand::Enter { .. }
             )
         );
         let event = match command {
@@ -2480,6 +2515,14 @@ fn answer(
             request_id,
             result: host.reload(),
         },
+        EngineWorkerCommand::Enter {
+            request_id,
+            entrance,
+        } => EngineWorkerEvent::Navigated {
+            request_id,
+            result: host.enter(*entrance),
+        },
+        EngineWorkerCommand::Depart { .. } => EngineWorkerEvent::Departed(Box::new(host.depart())),
         EngineWorkerCommand::SetUserCss { css } => {
             host.set_user_css(css);
             return None;
@@ -2751,6 +2794,24 @@ impl EngineHost {
         self.browser.sample_transitions(self.viewport)?;
         self.dirty = true;
         Ok(status)
+    }
+
+    // see Browser::enter
+    pub fn enter(&mut self, entrance: Entrance) -> Result<NavigationStatus, NavigationError> {
+        let status = self.browser.enter(entrance)?;
+        self.browser.sample_transitions(self.viewport)?;
+        self.dirty = true;
+        Ok(status)
+    }
+
+    pub fn depart(&mut self) -> Departure {
+        self.smooth_scroll = None;
+        self.active_touches.clear();
+        self.touch_tap_start = None;
+        self.touch_prevented = false;
+        self.leave_login();
+        self.dirty = false;
+        self.browser.depart()
     }
 
     fn finish_page(&mut self, time: Option<Duration>) -> Result<(), NavigationError> {
@@ -10405,6 +10466,7 @@ b
                     can_back,
                     can_forward,
                     scroll,
+                    ..
                 } => {
                     assert_eq!(url, expected_url);
                     return (title, can_back, can_forward, scroll);

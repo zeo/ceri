@@ -629,7 +629,12 @@ mod tests {
                     ("content-security-policy".into(), "script-src 'self'".into()),
                     ("referrer-policy".into(), "origin".into()),
                 ]);
-                on_head(head.as_bytes(), &headers);
+                on_head(crate::PageHead {
+                    bytes: head.as_bytes(),
+                    headers: &headers,
+                    frame_context: 0,
+                    landed: None,
+                });
                 let (seen, arrived) = &*self.0;
                 let (requests, _) = arrived
                     .wait_timeout_while(seen.lock().unwrap(), Duration::from_secs(5), |requests| {

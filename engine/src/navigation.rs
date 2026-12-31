@@ -29,6 +29,7 @@ use std::sync::Arc;
 mod embedded;
 pub(crate) use embedded::framed_provider;
 mod frames;
+mod given;
 mod injection;
 mod inspector;
 pub(crate) mod isolation;
@@ -601,10 +602,20 @@ pub struct ResourceResponse {
     status: u16,
     extension_target: Option<Box<AppUrl>>,
     frame_context: u64,
+    landed: Option<Box<Landed>>,
     user_agent: Option<Arc<str>>,
     mime_type: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
+}
+
+// where a page came from when the host followed the redirects to it itself
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Landed {
+    pub url: AppUrl,
+    pub redirects: usize,
+    // whether one of them led to another origin, or from one
+    pub crossed_origins: bool,
 }
 
 impl ResourceResponse {
@@ -625,6 +636,7 @@ impl ResourceResponse {
             status,
             extension_target: None,
             frame_context: 0,
+            landed: None,
             user_agent: None,
             mime_type,
             headers: normalize_headers(headers)?,
@@ -648,6 +660,7 @@ impl ResourceResponse {
             status: 200,
             extension_target: None,
             frame_context: 0,
+            landed: None,
             user_agent: None,
             mime_type: resource.mime_type,
             headers,
@@ -680,6 +693,15 @@ impl ResourceResponse {
 
     pub fn frame_context(&self) -> u64 {
         self.frame_context
+    }
+
+    pub fn landing_at(mut self, landed: Landed) -> Self {
+        self.landed = Some(Box::new(landed));
+        self
+    }
+
+    pub fn landed(&self) -> Option<&Landed> {
+        self.landed.as_deref()
     }
 
     // only the host can supply a packaged response, never a network location header
@@ -769,6 +791,15 @@ impl From<Directive> for ResourceDestination {
     }
 }
 
+// what a page that is asked for does to the history of its tab
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryStep {
+    #[default]
+    Push,
+    Replace,
+    To(usize),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceRequest {
     destination: ResourceDestination,
@@ -786,6 +817,7 @@ pub struct ResourceRequest {
     frame_context: u64,
     // the policies that every address it is redirected to has to pass
     pub(crate) guards: Vec<crate::csp::Guard>,
+    step: HistoryStep,
 }
 
 // the address a request is made from and the referrer policy it asks for, none and empty for
@@ -823,6 +855,7 @@ impl ResourceRequest {
             framing: Vec::new(),
             frame_context: 0,
             guards: Vec::new(),
+            step: HistoryStep::default(),
         })
     }
 
@@ -842,6 +875,7 @@ impl ResourceRequest {
             framing: Vec::new(),
             frame_context: 0,
             guards: Vec::new(),
+            step: HistoryStep::default(),
         }
     }
 
@@ -898,7 +932,17 @@ impl ResourceRequest {
         self
     }
 
-    pub(crate) fn redirected(mut self, target: AppUrl, status: u16) -> Self {
+    pub fn with_step(mut self, step: HistoryStep) -> Self {
+        self.step = step;
+        self
+    }
+
+    pub fn step(&self) -> HistoryStep {
+        self.step
+    }
+
+    // the request that follows a redirect to an address
+    pub fn redirected(mut self, target: AppUrl, status: u16) -> Self {
         let rewrite = match status {
             303 => !matches!(self.method(), "GET" | "HEAD"),
             301 | 302 => self.method() == "POST",
@@ -1169,7 +1213,16 @@ pub fn external_url(reference: &str) -> Result<String, NavigationError> {
     Ok(reference.to_string())
 }
 
-pub type DocumentHead<'a> = &'a dyn Fn(&[u8], &BTreeMap<String, String>);
+pub struct PageHead<'a> {
+    // up to the end of the head, and the headers that count for what it loads
+    pub bytes: &'a [u8],
+    pub headers: &'a BTreeMap<String, String>,
+    pub frame_context: u64,
+    // where redirects that the host followed led
+    pub landed: Option<&'a AppUrl>,
+}
+
+pub type DocumentHead<'a> = &'a dyn Fn(PageHead<'_>);
 
 pub trait ResourceProvider {
     fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError>;
@@ -1237,6 +1290,12 @@ pub trait ResourceProvider {
         false
     }
 
+    // whether the host loads the page of a tab itself, for it to show in another process; this
+    // one then stays as it is until the host has it leave
+    fn takes_over(&self, _request: &ResourceRequest) -> bool {
+        false
+    }
+
     // what an audio or video URL names as a decoder reads it, a file in place or bytes the app
     // already holds; none fetches it
     fn media(&self, _url: &AppUrl) -> Option<crate::MediaSource> {
@@ -1262,6 +1321,16 @@ pub trait ResourceProvider {
     // ResourceRequest::framing
     fn connect_framed_socket(&self, url: &str, _framing: &[String]) -> Option<SocketConnector> {
         self.connect_socket(url)
+    }
+
+    // the same with the frame context of the page that asks
+    fn connect_socket_from(
+        &self,
+        url: &str,
+        framing: &[String],
+        _context: u64,
+    ) -> Option<SocketConnector> {
+        self.connect_framed_socket(url, framing)
     }
 }
 
@@ -1388,6 +1457,19 @@ impl ResourceProvider for LocalFiles {
 
     fn connect_framed_socket(&self, url: &str, framing: &[String]) -> Option<SocketConnector> {
         self.inner.as_ref()?.connect_framed_socket(url, framing)
+    }
+
+    fn connect_socket_from(
+        &self,
+        url: &str,
+        framing: &[String],
+        context: u64,
+    ) -> Option<SocketConnector> {
+        (self.inner.as_ref()?).connect_socket_from(url, framing, context)
+    }
+
+    fn takes_over(&self, request: &ResourceRequest) -> bool {
+        (self.inner.as_ref()).is_some_and(|inner| inner.takes_over(request))
     }
 }
 
@@ -1680,6 +1762,9 @@ pub trait LinkOpener {
 
     // a page that another opened asks for its window to close
     fn close_window(&self) {}
+
+    // goes to a place in the tab's history that another process shows
+    fn step_to(&self, _index: usize) {}
 }
 
 // keeps the screen on for a page's wake locks; without one they are refused
@@ -1976,6 +2061,8 @@ pub enum NavigationError {
     ResourceProvider(String),
     // a load kept from the element that asked for it
     Refused(String),
+    // the host shows the page in another process
+    Elsewhere,
     FilePicker(String),
     Clipboard(String),
     Storage(String),
@@ -2046,6 +2133,7 @@ impl fmt::Display for NavigationError {
                 write!(formatter, "resource provider failed: {detail}")
             }
             Self::Refused(detail) => formatter.write_str(detail),
+            Self::Elsewhere => formatter.write_str("the page shows in another process"),
             Self::FilePicker(detail) => write!(formatter, "file picker failed: {detail}"),
             Self::Clipboard(detail) => write!(formatter, "clipboard failed: {detail}"),
             Self::Storage(detail) => write!(formatter, "storage failed: {detail}"),
@@ -2281,9 +2369,10 @@ fn load_provider_document_at(
         && let Some(served) = served.as_deref_mut()
     {
         let offered = Cell::new(None);
-        let response = provider.provide_document(request, &|bytes, headers| {
-            if let Some(head) = browser.read_head(request.url(), bytes, headers) {
-                offered.set(Some((bytes.to_vec(), head)));
+        let response = provider.provide_document(request, &|page| {
+            let url = page.landed.unwrap_or(request.url());
+            if let Some(head) = browser.read_head(url, &page) {
+                offered.set(Some((page.bytes.to_vec(), head)));
             }
         })?;
         if let Some((prefix, head)) = offered.into_inner()
@@ -2303,6 +2392,19 @@ fn load_provider_document_at(
     if let Some(target) = &response.extension_target {
         route.go_to(target);
     }
+    let landed;
+    let request = match response.landed.take() {
+        Some(at) => {
+            if let Some(served) = served.as_deref_mut() {
+                served.redirects += at.redirects;
+                served.crossed_origins |= at.crossed_origins;
+            }
+            route.go_to(&at.url);
+            landed = request.clone().redirected(at.url, 303);
+            &landed
+        }
+        None => request,
+    };
     route.answered(response.headers());
     if let Some(target) = response.extension_target.take() {
         if served.is_some() || !request.accepts_extension_target() || response.status() != 200 {
@@ -2466,6 +2568,8 @@ type PictureKeys = (
 );
 
 struct Page {
+    // what the host knows the document by, 0 where it gave no number
+    given: u64,
     // its server lets it be kept
     storable: bool,
     unfinished: Option<Unfinished>,
@@ -2895,6 +2999,10 @@ pub struct Browser {
     history_states: Vec<HistoryState>,
     history_document_ids: Vec<u64>,
     history_index: Option<usize>,
+    // the entries the host has yet to hear of
+    history_changed: std::collections::BTreeSet<usize>,
+    // the host has the next page at hand, which another process asked for
+    entering: bool,
     current_document_id: Option<u64>,
     next_document_id: u64,
     inspection: inspector::Inspection,
@@ -3304,12 +3412,13 @@ impl Browser {
         document: Rc<RefCell<Document>>,
         url: AppUrl,
         host: Option<HostRuntimeInfo>,
+        given: u64,
     ) -> Box<ScriptRuntime> {
         let (local_storage, session_storage) = self.storage_for_origin(url.origin());
         Box::new(ScriptRuntime::with_resources_and_storage_and_runtime_info(
             document,
             self.resources.clone(),
-            self.resource_provider.clone(),
+            (self.resource_provider.clone()).map(|inner| given::given_provider(inner, given)),
             url,
             local_storage,
             session_storage,
@@ -3329,8 +3438,10 @@ impl Browser {
         url: AppUrl,
         head: Option<Referring>,
         policy: PagePolicy,
+        given: u64,
     ) -> Box<ScriptRuntime> {
-        let mut runtime = self.new_runtime(document, url, self.host_runtime_info.clone());
+        let info = self.host_runtime_info.clone();
+        let mut runtime = self.new_runtime(document, url, info, given);
         if let Some(head) = head {
             runtime.take_head_reads(head);
         }
@@ -3511,6 +3622,8 @@ impl Browser {
             history: Vec::new(),
             history_states: Vec::new(),
             history_document_ids: Vec::new(),
+            history_changed: Default::default(),
+            entering: false,
             history_index: None,
             current_document_id: None,
             next_document_id: 1,
@@ -4532,16 +4645,19 @@ impl Browser {
         }
     }
 
+    // a web address, or that of a file where pages may be opened from this computer
+    fn address(&self, input: &str) -> Result<AppUrl, NavigationError> {
+        match AppUrl::parse_web(input) {
+            Err(NavigationError::InsecureScheme) if self.local_files => AppUrl::parse_local(input),
+            parsed => parsed,
+        }
+    }
+
     pub fn navigate(&mut self, input: &str) -> Result<NavigationStatus, NavigationError> {
         let url = if let Some(page) = &self.extension_page {
             page.entry.resolve(input)?
         } else if self.web_mode {
-            match AppUrl::parse_web(input) {
-                Err(NavigationError::InsecureScheme) if self.local_files => {
-                    AppUrl::parse_local(input)?
-                }
-                parsed => parsed?,
-            }
+            self.address(input)?
         } else {
             AppUrl::parse(input)?
         };
@@ -4567,12 +4683,8 @@ impl Browser {
         )
     }
 
-    fn read_head(
-        &self,
-        url: &AppUrl,
-        bytes: &[u8],
-        headers: &BTreeMap<String, String>,
-    ) -> Option<Referring> {
+    fn read_head(&self, url: &AppUrl, page: &PageHead<'_>) -> Option<Referring> {
+        let (bytes, headers) = (page.bytes, page.headers);
         if bytes.len() > 64 * 1024 {
             return None;
         }
@@ -4588,7 +4700,7 @@ impl Browser {
         let base = document_base(url, &document, document.root());
         let document = Rc::new(RefCell::new(document));
         let provider = Referring::for_head(
-            self.resource_provider.clone()?,
+            given::given_provider(self.resource_provider.clone()?, page.frame_context),
             url.clone(),
             document.clone(),
             headers.get("referrer-policy").map(String::as_str),
@@ -4660,6 +4772,31 @@ impl Browser {
             }
             request = request.guarded(guard);
         }
+        // a reload asks whether the page changed, and going back shows it as it was
+        let step = match &commit {
+            HistoryCommit::Push { .. } => HistoryStep::Push,
+            HistoryCommit::Replace { .. } => HistoryStep::Replace,
+            HistoryCommit::Traverse { index, .. } => {
+                request = request.with_cache_mode(match self.history_index == Some(*index) {
+                    true => ResourceCacheMode::NoCache,
+                    false => ResourceCacheMode::ForceCache,
+                });
+                HistoryStep::To(*index)
+            }
+        };
+        if self.web_mode {
+            request = request.led_from(commit.state_mut().referrer());
+        }
+        if self.web_mode && self.embedding.is_none() {
+            let given = self.page.as_ref().map_or(0, |page| page.given);
+            request = request.with_step(step).with_frame_context(given);
+            if !self.entering
+                && (self.resource_provider.as_ref())
+                    .is_some_and(|provider| provider.takes_over(&request))
+            {
+                return Ok(NavigationStatus::Loaded);
+            }
+        }
         let mut observation = if let Some(embedding) = &mut self.embedding {
             embedding.observation.take().or_else(|| {
                 self.page
@@ -4676,16 +4813,6 @@ impl Browser {
         } else {
             None
         };
-        // a reload asks whether the page changed, and going back shows it as it was
-        if let HistoryCommit::Traverse { index, .. } = &commit {
-            request = request.with_cache_mode(match self.history_index == Some(*index) {
-                true => ResourceCacheMode::NoCache,
-                false => ResourceCacheMode::ForceCache,
-            });
-        }
-        if self.web_mode {
-            request = request.led_from(commit.state_mut().referrer());
-        }
         let sent = crate::netlog::send();
         let mut response = DocumentResponse::default();
         let loaded = match self.first_page() {
@@ -4711,6 +4838,10 @@ impl Browser {
             }
             Ok(reply)
         });
+        // redirects led to another site, whose process gets the page
+        if matches!(loaded, Err(NavigationError::Elsewhere)) {
+            return Ok(NavigationStatus::Loaded);
+        }
         if let (Err(error), Some(watch)) = (&loaded, &mut observation) {
             watch.fail(match error {
                 NavigationError::ResourceNotFound(_) => "net::ERR_FILE_NOT_FOUND",
@@ -4878,6 +5009,7 @@ impl Browser {
             url.clone(),
             response.head.take(),
             policy.clone(),
+            response.frame_context,
         );
         if let Some(agent) = response.user_agent.take() {
             runtime.user_agent = agent;
@@ -5159,6 +5291,7 @@ impl Browser {
             .keep_parsed_parts_during(|| self.put_page_away(around));
         let unfinished = (!done).then_some(rest);
         self.page = Some(Page {
+            given: response.frame_context,
             storable: !response.no_store,
             unfinished,
             document,
@@ -8893,6 +9026,14 @@ impl Browser {
             return Ok(NavigationStatus::Loaded);
         }
         let url = self.history[target].clone();
+        if session::is_hole(&url) {
+            if self.confirm_leaving()
+                && let Some(opener) = &self.link_opener
+            {
+                opener.step_to(target);
+            }
+            return Ok(NavigationStatus::Loaded);
+        }
         let mut state = self.history_states[target].clone();
         let document_id = self.history_document_ids[target];
         // a page that reloads itself is where the reader came from
@@ -8973,6 +9114,11 @@ impl Browser {
 
     fn commit_navigation(&mut self, url: AppUrl, mut commit: HistoryCommit, document_id: u64) {
         self.keep_entry_key(&url, &mut commit);
+        self.history_changed.insert(match &commit {
+            HistoryCommit::Push { .. } => self.history_index.map_or(0, |index| index + 1),
+            HistoryCommit::Replace { .. } => self.history_index.unwrap_or(0),
+            HistoryCommit::Traverse { index, .. } => *index,
+        });
         match commit {
             HistoryCommit::Push { state } => {
                 let next = self.history_index.map_or(0, |index| index + 1);
@@ -9362,6 +9508,7 @@ impl Browser {
         runtime.set_layout_inputs(layout_inputs.clone());
         self.drop_page();
         self.page = Some(Page {
+            given: 0,
             storable: false,
             unfinished: None,
             runtime,
@@ -34910,6 +35057,7 @@ c</pre>
                     status,
                     extension_target: None,
                     frame_context: 0,
+                    landed: None,
                     user_agent: None,
                     mime_type: mime,
                     headers,

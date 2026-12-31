@@ -143,6 +143,7 @@ mod mediarecorder;
 mod microphone;
 mod modules;
 pub(crate) use modules::ModuleDownloads;
+mod entry_state;
 mod nist_curves;
 mod notifications;
 mod numbers;
@@ -208,7 +209,11 @@ mod webgpu;
 #[path = "script/off/webgpu.rs"]
 mod webgpu;
 mod websocket;
+mod window_checks;
 pub(crate) mod window_pairs;
+pub use window_checks::{
+    ArrivingPacket, WindowSide, arriving_packet, leaving_packet, opener_policy,
+};
 mod workers;
 mod xhr;
 mod xml;

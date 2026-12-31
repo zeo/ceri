@@ -8,12 +8,12 @@ use crate::layout::Size;
 use crate::navigation::WindowRequest;
 use std::rc::Weak;
 
-const MAX_FRAMES: usize = 1024;
-const MAX_NESTING: usize = 32;
+pub(super) const MAX_FRAMES: usize = 1024;
+pub(super) const MAX_NESTING: usize = 32;
 
-const STATE: u8 = 0;
-const MESSAGE: u8 = 1;
-const NAVIGATE: u8 = 2;
+pub(super) const STATE: u8 = 0;
+pub(super) const MESSAGE: u8 = 1;
+pub(super) const NAVIGATE: u8 = 2;
 const CLOSE: u8 = 3;
 
 // what a page's cross-origin-opener-policy leaves of the windows it opened or was opened by
