@@ -1969,8 +1969,8 @@ pub trait ScriptDialogs {
     // the text entered, none when the prompt is dismissed
     fn prompt(&self, title: &str, message: &str, default: &str) -> Option<String>;
 
-    // the page asked to be printed
-    fn print(&self) {}
+    // the page is to be printed; it waits until this returns
+    fn print(&self, _job: crate::PrintJob) {}
 
     // told before each of the others: the origin of the page that asks, which may be one that
     // is embedded in the page on show
@@ -2795,13 +2795,6 @@ impl HistoryCommit {
             Self::Push { state } | Self::Replace { state } | Self::Traverse { state, .. } => state,
         }
     }
-}
-
-pub(crate) struct PrintInputs {
-    pub(crate) document: Rc<RefCell<Document>>,
-    pub(crate) stylesheet: Rc<Stylesheet>,
-    pub(crate) fonts: Rc<FontSet>,
-    pub(crate) sheet_texts: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -8473,7 +8466,7 @@ impl Browser {
                 let mut layers = page.runtime.canvas_layers();
                 layers.extend(page.runtime.video_layers());
                 layers.extend(animated_layers(page, &layout));
-                layers.extend(self.frame_layers(page, &layout, device_pixel_ratio, true));
+                layers.extend(self.frame_layers(page, &layout, device_pixel_ratio));
                 layers
             })
             .unwrap_or_default();
@@ -8696,51 +8689,18 @@ impl Browser {
         crate::host::encode_pdf(&doc?)
     }
 
-    // active document, stylesheet, fonts, and raw sheet texts for paged print rendering
-    pub(crate) fn print_inputs(&self) -> Result<PrintInputs, NavigationError> {
+    // the page as it stands now, for printing
+    pub(crate) fn print_job(&self) -> Result<crate::PrintJob, NavigationError> {
         let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
-        let stylesheet = self.stylesheet(page);
-        let sheet_texts = page
-            .layout_inputs
-            .borrow()
-            .sheets
-            .iter()
-            .filter(|(source, _)| source.5)
-            .map(|(_, text)| text.whole.clone())
-            .collect();
-        Ok(PrintInputs {
-            document: page.document.clone(),
-            stylesheet,
-            fonts: self.fonts.clone(),
-            sheet_texts,
-        })
+        self.stylesheet(page);
+        page.runtime.print_job(None).ok_or(NavigationError::NoPage)
     }
 
-    // paints one paginated layout page with this browser's fonts, images, and dynamic layers
-    pub(crate) fn paint_print_page(
-        &self,
-        layout: LayoutDocument,
-        render_scale: f32,
-        base: crate::css::Color,
-    ) -> Result<Canvas, NavigationError> {
-        let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
-        let document = page.document.borrow();
-        let mut rc = Rc::new(layout);
-        if let Some(base_url) = self.current_url.as_ref() {
-            self.attach_image_layers(page, base_url, &document, &mut rc);
-        }
-        let mut canvases = page.runtime.canvas_layers();
-        canvases.extend(page.runtime.video_layers());
-        canvases.extend(animated_layers(page, &rc));
-        canvases.extend(self.frame_layers(page, &rc, render_scale, false));
-        let _fonts = crate::font::use_fonts(self.fonts.clone(), render_scale);
-        Ok(crate::paint::paint_frame(
-            &rc,
-            &canvases,
-            render_scale,
-            false,
-            base,
-        ))
+    // prints the page as the user asks, which its script hears of as of print()
+    pub fn print(&mut self) -> Result<(), NavigationError> {
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        page.runtime.print_page().map_err(script_error)?;
+        self.process_pending_navigation().map(|_| ())
     }
 
     // puts what came since into the layout that was made without it
@@ -13863,7 +13823,7 @@ mod tests {
         fn prompt(&self, _: &str, _: &str, _: &str) -> Option<String> {
             None
         }
-        fn print(&self) {
+        fn print(&self, _: crate::PrintJob) {
             self.1.set(self.1.get() + 1);
         }
     }
@@ -26187,7 +26147,7 @@ b</code></pre>
         let layers = |browser: &Browser| {
             let layout = browser.layout(size).expect("the page lays out");
             let page = browser.page.as_ref().expect("a page");
-            browser.frame_layers(page, &layout, 1.0, false)
+            browser.frame_layers(page, &layout, 1.0)
         };
         let (first, second) = (layers(&browser), layers(&browser));
         assert!(Arc::ptr_eq(&first[0].image, &second[0].image));

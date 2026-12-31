@@ -269,6 +269,10 @@ impl Canvas {
         &self.pixels
     }
 
+    pub(crate) fn into_pixels(self) -> Vec<u8> {
+        self.pixels
+    }
+
     pub fn bytes_per_row(&self) -> usize {
         self.width as usize * 4
     }
@@ -8558,18 +8562,7 @@ pub(crate) fn paint_frame(
     base: Color,
 ) -> Canvas {
     let _profile = crate::profile::scope("paint: whole frame");
-    let layers;
-    let images = if canvases.is_empty() {
-        &document.images
-    } else {
-        // a frame taken at paint, as of an animated image, comes before the one layout placed
-        layers = canvases
-            .iter()
-            .chain(&document.images)
-            .cloned()
-            .collect::<Vec<_>>();
-        &layers
-    };
+    let images = &placed_layers(document, canvases);
     let mut canvas = Canvas::scaled(
         document.viewport.width,
         document.viewport.height,
@@ -8581,6 +8574,51 @@ pub(crate) fn paint_frame(
     }
     paint_document(&mut canvas, document, images, None);
     canvas
+}
+
+fn placed_layers<'a>(
+    document: &'a LayoutDocument,
+    canvases: &[ImageLayer],
+) -> std::borrow::Cow<'a, [ImageLayer]> {
+    if canvases.is_empty() {
+        return document.images.as_slice().into();
+    }
+    // a frame taken at paint, as of an animated image, comes before the one layout placed
+    (canvases.iter().chain(&document.images).cloned())
+        .collect::<Vec<_>>()
+        .into()
+}
+
+// some rows of the picture of a document, whose text is smoothed in gray as paper needs it
+pub(crate) fn paint_rows(
+    document: &LayoutDocument,
+    canvases: &[ImageLayer],
+    scale: f32,
+    rows: std::ops::Range<u32>,
+    base: Color,
+) -> Canvas {
+    let width = (document.viewport.width.max(1.0) * scale).round().max(1.0) as u32;
+    let mut canvas = Canvas::device(width, rows.end - rows.start, scale, base);
+    canvas.shift.1 = rows.start as f32 / scale;
+    canvas.opaque = false;
+    let images = placed_layers(document, canvases);
+    let clip = canvas.extent();
+    paint_document(&mut canvas, document, &images, Some(clip));
+    canvas
+}
+
+// the same rows of another document over them
+pub(crate) fn paint_rows_over(
+    canvas: &mut Canvas,
+    document: &LayoutDocument,
+    scale: f32,
+    rows: std::ops::Range<u32>,
+) {
+    let over = paint_rows(document, &[], scale, rows, Color::transparent());
+    let pixels = canvas.pixels.as_chunks_mut::<4>().0.iter_mut();
+    for (pixel, &above) in pixels.zip(over.pixels.as_chunks::<4>().0) {
+        composite_premul_pixel(pixel, above, 255 - u64::from(above[3]));
+    }
 }
 
 // paints a standalone html layout subtree (such as an svg foreignObject) onto a transparent
@@ -11459,7 +11497,7 @@ pub(crate) fn canvas_color(document: &LayoutDocument) -> [u8; 3] {
     ]
 }
 
-fn canvas_background(root: &LayoutBox) -> Option<&LayoutBox> {
+pub(crate) fn canvas_background(root: &LayoutBox) -> Option<&LayoutBox> {
     let mut candidates = Vec::new();
     collect_root_boxes(root, 0, &mut candidates);
     candidates

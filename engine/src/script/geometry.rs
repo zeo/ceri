@@ -2144,6 +2144,18 @@ impl ScriptRuntime {
         let Some(inputs) = &self.layout_inputs else {
             return;
         };
+        let base = self
+            .document_base()
+            .unwrap_or_else(|| self.location.borrow().clone());
+        self.refresh_sheet_of(&self.document.borrow(), inputs, &base);
+    }
+
+    pub(super) fn refresh_sheet_of(
+        &self,
+        document: &Document,
+        inputs: &RefCell<LayoutInputs>,
+        base: &AppUrl,
+    ) {
         // borrowed, as the bundle holds every asset of the app and this runs on each read of
         // a box or a style
         let empty = crate::navigation::ResourceBundle::default();
@@ -2156,10 +2168,7 @@ impl ScriptRuntime {
             origin: page.as_deref(),
             client: None,
         };
-        let base = self
-            .document_base()
-            .unwrap_or_else(|| self.location.borrow().clone());
-        crate::navigation::refresh_stylesheet(&self.document.borrow(), inputs, &base, &load);
+        crate::navigation::refresh_stylesheet(document, inputs, base, &load);
     }
 
     // takes the last measured layout on to the document as it is now where what was written since
@@ -5128,6 +5137,7 @@ impl ScriptRuntime {
             font_sizes: extras.font_sizes,
             ..StyleState::default()
         };
+        let _print = crate::css::use_print_media(self.print_media);
         crate::css::media_query_matches(query, &state)
     }
 
@@ -5153,6 +5163,12 @@ impl ScriptRuntime {
     }
 
     pub(crate) fn evaluate_media_queries(&mut self) -> Result<(), ScriptError> {
+        self.tell_media_queries()?;
+        self.report_display()?;
+        self.drain_microtasks()
+    }
+
+    pub(super) fn tell_media_queries(&mut self) -> Result<(), ScriptError> {
         let frames = &self.frame_windows;
         self.media_queries.retain(|record| {
             record.object.is_alive() && record.frame.is_none_or(|owner| frames.contains_key(&owner))
@@ -5187,8 +5203,7 @@ impl ScriptRuntime {
                 self.dispatch(&event, target)?;
             }
         }
-        self.report_display()?;
-        self.drain_microtasks()
+        Ok(())
     }
 
     pub(crate) fn set_arrival(&mut self, arrival: Arrival) {

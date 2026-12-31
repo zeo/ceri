@@ -7961,6 +7961,33 @@ pub(crate) struct PageBox {
     pub(crate) background: Color,
 }
 
+// the paper and margins where the page's own @page rules ask for no others, and how many times
+// larger the page is printed than it is laid out
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PageDefaults {
+    pub(crate) size: crate::layout::Size,
+    pub(crate) margin: [f32; 4],
+    pub(crate) scale: f32,
+}
+
+impl PageDefaults {
+    pub(crate) fn of(size: crate::layout::Size) -> Self {
+        Self {
+            size,
+            margin: [0.0; 4],
+            scale: 1.0,
+        }
+    }
+}
+
+// what the @page rules decide for every page, which the reader's choice then does not
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PageDecides {
+    pub(crate) size: bool,
+    pub(crate) orientation: bool,
+    pub(crate) margins: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CounterSystem {
     Cyclic,
@@ -12609,15 +12636,14 @@ impl Stylesheet {
         STYLE_MEMO.with(|memo| memo.borrow().is_some())
     }
 
-    // resolves @page box geometry for a 0-based page index and optional named page
-    pub(crate) fn resolve_page_box(
+    // the @page rules for a 0-based page index and optional named page, the strongest last
+    fn page_rules_for(
         &self,
         page_index: usize,
         page_name: Option<&str>,
         blank: bool,
-        default_page: crate::layout::Size,
         state: &StyleState,
-    ) -> PageBox {
+    ) -> Vec<&PageRule> {
         let mut matched: Vec<((u8, u8, u8), usize, &PageRule)> = Vec::new();
         for (order, rule) in self.page_rules.iter().enumerate() {
             let cond_ok = rule.conditions.iter().all(|condition| match condition {
@@ -12645,13 +12671,64 @@ impl Stylesheet {
             }
         }
         matched.sort_by_key(|(spec, order, _)| (*spec, *order));
+        matched.into_iter().map(|(_, _, rule)| rule).collect()
+    }
+
+    pub(crate) fn page_decides(&self, state: &StyleState) -> PageDecides {
+        // the second page, as the first one may have rules of its own
+        let rules = self.page_rules_for(1, None, false, state);
+        let size = rules.iter().rev().find_map(|rule| rule.size);
+        PageDecides {
+            size: matches!(size, Some(PageSize::Explicit(..))),
+            orientation: size.is_some_and(|size| size != PageSize::Auto),
+            margins: [
+                (|rule| rule.margin_top.is_some()) as fn(&PageRule) -> bool,
+                |rule| rule.margin_right.is_some(),
+                |rule| rule.margin_bottom.is_some(),
+                |rule| rule.margin_left.is_some(),
+            ]
+            .iter()
+            .all(|declares| rules.iter().any(|rule| declares(rule))),
+        }
+    }
+
+    // the nearest value declared for an inherited property that computed styles do not hold
+    pub(crate) fn inherited_word(
+        &self,
+        document: &Document,
+        node: NodeId,
+        property: &str,
+        state: &StyleState,
+    ) -> Option<String> {
+        std::iter::once(node)
+            .chain(document.ancestors(node))
+            .find_map(|node| {
+                document.element(node)?;
+                let cascade = self.cascaded_values(document, node, None, state);
+                let (_, _, value) = cascade.get(property)?;
+                (value != "inherit" && value != "unset").then(|| value.clone())
+            })
+    }
+
+    // resolves @page box geometry for a 0-based page index and optional named page
+    pub(crate) fn resolve_page_box(
+        &self,
+        page_index: usize,
+        page_name: Option<&str>,
+        blank: bool,
+        defaults: &PageDefaults,
+        state: &StyleState,
+    ) -> PageBox {
+        let default_page = defaults.size;
         let mut size = default_page;
-        let mut margin_top = Length::px(0.0);
-        let mut margin_right = Length::px(0.0);
-        let mut margin_bottom = Length::px(0.0);
-        let mut margin_left = Length::px(0.0);
+        let [
+            mut margin_top,
+            mut margin_right,
+            mut margin_bottom,
+            mut margin_left,
+        ] = defaults.margin.map(Length::px);
         let mut background = Color::WHITE;
-        for (_, _, rule) in matched {
+        for rule in self.page_rules_for(page_index, page_name, blank, state) {
             if let Some(rule_size) = rule.size {
                 size = match rule_size {
                     PageSize::Auto => default_page,
@@ -12702,8 +12779,11 @@ impl Stylesheet {
             .unwrap_or(0.0)
             .max(0.0);
         PageBox {
-            size,
-            margin: [mt, mr, mb, ml],
+            size: crate::layout::Size {
+                width: size.width / defaults.scale,
+                height: size.height / defaults.scale,
+            },
+            margin: [mt, mr, mb, ml].map(|margin| margin / defaults.scale),
             background,
         }
     }
@@ -12719,7 +12799,13 @@ impl Stylesheet {
             viewport_height: default_page.height,
             ..StyleState::default()
         };
-        let resolved = self.resolve_page_box(page_index, None, false, default_page, &state);
+        let resolved = self.resolve_page_box(
+            page_index,
+            None,
+            false,
+            &PageDefaults::of(default_page),
+            &state,
+        );
         (resolved.size, resolved.margin)
     }
 
@@ -30365,6 +30451,9 @@ fn parse_import(prelude: &str) -> Option<StyleImport> {
 // a media query list from script, such as matchMedia's; one that does not parse matches
 // nothing
 pub(crate) fn media_query_matches(query: &str, state: &StyleState) -> bool {
+    if is_print_media() {
+        return MediaQueryList::parse(&rewrite_media_query_for_print(query)).matches(state);
+    }
     MediaQueryList::parse(query).matches(state)
 }
 

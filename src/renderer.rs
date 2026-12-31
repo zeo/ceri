@@ -2811,6 +2811,7 @@ fn worker_exec_print_pdf(
         dpi: req.dpi,
         print_background: req.print_background,
         max_pages: req.max_pages.min(200),
+        ..PrintOptions::default()
     };
     let doc = engine.render_print_pages(options)?;
     let accessibility = engine.accessibility_snapshot();

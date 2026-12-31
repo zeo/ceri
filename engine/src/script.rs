@@ -162,6 +162,7 @@ mod perf_entries;
 mod perf_observers;
 mod pictures;
 mod pointer_lock;
+mod printing;
 mod promises;
 mod ranges;
 mod realm;
@@ -2220,6 +2221,11 @@ pub struct ScriptRuntime {
     print_handler: Option<Rc<dyn Fn()>>,
     print_requests: u32,
     printing: bool,
+    // the page answers media queries as paper does
+    print_media: bool,
+    print_once_loaded: bool,
+    // what the frames of the page last showed, as a printed page shows them
+    shown_frames: RefCell<Vec<crate::layout::ImageLayer>>,
     display: Option<Display>,
     // when the server says the page last changed
     last_modified: Option<f64>,
@@ -3920,6 +3926,9 @@ impl ScriptRuntime {
             print_handler: None,
             print_requests: 0,
             printing: false,
+            print_media: false,
+            print_once_loaded: false,
+            shown_frames: RefCell::default(),
             display: None,
             last_modified: None,
             refresh_header: None,
@@ -5479,6 +5488,10 @@ impl ScriptRuntime {
 
     pub fn set_print_handler(&mut self, handler: Option<Rc<dyn Fn()>>) {
         self.print_handler = handler;
+    }
+
+    pub(crate) fn note_shown_frames(&self, frames: &[crate::layout::ImageLayer]) {
+        self.shown_frames.replace(frames.to_vec());
     }
 
     pub fn take_print_requests(&mut self) -> u32 {
@@ -13023,37 +13036,7 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             Builtin::WindowPrint => {
-                if self.worker_sender.is_some() || self.printing {
-                    return Ok(Value::Undefined);
-                }
-                let sandbox = self.running_link().sandbox();
-                if !self.unless_sandboxed(sandbox.modals, "printing", "allow-modals") {
-                    return Ok(Value::Undefined);
-                }
-                self.printing = true;
-                let before = self.fire(
-                    ListenerTarget::Window,
-                    "beforeprint",
-                    HostEventFields::default(),
-                );
-                if before.is_ok() {
-                    self.print_requests = self.print_requests.saturating_add(1);
-                    if let Some(handler) = self.print_handler.clone() {
-                        handler();
-                    }
-                    if let Some(dialogs) = self.script_dialogs.clone() {
-                        dialogs.asked_by(&self.link.origin());
-                        dialogs.print();
-                    }
-                }
-                let after = self.fire(
-                    ListenerTarget::Window,
-                    "afterprint",
-                    HostEventFields::default(),
-                );
-                self.printing = false;
-                before?;
-                after?;
+                self.call_print(None)?;
                 Ok(Value::Undefined)
             }
             Builtin::LocationAssign => {
@@ -21112,6 +21095,9 @@ impl ScriptRuntime {
             print_handler: _,
             print_requests: _,
             printing: _,
+            print_media: _,
+            print_once_loaded: _,
+            shown_frames: _,
             display: _,
             last_modified: _,
             refresh_header: _,

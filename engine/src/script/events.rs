@@ -1969,6 +1969,9 @@ impl ScriptRuntime {
             self.notify_perf_observers(&entry);
         }
         self.schedule_refresh();
+        if std::mem::take(&mut self.print_once_loaded) {
+            self.print_window(None)?;
+        }
         Ok(Value::Undefined)
     }
 

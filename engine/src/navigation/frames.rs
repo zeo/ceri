@@ -113,21 +113,14 @@ impl Browser {
         page: &Page,
         layout: &LayoutDocument,
         device_scale: f32,
-        // a page that is printed shows its frames as they last were
-        live: bool,
     ) -> Vec<ImageLayer> {
         let mut pictures = page.frame_pictures.borrow_mut();
         let mut remaining = crate::image::MAX_RASTER_PIXELS;
-        let layers = self.child_frame_layers(
-            page,
-            layout,
-            device_scale,
-            live,
-            &mut pictures,
-            &mut remaining,
-        );
+        let layers =
+            self.child_frame_layers(page, layout, device_scale, &mut pictures, &mut remaining);
         page.frame_wake
             .set(pictures.values().filter_map(|picture| picture.wake).min());
+        page.runtime.note_shown_frames(&layers);
         layers
     }
 
@@ -136,7 +129,6 @@ impl Browser {
         page: &Page,
         layout: &LayoutDocument,
         device_scale: f32,
-        live: bool,
         pictures: &mut BTreeMap<NodeId, FramePicture>,
         remaining: &mut usize,
     ) -> Vec<ImageLayer> {
@@ -150,12 +142,8 @@ impl Browser {
         for element in boxes {
             let node = element.node;
             if let Some(embedded) = page.embedded.borrow_mut().get_mut(&node) {
-                let image = if live {
-                    frame_size(element, device_scale, remaining)
-                        .and_then(|(viewport, scale)| embedded.picture(viewport, scale))
-                } else {
-                    embedded.shown()
-                };
+                let image = frame_size(element, device_scale, remaining)
+                    .and_then(|(viewport, scale)| embedded.picture(viewport, scale));
                 layers.extend(image.map(|image| ImageLayer {
                     node,
                     image,
@@ -165,8 +153,7 @@ impl Browser {
                 continue;
             }
             let held = pictures.remove(&node);
-            if let Some(picture) =
-                self.frame_picture(page, element, device_scale, live, held, remaining)
+            if let Some(picture) = self.frame_picture(page, element, device_scale, held, remaining)
             {
                 layers.push(ImageLayer {
                     node,
@@ -185,7 +172,6 @@ impl Browser {
         page: &Page,
         element: &LayoutBox,
         device_scale: f32,
-        live: bool,
         held: Option<FramePicture>,
         remaining: &mut usize,
     ) -> Option<FramePicture> {
@@ -330,14 +316,7 @@ impl Browser {
             if let Some(held) = &mut held {
                 children = std::mem::take(&mut held.children);
             }
-            layers.extend(self.child_frame_layers(
-                page,
-                &layout,
-                scale,
-                live,
-                &mut children,
-                remaining,
-            ));
+            layers.extend(self.child_frame_layers(page, &layout, scale, &mut children, remaining));
             wake = wake
                 .into_iter()
                 .chain(children.values().filter_map(|child| child.wake))

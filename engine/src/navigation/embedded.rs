@@ -78,11 +78,6 @@ impl Embedded {
     pub(super) fn console_logs(&mut self) -> Vec<(String, String)> {
         self.host.browser_mut().take_console_logs()
     }
-
-    // the last picture, for a page that is printed
-    pub(super) fn shown(&self) -> Option<Arc<Image>> {
-        self.image.clone()
-    }
 }
 
 // asks for what a page in a frame needs, telling the host which pages it stands in
@@ -1948,7 +1943,7 @@ mod tests {
                 self.0.borrow_mut().push(format!("prompt {message}"));
                 Some("secret".into())
             }
-            fn print(&self) {
+            fn print(&self, _: crate::PrintJob) {
                 self.0.borrow_mut().push("print".into());
             }
             fn asked_by(&self, origin: &str) {

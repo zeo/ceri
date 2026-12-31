@@ -219,6 +219,7 @@ pub(super) enum FrameMethod {
     Event(NodeId),
     SetEvent(NodeId),
     MatchMedia(NodeId),
+    Print(NodeId),
     ScrollX(NodeId),
     ScrollY(NodeId),
     ScrollTo(NodeId),
@@ -2184,6 +2185,7 @@ impl ScriptRuntime {
                 "matchMedia" => {
                     self.native_function(Native::Frame(FrameMethod::MatchMedia(owner)), name, 1)
                 }
+                "print" => self.native_function(Native::Frame(FrameMethod::Print(owner)), name, 0),
                 "status" => Value::String("".into()),
                 "scroll" | "scrollTo" => {
                     self.native_function(Native::Frame(FrameMethod::ScrollTo(owner)), name, 0)
@@ -3276,6 +3278,10 @@ impl ScriptRuntime {
                 let query =
                     self.coerce_string(arguments.first().cloned().unwrap_or(Value::Undefined))?;
                 return Ok(self.match_media(query, Some(owner)));
+            }
+            FrameMethod::Print(owner) => {
+                self.call_print(Some(owner))?;
+                return Ok(Value::Undefined);
             }
             FrameMethod::Has(owner, id) => (owner, id),
             FrameMethod::Get(owner, id) | FrameMethod::Set(owner, id) => (owner, id),

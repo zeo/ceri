@@ -4,56 +4,75 @@ use super::{PrintDocument, PrintOptions, PrintPage};
 use crate::deflate::zlib_compress;
 use std::io::Write as _;
 
-// encodes a paginated print document as pdf 1.4 with flate streams, page boxes, and exact xref
-pub fn encode_pdf(document: &PrintDocument) -> Result<Vec<u8>, String> {
-    document.options.validate()?;
-    if document.pages.is_empty() {
-        return Err("cannot encode a pdf with zero pages".to_string());
+// a pdf 1.4 file written page by page, with flate streams, page boxes, and exact xref
+pub struct PdfWriter {
+    out: Vec<u8>,
+    offsets: Vec<usize>,
+    pages: usize,
+    added: usize,
+}
+
+impl PdfWriter {
+    pub fn new(pages: usize, title: Option<&str>) -> Result<Self, String> {
+        if pages == 0 {
+            return Err("cannot encode a pdf with zero pages".to_string());
+        }
+        // object ids: 1 catalog, 2 pages, 3 info; then 4+3*i image, 5+3*i content, 6+3*i page
+        let mut writer = Self {
+            out: Vec::with_capacity(4096 + pages * 16_384),
+            offsets: vec![0; 3 + pages * 3 + 1],
+            pages,
+            added: 0,
+        };
+        // pdf 1.4 header with 4 high-bit binary marker bytes per section 3.4.1
+        writer
+            .out
+            .extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+
+        writer.begin(1);
+        writer
+            .out
+            .extend_from_slice(b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        writer.begin(2);
+        writer.out.extend_from_slice(b"<< /Type /Pages /Kids [");
+        for i in 0..pages {
+            let page_obj = 6 + i * 3;
+            let _ = write!(writer.out, " {page_obj} 0 R");
+        }
+        let _ = write!(writer.out, " ] /Count {pages} >>\nendobj\n");
+
+        writer.begin(3);
+        writer.out.extend_from_slice(b"<< /Producer (Ceri)");
+        if let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+            writer.out.extend_from_slice(b" /Title ");
+            write_pdf_string(&mut writer.out, title);
+        }
+        writer.out.extend_from_slice(b" >>\nendobj\n");
+        Ok(writer)
     }
-    let (default_paper_w, default_paper_h) = document.options.effective_page_size_pt();
-    let page_count = document.pages.len();
 
-    // object ids: 1 catalog, 2 pages, 3 info; then 4+3*i image, 5+3*i content, 6+3*i page
-    let total_objects = 3 + page_count * 3;
-    let mut out = Vec::with_capacity(4096 + page_count * 16_384);
-    let mut offsets: Vec<usize> = vec![0; total_objects + 1];
-
-    // pdf 1.4 header with 4 high-bit binary marker bytes per section 3.4.1
-    out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
-
-    let begin_obj = |out: &mut Vec<u8>, offsets: &mut [usize], id: usize| {
-        offsets[id] = out.len();
-        let _ = writeln!(out, "{id} 0 obj");
-    };
-
-    begin_obj(&mut out, &mut offsets, 1);
-    out.extend_from_slice(b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-
-    begin_obj(&mut out, &mut offsets, 2);
-    out.extend_from_slice(b"<< /Type /Pages /Kids [");
-    for i in 0..page_count {
-        let page_obj = 6 + i * 3;
-        let _ = write!(out, " {page_obj} 0 R");
+    fn begin(&mut self, id: usize) {
+        self.offsets[id] = self.out.len();
+        let _ = writeln!(self.out, "{id} 0 obj");
     }
-    let _ = write!(out, " ] /Count {page_count} >>\nendobj\n");
 
-    begin_obj(&mut out, &mut offsets, 3);
-    out.extend_from_slice(b"<< /Producer (Ceri)");
-    if let Some(title) = document
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        out.extend_from_slice(b" /Title ");
-        write_pdf_string(&mut out, title);
+    fn stream(&mut self, id: usize, head: &str, compressed: &[u8]) {
+        self.begin(id);
+        let _ = write!(
+            self.out,
+            "<< {head}/Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed.len()
+        );
+        self.out.extend_from_slice(compressed);
+        self.out.extend_from_slice(b"\nendstream\nendobj\n");
     }
-    out.extend_from_slice(b" >>\nendobj\n");
 
-    for (index, page) in document.pages.iter().enumerate() {
+    pub(crate) fn add(&mut self, page: &PrintPage, options: PrintOptions) -> Result<(), String> {
+        let index = self.added;
         let (paper_w, paper_h) = page
             .paper_size_pt
-            .unwrap_or((default_paper_w, default_paper_h));
+            .unwrap_or_else(|| options.effective_page_size_pt());
         if !paper_w.is_finite()
             || !paper_h.is_finite()
             || paper_w < 1.0
@@ -65,7 +84,7 @@ pub fn encode_pdf(document: &PrintDocument) -> Result<Vec<u8>, String> {
                 "invalid pdf page {index} dimensions {paper_w}x{paper_h} pt"
             ));
         }
-        let margins = page.margins_pt.unwrap_or(document.options.margins_pt);
+        let margins = page.margins_pt.unwrap_or(options.margins_pt);
         let [margin_top, margin_right, margin_bottom, margin_left] = margins;
         if margins.iter().any(|m| !m.is_finite() || *m < 0.0)
             || margin_left + margin_right >= paper_w - 0.5
@@ -76,60 +95,106 @@ pub fn encode_pdf(document: &PrintDocument) -> Result<Vec<u8>, String> {
         let printable_w = (paper_w - margin_left - margin_right).max(1.0);
         let printable_h = (paper_h - margin_top - margin_bottom).max(1.0);
 
+        let (draw_w, draw_h) = if margins == [0.0; 4] {
+            (paper_w, paper_h)
+        } else {
+            fit_draw_box(page, options, printable_w, printable_h)
+        };
+        self.place(
+            &PressedPage::of(page)?,
+            (paper_w, paper_h),
+            margins,
+            (draw_w, draw_h),
+        )
+    }
+
+    fn place(
+        &mut self,
+        pressed: &PressedPage,
+        (paper_w, paper_h): (f32, f32),
+        [margin_top, _, _, margin_left]: [f32; 4],
+        (draw_w, draw_h): (f32, f32),
+    ) -> Result<(), String> {
+        let index = self.added;
+        if index == self.pages {
+            return Err("the pdf has all its pages".to_string());
+        }
         let img_obj = 4 + index * 3;
         let content_obj = 5 + index * 3;
         let page_obj = 6 + index * 3;
 
-        let compressed_rgb = encode_page_rgb_flate(page)?;
-        begin_obj(&mut out, &mut offsets, img_obj);
-        let _ = write!(
-            out,
-            "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
-            page.width,
-            page.height,
-            compressed_rgb.len()
+        let head = format!(
+            "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 ",
+            pressed.width, pressed.height,
         );
-        out.extend_from_slice(&compressed_rgb);
-        out.extend_from_slice(b"\nendstream\nendobj\n");
+        self.stream(img_obj, &head, &pressed.data);
 
         // pdf coordinates originate at bottom-left; map printable box preserving dpi aspect
-        let (draw_w, draw_h) = fit_draw_box(page, document.options, printable_w, printable_h);
         let draw_x = margin_left;
         let draw_y = (paper_h - margin_top - draw_h).max(0.0);
         let content = format!(
             "q\n{draw_w:.4} 0 0 {draw_h:.4} {draw_x:.4} {draw_y:.4} cm\n/Im{} Do\nQ\n",
             index + 1
         );
-        let compressed_content = zlib_compress(content.as_bytes());
-        begin_obj(&mut out, &mut offsets, content_obj);
-        let _ = write!(
-            out,
-            "<< /Filter /FlateDecode /Length {} >>\nstream\n",
-            compressed_content.len()
-        );
-        out.extend_from_slice(&compressed_content);
-        out.extend_from_slice(b"\nendstream\nendobj\n");
+        self.stream(content_obj, "", &zlib_compress(content.as_bytes()));
 
-        begin_obj(&mut out, &mut offsets, page_obj);
+        self.begin(page_obj);
         let _ = write!(
-            out,
+            self.out,
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {paper_w:.4} {paper_h:.4}] /CropBox [0 0 {paper_w:.4} {paper_h:.4}] /Resources << /XObject << /Im{} {img_obj} 0 R >> >> /Contents {content_obj} 0 R >>\nendobj\n",
             index + 1
         );
+        self.added += 1;
+        Ok(())
     }
 
-    // cross-reference table with strict 20-byte entries per pdf 1.4 section 3.4.3
-    let xref_offset = out.len();
-    let _ = write!(out, "xref\n0 {}\n0000000000 65535 f \n", total_objects + 1);
-    for &offset in &offsets[1..] {
-        let _ = writeln!(out, "{offset:010} 00000 n ");
+    // a page that fills its sheet, compressed beforehand
+    pub fn add_pressed(&mut self, page: &PressedPage, size_pt: (f32, f32)) -> Result<(), String> {
+        self.place(page, size_pt, [0.0; 4], size_pt)
     }
-    let _ = write!(
-        out,
-        "trailer\n<< /Size {} /Root 1 0 R /Info 3 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
-        total_objects + 1
-    );
-    Ok(out)
+
+    pub fn finish(mut self) -> Vec<u8> {
+        debug_assert_eq!(self.added, self.pages);
+        // cross-reference table with strict 20-byte entries per pdf 1.4 section 3.4.3
+        let xref_offset = self.out.len();
+        let objects = self.offsets.len();
+        let _ = write!(self.out, "xref\n0 {objects}\n0000000000 65535 f \n");
+        for &offset in &self.offsets[1..] {
+            let _ = writeln!(self.out, "{offset:010} 00000 n ");
+        }
+        let _ = write!(
+            self.out,
+            "trailer\n<< /Size {objects} /Root 1 0 R /Info 3 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+        );
+        self.out
+    }
+}
+
+// the picture of a page without its transparency, compressed as a pdf holds it
+#[derive(Clone, Debug, PartialEq)]
+pub struct PressedPage {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+impl PressedPage {
+    pub(crate) fn of(page: &PrintPage) -> Result<Self, String> {
+        Ok(Self {
+            width: page.width,
+            height: page.height,
+            data: encode_page_rgb_flate(page)?,
+        })
+    }
+}
+
+pub fn encode_pdf(document: &PrintDocument) -> Result<Vec<u8>, String> {
+    document.options.validate()?;
+    let mut writer = PdfWriter::new(document.pages.len(), document.title.as_deref())?;
+    for page in &document.pages {
+        writer.add(page, document.options)?;
+    }
+    Ok(writer.finish())
 }
 
 fn fit_draw_box(

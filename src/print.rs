@@ -1143,7 +1143,15 @@ mod tests {
         assert_eq!(summary.page_count, 1);
         assert!((summary.media_box[2] - 792.0).abs() < 0.05);
         assert!((summary.media_box[3] - 612.0).abs() < 0.05);
-        assert!(summary.decompressed_contents[0].contains("54.0000"));
+        // the picture is the whole sheet, and the page starts inside its margins
+        assert_eq!(summary.image_sizes[0], (792, 612));
+        let px = |x: usize, y: usize| {
+            let at = (y * 792 + x) * 3;
+            &summary.decompressed_images[0][at..at + 3]
+        };
+        assert_eq!(px(50, 100), [255, 255, 255]);
+        assert_eq!(px(100, 68), [255, 255, 255]);
+        assert_eq!(px(58, 76), [0x10, 0xaa, 0x40]);
     }
 
     #[test]

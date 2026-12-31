@@ -1,4 +1,6 @@
 mod moving;
+mod paged;
+pub(crate) use paged::{Paged, paged};
 
 use crate::bidi::{
     BidiClass, bidi_class, first_strong_direction, mirrored, resolve_levels, resolve_levels_chars,
@@ -8294,7 +8296,15 @@ impl LayoutDocument {
         stylesheet: &Stylesheet,
         default_page: Size,
     ) -> Vec<LayoutDocument> {
-        paginate_document(document, stylesheet, default_page)
+        let defaults = crate::css::PageDefaults::of(default_page);
+        let pages = paged(
+            document,
+            stylesheet,
+            &defaults,
+            &StyleState::default(),
+            usize::MAX,
+        );
+        (0..pages.len()).map(|index| pages.page(index)).collect()
     }
 
     // the pointer shape over a point; auto shows a text cursor over text and editable fields
@@ -22480,7 +22490,6 @@ struct FragmentAtom {
     margin_bottom: f32,
     break_before: BreakEdge,
     break_after: BreakEdge,
-    page_name: Option<String>,
     line_group: usize,
     line_index: usize,
     line_count: usize,
@@ -22488,28 +22497,16 @@ struct FragmentAtom {
     widows: usize,
 }
 
-fn atom_forces_break_before(atom: &FragmentAtom, for_page: bool) -> bool {
-    if for_page {
-        atom.break_before.forces_page_break()
-    } else {
-        atom.break_before.forces_column_break()
-    }
+fn atom_forces_break_before(atom: &FragmentAtom) -> bool {
+    atom.break_before.forces_column_break()
 }
 
-fn atom_forces_break_after(atom: &FragmentAtom, for_page: bool) -> bool {
-    if for_page {
-        atom.break_after.forces_page_break()
-    } else {
-        atom.break_after.forces_column_break()
-    }
+fn atom_forces_break_after(atom: &FragmentAtom) -> bool {
+    atom.break_after.forces_column_break()
 }
 
-fn atom_avoids_break_between(a: &FragmentAtom, b: &FragmentAtom, for_page: bool) -> bool {
-    if for_page {
-        a.break_after.avoids_page_break() || b.break_before.avoids_page_break()
-    } else {
-        a.break_after.avoids_column_break() || b.break_before.avoids_column_break()
-    }
+fn atom_avoids_break_between(a: &FragmentAtom, b: &FragmentAtom) -> bool {
+    a.break_after.avoids_column_break() || b.break_before.avoids_column_break()
 }
 
 fn is_internal_slice(atom: &FragmentAtom) -> bool {
@@ -22619,17 +22616,11 @@ fn push_block_atoms(
         u16,
         u16,
     ),
-    page_name: Option<String>,
     meta_map: &HashMap<NodeId, NodeBreakMeta>,
-    for_page: bool,
     next_group: &mut usize,
     atoms: &mut Vec<FragmentAtom>,
 ) {
-    let avoids_inside = if for_page {
-        break_inside.avoids_page_break()
-    } else {
-        break_inside.avoids_column_break()
-    };
+    let avoids_inside = break_inside.avoids_column_break();
     if !avoids_inside && can_split_block_lines(&layout_box) {
         let inner_top = layout_box.rect.y + layout_box.border.widths.top;
         let inner_bottom = layout_box.rect.bottom() - layout_box.border.widths.bottom;
@@ -22685,7 +22676,6 @@ fn push_block_atoms(
                     } else {
                         BreakEdge::Auto
                     },
-                    page_name: page_name.clone(),
                     line_group: group_id,
                     line_index: idx,
                     line_count,
@@ -22717,26 +22707,22 @@ fn push_block_atoms(
                 prev_bottom = band_bottom;
                 let mut band_bb = BreakEdge::Auto;
                 let mut band_ba = BreakEdge::Auto;
-                let mut band_page: Option<String> = None;
                 let mut band_children = Vec::with_capacity(child_indices.len());
                 for ci in child_indices {
                     let child = &layout_box.children[ci];
                     if let Some(meta) = meta_map.get(&child.node) {
-                        band_bb = BreakEdge::combine(band_bb, meta.break_before, for_page);
-                        band_ba = BreakEdge::combine(band_ba, meta.break_after, for_page);
-                        if band_page.is_none() && meta.page_name.is_some() {
-                            band_page = meta.page_name.clone();
-                        }
+                        band_bb = BreakEdge::combine(band_bb, meta.break_before, false);
+                        band_ba = BreakEdge::combine(band_ba, meta.break_after, false);
                     }
                     band_children.push(child.clone());
                 }
                 let eff_bb = if is_first {
-                    BreakEdge::combine(break_before, band_bb, for_page)
+                    BreakEdge::combine(break_before, band_bb, false)
                 } else {
                     band_bb
                 };
                 let eff_ba = if is_last {
-                    BreakEdge::combine(break_after, band_ba, for_page)
+                    BreakEdge::combine(break_after, band_ba, false)
                 } else {
                     band_ba
                 };
@@ -22768,7 +22754,6 @@ fn push_block_atoms(
                     },
                     break_before: eff_bb,
                     break_after: eff_ba,
-                    page_name: band_page.or_else(|| page_name.clone()),
                     line_group: 0,
                     line_index: 0,
                     line_count: 0,
@@ -22789,7 +22774,6 @@ fn push_block_atoms(
         margin_bottom,
         break_before,
         break_after,
-        page_name,
         line_group: 0,
         line_index: 0,
         line_count: 0,
@@ -22803,8 +22787,6 @@ fn push_block_atoms(
 fn flatten_box_for_fragmentation(
     layout_box: &Rc<LayoutBox>,
     meta_map: &HashMap<NodeId, NodeBreakMeta>,
-    inherited_page: Option<&str>,
-    for_page: bool,
     next_group: &mut usize,
     atoms: &mut Vec<FragmentAtom>,
 ) {
@@ -22815,19 +22797,9 @@ fn flatten_box_for_fragmentation(
     let orphans = meta.map_or(2, |m| m.orphans);
     let widows = meta.map_or(2, |m| m.widows);
     let is_flex_or_grid = meta.is_some_and(|m| m.is_flex_or_grid);
-    let page_name = meta
-        .and_then(|m| m.page_name.clone())
-        .or_else(|| inherited_page.map(str::to_string));
 
-    let avoids_inside = if for_page {
-        bi.avoids_page_break()
-    } else {
-        bi.avoids_column_break()
-    };
-    let is_doc_wrapper =
-        for_page && matches!(layout_box.tag.as_str(), "#document" | "html" | "body");
-    let is_transparent_block = !is_doc_wrapper
-        && !is_flex_or_grid
+    let avoids_inside = bi.avoids_column_break();
+    let is_transparent_block = !is_flex_or_grid
         && !avoids_inside
         && layout_box.text.is_empty()
         && !layout_box.children.is_empty()
@@ -22841,26 +22813,19 @@ fn flatten_box_for_fragmentation(
         && !layout_box.overflow.clips()
         && !children_overlap_vertically(&layout_box.children);
 
-    if is_doc_wrapper || is_transparent_block {
+    if is_transparent_block {
         let start = atoms.len();
         for child in &layout_box.children {
-            flatten_box_for_fragmentation(
-                child,
-                meta_map,
-                page_name.as_deref(),
-                for_page,
-                next_group,
-                atoms,
-            );
+            flatten_box_for_fragmentation(child, meta_map, next_group, atoms);
         }
         if atoms.len() > start {
             if bb != BreakEdge::Auto {
                 atoms[start].break_before =
-                    BreakEdge::combine(bb, atoms[start].break_before, for_page);
+                    BreakEdge::combine(bb, atoms[start].break_before, false);
             }
             if ba != BreakEdge::Auto {
                 let last = atoms.last_mut().expect("non-empty");
-                last.break_after = BreakEdge::combine(ba, last.break_after, for_page);
+                last.break_after = BreakEdge::combine(ba, last.break_after, false);
             }
         }
         return;
@@ -22869,16 +22834,14 @@ fn flatten_box_for_fragmentation(
     push_block_atoms(
         layout_box.clone(),
         (bb, ba, bi, orphans, widows),
-        page_name,
         meta_map,
-        for_page,
         next_group,
         atoms,
     );
 }
 
 // measures extra height locked to atoms[start] by chained avoid breaks and initial orphans
-fn avoid_and_orphan_lookahead(atoms: &[FragmentAtom], start: usize, for_page: bool) -> f32 {
+fn avoid_and_orphan_lookahead(atoms: &[FragmentAtom], start: usize) -> f32 {
     let mut end = start;
     let max_end = (start + 32).min(atoms.len() - 1);
     loop {
@@ -22899,13 +22862,10 @@ fn avoid_and_orphan_lookahead(atoms: &[FragmentAtom], start: usize, for_page: bo
         }
         let a = &atoms[end];
         let b = &atoms[end + 1];
-        if atom_forces_break_after(a, for_page)
-            || atom_forces_break_before(b, for_page)
-            || (for_page && a.page_name != b.page_name)
-        {
+        if atom_forces_break_after(a) || atom_forces_break_before(b) {
             break;
         }
-        if atom_avoids_break_between(a, b, for_page) {
+        if atom_avoids_break_between(a, b) {
             end += 1;
             continue;
         }
@@ -22924,12 +22884,7 @@ fn avoid_and_orphan_lookahead(atoms: &[FragmentAtom], start: usize, for_page: bo
 
 // adjusts a natural overflow break before atoms[*i] to honor widows and orphans without
 // ever emptying cur; returns true if the constraint could not be satisfied
-fn enforce_widows_on_break(
-    atoms: &[FragmentAtom],
-    cur: &mut Vec<usize>,
-    i: &mut usize,
-    for_page: bool,
-) -> bool {
+fn enforce_widows_on_break(atoms: &[FragmentAtom], cur: &mut Vec<usize>, i: &mut usize) -> bool {
     let atom = &atoms[*i];
     if atom.line_group == 0 || cur.is_empty() {
         return false;
@@ -22958,10 +22913,9 @@ fn enforce_widows_on_break(
             while cur.len() > 1 {
                 let prev = &atoms[*cur.last().expect("non-empty")];
                 let next = &atoms[*i];
-                if atom_forces_break_after(prev, for_page)
-                    || atom_forces_break_before(next, for_page)
-                    || (for_page && prev.page_name != next.page_name)
-                    || !atom_avoids_break_between(prev, next, for_page)
+                if atom_forces_break_after(prev)
+                    || atom_forces_break_before(next)
+                    || !atom_avoids_break_between(prev, next)
                 {
                     break;
                 }
@@ -23014,10 +22968,10 @@ fn assign_atoms_to_columns(atoms: &[FragmentAtom], col_limit: f32) -> (Vec<Vec<u
         let group_extra = if cur_empty {
             0.0
         } else {
-            avoid_and_orphan_lookahead(atoms, i, false)
+            avoid_and_orphan_lookahead(atoms, i)
         };
         if !cur_empty && col_y + top_margin + atom.height + group_extra > col_limit + 0.05 {
-            if enforce_widows_on_break(atoms, columns.last_mut().expect("column"), &mut i, false) {
+            if enforce_widows_on_break(atoms, columns.last_mut().expect("column"), &mut i) {
                 violated = true;
             }
             columns.push(Vec::new());
@@ -23048,7 +23002,6 @@ fn materialize_fragment_slice(
     indices: &[usize],
     origin_x: f32,
     origin_y: f32,
-    for_page: bool,
     out_text: &mut Vec<TextRun>,
     out_children: &mut Vec<Rc<LayoutBox>>,
 ) -> f32 {
@@ -23058,7 +23011,7 @@ fn materialize_fragment_slice(
     while k < indices.len() {
         let idx = indices[k];
         let atom = &atoms[idx];
-        let forced = atom_forces_break_before(atom, for_page) && !is_internal_slice(atom);
+        let forced = atom_forces_break_before(atom) && !is_internal_slice(atom);
         let eff_top = if k == 0 {
             if forced {
                 atom.margin_top.max(0.0)
@@ -23426,7 +23379,6 @@ fn layout_multicol_element(
                         margin_bottom: 0.0,
                         break_before: BreakEdge::Auto,
                         break_after: BreakEdge::Auto,
-                        page_name: None,
                         line_group: group_id,
                         line_index: idx,
                         line_count,
@@ -23523,7 +23475,6 @@ fn layout_multicol_element(
                 col_indices,
                 cx,
                 seg_top,
-                false,
                 &mut col_text,
                 &mut slice_children,
             );
@@ -23955,247 +23906,6 @@ fn layout_multicol_element(
         style_state,
     );
     layout
-}
-
-#[cold]
-#[inline(never)]
-fn paginate_document(
-    document: &Document,
-    stylesheet: &Stylesheet,
-    default_page: Size,
-) -> Vec<LayoutDocument> {
-    let _print = crate::css::use_print_media(true);
-    let probe_state = StyleState {
-        viewport_width: default_page.width,
-        viewport_height: default_page.height,
-        ..StyleState::default()
-    };
-    let page0 = stylesheet.resolve_page_box(0, None, false, default_page, &probe_state);
-    let content_w0 = (page0.size.width - page0.margin[1] - page0.margin[3]).max(1.0);
-    let content_h0 = (page0.size.height - page0.margin[0] - page0.margin[2]).max(1.0);
-    let content_viewport = Size {
-        width: content_w0,
-        height: content_h0,
-    };
-    let state = StyleState {
-        viewport_width: content_viewport.width,
-        viewport_height: content_viewport.height,
-        ..StyleState::default()
-    };
-    let full = layout_with_state(document, stylesheet, content_viewport, &state);
-    let _styles = crate::css::memoize_styles();
-    let (root_font, _) = root_metrics(document, stylesheet, content_viewport, &state);
-    let root_parent = ParentStyle {
-        font_size: root_font,
-        color: Color::BLACK,
-        weight: FontWeight::NORMAL,
-        text: SharedText::default(),
-        opacity: 1.0,
-    };
-    let mut meta_map = HashMap::default();
-    for child in document.element_children(document.root()) {
-        collect_break_meta(
-            document,
-            stylesheet,
-            &state,
-            child,
-            &root_parent,
-            &mut meta_map,
-        );
-    }
-
-    let mut atoms = Vec::new();
-    let mut next_group = 1usize;
-    flatten_box_for_fragmentation(
-        &Rc::new(full.root.clone()),
-        &meta_map,
-        None,
-        true,
-        &mut next_group,
-        &mut atoms,
-    );
-
-    let make_page = |page_idx: usize,
-                     page_name: Option<&str>,
-                     blank: bool,
-                     indices: &[usize]|
-     -> LayoutDocument {
-        let page_box =
-            stylesheet.resolve_page_box(page_idx, page_name, blank, default_page, &state);
-        let [mt, mr, mb, ml] = page_box.margin;
-        let area_w = (page_box.size.width - ml - mr).max(0.0);
-        let area_h = (page_box.size.height - mt - mb).max(0.0);
-        let mut page_text = Vec::new();
-        let mut page_children = Vec::new();
-        if !blank && !indices.is_empty() {
-            materialize_fragment_slice(
-                &atoms,
-                indices,
-                ml,
-                mt,
-                true,
-                &mut page_text,
-                &mut page_children,
-            );
-        }
-        let area_rect = Rect {
-            x: ml,
-            y: mt,
-            width: area_w,
-            height: area_h,
-        };
-        let mut area_box = anonymous_box(
-            document.root(),
-            area_rect,
-            page_text,
-            (16.0, Cursor::Auto),
-            1.0,
-        );
-        area_box.tag = "::page-area".to_string();
-        area_box.overflow = Overflow::Hidden;
-        area_box.overflow_axes = [Overflow::Hidden; 2];
-        area_box.children = page_children;
-        apply_fragment_child_flags(&mut area_box);
-
-        let mut root = full.root.clone();
-        root.rect = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: page_box.size.width,
-            height: page_box.size.height,
-        };
-        root.background = page_box.background;
-        root.scroll_content = page_box.size;
-        root.scroll_offset = (0.0, 0.0);
-        root.children = vec![Rc::new(area_box)];
-        apply_fragment_child_flags(&mut root);
-        LayoutDocument {
-            viewport: page_box.size,
-            root,
-            canvas_base: Color::WHITE,
-            images: full.images.clone(),
-            prose_selections: Vec::new(),
-            fonts: full.fonts.clone(),
-            followed_scrollers: Vec::new(),
-            scroll_paths: BTreeMap::new(),
-            marker_sources: Vec::new(),
-            topmost_modal: None,
-            environment: full.environment,
-        }
-    };
-
-    if atoms.is_empty() {
-        return vec![make_page(0, None, false, &[])];
-    }
-
-    let mut pages: Vec<LayoutDocument> = Vec::new();
-    let mut cur_indices: Vec<usize> = Vec::new();
-    let mut cur_page_name: Option<String> = atoms[0].page_name.clone();
-    let mut page_idx = 0usize;
-    let mut cur_y = 0.0_f32;
-    let mut pending_margin: Option<f32> = None;
-
-    let page_avail_h = |idx: usize, name: Option<&str>| -> f32 {
-        let pb = stylesheet.resolve_page_box(idx, name, false, default_page, &state);
-        (pb.size.height - pb.margin[0] - pb.margin[2]).max(1.0)
-    };
-
-    let mut i = 0;
-    while i < atoms.len() {
-        let atom = &atoms[i];
-        let name_changed = !cur_indices.is_empty() && atom.page_name != cur_page_name;
-        let want_left = matches!(atom.break_before, BreakEdge::Left | BreakEdge::Verso);
-        let want_right = matches!(atom.break_before, BreakEdge::Right | BreakEdge::Recto);
-        if (atom.break_before.forces_page_break() || name_changed) && !cur_indices.is_empty() {
-            pages.push(make_page(
-                page_idx,
-                cur_page_name.as_deref(),
-                false,
-                &cur_indices,
-            ));
-            cur_indices.clear();
-            page_idx += 1;
-            cur_y = 0.0;
-            pending_margin = None;
-            cur_page_name = atom.page_name.clone();
-        }
-        // insert a blank page when break-before: left or right requires parity matching
-        if cur_indices.is_empty()
-            && ((want_left && page_idx.is_multiple_of(2))
-                || (want_right && !page_idx.is_multiple_of(2)))
-        {
-            pages.push(make_page(page_idx, cur_page_name.as_deref(), true, &[]));
-            page_idx += 1;
-        }
-        if cur_indices.is_empty() {
-            cur_page_name = atom.page_name.clone();
-        }
-        let avail_h = page_avail_h(page_idx, cur_page_name.as_deref());
-        let top_margin = if cur_indices.is_empty() {
-            if atom.break_before.forces_page_break() && !is_internal_slice(atom) {
-                atom.margin_top.max(0.0)
-            } else {
-                0.0
-            }
-        } else {
-            collapse_margins(pending_margin.unwrap_or(0.0), atom.margin_top)
-        };
-        let group_extra = if cur_indices.is_empty() {
-            0.0
-        } else {
-            avoid_and_orphan_lookahead(&atoms, i, true)
-        };
-        if !cur_indices.is_empty()
-            && cur_y + top_margin + atom.height + group_extra > avail_h + 0.05
-        {
-            enforce_widows_on_break(&atoms, &mut cur_indices, &mut i, true);
-            pages.push(make_page(
-                page_idx,
-                cur_page_name.as_deref(),
-                false,
-                &cur_indices,
-            ));
-            cur_indices.clear();
-            page_idx += 1;
-            cur_y = 0.0;
-            pending_margin = None;
-            cur_page_name = atoms[i].page_name.clone();
-            continue;
-        }
-        cur_indices.push(i);
-        cur_y += top_margin + atom.height;
-        pending_margin = Some(atom.margin_bottom);
-        if atom.break_after.forces_page_break() && i + 1 < atoms.len() {
-            let after_left = matches!(atom.break_after, BreakEdge::Left | BreakEdge::Verso);
-            let after_right = matches!(atom.break_after, BreakEdge::Right | BreakEdge::Recto);
-            pages.push(make_page(
-                page_idx,
-                cur_page_name.as_deref(),
-                false,
-                &cur_indices,
-            ));
-            cur_indices.clear();
-            page_idx += 1;
-            cur_y = 0.0;
-            pending_margin = None;
-            if (after_left && page_idx.is_multiple_of(2))
-                || (after_right && !page_idx.is_multiple_of(2))
-            {
-                pages.push(make_page(page_idx, cur_page_name.as_deref(), true, &[]));
-                page_idx += 1;
-            }
-        }
-        i += 1;
-    }
-    if !cur_indices.is_empty() || pages.is_empty() {
-        pages.push(make_page(
-            page_idx,
-            cur_page_name.as_deref(),
-            false,
-            &cur_indices,
-        ));
-    }
-    pages
 }
 
 // vertical grid: columns run along the inline (vertical Y) axis, rows along the block (horizontal X) axis
@@ -35934,7 +35644,6 @@ impl<'r, 'doc> ColumnsBlockHost<'r, 'doc> {
                         margin_bottom: 0.0,
                         break_before: BreakEdge::Auto,
                         break_after: BreakEdge::Auto,
-                        page_name: None,
                         line_group: group_id,
                         line_index: idx,
                         line_count,
@@ -35978,8 +35687,6 @@ impl<'r, 'doc> ColumnsBlockHost<'r, 'doc> {
             flatten_box_for_fragmentation(
                 &child_box,
                 self.meta_map,
-                None,
-                false,
                 self.next_group,
                 self.seg_atoms,
             );

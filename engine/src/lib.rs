@@ -377,6 +377,7 @@ mod paint;
 mod png;
 #[cfg(all(feature = "windowed", target_os = "windows"))]
 mod presenter;
+mod printing;
 pub mod profile;
 mod properties;
 mod range;
@@ -453,8 +454,9 @@ pub use host::{
     GpuTextureDimension, GpuTextureFormat, GpuTextureUsage, HostGpu, HostImageDecoder,
     ImageDecodeOptions, ImageDecoderConfig, ImageTrackInfo, InputEvent, InputResult, KeyModifiers,
     LiveAnnouncement, LivePoliteness, LoginEvent, LoginField, LoginFill, LoginSent, PageNames,
-    PointerButton, PointerMoves, PrintDocument, PrintOptions, PrintPage, PrintProvider,
-    RegionPress, SharedAccessibility, Toggle, diff_accessibility_snapshots, encode_pdf,
+    PdfWriter, PointerButton, PointerMoves, PressedPage, PrintDocument, PrintOptions, PrintPage,
+    PrintProvider, RegionPress, SharedAccessibility, Toggle, diff_accessibility_snapshots,
+    encode_pdf,
 };
 pub use image::{decode_base64, decode_rgba, icon_png, rasterize_icon};
 #[cfg(feature = "media")]
@@ -463,6 +465,7 @@ pub use page_access::{
     NoticeEvent, NoticeReport, OpenNotice, PageAccess, PageFeature, PageNotice, PagePosition,
     PositionError, PositionReport, Standing,
 };
+pub use printing::{PrintJob, PrintLayout};
 
 // eight bit RGBA pixels, row after row, as a PNG file
 pub fn png_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
