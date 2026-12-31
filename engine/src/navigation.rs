@@ -25904,12 +25904,12 @@ b</code></pre>
             .evaluate_script(
                 r#"
                 var log = [];
-                var name = node => node ? node.id || node.nodeName || 'window' : null;
+                var named = node => node ? node.id || node.nodeName || 'window' : null;
                 for (const [side, target] of [['P', window], ['F', f.contentWindow]])
                     for (const type of ['mouseover', 'mouseout', 'mousemove', 'mousedown', 'mouseup', 'click', 'dblclick', 'wheel'])
-                        target.addEventListener(type, e => log.push(`${side} ${type} ${name(e.target)} ${name(e.relatedTarget)} ${e.clientX},${e.clientY} ${e.pageY} ${e.offsetX},${e.offsetY} ${e.movementX},${e.movementY}`));
+                        target.addEventListener(type, e => log.push(`${side} ${type} ${named(e.target)} ${named(e.relatedTarget)} ${e.clientX},${e.clientY} ${e.pageY} ${e.offsetX},${e.offsetY} ${e.movementX},${e.movementY}`));
                 for (const [side, target] of [['P', window], ['F', f.contentWindow]])
-                    target.addEventListener('scroll', e => log.push(`${side} scroll ${name(e.target)} ${target.scrollY}`));
+                    target.addEventListener('scroll', e => log.push(`${side} scroll ${named(e.target)} ${target.scrollY}`));
                 var take = () => { console.log(log.join('|')); log = []; };
                 "#,
             )

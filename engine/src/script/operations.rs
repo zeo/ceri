@@ -4407,6 +4407,12 @@ impl ScriptRuntime {
                 self.global.overwrite_property(name, value);
                 Ok(())
             }
+            // the window keeps its name when the page in it goes
+            None if name == "name" && self.worker_sender.is_none() => {
+                let name = self.coerce_string(value)?;
+                self.link.rename(name);
+                Ok(())
+            }
             None if strict && !allow_create && self.member(Value::Window, name).is_err() => {
                 Err(self.reference_error(format!("{name} is not defined")))
             }
