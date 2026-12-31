@@ -362,6 +362,8 @@ fn patch_box(layout: &mut LayoutBox, (last, next, font_size): &Styles) -> bool {
     let width = layout.rect.width;
     let widths = layout.border.widths;
     let shadows = styles.map(|style| resolve_shadows(style.shadows, width, *font_size));
+    let insets = background_insets(layout);
+    let backgrounds = styles.map(|style| backgrounds_inset(style, insets.as_ref()));
     // inline fragments draw no shadows
     let shadows_moved = if layout.inline {
         shadows[0] == shadows[1]
@@ -408,7 +410,7 @@ fn patch_box(layout: &mut LayoutBox, (last, next, font_size): &Styles) -> bool {
         && opacity_moved
         && areas_stand
         && swap(&mut layout.background, styles.map(|style| style.background))
-        && swap(&mut layout.backgrounds, styles.map(Style::layers))
+        && swap(&mut layout.backgrounds, backgrounds)
         && swap(
             &mut layout.border,
             styles.map(|style| BoxBorder {
@@ -724,6 +726,22 @@ fn assert_placed(patched: &LayoutDocument, fresh: &LayoutDocument) {
     }
 }
 
+// the same for what a frame shows, where a script that reads sizes takes a layout as it was
+// painted before
+#[cfg(any(test, feature = "recheck"))]
+pub(crate) fn assert_painted(patched: &LayoutBox, fresh: &LayoutBox) {
+    assert!(
+        patched.backgrounds == fresh.backgrounds,
+        "{:?} has another background once patched: {:#?} and not {:#?}",
+        fresh.node,
+        patched.backgrounds,
+        fresh.backgrounds
+    );
+    for (patched, fresh) in patched.children.iter().zip(&fresh.children) {
+        assert_painted(patched, fresh);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,6 +760,9 @@ mod tests {
         @keyframes fade { to { opacity: .2 } }
         @keyframes both { to { transform: translate3d(0, 60px, 0); opacity: .5 } }
         @keyframes tint { to { background-color: red } }
+        @keyframes shimmer { from { background-position: 100% 0 } to { background-position: -40% 7px } }
+        @keyframes across { to { background-position-x: 3em } }
+        @keyframes grow { from { background-size: 20% 4px } to { background-size: 90% 2em } }
         b { display: inline-block; width: 40px; height: 12px }
         .gleam::before { content: ''; position: absolute; width: 60%; height: 9px;
             animation: away 800ms linear infinite }
@@ -811,13 +832,26 @@ mod tests {
             &["transform: rotate(9deg)", "margin: 6px 0", "float: left"],
         );
         let kinds = [
-            "turn", "slide", "away", "swell", "shift", "spin", "fade", "both", "tint",
+            "turn", "slide", "away", "swell", "shift", "spin", "fade", "both", "tint", "shimmer",
+            "across", "grow",
         ];
         if dice.below(7) == 0 {
             let (kind, time) = (dice.pick(&kinds), 300 + dice.below(900));
             style.push_str(&format!(
                 "animation: {kind} {time}ms linear infinite alternate;"
             ));
+            if matches!(kind, "shimmer" | "across" | "grow") {
+                style.push_str("background-image: linear-gradient(90deg, red, blue);");
+                style.push_str(dice.pick(&[
+                    "",
+                    "background-size: 200% 100%;",
+                    "background-size: cover;",
+                    "background-size: contain;",
+                    "background-clip: text;",
+                    "background-clip: content-box;",
+                    "background-origin: content-box;",
+                ]));
+            }
         }
         style + &more_styles(dice)
     }
@@ -1104,6 +1138,44 @@ mod tests {
     }
 
     #[test]
+    fn a_background_that_slides_or_grows_takes_no_layout() {
+        let viewport = Size {
+            width: 320.0,
+            height: 240.0,
+        };
+        for kind in ["shimmer", "across", "grow"] {
+            for sized in ["200% 100%", "cover", "contain", "50% 50% content-box"] {
+                let mut browser = page(&format!(
+                    "{STYLE}<div style='padding: 9px; height: 20px; animation: {kind} 900ms linear infinite;
+                     background: linear-gradient(red, blue) 0 0 / {sized}'>text</div>"
+                ));
+                browser.set_viewport(viewport, 1.0);
+                browser
+                    .evaluate_script("var spare = document.createElement('p')")
+                    .unwrap();
+                // the first frame notes when the animation began
+                let mut frame = |time| {
+                    browser.advance_time(time).unwrap();
+                    browser.sample_transitions(viewport).unwrap();
+                    browser.layout(viewport).unwrap()
+                };
+                frame(0);
+                frame(16);
+                crate::profile::enable(true);
+                let before = patched_in();
+                let frame = frame(200);
+                let patched = patched_in() - before;
+                crate::profile::enable(false);
+                assert_eq!(patched, 1, "{kind} over {sized}");
+                browser.evaluate_script(AGAIN).unwrap();
+                let fresh = browser.measured_layout().unwrap();
+                assert_patched(&frame, &fresh);
+                assert_painted(&frame.root, &fresh.root);
+            }
+        }
+    }
+
+    #[test]
     fn motion_patched_into_a_layout_draws_what_a_new_one_would() {
         let viewport = Size {
             width: 320.0,
@@ -1150,6 +1222,7 @@ mod tests {
                 let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     assert_patched(&frame, &fresh);
                     assert_placed(&read, &fresh);
+                    assert_painted(&frame.root, &fresh.root);
                 }));
                 assert!(checked.is_ok(), "seed {seed}: {body}");
             }

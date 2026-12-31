@@ -7773,6 +7773,7 @@ impl Browser {
             let fresh =
                 crate::layout::layout_with_state(&document, stylesheet, viewport, &style_state);
             crate::layout::assert_patched(layout, &fresh);
+            crate::layout::assert_painted(&layout.root, &fresh.root);
         }
         if let Some((layout, motion, wake_at)) = repainted {
             page.animation_wake.set(wake_at);

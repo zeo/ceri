@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[cfg(feature = "recheck")]
-pub(crate) use moving::assert_patched;
+pub(crate) use moving::{assert_painted, assert_patched};
 pub(crate) use moving::{forget_drawn, repaint_motion};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -5663,17 +5663,7 @@ fn patch_scroll_target_box(
     layout.set_translated((next_dx, next_dy));
     layout.opacity = next_style.opacity * parent_opacity;
     layout.background = next_style.background;
-    // the padding is as it was, so the content box layers keep the insets they had
-    let insets = layout
-        .backgrounds
-        .iter()
-        .find_map(|layer| layer.mask_insets.clone());
-    layout.backgrounds = next_style.layers();
-    for layer in &mut layout.backgrounds {
-        if reaches_content_box(layer) {
-            layer.mask_insets = insets.clone();
-        }
-    }
+    layout.backgrounds = backgrounds_inset(next_style, background_insets(layout).as_ref());
     layout.border = BoxBorder {
         widths,
         ..BoxBorder::of(next_style)
@@ -33221,19 +33211,32 @@ fn creates_stacking_context(style: &Style) -> bool {
 
 // background layers placed or clipped to the content box carry its insets from the padding box
 fn box_backgrounds(style: &Style, padding: ResolvedEdges) -> Vec<crate::css::BackgroundLayer> {
+    let ResolvedEdges {
+        top,
+        right,
+        bottom,
+        left,
+    } = padding;
+    backgrounds_inset(style, Some(&[top, right, bottom, left]))
+}
+
+fn backgrounds_inset(
+    style: &Style,
+    insets: Option<&[f32; 4]>,
+) -> Vec<crate::css::BackgroundLayer> {
     let mut layers = style.layers();
     for layer in &mut layers {
         if reaches_content_box(layer) {
-            let ResolvedEdges {
-                top,
-                right,
-                bottom,
-                left,
-            } = padding;
-            layer.mask_insets = Some(Box::new([top, right, bottom, left]));
+            layer.mask_insets = insets.copied().map(Box::new);
         }
     }
     layers
+}
+
+// the insets that the layers of a laid out box carry, which hold while its padding does
+fn background_insets(layout: &LayoutBox) -> Option<[f32; 4]> {
+    let mut layers = layout.backgrounds.iter();
+    layers.find_map(|layer| layer.mask_insets.as_deref().copied())
 }
 
 fn reaches_content_box(layer: &crate::css::BackgroundLayer) -> bool {

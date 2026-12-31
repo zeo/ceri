@@ -4093,7 +4093,7 @@ thread_local! {
 }
 
 // properties whose motion repaints a box without moving, resizing or restacking anything
-const REPAINT_ONLY: [&str; 9] = [
+const REPAINT_ONLY: [&str; 13] = [
     "box-shadow",
     "background-color",
     "border-color",
@@ -4102,6 +4102,10 @@ const REPAINT_ONLY: [&str; 9] = [
     "border-bottom-color",
     "border-left-color",
     "outline-color",
+    "background-position",
+    "background-position-x",
+    "background-position-y",
+    "background-size",
     "opacity",
 ];
 
