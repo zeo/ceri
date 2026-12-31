@@ -455,6 +455,18 @@ fn relative(value: f64, length: usize) -> usize {
     }) as usize
 }
 
+// zeroed bytes, or none where there is no memory for them, which a page may ask for and live
+fn zeroed_bytes(length: usize) -> Option<Vec<u8>> {
+    if length == 0 {
+        return Some(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<u8>(length).ok()?;
+    // safety: the layout is not empty
+    let start = unsafe { std::alloc::alloc_zeroed(layout) };
+    // safety: the allocator a Vec takes its memory from made this block, all of it written
+    (!start.is_null()).then(|| unsafe { Vec::from_raw_parts(start, length, length) })
+}
+
 impl ScriptRuntime {
     fn this_typed(&mut self, this: &Value) -> Result<TypedArrayHandle, ScriptError> {
         match this {
@@ -517,10 +529,13 @@ impl ScriptRuntime {
     }
 
     fn allocate_u64(&mut self, bytes: u64) -> Result<BytesHandle, ScriptError> {
-        if bytes > MAX_TYPED_ARRAY_BYTES as u64 {
-            return Err(self.range_error("Array buffer allocation failed"));
+        let zeroed = (bytes <= MAX_TYPED_ARRAY_BYTES as u64)
+            .then(|| zeroed_bytes(bytes as usize))
+            .flatten();
+        match zeroed {
+            Some(zeroed) => Ok(Rc::new(RefCell::new(zeroed.into()))),
+            None => Err(self.range_error("Array buffer allocation failed")),
         }
-        Ok(Rc::new(RefCell::new(vec![0; bytes as usize].into())))
     }
 
     // a SharedArrayBuffer's store is made at its maximum, since its bytes may never move
@@ -805,7 +820,7 @@ impl ScriptRuntime {
                     out
                 } else {
                     let len = self.array_like_length(&first)?;
-                    if len > MAX_TYPED_ARRAY_BYTES as u64 {
+                    if len > (MAX_TYPED_ARRAY_BYTES / std::mem::size_of::<Value>()) as u64 {
                         return Err(self.range_error("Invalid typed array length"));
                     }
                     let mut out = Vec::with_capacity(len as usize);
@@ -1499,7 +1514,11 @@ impl ScriptRuntime {
                 if length > MAX_TYPED_ARRAY_BYTES as u64 {
                     return Err(self.range_error("Array buffer allocation failed"));
                 }
+                let held = buffer.borrow().len();
                 let mut bytes = buffer.borrow_mut().detach();
+                if (bytes.try_reserve_exact((length as usize).saturating_sub(held))).is_err() {
+                    return Err(self.range_error("Array buffer allocation failed"));
+                }
                 bytes.resize(length as usize, 0);
                 let made = Rc::new(RefCell::new(ByteBuffer {
                     max,

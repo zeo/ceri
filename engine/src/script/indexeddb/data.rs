@@ -103,6 +103,16 @@ impl Key {
                     .map(|item| Self::read(item, nodes, depth + 1, budget))
                     .collect::<Option<_>>()?,
             ),
+            // a key has every element up to its length
+            CloneValue::SparseArray { length, properties } => Self::Array(
+                (0..*length as usize)
+                    .map(|index| {
+                        let (name, item) = properties.get(index)?;
+                        (*name == index.to_string())
+                            .then(|| Self::read(item, nodes, depth + 1, budget))?
+                    })
+                    .collect::<Option<_>>()?,
+            ),
             CloneValue::Bytes(bytes) | CloneValue::TypedArray(_, bytes) => {
                 Self::Binary(bytes.clone())
             }
@@ -297,6 +307,21 @@ fn valid_path(path: &str) -> bool {
         })
 }
 
+// the elements an array has, or none for anything else
+fn array_items(value: &CloneValue) -> Option<Vec<&CloneValue>> {
+    match value {
+        CloneValue::Array(items) => Some(items.iter().collect()),
+        CloneValue::SparseArray { properties, .. } => Some(
+            properties
+                .iter()
+                .take_while(|(name, _)| super::super::object::array_index(name).is_some())
+                .map(|(_, item)| item)
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 fn follow<'a>(
     root: &'a CloneValue,
     nodes: &'a [CloneValue],
@@ -312,9 +337,17 @@ fn follow<'a>(
             return None;
         };
         at = match (resolve(value, nodes), name) {
-            (CloneValue::Object(entries), _) => {
-                Cow::Borrowed(&entries.iter().find(|(key, _)| key == name)?.1)
+            (CloneValue::SparseArray { length, .. }, "length") => {
+                Cow::Owned(CloneValue::Number(f64::from(*length)))
             }
+            (
+                CloneValue::Object(entries)
+                | CloneValue::SparseArray {
+                    properties: entries,
+                    ..
+                },
+                _,
+            ) => Cow::Borrowed(&entries.iter().find(|(key, _)| key == name)?.1),
             (CloneValue::String(text), "length") => {
                 Cow::Owned(CloneValue::Number(text.encode_utf16().count() as f64))
             }
@@ -584,11 +617,11 @@ impl IndexData {
             let (root, nodes) = split_graph(value);
             let found = follow(root, nodes, path);
             if let Some(found) = &found
-                && let CloneValue::Array(items) = resolve(found, nodes)
+                && let Some(items) = array_items(resolve(found, nodes))
             {
                 let mut budget = MAX_CLONE_NODES;
                 let keys: BTreeSet<Key> = items
-                    .iter()
+                    .into_iter()
                     .filter_map(|item| Key::read(item, nodes, 0, &mut budget))
                     .collect();
                 return keys.into_iter().collect();
@@ -1164,9 +1197,9 @@ fn read_old_store(
             let mut read = || match parser.as_mut() {
                 Some(parser) => {
                     let source = reader.read_string(MAX_FILE_TEXT_BYTES, "IndexedDB value")?;
-                    parser
-                        .parse_json(&source)
-                        .and_then(|value| clone_for_storage(&value))
+                    let parsed = parser.parse_json(&source);
+                    parsed
+                        .and_then(|value| parser.clone_for_storage(&value))
                         .map_err(|error| storage_invalid(format!("invalid value: {error}")))
                 }
                 None => {

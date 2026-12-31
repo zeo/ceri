@@ -1229,10 +1229,13 @@ impl ScriptRuntime {
     }
 
     fn idb_key(&mut self, value: &Value) -> Result<Key, ScriptError> {
-        let key = clone_for_storage(value)
-            .ok()
-            .and_then(|value| Key::from_clone(&value));
-        key.ok_or_else(|| self.idb_failure("DataError", "The parameter is not a valid key"))
+        let cloned = match self.clone_for_storage(value) {
+            Ok(cloned) => cloned,
+            Err(error) if self.pending_exception.is_some() => return Err(error),
+            Err(_) => CloneValue::Undefined,
+        };
+        Key::from_clone(&cloned)
+            .ok_or_else(|| self.idb_failure("DataError", "The parameter is not a valid key"))
     }
 
     fn idb_range_of(value: &Value) -> Option<Rc<KeyRange>> {
@@ -1414,8 +1417,9 @@ impl ScriptRuntime {
             return false;
         }
         !matches!(
-            clone_for_storage(value),
+            clone_in(value, CloneContext::new(MAX_IDB_VALUE_BYTES)),
             Ok(CloneValue::Array(_)
+                | CloneValue::SparseArray { .. }
                 | CloneValue::Graph { .. }
                 | CloneValue::Date(_)
                 | CloneValue::Bytes(_)
@@ -1665,7 +1669,7 @@ impl ScriptRuntime {
         let mut key = key.map(|key| self.idb_key(&key)).transpose()?;
         // getters that run during the clone find the transaction inactive
         transaction.phase.set(Phase::Inactive);
-        let cloned = clone_for_storage(&value);
+        let cloned = self.clone_for_storage(&value);
         if transaction.phase.get() == Phase::Inactive {
             transaction.phase.set(Phase::Active);
         }
@@ -1800,7 +1804,7 @@ impl ScriptRuntime {
                     );
                 };
                 // clone once here, so the key that is checked is the one that is stored
-                let cloned = clone_for_storage(&value)?;
+                let cloned = self.clone_for_storage(&value)?;
                 if path.key(&cloned) != Ok(Some(primary)) {
                     return Err(
                         self.idb_failure("DataError", "The value's key differs from the cursor's")
@@ -2785,6 +2789,52 @@ mod tests {
     }
 
     #[test]
+    fn an_array_with_holes_is_kept_and_only_a_whole_one_is_a_key() {
+        let folder = Folder::new("holes");
+        let read = r#"
+            const db = await opened("holes");
+            const store = db.transaction("s").objectStore("s");
+            const kept = await done(store.get(1));
+            console.log(kept.list.length, Object.keys(kept.list).join(), kept.list.note);
+            console.log(await done(store.index("item").count()), await done(store.index("size").getKey(4)));
+            console.log(await done(store.get(Object.assign([1, 2], { note: 3 }))));
+            for (const key of [[1, , 2], [() => 1], { get length() { return 1; } }]) {
+                try { store.get(key); } catch (error) { console.log(error.name); }
+            }
+            try { store.get(Object.defineProperty([1], 0, { get() { throw new RangeError; } })); } catch (error) { console.log(error.name); }
+        "#;
+        {
+            let (mut runtime, storage) = folder.runtime();
+            run_in(
+                &mut runtime,
+                r#"
+                const db = await opened("holes", 1, db => {
+                    const store = db.createObjectStore("s");
+                    store.createIndex("item", "list", { multiEntry: true });
+                    store.createIndex("size", "list.length");
+                });
+                const store = db.transaction("s", "readwrite").objectStore("s");
+                store.put({ list: Object.assign(["a", , , "b"], { note: "n" }) }, 1);
+                await done(store.put("whole", [1, 2]));
+                "#,
+            );
+            storage.borrow().persist().unwrap();
+        }
+        assert_eq!(
+            run_in(&mut folder.runtime().0, read),
+            [
+                "4 0,3,note n",
+                "2 1",
+                "whole",
+                "DataError",
+                "DataError",
+                "DataError",
+                "RangeError"
+            ]
+        );
+    }
+
+    #[test]
     fn a_damaged_database_file_leaves_the_others_usable() {
         let folder = Folder::new("damaged");
         {
@@ -2835,7 +2885,7 @@ mod tests {
         count(&mut writer);
         text(&mut writer, "token");
         for number in [8.0, 80.0] {
-            let value = clone_for_storage(&Value::Number(number)).unwrap();
+            let value = CloneValue::Number(number);
             write_clone_value(&mut writer, &value, 0).unwrap();
         }
         std::fs::write(folder.0.join(STORAGE_FILE_NAME), &writer.bytes).unwrap();

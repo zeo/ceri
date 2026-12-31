@@ -550,7 +550,7 @@ impl ScriptRuntime {
         self.set_navigation_entries(entries, page.navigation.offset);
         let state = {
             let _heap = heap::enter(page.heap_id);
-            clone_for_storage(&history.state)?
+            self.clone_for_storage(&history.state)?
         };
         let _heap = heap::enter(self.heap_id);
         self.history.borrow_mut().state = state.into_value()?;
@@ -1262,7 +1262,7 @@ impl ScriptRuntime {
                 "The javascript: protocol is not supported",
             )));
         }
-        let state = match clone_for_storage(&state) {
+        let state = match self.clone_for_storage(&state) {
             Ok(state) => state,
             Err(error) => {
                 let reason = self.take_thrown(error);
@@ -1394,7 +1394,7 @@ impl ScriptRuntime {
                     return Err(self.type_error("Illegal invocation"));
                 };
                 if member == Member::DestinationState {
-                    return clone_for_storage(&value)?.into_value();
+                    return self.clone_for_storage(&value)?.into_value();
                 }
                 return Ok(value);
             }
@@ -1457,7 +1457,7 @@ impl ScriptRuntime {
                 let info = self.navigation_option(arguments.first(), "info")?;
                 let state = match self.navigation_option(arguments.first(), "state")? {
                     Value::Undefined => None,
-                    state => match clone_for_storage(&state) {
+                    state => match self.clone_for_storage(&state) {
                         Ok(state) => Some(state),
                         Err(error) => {
                             let reason = self.take_thrown(error);
@@ -1491,7 +1491,7 @@ impl ScriptRuntime {
                             "Failed to execute 'updateCurrentEntry' on 'Navigation': Failed to read the 'state' property from 'NavigationUpdateCurrentEntryOptions': Required member is undefined.",
                         ));
                     }
-                    state => clone_for_storage(&state)?,
+                    state => self.clone_for_storage(&state)?,
                 };
                 self.store_entry_state(state);
                 let entry = self.current_entry();

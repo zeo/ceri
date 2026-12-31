@@ -5293,7 +5293,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    fn function_source(&self, value: &Value) -> String {
+    pub(super) fn function_source(&self, value: &Value) -> String {
         if let Value::Object(object) = value {
             let borrowed = object.borrow();
             match &borrowed.class {

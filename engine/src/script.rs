@@ -1200,6 +1200,11 @@ enum CloneValue {
     Number(f64),
     String(String),
     Array(Vec<CloneValue>),
+    // an array with holes, or with properties of its own beside its elements
+    SparseArray {
+        length: u32,
+        properties: Vec<(String, CloneValue)>,
+    },
     Object(Vec<(String, CloneValue)>),
     ImageData(Vec<(String, CloneValue)>),
     Map(Vec<(CloneValue, CloneValue)>),
@@ -7086,7 +7091,7 @@ impl ScriptRuntime {
             )));
         };
         let state = HistoryState {
-            classic: clone_for_storage(&state.resolve())?,
+            classic: self.clone_for_storage(&state.resolve())?,
             referrer: self.referrer.text.clone(),
             ..HistoryState::default()
         };
@@ -15784,7 +15789,11 @@ enum CloneTarget {
     ExtensionEvent,
 }
 
-struct CloneContext {
+struct CloneContext<'a> {
+    // calls the getters a value has, which without one are left out
+    runtime: Option<&'a mut ScriptRuntime>,
+    // a getter ran, so what was read of an object before it may no longer hold
+    ran_script: bool,
     max_bytes: usize,
     bytes: usize,
     nodes: usize,
@@ -15799,9 +15808,11 @@ struct CloneContext {
     canvases: Vec<NodeId>,
 }
 
-impl CloneContext {
+impl CloneContext<'_> {
     fn new(max_bytes: usize) -> Self {
         Self {
+            runtime: None,
+            ran_script: false,
             max_bytes,
             bytes: 0,
             nodes: 0,
@@ -15813,6 +15824,56 @@ impl CloneContext {
             ports: Vec::new(),
             canvases: Vec::new(),
         }
+    }
+
+    // an object's own property as it is now, or none once a getter took it away
+    fn read_own(&mut self, holder: &Value, key: &str) -> Result<Option<Value>, ScriptError> {
+        let held = match holder {
+            Value::Object(object) => object.borrow().property(key).is_some(),
+            Value::Array(array) => {
+                let array = array.borrow();
+                array.own(key).is_some()
+                    || object::array_index(key)
+                        .and_then(|index| array.get(index as usize))
+                        .is_some_and(|value| !matches!(value, Value::Uninitialized))
+            }
+            _ => false,
+        };
+        let Some(runtime) = self.runtime.as_deref_mut().filter(|_| held) else {
+            return Ok(None);
+        };
+        self.ran_script = true;
+        runtime.get_property(holder, key).map(Some)
+    }
+
+    // clones the properties listed, whose value is none where a getter has to give it
+    fn clone_properties(
+        &mut self,
+        holder: &Value,
+        properties: Vec<(String, Option<Value>)>,
+        depth: usize,
+    ) -> Result<Vec<(String, CloneValue)>, ScriptError> {
+        let mut cloned = Vec::with_capacity(properties.len());
+        for (key, value) in properties {
+            let value = match value {
+                Some(value) if !self.ran_script => value,
+                _ => match self.read_own(holder, &key)? {
+                    Some(value) => value,
+                    None => continue,
+                },
+            };
+            let key = clone_text(&key, self, "object key")?;
+            cloned.push((key, clone_value(&value, self, depth + 1)?));
+        }
+        Ok(cloned)
+    }
+
+    fn refusal(&mut self, value: &Value) -> ScriptError {
+        let what = match self.runtime.as_deref_mut() {
+            Some(runtime) => runtime.uncloned_name(value),
+            None => "value".to_string(),
+        };
+        data_clone_error(format!("{what} could not be cloned."))
     }
 
     fn visit(&mut self, depth: usize) -> Result<(), ScriptError> {
@@ -15867,6 +15928,13 @@ fn unwrap_acyclic_clone(table: &mut [CloneValue], value: CloneValue) -> CloneVal
                 .map(|v| unwrap_acyclic_clone(table, v))
                 .collect(),
         ),
+        CloneValue::SparseArray { length, properties } => CloneValue::SparseArray {
+            length,
+            properties: properties
+                .into_iter()
+                .map(|(k, v)| (k, unwrap_acyclic_clone(table, v)))
+                .collect(),
+        },
         CloneValue::Object(entries) => CloneValue::Object(
             entries
                 .into_iter()
@@ -16074,35 +16142,49 @@ impl ScriptRuntime {
 }
 
 impl ScriptRuntime {
-    fn message_context(&self) -> CloneContext {
+    fn message_context(&mut self) -> CloneContext<'_> {
         CloneContext {
             allow_shared: self.isolated(),
+            runtime: Some(self),
             ..CloneContext::new(MAX_CLONE_BYTES)
         }
     }
 
-    fn clone_payload(&self, value: &Value) -> Result<CloneValue, ScriptError> {
+    fn clone_payload(&mut self, value: &Value) -> Result<CloneValue, ScriptError> {
         clone_in(value, self.message_context())
+    }
+
+    fn clone_for_storage(&mut self, value: &Value) -> Result<CloneValue, ScriptError> {
+        clone_in(
+            value,
+            CloneContext {
+                target: CloneTarget::Storage,
+                runtime: Some(self),
+                ..CloneContext::new(MAX_IDB_VALUE_BYTES)
+            },
+        )
+    }
+
+    // what a value that cannot be cloned is called: a function by its source, others by class
+    fn uncloned_name(&mut self, value: &Value) -> String {
+        if is_callable(value) {
+            return self.function_source(value);
+        }
+        let class = self.class_name(value);
+        match value {
+            Value::Object(_) | Value::Promise(_) => format!("#<{class}>"),
+            _ => format!("{class} object"),
+        }
     }
 }
 
-fn clone_for_storage(value: &Value) -> Result<CloneValue, ScriptError> {
-    clone_in(
-        value,
-        CloneContext {
-            target: CloneTarget::Storage,
-            ..CloneContext::new(MAX_IDB_VALUE_BYTES)
-        },
-    )
-}
-
-fn clone_in(value: &Value, context: CloneContext) -> Result<CloneValue, ScriptError> {
+fn clone_in(value: &Value, context: CloneContext<'_>) -> Result<CloneValue, ScriptError> {
     serialize_message(value, context).map(|(value, _)| value)
 }
 
 fn serialize_message(
     value: &Value,
-    mut context: CloneContext,
+    mut context: CloneContext<'_>,
 ) -> Result<(CloneValue, bool), ScriptError> {
     let root = clone_value(value, &mut context, 0)?;
     let shared = context.allow_shared
@@ -16123,7 +16205,11 @@ fn serialize_message(
     Ok((value, shared))
 }
 
-fn clone_text(value: &str, context: &mut CloneContext, label: &str) -> Result<String, ScriptError> {
+fn clone_text(
+    value: &str,
+    context: &mut CloneContext<'_>,
+    label: &str,
+) -> Result<String, ScriptError> {
     if value.len() > MAX_CLONE_STRING_BYTES {
         return Err(data_clone_error(format!("{label} is too large")));
     }
@@ -16134,15 +16220,15 @@ fn clone_text(value: &str, context: &mut CloneContext, label: &str) -> Result<St
 #[cfg_attr(debug_assertions, inline(never))]
 fn clone_object_value(
     object: &ObjectHandle,
-    context: &mut CloneContext,
+    context: &mut CloneContext<'_>,
     depth: usize,
 ) -> Result<CloneValue, ScriptError> {
     let class = {
         let borrowed = object.borrow();
-        if borrowed.is_callable() {
-            return Err(data_clone_error("value is not cloneable"));
-        }
-        borrowed.class.clone()
+        (!borrowed.is_callable()).then(|| borrowed.class.clone())
+    };
+    let Some(class) = class else {
+        return Err(context.refusal(&Value::Object(object.clone())));
     };
     let id = match context.lookup_or_reserve(CloneKey::Object(object.id()))? {
         Ok(id) => id,
@@ -16151,20 +16237,19 @@ fn clone_object_value(
     let node = match class {
         ObjectClass::Ordinary | ObjectClass::ImageData => {
             let branded = matches!(class, ObjectClass::ImageData);
-            let properties: Vec<(String, Value)> = object
-                .borrow()
-                .iter()
-                .filter(|(k, _)| !object::is_symbol_key(k) && !object::is_private_key(k))
-                .collect();
-            properties
-                .into_iter()
-                .map(|(key, value)| {
-                    Ok((
-                        clone_text(&key, context, "object key")?,
-                        clone_value(&value, context, depth + 1)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>, ScriptError>>()
+            let properties = {
+                let borrowed = object.borrow();
+                let mut keys = Vec::new();
+                borrowed.collect_enumerable_keys(false, &mut keys);
+                keys.into_iter()
+                    .filter_map(|key| {
+                        let value = borrowed.property(&key)?.value().cloned();
+                        Some((key, value))
+                    })
+                    .collect()
+            };
+            context
+                .clone_properties(&Value::Object(object.clone()), properties, depth)
                 .map(if branded {
                     CloneValue::ImageData
                 } else {
@@ -16186,7 +16271,7 @@ fn clone_object_value(
 fn clone_object_class(
     object: &ObjectHandle,
     class: ObjectClass,
-    context: &mut CloneContext,
+    context: &mut CloneContext<'_>,
     depth: usize,
 ) -> Result<CloneValue, ScriptError> {
     Ok(match class {
@@ -16248,7 +16333,7 @@ fn clone_object_class(
                 .ports
                 .iter()
                 .position(|port| *port == id)
-                .ok_or_else(|| data_clone_error("value is not cloneable"))?;
+                .ok_or_else(|| context.refusal(&Value::Object(object.clone())))?;
             // only a graph can point at what is made where it arrives
             context.has_shared_or_cycle = true;
             CloneValue::Handed(index)
@@ -16266,9 +16351,9 @@ fn clone_object_class(
             context.has_shared_or_cycle = true;
             CloneValue::Handed(context.ports.len() + index)
         }
-        ObjectClass::FileSystem(object) => match object.entry() {
+        ObjectClass::FileSystem(held) => match held.entry() {
             Some(entry) => CloneValue::FileHandle(entry),
-            None => return Err(data_clone_error("value is not cloneable")),
+            None => return Err(context.refusal(&Value::Object(object.clone()))),
         },
         ObjectClass::CryptoKey(key) => CloneValue::CryptoKey(Box::new(key.data().clone())),
         ObjectClass::Transfer(object) => {
@@ -16317,7 +16402,7 @@ fn clone_object_class(
                 ));
             }
             Some(cloned) => cloned,
-            None => return Err(data_clone_error("value is not cloneable")),
+            None => return Err(context.refusal(&Value::Object(object.clone()))),
         },
         ObjectClass::Error => {
             let read = |key: &str| {
@@ -16331,7 +16416,12 @@ fn clone_object_class(
                 }
                 String::new()
             };
-            let name = read("name");
+            // a clone is one of the errors the language has, whatever a page calls its own
+            let name = match read("name").as_str() {
+                name @ ("EvalError" | "RangeError" | "ReferenceError" | "SyntaxError"
+                | "TypeError" | "URIError") => name.to_string(),
+                _ => "Error".to_string(),
+            };
             let message = read("message");
             CloneValue::Error {
                 name: clone_text(&name, context, "Error name")?,
@@ -16340,33 +16430,81 @@ fn clone_object_class(
                 class_name: clone_text(&name, context, "Error class")?,
             }
         }
-        _ => return Err(data_clone_error("value is not cloneable")),
+        _ => return Err(context.refusal(&Value::Object(object.clone()))),
     })
+}
+
+// an array's own enumerable properties in order: its elements, then what it holds by name. a
+// value is none where a getter has to give it
+fn array_properties(array: &ArrayData) -> Vec<(String, Option<Value>)> {
+    let mut elements: Vec<(u32, Option<Value>)> = (0..)
+        .zip(array.iter())
+        .filter(|(_, value)| !matches!(value, Value::Uninitialized))
+        .map(|(index, value)| (index, Some(value.clone())))
+        .collect();
+    let mut named = Vec::new();
+    for (name, property) in array.properties() {
+        if !property.enumerable || object::is_symbol_key(name) || object::is_private_key(name) {
+            continue;
+        }
+        let value = property.slot.value().cloned();
+        match object::array_index(name) {
+            Some(index) => elements.push((index, value)),
+            None => named.push((name.clone(), value)),
+        }
+    }
+    elements.sort_by_key(|(index, _)| *index);
+    let elements = elements
+        .into_iter()
+        .map(|(index, value)| (index.to_string(), value));
+    elements.chain(named).collect()
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
 fn clone_array_value(
     array: &ArrayHandle,
-    context: &mut CloneContext,
+    context: &mut CloneContext<'_>,
     depth: usize,
 ) -> Result<CloneValue, ScriptError> {
     let id = match context.lookup_or_reserve(CloneKey::Array(array.id()))? {
         Ok(id) => id,
         Err(existing) => return Ok(CloneValue::Ref(existing)),
     };
-    let values = array.borrow().clone();
-    let cloned = values
-        .iter()
-        .map(|value| clone_value(value, context, depth + 1))
-        .collect::<Result<Vec<_>, _>>()?;
-    context.table[id] = CloneValue::Array(cloned);
+    let (length, dense) = {
+        let array = array.borrow();
+        let dense = array.properties().is_empty()
+            && !array.is_sparse()
+            && !(array.iter()).any(|value| matches!(value, Value::Uninitialized));
+        (
+            array.logical_len() as u32,
+            dense.then(|| array.values.clone()),
+        )
+    };
+    context.table[id] = if let Some(values) = dense {
+        CloneValue::Array(
+            values
+                .iter()
+                .map(|value| clone_value(value, context, depth + 1))
+                .collect::<Result<_, _>>()?,
+        )
+    } else {
+        let properties = array_properties(&array.borrow());
+        CloneValue::SparseArray {
+            length,
+            properties: context.clone_properties(
+                &Value::Array(array.clone()),
+                properties,
+                depth,
+            )?,
+        }
+    };
     Ok(CloneValue::Ref(id))
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
 fn clone_binary_or_error_value(
     value: &Value,
-    context: &mut CloneContext,
+    context: &mut CloneContext<'_>,
     depth: usize,
 ) -> Result<CloneValue, ScriptError> {
     match value {
@@ -16480,13 +16618,13 @@ fn clone_binary_or_error_value(
             };
             Ok(CloneValue::Ref(id))
         }
-        _ => Err(data_clone_error("value is not cloneable")),
+        _ => Err(context.refusal(value)),
     }
 }
 
 fn clone_value(
     value: &Value,
-    context: &mut CloneContext,
+    context: &mut CloneContext<'_>,
     depth: usize,
 ) -> Result<CloneValue, ScriptError> {
     context.visit(depth)?;
@@ -16507,9 +16645,12 @@ fn clone_value(
         | Value::Blob(_)
         | Value::File(_)
         | Value::Error(_) => clone_binary_or_error_value(value, context, depth),
-        Value::Symbol(_) => Err(data_clone_error("Symbol values cannot be cloned")),
+        Value::Symbol(_) => Err(data_clone_error(format!(
+            "{} could not be cloned.",
+            value.string_value()
+        ))),
         Value::BigInt(value) => Ok(CloneValue::BigInt(value.to_string_radix(10))),
-        _ => Err(data_clone_error("value is not cloneable")),
+        _ => Err(context.refusal(value)),
     }
 }
 
@@ -16541,7 +16682,9 @@ fn alloc_clone_shell(node: &CloneValue) -> Result<Value, ScriptError> {
         CloneValue::ImageData(_) => {
             Value::Object(new_object(JsObject::with_class(ObjectClass::ImageData)))
         }
-        CloneValue::Array(_) => Value::Array(heap::alloc_array(Vec::new().into())),
+        CloneValue::Array(_) | CloneValue::SparseArray { .. } => {
+            Value::Array(heap::alloc_array(Vec::new().into()))
+        }
         CloneValue::Map(_) => Value::Object(new_object(JsObject::with_class(ObjectClass::Map(
             Rc::new(RefCell::new(collections::Collection::new(false))),
         )))),
@@ -16672,6 +16815,27 @@ fn populate_clone_views(
     Ok(())
 }
 
+fn fill_sparse_array(
+    array: &ArrayHandle,
+    length: u32,
+    properties: Vec<(String, CloneValue)>,
+    shells: &[Value],
+) -> Result<(), ScriptError> {
+    set_array_length(array, Value::Number(f64::from(length)))?;
+    for (key, value) in properties {
+        let value = value.into_value_with(shells)?;
+        match object::array_index(&key) {
+            Some(index) => set_array_element_unchecked(array, index as usize, value)?,
+            None => {
+                let mut array = array.borrow_mut();
+                let properties = &mut array.extra_mut().properties;
+                properties.push((key, object::Property::data(value)));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg_attr(debug_assertions, inline(never))]
 fn populate_clone_containers(
     nodes: Vec<CloneValue>,
@@ -16694,6 +16858,11 @@ fn populate_clone_containers(
                         items.push(value.into_value_with(graph_shells)?);
                     }
                     arr.borrow_mut().values = items.into();
+                }
+            }
+            CloneValue::SparseArray { length, properties } => {
+                if let Value::Array(array) = &graph_shells[id] {
+                    fill_sparse_array(array, length, properties, graph_shells)?;
                 }
             }
             CloneValue::Map(entries) => {
@@ -16888,6 +17057,11 @@ impl CloneValue {
                     .collect::<Result<Vec<_>, _>>()?
                     .into(),
             )),
+            Self::SparseArray { length, properties } => {
+                let array = heap::alloc_array(Vec::new().into());
+                fill_sparse_array(&array, length, properties, shells)?;
+                Value::Array(array)
+            }
             Self::Object(properties) => plain_object(
                 properties
                     .into_iter()
@@ -16939,7 +17113,7 @@ const MAX_STORAGE_VALUES: usize = 4096;
 const MAX_STORAGE_VALUE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_STORAGE_HEADER_BYTES: usize = 256;
 const MAX_STORAGE_TEXT_BYTES: usize = 16 * 1024;
-const MAX_IDB_VALUE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IDB_VALUE_BYTES: usize = 128 * 1024 * 1024;
 
 fn storage_invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -17141,12 +17315,17 @@ fn write_clone_value(
                 write_clone_value(writer, value, depth + 1)?;
             }
         }
-        CloneValue::Object(properties) | CloneValue::ImageData(properties) => {
-            writer.write_u8(if matches!(value, CloneValue::ImageData(_)) {
-                28
-            } else {
-                7
-            });
+        CloneValue::Object(properties)
+        | CloneValue::ImageData(properties)
+        | CloneValue::SparseArray { properties, .. } => {
+            match value {
+                CloneValue::ImageData(_) => writer.write_u8(28),
+                CloneValue::SparseArray { length, .. } => {
+                    writer.write_u8(31);
+                    writer.write_u32(*length);
+                }
+                _ => writer.write_u8(7),
+            }
             writer.write_count(properties.len(), MAX_CLONE_NODES, "structured clone object")?;
             for (key, value) in properties {
                 writer.write_string(key, MAX_CLONE_STRING_BYTES, "structured clone object key")?;
@@ -17442,21 +17621,23 @@ fn read_clone_value(
             }
             Ok(CloneValue::Array(values))
         }
-        7 | 28 => {
+        7 | 28 | 31 => {
+            let length = if tag == 31 { reader.read_u32()? } else { 0 };
             let count = reader.read_count(MAX_CLONE_NODES, "structured clone object")?;
             let mut properties: Vec<(String, CloneValue)> = Vec::with_capacity(count);
+            let mut seen = HashSet::default();
             for _ in 0..count {
                 let key = read_clone_string(reader, context, "structured clone object key")?;
                 let value = read_clone_value(reader, context, depth + 1)?;
-                if properties.iter().any(|(existing, _)| *existing == key) {
+                if !seen.insert(key.clone()) {
                     return Err(storage_invalid("duplicate structured clone object key"));
                 }
                 properties.push((key, value));
             }
-            Ok(if tag == 28 {
-                CloneValue::ImageData(properties)
-            } else {
-                CloneValue::Object(properties)
+            Ok(match tag {
+                28 => CloneValue::ImageData(properties),
+                31 => CloneValue::SparseArray { length, properties },
+                _ => CloneValue::Object(properties),
             })
         }
         8 => {
@@ -18052,7 +18233,7 @@ fn normalize_blob_type(value: &str) -> String {
     }
 }
 
-const MAX_TYPED_ARRAY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TYPED_ARRAY_BYTES: usize = 1024 * 1024 * 1024;
 
 fn enumerable_object_properties(value: Value) -> Result<Vec<(String, Value)>, ScriptError> {
     let properties = match value.resolve() {
@@ -31597,7 +31778,8 @@ mod tests {
         let store = SharedBytes::new(1, 1).expect("a small store allocates");
         let shared = Value::Bytes(Rc::new(RefCell::new(ByteBuffer::shared(store, None, None))));
         assert_eq!(
-            clone_for_storage(&shared)
+            runtime
+                .clone_for_storage(&shared)
                 .expect_err("a shared buffer is not stored")
                 .message,
             "A SharedArrayBuffer cannot be stored"
@@ -31892,7 +32074,7 @@ mod tests {
             try {
                 structuredClone(unshared);
             } catch (error) {
-                seen.push(error.name === "DataCloneError" && error.message === "value is not cloneable");
+                seen.push(error.name === "DataCloneError" && error.message === `#<Memory> could not be cloned.`);
             }
             show();
             "#
@@ -32025,10 +32207,93 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
             Some(
-                "value is not cloneable|true|0|1,2,3|false|\
+                "() => 1 could not be cloned.|true|0|1,2,3|false|\
                  An ArrayBuffer is detached and could not be cloned|\
                  ArrayBuffer at index 1 is a duplicate of an earlier ArrayBuffer",
             )
+        );
+    }
+
+    #[test]
+    fn structured_clone_keeps_holes_and_reads_what_getters_give() {
+        let document = document("<p id='status'>idle</p>");
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const seen = [], status = document.querySelector("p");
+                const clone = (make) => {
+                    try { return structuredClone(make()); } catch (error) { return `${error.name}: ${error.message}`; }
+                };
+                const keys = (value) => `${value.length}:${Object.keys(value)}`;
+                const tree = clone(() => { const tree = ["", {}]; tree[4] = true; return tree; });
+                seen.push(keys(tree), 2 in tree, tree[4], keys(clone(() => new Array(3))));
+                const far = clone(() => { const far = []; far[100000] = 1; far[5] = 2; return far; });
+                seen.push(keys(far), far[100000]);
+                const match = clone(() => /b(?<n>c)/.exec("abc"));
+                seen.push(keys(match), match.index, match.groups.n);
+                const list = clone(() => {
+                    const list = [1, 2];
+                    Object.defineProperty(list, 1, { get: () => 9, enumerable: true });
+                    list.self = list;
+                    list[Symbol("skipped")] = () => {};
+                    return list;
+                });
+                seen.push(keys(list), list[1], list.self === list);
+                seen.push(JSON.stringify(clone(() => ({
+                    get a() { delete this.b; this.c = 4; return [1, , 3]; }, b: 2, c: 3,
+                }))));
+                seen.push(clone(() => ({ get a() { throw new TypeError("own"); } })));
+                seen.push(clone(() => { const list = [1]; list.f = function f() {}; return list; }));
+                seen.push(clone(() => status), clone(() => new WeakMap), clone(() => [Symbol("s")]));
+                class Mine extends Error { constructor() { super("m"); this.name = "Mine"; } }
+                seen.push(clone(() => new Mine).name, clone(() => new RangeError("r")).name);
+                seen.push(clone(() => "x".repeat(3e6)).length, clone(() => new Uint8Array(2e7)).length);
+                history.replaceState({ tree: ["", {}, , , true] }, "");
+                seen.push(keys(history.state.tree), history.state === history.state);
+                document.getElementById("status").textContent = seen.join("|");
+                "#,
+            )
+            .expect("script should run");
+        let status = document.borrow().find_element_by_id("status").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some(
+                "5:0,1,4|false|true|3:|100001:5,100000|1|2:0,1,index,input,groups|1|c\
+                 |2:0,1,self|9|true|{\"a\":[1,null,3],\"c\":4}|TypeError: own\
+                 |DataCloneError: function f() {} could not be cloned.\
+                 |DataCloneError: HTMLParagraphElement object could not be cloned.\
+                 |DataCloneError: #<WeakMap> could not be cloned.\
+                 |DataCloneError: Symbol(s) could not be cloned.\
+                 |Error|RangeError|3000000|20000000|5:0,1,4|true"
+            )
+        );
+    }
+
+    #[test]
+    fn a_timer_runs_text_as_a_script_and_takes_what_is_no_function() {
+        let document = document("<p id='status'>idle</p>");
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                (function () {
+                    const local = 1;
+                    globalThis.log = [];
+                    setTimeout("var made = 'global'; log.push(typeof local, this === window)");
+                    setTimeout(undefined, 1);
+                    setTimeout({ toString: () => "log.push(made)" }, 2);
+                    globalThis.beat = setInterval("log.push('beat'); if (log.length > 4) clearInterval(beat)", 3);
+                    setTimeout("document.getElementById('status').textContent = log.join()", 20);
+                })();
+                "#,
+            )
+            .expect("script should run");
+        runtime.advance_time(30).expect("the timers should run");
+        let status = document.borrow().find_element_by_id("status").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some("undefined,true,global,beat,beat")
         );
     }
 

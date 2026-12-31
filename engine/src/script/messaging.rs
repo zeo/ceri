@@ -253,15 +253,17 @@ impl ScriptRuntime {
                 _ => None,
             })
             .collect();
-        let mut context = self.message_context();
-        if let Posting::Window(frame) = posting {
-            context.allow_shared &= self.window_isolated(frame);
-        }
+        let reaches = match posting {
+            Posting::Window(frame) => self.window_isolated(frame),
+            _ => true,
+        };
+        let context = self.message_context();
         let (value, shared) = serialize_message(
             value.unwrap_or(&Value::Undefined),
             CloneContext {
                 ports: ports.clone(),
                 canvases: canvases.clone(),
+                allow_shared: context.allow_shared && reaches,
                 ..context
             },
         )?;
