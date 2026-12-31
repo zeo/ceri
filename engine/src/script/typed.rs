@@ -287,6 +287,61 @@ pub(super) fn write_element(array: &TypedArrayData, index: usize, value: &Value)
     }
 }
 
+// where the element a whole number names begins in the bytes a buffer keeps itself, none for
+// one that is elsewhere or missing
+#[inline(always)]
+fn held_place(array: &TypedArrayData, buffer: &ByteBuffer, number: f64) -> Option<usize> {
+    let index = number as usize;
+    let end = match array.tracking {
+        true => buffer.bytes.len(),
+        false => array.end,
+    };
+    let offset = index
+        .checked_mul(array.kind.size())?
+        .checked_add(array.start)?;
+    let inside = index as f64 == number
+        && !buffer.detached
+        && end <= buffer.bytes.len()
+        && offset
+            .checked_add(array.kind.size())
+            .is_some_and(|after| after <= end);
+    inside.then_some(offset)
+}
+
+// an element that is a Number, where the common case needs no more than a load
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+#[inline]
+pub(super) fn held_number(array: &TypedArrayHandle, number: f64) -> Option<f64> {
+    let array = array.borrow();
+    let buffer = array.buffer.borrow();
+    let offset = held_place(&array, &buffer, number)?;
+    (!array.kind.is_bigint()).then(|| array.kind.read(&buffer.bytes[offset..]))
+}
+
+// writes such an element of a buffer that may change, and says whether it did
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+#[inline]
+pub(super) fn hold_number(array: &TypedArrayHandle, number: f64, value: f64) -> bool {
+    let array = array.borrow();
+    let mut buffer = array.buffer.borrow_mut();
+    let Some(offset) = held_place(&array, &buffer, number) else {
+        return false;
+    };
+    if array.kind.is_bigint() {
+        return false;
+    }
+    let size = array.kind.size();
+    let word = array.kind.encode_word(value);
+    buffer.bytes[offset..offset + size].copy_from_slice(&word[..size]);
+    true
+}
+
 // the element a whole number names, None for any other number
 pub(super) fn plain_read(array: &TypedArrayData, number: f64) -> Option<Value> {
     (number >= 0.0 && number.fract() == 0.0)

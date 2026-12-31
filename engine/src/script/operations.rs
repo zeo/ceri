@@ -4378,10 +4378,7 @@ impl ScriptRuntime {
                     )
                     .map(drop),
                 Slot::Data(_) if property.writable => {
-                    let mut global = self.global.borrow_mut();
-                    if let Some(property) = global.accessors.get_mut(name) {
-                        property.slot = Slot::Data(value);
-                    }
+                    self.global.overwrite_property(name, value);
                     Ok(())
                 }
                 Slot::Data(_) if strict => Err(self.type_error(format!(
@@ -4406,10 +4403,7 @@ impl ScriptRuntime {
                 Err(self.type_error(format!("Assignment to constant variable '{name}'")))
             }
             Some(_) => {
-                self.global
-                    .borrow_mut()
-                    .values
-                    .insert(name.to_string(), value);
+                self.global.overwrite_property(name, value);
                 Ok(())
             }
             None if strict && !allow_create && self.member(Value::Window, name).is_err() => {

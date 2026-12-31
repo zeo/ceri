@@ -24,7 +24,7 @@ pub(super) struct DomMember {
 }
 
 impl DomMember {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         self.entry.0
     }
 
@@ -41,10 +41,16 @@ impl DomMember {
                     | "nextSibling"
                     | "previousSibling"
                     | "parentNode"
+                    | "parentElement"
+                    | "firstElementChild"
+                    | "nextElementSibling"
+                    | "previousElementSibling"
                     | "nodeType"
                     | "nodeName"
+                    | "tagName"
                     | "style"
                     | "className"
+                    | "id"
                     | "data",
                 Access::Get
             )
@@ -75,10 +81,16 @@ impl DomMember {
                     | "nextSibling"
                     | "previousSibling"
                     | "parentNode"
+                    | "parentElement"
+                    | "firstElementChild"
+                    | "nextElementSibling"
+                    | "previousElementSibling"
                     | "nodeType"
                     | "nodeName"
+                    | "tagName"
                     | "style"
                     | "className"
+                    | "id"
                     | "data",
                 Access::Get
             )
@@ -3147,6 +3159,31 @@ impl ScriptRuntime {
             (Value::Element(handle), "parentNode", Access::Get) => {
                 let found = self.document.borrow().parent(handle.id);
                 Ok(Some(self.optional_node(found)))
+            }
+            (Value::Element(handle), "parentElement", Access::Get) => {
+                let found = self.document.borrow().parent_element(handle.id);
+                Ok(Some(self.optional_node(found)))
+            }
+            (Value::Element(handle), "firstElementChild", Access::Get) => {
+                let found = self.document.borrow().element_children(handle.id).next();
+                Ok(Some(self.optional_node(found)))
+            }
+            (
+                Value::Element(handle),
+                "nextElementSibling" | "previousElementSibling",
+                Access::Get,
+            ) => {
+                let next = name == "nextElementSibling";
+                let found = self.document.borrow().element_sibling(handle.id, next);
+                Ok(Some(self.optional_node(found)))
+            }
+            (Value::Element(handle), "tagName", Access::Get) => {
+                let is_element = self.document.borrow().is_element(handle.id);
+                Ok(is_element.then(|| Value::String(self.element_node_name_js(handle))))
+            }
+            (Value::Element(handle), "id", Access::Get) => {
+                let id = self.element_attribute(handle, "id").unwrap_or_default();
+                Ok(Some(Value::String(id.into())))
             }
             (Value::Element(handle), "nodeType", Access::Get) => {
                 Ok(Some(Value::Number(self.node_type(handle.id).into())))

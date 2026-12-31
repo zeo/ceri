@@ -570,6 +570,9 @@ pub(super) struct Code {
     pub(super) max_scope_depth: u8,
     // 1 = register-only linear-param fast call, 2 = pooled-scope simple-param fast call, 0 = slow
     pub(super) fast_call: u8,
+    // whether new may enter it by the first of those: a function that is not called for, or the
+    // constructor of a class that extends nothing
+    pub(super) fast_construct: bool,
     // true when strict mode or arrow function (no sloppy null/undefined this -> window coercion)
     pub(super) strict_or_arrow: bool,
     // true when this arrow captures lexical this on its Closure rather than via a parent scope slot
@@ -592,6 +595,23 @@ pub(super) struct Code {
 }
 
 impl Code {
+    // the value of a function that does nothing but return a literal, as the initializers of
+    // class fields often are
+    pub(super) fn returned_literal(&self) -> Option<super::Value> {
+        let [literal, Op::Return, ..] = self.ops.get(self.entry..)? else {
+            return None;
+        };
+        Some(match literal {
+            Op::Undefined => super::Value::Undefined,
+            Op::Null => super::Value::Null,
+            Op::True => super::Value::Bool(true),
+            Op::False => super::Value::Bool(false),
+            Op::Number(number) => super::Value::Number(*number),
+            Op::String(index) => super::Value::String(self.names[*index as usize].clone()),
+            _ => return None,
+        })
+    }
+
     pub(super) fn set_url(&self, url: &Rc<super::AppUrl>) {
         self.set_base(&super::ScriptBase::Address(url.clone()));
     }
@@ -670,6 +690,7 @@ impl Code {
             captures_nothing: self.captures_nothing,
             max_scope_depth: self.max_scope_depth,
             fast_call: self.fast_call,
+            fast_construct: self.fast_construct,
             strict_or_arrow: self.strict_or_arrow,
             uses_lexical_this: self.uses_lexical_this,
             uses_home: self.uses_home,
@@ -2311,6 +2332,11 @@ impl Compiler {
         } else {
             0
         };
+        let fast_construct = match kind {
+            FunctionKind::Normal => fast_call == 1,
+            FunctionKind::ClassConstructor => uses_regs && linear_params,
+            _ => false,
+        };
         let strict_or_arrow = state.strict || kind == FunctionKind::Arrow;
         let uses_lexical_this = state.uses_lexical_this;
         Code {
@@ -2323,6 +2349,7 @@ impl Compiler {
             captures_nothing,
             max_scope_depth,
             fast_call,
+            fast_construct,
             strict_or_arrow,
             uses_lexical_this,
             uses_home,

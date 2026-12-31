@@ -1681,13 +1681,55 @@ impl GlobalEnv {
         self.0.env.borrow_mut()
     }
 
+    // no two states of any two environments share a version, so what compiled code remembers of
+    // one never answers for another
     #[inline(always)]
     fn bump_version(&self) {
-        let mut next = self.0.version.get().wrapping_add(1);
-        if next == 0 || next == u64::MAX {
-            next = 1;
+        self.0.version.set(next_global_version());
+    }
+
+    // where a let, const or class of a script is held, for as long as the version stays: every
+    // change but a write to the value itself goes through borrow_mut
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    fn lexical_at(&self, name: &str, to_write: bool) -> Option<*mut Value> {
+        let mut env = self.0.env.borrow_mut();
+        let slot = env.values.get_mut(&operations::global_lexical_key(name))?;
+        Self::value_behind(slot, to_write)
+    }
+
+    // the same for a plain property of the global object
+    fn property_at(&self, name: &str, to_write: bool) -> Option<*mut Value> {
+        let env = &mut *self.0.env.borrow_mut();
+        let slot = if let Some(property) = env.accessors.get_mut(name) {
+            match &mut property.slot {
+                object::Slot::Data(value) if property.writable || !to_write => value,
+                _ => return None,
+            }
+        } else {
+            env.values.get_mut(name)?
+        };
+        Self::value_behind(slot, to_write)
+    }
+
+    fn value_behind(slot: &mut Value, to_write: bool) -> Option<*mut Value> {
+        match slot {
+            Value::ConstBinding(_) if to_write => None,
+            Value::Binding(cell) | Value::ConstBinding(cell) => Some(cell.as_ptr()),
+            slot => Some(slot),
         }
-        self.0.version.set(next);
+    }
+
+    // writes a plain property that is there already, which leaves every other where it is
+    fn overwrite_property(&self, name: &str, value: Value) -> bool {
+        let Some(slot) = self.property_at(name, true) else {
+            return false;
+        };
+        // safety: the slot stands, as nothing came between, and no borrow of it is held here
+        drop(std::mem::replace(unsafe { &mut *slot }, value));
+        true
     }
 
     #[inline(always)]

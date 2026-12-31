@@ -466,6 +466,37 @@ impl ShapeIndex {
         }
     }
 
+    // forgets the key at a place, which every key after it moves down by one to fill
+    fn remove(&mut self, key: &str, pos: usize) {
+        let mask = self.entries.len() - 1;
+        let pos = pos as u32;
+        let mut hole = (key_hash32(key) as usize) & mask;
+        while self.entries[hole].1 != pos {
+            hole = (hole + 1) & mask;
+        }
+        let mut next = hole;
+        loop {
+            next = (next + 1) & mask;
+            let (hash32, at) = self.entries[next];
+            if at == u32::MAX {
+                break;
+            }
+            // an entry may stand in the hole unless its search begins after it
+            let home = (hash32 as usize) & mask;
+            if next.wrapping_sub(home) & mask >= next.wrapping_sub(hole) & mask {
+                self.entries[hole] = (hash32, at);
+                hole = next;
+            }
+        }
+        self.entries[hole] = (0, u32::MAX);
+        self.count -= 1;
+        for (_, at) in &mut self.entries {
+            if *at > pos && *at != u32::MAX {
+                *at -= 1;
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn grow(&mut self) {
@@ -2175,6 +2206,47 @@ impl JsObject {
             .map(Value::resolve)
     }
 
+    // adds a property as an assignment to a new name would, where the object has no other way
+    pub(super) fn add_plain_data(&mut self, key: &str, value: &Value) -> bool {
+        let adds = self.keeps_plain_writes()
+            && self.extensible
+            && !is_symbol_key(key)
+            && !self.contains_key(key);
+        if adds {
+            self.define_key(key, Property::data(value.clone()));
+        }
+        adds
+    }
+
+    // the value of a property of its own whose write does no more than store another
+    pub(super) fn plain_value_mut(&mut self, key: &str) -> Option<&mut Value> {
+        let index = self.position(key)?;
+        self.plain_write_slot(index)
+    }
+
+    pub(super) fn plain_write_slot(&mut self, index: usize) -> Option<&mut Value> {
+        if !self.keeps_plain_writes()
+            || self
+                .shape
+                .attrs
+                .get(index)
+                .is_none_or(|attrs| attrs & (ATTR_ACCESSOR | ATTR_WRITABLE) != ATTR_WRITABLE)
+        {
+            return None;
+        }
+        match self.properties.as_mut_slice().get_mut(index) {
+            Some(Slot::Data(slot))
+                if !matches!(
+                    slot,
+                    Value::Binding(_) | Value::ConstBinding(_) | Value::Uninitialized
+                ) =>
+            {
+                Some(slot)
+            }
+            _ => None,
+        }
+    }
+
     #[inline(always)]
     fn leave_chains(&mut self) {
         if self.jit_flags & JIT_FLAG_WATCHED != 0 {
@@ -3277,9 +3349,14 @@ impl JsObject {
                         | ObjectClass::ArrayProto(_)
                         | ObjectClass::TypedArrayProto(_)
                 )
-                || borrowed.contains_key(key)
             {
                 return None;
+            }
+            if !found && let Some(index) = borrowed.shape.position(key) {
+                if borrowed.shape.attrs[index] & (ATTR_ACCESSOR | ATTR_WRITABLE) != ATTR_WRITABLE {
+                    return None;
+                }
+                found = true;
             }
             chain.push((prototype.downgrade(), ShapePin::new(&borrowed.shape)));
             next = borrowed.prototype.clone();
@@ -4142,6 +4219,30 @@ impl JsObject {
     // the own slots in insertion order, without their keys
     pub(super) fn slots(&self) -> &[Slot] {
         &self.properties
+    }
+
+    // the property named by an index where it stands at that place among all of them, as in an
+    // arguments object
+    #[inline]
+    pub(super) fn slot_in_place(&self, index: usize, key: &str) -> Option<&Slot> {
+        (**self.shape.keys.get(index)? == *key).then(|| &self.properties[index])
+    }
+
+    // what an arguments object still lists as the call made it, when no parameter shares it
+    pub(super) fn listed_arguments(&self) -> Option<&[Slot]> {
+        if !matches!(self.class, ObjectClass::Arguments(None)) {
+            return None;
+        }
+        let count = self.shape.position("length")?;
+        let whole = matches!(self.properties.get(count), Some(Slot::Data(Value::Number(length))) if *length == count as f64);
+        let listed = self.properties.get(..count)?;
+        (whole
+            && listed.iter().all(|slot| matches!(slot, Slot::Data(_)))
+            && self.shape.keys[..count]
+                .iter()
+                .enumerate()
+                .all(|(index, key)| array_index(key) == Some(index as u32)))
+        .then_some(listed)
     }
 
     pub(super) fn attrs(&self) -> &[u8] {

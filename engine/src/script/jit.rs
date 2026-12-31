@@ -279,8 +279,9 @@ impl CallIcPair {
 
 #[repr(C)]
 struct GlobalIc {
+    // where the environment of that version holds the binding
     version: u64,
-    value_bits: [u64; 2],
+    slot: *mut Value,
     // in a frame, whose global object changes without telling
     held: Option<HeldGlobal>,
 }
@@ -288,23 +289,46 @@ struct GlobalIc {
 impl GlobalIc {
     const EMPTY: Self = Self {
         version: u64::MAX,
-        value_bits: [0; 2],
+        slot: std::ptr::null_mut(),
         held: None,
     };
+
+    fn point_to(&mut self, rt: &ScriptRuntime, name: &str, to_write: bool) -> bool {
+        let lexical = rt.global.borrow().lexicals.contains(name);
+        let slot = match lexical {
+            true => rt.global.lexical_at(name, to_write),
+            false if rt.active_realm == 0 => rt.global.property_at(name, to_write),
+            false => None,
+        };
+        if let Some(slot) = slot {
+            self.version = rt.global.version();
+            self.slot = slot;
+        }
+        slot.is_some()
+    }
+
+    // reads or writes a global of a frame where the site last found it
+    fn in_frame<T>(
+        &mut self,
+        rt: &ScriptRuntime,
+        name: &str,
+        reach: impl Fn(&Heap, &HeldGlobal) -> Option<T>,
+    ) -> Option<T> {
+        if rt.active_realm == 0 {
+            return None;
+        }
+        // safety: the heap lives as long as the runtime does
+        let heap = unsafe { &*super::heap::heap_ptr(rt.heap_id) };
+        if let Some(found) = self.held.as_ref().and_then(|held| reach(heap, held)) {
+            return Some(found);
+        }
+        self.held = rt.jit_frame_global(heap, name);
+        self.held.as_ref().and_then(|held| reach(heap, held))
+    }
 }
 
 const OFF_GLOBAL_IC_VER: i32 = offset_of!(GlobalIc, version) as i32;
-const OFF_GLOBAL_IC_VAL: i32 = offset_of!(GlobalIc, value_bits) as i32;
-static ZERO_GLOBAL_VERSION: u64 = 0;
-
-#[inline(always)]
-fn global_version_ptr(rt: &ScriptRuntime) -> *const u64 {
-    if rt.active_realm == 0 {
-        rt.global.version_ptr()
-    } else {
-        &ZERO_GLOBAL_VERSION as *const u64
-    }
-}
+const OFF_GLOBAL_IC_SLOT: i32 = offset_of!(GlobalIc, slot) as i32;
 
 #[inline(always)]
 fn copy_value_bits(val: &Value) -> [u64; 2] {
@@ -1814,7 +1838,7 @@ unsafe fn sync_to_jit(run: *mut JitRun, rt: &mut ScriptRuntime, refresh_scopes: 
         ctx.sp = base.add(rt.vm_stack.len());
         ctx.regs = base.add(ctx.reg_base);
         ctx.this_ptr = &rt.frames.get_unchecked(ctx.top).this as *const Value;
-        ctx.global_version_ptr = global_version_ptr(rt);
+        ctx.global_version_ptr = rt.global.version_ptr();
         ctx.steps = rt.steps;
         ctx.fast_limit = compute_fast_limit(rt);
         ctx.iters_ptr = rt.vm_iters.as_mut_ptr();
@@ -2031,7 +2055,7 @@ unsafe fn try_leaf_dom_getter(
     recv: &Value,
     getter: &Value,
 ) -> Option<Value> {
-    if !matches!(recv, Value::Element(_)) || rt.has_custom_elements() {
+    if !matches!(recv, Value::Element(_)) {
         return None;
     }
     let Value::Object(fn_handle) = getter else {
@@ -2325,6 +2349,11 @@ unsafe fn jit_get_index_fast_ext(
                         let Some(data) = heap.object_ref(obj) else {
                             return IndexLeafOutcome::Miss;
                         };
+                        if matches!(data.class, ObjectClass::Arguments(None))
+                            && let Some(Slot::Data(value)) = data.slot_in_place(idx, key)
+                        {
+                            return IndexLeafOutcome::Value(value.clone());
+                        }
                         return match data.own_data_or_getter_or_missing(heap, key) {
                             Some(IcGetHit::Value(v)) => IndexLeafOutcome::Value(v),
                             Some(IcGetHit::Missing) => IndexLeafOutcome::Value(Value::Undefined),
@@ -2570,6 +2599,12 @@ extern "sysv64-unwind" fn helper_get_index_push(
             }
             return 0;
         }
+        if let (Value::TypedArray(array), Value::Number(number)) = (&*arr_ptr, &*idx_ptr)
+            && let Some(element) = super::typed::held_number(array, *number)
+        {
+            std::ptr::write(out_ptr, Value::Number(element));
+            return 1;
+        }
         match jit_get_index_fast_ext(ctx.rt, heap, &*arr_ptr, &*idx_ptr) {
             IndexLeafOutcome::Value(val) => {
                 std::ptr::write(out_ptr, val);
@@ -2647,6 +2682,13 @@ extern "sysv64-unwind" fn helper_get_index_replace(
             }
             return 0;
         }
+        if let (Value::TypedArray(array), Value::Number(number)) = (&*arr_ptr, &*idx_ptr)
+            && let Some(element) = super::typed::held_number(array, *number)
+        {
+            let old = std::mem::replace(&mut *arr_ptr, Value::Number(element));
+            old.fast_drop();
+            return 1;
+        }
         match jit_get_index_fast_ext(ctx.rt, heap, &*arr_ptr, &*idx_ptr) {
             IndexLeafOutcome::Value(val) => {
                 std::ptr::read(idx_ptr).fast_drop();
@@ -2706,19 +2748,20 @@ extern "sysv64-unwind" fn helper_set_index_leaf(
                 }
             }
         }
-        if let (Value::TypedArray(array), Value::Number(number), value @ Value::Number(_)) =
+        if let (Value::TypedArray(array), Value::Number(number), value @ Value::Number(written)) =
             (&*obj_ptr, &*key_ptr, &*val_ptr)
         {
             let num = *number;
-            let view = array.borrow();
-            if !(num >= 0.0 && num.fract() == 0.0)
-                || view.kind.is_bigint()
-                || (*rt).is_immutable_buffer(&view.buffer)
-            {
+            if (*rt).is_immutable_buffer(&array.borrow().buffer) {
                 return 0;
             }
-            super::typed::write_element(&view, num as usize, value);
-            drop(view);
+            if !super::typed::hold_number(array, num, *written) {
+                let view = array.borrow();
+                if !(num >= 0.0 && num.fract() == 0.0) || view.kind.is_bigint() {
+                    return 0;
+                }
+                super::typed::write_element(&view, num as usize, value);
+            }
             drop_slot_fast(obj_ptr);
             if pop_all == 0 {
                 std::ptr::write(obj_ptr, std::ptr::read(val_ptr));
@@ -3167,39 +3210,15 @@ extern "sysv64-unwind" fn helper_get_global_leaf(
     unsafe {
         let rt = &*rt;
         let key: &str = (&*code).names.get_unchecked(name as usize);
-        if rt.active_realm != 0 && !global_ic.is_null() {
-            let heap = &*super::heap::heap_ptr(rt.heap_id);
-            let ic = &mut *global_ic;
-            let mut found = ic
-                .held
-                .as_ref()
-                .and_then(|held| rt.jit_read_held(heap, held));
-            if found.is_none() {
-                ic.held = rt.jit_frame_global(heap, key);
-                found = ic
-                    .held
-                    .as_ref()
-                    .and_then(|held| rt.jit_read_held(heap, held));
-            }
-            if let Some(val) = found {
-                std::ptr::write(out, val);
-                return 1;
-            }
+        let ic = &mut *global_ic;
+        if let Some(val) = ic.in_frame(rt, key, |heap, held| rt.jit_read_held(heap, held)) {
+            std::ptr::write(out, val);
+            return 1;
         }
-        let Some((val, cacheable)) = rt.jit_get_global_fast(key) else {
+        let Some(val) = rt.jit_get_global_fast(key) else {
             return 0;
         };
-        if cacheable && !global_ic.is_null() {
-            if val.is_copy() {
-                let ic = &mut *global_ic;
-                ic.value_bits = copy_value_bits(&val);
-                ic.version = rt.global.version();
-            } else if matches!(val, Value::Document | Value::Window) {
-                let ic = &mut *global_ic;
-                ic.value_bits = [u64::from(val.tag()), 0];
-                ic.version = rt.global.version();
-            }
-        }
+        ic.point_to(rt, key, false);
         std::ptr::write(out, val);
         1
     }
@@ -3210,11 +3229,12 @@ extern "sysv64-unwind" fn helper_set_global_or_step(
     code: *const Code,
     name: u32,
     op_pc: usize,
+    global_ic: *mut GlobalIc,
 ) -> u32 {
     unsafe {
         let ctx = &(*run).ctx;
         let val_ptr = ctx.sp.sub(1);
-        if helper_set_global_leaf(ctx.rt, code, name, val_ptr) != 0 {
+        if helper_set_global_leaf(ctx.rt, code, name, val_ptr, global_ic) != 0 {
             return 0;
         }
         helper_step_op(run, op_pc, 0)
@@ -3242,73 +3262,34 @@ unsafe fn helper_set_global_leaf(
     code: *const Code,
     name: u32,
     val_ptr: *const Value,
+    global_ic: *mut GlobalIc,
 ) -> u32 {
     unsafe {
         let rt = &*rt;
+        let ic = &mut *global_ic;
         let key: &str = (&*code).names.get_unchecked(name as usize);
-        if rt.active_realm != 0
-            || key == "location"
-            || if rt.worker_sender.is_some() {
-                super::workers::is_worker_handler(key)
-            } else {
-                super::interfaces::is_window_handler(key)
-            }
+        let lexical = rt.global.borrow().lexicals.contains(key);
+        if !lexical
+            && (key == "location"
+                || if rt.worker_sender.is_some() {
+                    super::workers::is_worker_handler(key)
+                } else {
+                    super::interfaces::is_window_handler(key)
+                })
         {
             return 0;
         }
-        let global = rt.global.borrow();
-        if !global.lexicals.is_empty() && global.lexicals.contains(key) {
-            let lex_key = super::operations::global_lexical_key(key);
-            return match global.values.get(&lex_key) {
-                Some(Value::Uninitialized) | None | Some(Value::ConstBinding(_)) => 0,
-                Some(Value::Binding(cell)) => {
-                    let cell = cell.clone();
-                    drop(global);
-                    *cell.borrow_mut() = (*val_ptr).clone();
-                    1
-                }
-                Some(_) => {
-                    drop(global);
-                    let mut global = rt.global.borrow_mut();
-                    if let Some(slot) = global.values.get_mut(&lex_key) {
-                        *slot = (*val_ptr).clone();
-                        1
-                    } else {
-                        0
-                    }
-                }
-            };
+        if !lexical && rt.active_realm != 0 {
+            let written = ic.in_frame(rt, key, |heap, held| {
+                rt.jit_write_held(heap, held, &*val_ptr).then_some(())
+            });
+            return u32::from(written.is_some());
         }
-        if let Some(prop) = global.accessors.get(key) {
-            if matches!(prop.slot, Slot::Data(_)) && prop.writable {
-                drop(global);
-                let mut global = rt.global.borrow_mut();
-                if let Some(prop) = global.accessors.get_mut(key) {
-                    prop.slot = Slot::Data((*val_ptr).clone());
-                    return 1;
-                }
-            }
+        if !ic.point_to(rt, key, true) || matches!(&*ic.slot, Value::Uninitialized) {
             return 0;
         }
-        match global.values.get(key) {
-            Some(Value::Uninitialized) | None | Some(Value::ConstBinding(_)) => 0,
-            Some(Value::Binding(cell)) => {
-                let cell = cell.clone();
-                drop(global);
-                *cell.borrow_mut() = (*val_ptr).clone();
-                1
-            }
-            Some(_) => {
-                drop(global);
-                let mut global = rt.global.borrow_mut();
-                if let Some(slot) = global.values.get_mut(key) {
-                    *slot = (*val_ptr).clone();
-                    1
-                } else {
-                    0
-                }
-            }
-        }
+        *ic.slot = (*val_ptr).clone();
+        1
     }
 }
 
@@ -4043,6 +4024,43 @@ extern "sysv64-unwind" fn helper_str_eq_raw(a: *const u8, b: *const u8) -> u32 {
     unsafe { u32::from(JsStr::eq_raw_headers(a, b)) }
 }
 
+// `object.name += text` and `list[index] += text`: the sum is stored next where the string on
+// the left was read from, which so can let go of it as a register does
+extern "sysv64-unwind" fn helper_add_to_member(
+    heap: *const Heap,
+    left: *mut Value,
+    right: *const Value,
+    name: *const JsStr,
+) -> u32 {
+    unsafe {
+        let held = match &*left {
+            Value::String(text) if text.len() >= 64 && text.handles() == 2 => {
+                if name.is_null() {
+                    match (&*left.sub(2), &*left.sub(1)) {
+                        (Value::Array(array), Value::Number(index)) => (*heap)
+                            .array_mut(array)
+                            .filter(|data| {
+                                data.extra.is_none() && *index as usize as f64 == *index
+                            })
+                            .and_then(|data| data.values.get_mut(*index as usize)),
+                        _ => None,
+                    }
+                } else {
+                    match &*left.sub(1) {
+                        Value::Object(object) => (*heap)
+                            .object_mut(object)
+                            .and_then(|object| object.plain_value_mut(&*name)),
+                        _ => None,
+                    }
+                }
+            }
+            _ => None,
+        };
+        let slot = held.map_or(std::ptr::null_mut(), |held| held as *mut Value);
+        helper_add_str_or_num(left, right, left, 1, slot)
+    }
+}
+
 extern "sysv64-unwind" fn helper_add_str_or_num(
     l: *const Value,
     r: *const Value,
@@ -4053,11 +4071,11 @@ extern "sysv64-unwind" fn helper_add_str_or_num(
     unsafe {
         let res = match (&*l, &*r) {
             (Value::String(sl), Value::String(sr)) => {
-                if !append_slot.is_null() {
-                    super::vm::release_append_target(&*l, &mut *append_slot);
-                }
                 if sl.len() + sr.len() > MAX_JOINED_STRING_BYTES {
                     return 0;
+                }
+                if !append_slot.is_null() {
+                    super::vm::release_append_target(&*l, &mut *append_slot);
                 }
                 if drop_inputs != 0 && !sl.is_empty() {
                     let Value::String(owned) = std::ptr::read(l) else {
@@ -4085,6 +4103,14 @@ extern "sysv64-unwind" fn helper_add_str_or_num(
                 }
                 if (0..64).contains(&i) && s.len() <= 16 && s.is_ascii_fast() {
                     cached_concat_str_small_int(s, i as u8)
+                } else if drop_inputs != 0 && !append_slot.is_null() && s.len() >= 64 {
+                    super::vm::release_append_target(&*l, &mut *append_slot);
+                    let Value::String(owned) = std::ptr::read(l) else {
+                        unreachable!();
+                    };
+                    let digits = JsStr::new(&super::operations::number_to_string(*n));
+                    std::ptr::write(out, Value::String(JsStr::concat_owned(owned, &digits)));
+                    return 1;
                 } else {
                     JsStr::concat_str_i64(s, i)
                 }
@@ -4494,7 +4520,7 @@ extern "sysv64-unwind" fn helper_safepoint_osr(run: *mut JitRun, target_pc: u32)
 pub(super) extern "sysv64-unwind" fn helper_is_native_math_sqrt(rt: *const ScriptRuntime) -> u32 {
     unsafe {
         let rt = &*rt;
-        let Some((Value::Object(math_handle), _)) = rt.jit_get_global_fast("Math") else {
+        let Some(Value::Object(math_handle)) = rt.jit_get_global_fast("Math") else {
             return 0;
         };
         let heap = &*super::heap::heap_ptr(rt.heap_id);
@@ -6048,7 +6074,9 @@ unsafe fn try_fast_leaf_dom(
         ..
     } = call;
     unsafe {
-        if count_usize > 4 || (*ctx.rt).has_custom_elements() || !member.is_hot() {
+        // a custom element may run script as it is made, moved or written, but not as it is read
+        let reads = member.name() == "getAttribute";
+        if count_usize > 4 || !member.is_hot() || (!reads && (*ctx.rt).has_custom_elements()) {
             return false;
         }
         let stack_ptr = ctx.stack_ptr;
@@ -6480,6 +6508,39 @@ fn plain_native_value(
         Native::NumberIsInteger => {
             Value::Bool(matches!(first, Value::Number(n) if n.is_finite() && fast_trunc(*n) == *n))
         }
+        Native::StringFromCharCode => {
+            let mut units = [0u16; 8];
+            if arguments.len() > units.len() {
+                return None;
+            }
+            for (unit, value) in units.iter_mut().zip(arguments) {
+                let Value::Number(number) = value else {
+                    return None;
+                };
+                *unit = super::operations::to_uint32_number(*number) as u16;
+            }
+            Value::String(JsStr::from_utf16(&units[..arguments.len()]))
+        }
+        Native::ParseInt | Native::ParseFloat => {
+            let owned;
+            let text: &str = match first {
+                Value::String(text) => text,
+                Value::Number(number) => {
+                    owned = super::operations::number_to_string(*number);
+                    &owned
+                }
+                _ => return None,
+            };
+            let radix = match arguments.get(1) {
+                None | Some(Value::Undefined) => 0,
+                Some(Value::Number(radix)) => super::operations::to_int32_number(*radix),
+                Some(_) => return None,
+            };
+            Value::Number(match native {
+                Native::ParseInt => super::numbers::parse_int(text, radix),
+                _ => super::numbers::parse_float(text),
+            })
+        }
         Native::NumberToString => match (this, first) {
             (Value::Number(number), Value::Undefined) => {
                 Value::String(super::operations::number_to_string(*number).into())
@@ -6663,6 +6724,9 @@ fn specialized_leaf_target(native: &Native, is_method: bool) -> Option<*const u8
         | Native::NumberIsFinite
         | Native::NumberIsInteger
         | Native::NumberToString
+        | Native::ParseInt
+        | Native::ParseFloat
+        | Native::StringFromCharCode
         | Native::StringConstructor
         | Native::Date(DM::GetTime | DM::Get(..) | DM::GetDay(_) | DM::GetTimezoneOffset)
         | Native::RegExp(super::regexp::RegExpMethod::Exec | super::regexp::RegExpMethod::Test)
@@ -6875,6 +6939,18 @@ unsafe fn try_rewrite_function_call_apply(
                                 buf[i] = val.clone();
                             }
                             arr.values.len()
+                        }
+                        Value::Object(object) => {
+                            let listed = heap.object_ref(object)?.listed_arguments()?;
+                            if listed.len() > buf.len() {
+                                return None;
+                            }
+                            for (value, slot) in buf.iter_mut().zip(listed) {
+                                if let Slot::Data(held) = slot {
+                                    *value = held.clone();
+                                }
+                            }
+                            listed.len()
                         }
                         _ => return None,
                     };
@@ -8398,10 +8474,7 @@ extern "sysv64-unwind" fn helper_new(
         let ObjectClass::Function(closure) = &ctor_obj.class else {
             return STATUS_FALLBACK;
         };
-        if closure.code.kind != super::ast::FunctionKind::Normal
-            || closure.code.is_async
-            || closure.code.is_generator
-            || closure.code.fast_call != 1
+        if !closure.code.fast_construct
             || count_usize > closure.code.param_slots.len()
             || closure.code.registers > 255
             || closure.code.max_pushes > 4095
@@ -8436,21 +8509,25 @@ extern "sysv64-unwind" fn helper_new(
             return STATUS_FALLBACK;
         };
         let entry_target = jit.target(closure.code.entry);
-        let proto_handle = proto.clone();
         let param_count = closure.code.param_slots.len();
-        populate_call_ic_new(
-            heap,
-            call_ic,
-            obj.raw_bits(),
-            entry_target,
-            closure,
-            ctor_obj.shape_id,
-            proto_slot_u32,
-        );
-        let instance = Value::Object(heap.alloc_object_fast(JsObject::with_prototype(
-            Some(proto_handle),
-            ObjectClass::Ordinary,
-        )));
+        let mut instance = JsObject::with_prototype(Some(proto.clone()), ObjectClass::Ordinary);
+        match closure.class_fields() {
+            Some(fields) => {
+                if !ScriptRuntime::plain_fields(&mut instance, &fields) {
+                    return STATUS_FALLBACK;
+                }
+            }
+            None => populate_call_ic_new(
+                heap,
+                call_ic,
+                obj.raw_bits(),
+                entry_target,
+                closure,
+                ctor_obj.shape_id,
+                proto_slot_u32,
+            ),
+        }
+        let instance = Value::Object(heap.alloc_object_fast(instance));
         push_fast_frame_rust(
             run,
             arg_start,
@@ -10832,6 +10909,13 @@ enum Stub {
         global_ic_ptr: *mut GlobalIc,
         cont: usize,
     },
+    SetGlobalSlow {
+        label: usize,
+        op_pc: usize,
+        name: u32,
+        global_ic_ptr: *mut GlobalIc,
+        cont: usize,
+    },
     TypeofGlobalSlow {
         label: usize,
         op_pc: usize,
@@ -10891,7 +10975,7 @@ impl<'a> Compiler<'a> {
                 | Op::GetLocalMethod { .. }
                 | Op::SetProp { .. }
                 | Op::SetPropPop { .. } => prop_site_count += 1,
-                Op::GetGlobal(_) | Op::TypeofGlobal(_) => global_ic_count += 1,
+                Op::GetGlobal(_) | Op::SetGlobal(_) | Op::TypeofGlobal(_) => global_ic_count += 1,
                 Op::PushHandler { .. } => has_handlers = true,
                 Op::PushScope(_) | Op::PushVarScope(_) => has_push_scope = true,
                 Op::GetIterator(_) | Op::ForInPrepare => has_iters = true,
@@ -12129,19 +12213,39 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_r_mem(RAX, RAX, 0);
                 self.asm.cmp_r_mem(RAX, R9, OFF_GLOBAL_IC_VER);
                 self.asm.jcc(CC_NE, miss);
-                self.asm.copy_value(R_SP, 0, R9, OFF_GLOBAL_IC_VAL);
+                self.asm.mov_r_mem(R10, R9, OFF_GLOBAL_IC_SLOT);
+                self.asm.movzx_r_m8(RAX, R10, 0);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
+                self.asm.jcc(CC_E, miss);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
+                self.asm.jcc(CC_AE, miss);
+                self.asm.copy_tagged(R_SP, 0, R10, 0);
                 self.asm.add_ri(R_SP, VAL_SIZE);
+                self.asm.clone_value(R_SP, -VAL_SIZE);
             }
             Op::SetGlobal(name) => {
-                // fold fallback into the helper to avoid duplicating a StepOp stub per global write
-                self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                self.asm.mov_rr(RDI, R_CTX);
-                self.asm.mov_ri64(RSI, code_ptr);
-                self.asm.mov_ri32(RDX, name);
-                self.asm.mov_ri32(RCX, op_pc as u32);
-                self.asm
-                    .call_helper(helper_set_global_or_step as *const () as usize);
-                self.asm.check_helper_status();
+                let global_ic_ptr = self.global_ics[self.global_ic_next].get();
+                self.global_ic_next += 1;
+                let miss = self.asm.label();
+                self.stubs.push(Stub::SetGlobalSlow {
+                    label: miss,
+                    op_pc,
+                    name,
+                    global_ic_ptr,
+                    cont: next_label,
+                });
+                self.asm.mov_ri64(R9, global_ic_ptr as u64);
+                self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_GLOBAL_VER_PTR);
+                self.asm.mov_r_mem(RAX, RAX, 0);
+                self.asm.cmp_r_mem(RAX, R9, OFF_GLOBAL_IC_VER);
+                self.asm.jcc(CC_NE, miss);
+                self.asm.mov_r_mem(R10, R9, OFF_GLOBAL_IC_SLOT);
+                self.asm.movzx_r_m8(RAX, R10, 0);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
+                self.asm.jcc(CC_E, miss);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_BINDING);
+                self.asm.jcc(CC_AE, miss);
+                self.asm.overwrite_slot(R10, 0, R_SP, -VAL_SIZE, true);
             }
             Op::InitGlobal(name) => {
                 self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
@@ -12244,7 +12348,8 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_r_mem(RAX, RAX, 0);
                 self.asm.cmp_r_mem(RAX, R9, OFF_GLOBAL_IC_VER);
                 self.asm.jcc(CC_NE, miss);
-                self.asm.movzx_r_m8(RAX, R9, OFF_GLOBAL_IC_VAL);
+                self.asm.mov_r_mem(R10, R9, OFF_GLOBAL_IC_SLOT);
+                self.asm.movzx_r_m8(RAX, R10, 0);
                 self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNDEFINED);
                 self.asm.jcc(CC_NE, not_undef);
                 self.asm.mov_r_mem(RCX, R_CTX, OFF_CTX_TYPEOF_HEADERS);
@@ -12974,15 +13079,39 @@ impl<'a> Compiler<'a> {
                     self.asm.lea_mem(RSI, R_SP, -VAL_SIZE);
                     self.asm.lea_mem(RDX, R_SP, -2 * VAL_SIZE);
                     self.asm.mov_ri32(RCX, 1);
-                    if let Some(Op::SetReg { reg, .. } | Op::SetRegPop { reg }) =
-                        self.code.ops.get(next_pc).copied()
-                    {
-                        self.asm.lea_mem(R8, R_REGS, reg as i32 * VAL_SIZE);
-                    } else {
-                        self.asm.xor_r32_rr(R8, R8);
+                    let next = self.code.ops.get(next_pc).copied();
+                    let member = match next {
+                        Some(Op::SetProp { name, .. } | Op::SetPropPop { name, .. }) => {
+                            Some(&raw const self.code.names[name as usize] as u64)
+                        }
+                        Some(Op::SetIndex | Op::SetIndexPop) => Some(0),
+                        _ => None,
+                    };
+                    match next {
+                        _ if let Some(name) = member => {
+                            self.asm.mov_rr(RDI, R_HEAP);
+                            self.asm.lea_mem(RSI, R_SP, -2 * VAL_SIZE);
+                            self.asm.lea_mem(RDX, R_SP, -VAL_SIZE);
+                            self.asm.mov_ri64(RCX, name);
+                        }
+                        Some(Op::SetReg { reg, .. } | Op::SetRegPop { reg }) => {
+                            self.asm.lea_mem(R8, R_REGS, reg as i32 * VAL_SIZE);
+                        }
+                        Some(Op::SetLocal { depth, index, .. } | Op::SetLocalPop { depth, index })
+                            if (depth as usize) < SCOPE_CACHE_DEPTH =>
+                        {
+                            let ready = self.asm.label();
+                            self.asm.xor_r32_rr(R8, R8);
+                            self.asm.load_scope_ptr(depth, index, R8, ready);
+                            self.asm.lea_mem(R8, R8, index as i32 * VAL_SIZE);
+                            self.asm.bind(ready);
+                        }
+                        _ => self.asm.xor_r32_rr(R8, R8),
                     }
-                    self.asm
-                        .call_helper(helper_add_str_or_num as *const () as usize);
+                    self.asm.call_helper(match member {
+                        Some(_) => helper_add_to_member as *const () as usize,
+                        None => helper_add_str_or_num as *const () as usize,
+                    });
                     self.asm.test_r32(RAX, RAX);
                     self.asm.jcc(CC_E, slow);
                     self.asm.sub_ri(R_SP, VAL_SIZE);
@@ -13659,6 +13788,25 @@ impl<'a> Compiler<'a> {
                     self.asm.bind(full_slow);
                     self.emit_step_op(op_pc, false, cont);
                 }
+                Stub::SetGlobalSlow {
+                    label,
+                    op_pc,
+                    name,
+                    global_ic_ptr,
+                    cont,
+                } => {
+                    self.asm.bind(label);
+                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+                    self.asm.mov_rr(RDI, R_CTX);
+                    self.asm.mov_ri64(RSI, self.code as *const Code as u64);
+                    self.asm.mov_ri32(RDX, name);
+                    self.asm.mov_ri32(RCX, op_pc as u32);
+                    self.asm.mov_ri64(R8, global_ic_ptr as u64);
+                    self.asm
+                        .call_helper(helper_set_global_or_step as *const () as usize);
+                    self.asm.check_helper_status();
+                    self.asm.jmp(cont);
+                }
                 Stub::TypeofGlobalSlow {
                     label,
                     op_pc,
@@ -13777,7 +13925,7 @@ pub(super) fn run_jit_frame(
     let this_ptr = unsafe { &rt.frames.get_unchecked(top).this as *const Value };
     let fast_frames = ensure_fast_frames_ptr(rt);
     let fast_limit = compute_fast_limit(rt);
-    let global_ver_ptr = global_version_ptr(rt);
+    let global_ver_ptr = rt.global.version_ptr();
     let mut run = JitRun {
         ctx: JitCtx {
             rt: rt as *mut ScriptRuntime,
@@ -13933,7 +14081,7 @@ impl<'a> JitCallbackSession<'a> {
             reserve_frame_slot(&mut rt.frames);
         }
         let fast_frames = ensure_fast_frames_ptr(rt);
-        let global_ver_ptr = global_version_ptr(rt);
+        let global_ver_ptr = rt.global.version_ptr();
         let stack_ptr = rt.vm_stack.as_mut_ptr();
         let cap = rt.vm_stack.capacity();
         let mut run = JitRun {
@@ -14139,7 +14287,7 @@ impl<'a> JitCallbackSession<'a> {
         self.run.ctx.stack_safe_limit =
             unsafe { stack_ptr.add(cap.saturating_sub(self.max_pushes)) };
         self.run.ctx.regs = unsafe { stack_ptr.add(self.stack_floor + 1) };
-        self.run.ctx.global_version_ptr = global_version_ptr(self.rt);
+        self.run.ctx.global_version_ptr = self.rt.global.version_ptr();
         self.run.ctx.iters_ptr = self.rt.vm_iters.as_mut_ptr();
         self.run.ctx.chain_len = self.rt.vm_chains.len() as u32;
         self.run.ctx.handler_len = self.rt.vm_handlers.len() as u32;
@@ -14403,6 +14551,179 @@ mod tests {
             .borrow()
             .element_text_content(out)
             .unwrap_or_default())
+    }
+
+    #[test]
+    fn globals_are_read_and_written_where_they_are_held_until_their_place_changes() {
+        let out = run_js(
+            r#"
+            let lexical = 1; var declared = 1; implicit = 1; const fixed = "f";
+            function reads() { return lexical + "," + declared + "," + implicit + "," + fixed + "," + typeof later; }
+            function writes(v) { lexical = v; declared = v; implicit = v; }
+            const seen = [];
+            for (let i = 0; i < 64; i++) { writes("text " + i); reads(); }
+            seen.push(reads());
+            // other globals come and go, and move the ones there are
+            for (let i = 0; i < 200; i++) globalThis["extra" + i] = i;
+            writes(5); seen.push(reads());
+            globalThis.later = 1; seen.push(reads());
+            Object.defineProperty(globalThis, "implicit", { value: "locked", writable: false, configurable: true });
+            writes(6); seen.push(reads());
+            Object.defineProperty(globalThis, "implicit", { get() { return "got"; }, set(v) { seen.push("set " + v); }, configurable: true });
+            writes(7); seen.push(reads());
+            delete globalThis.implicit;
+            try { reads(); } catch (error) { seen.push(error.name); }
+            function constant() { fixed = 2; }
+            for (let i = 0; i < 40; i++) { try { constant(); } catch (error) { if (i == 39) seen.push(error.name); } }
+            function early() { return tdz; }
+            let failures = 0;
+            for (let i = 0; i < 40; i++) { try { early(); } catch { failures++; } }
+            let tdz = "ready";
+            seen.push(failures, early());
+            document.getElementById("out").textContent = seen.join("|");
+            "#,
+        );
+        assert_eq!(
+            out.unwrap(),
+            "text 63,text 63,text 63,f,undefined|5,5,5,f,undefined|5,5,5,f,number|6,6,locked,f,number|set 7|7,7,got,f,number|ReferenceError|TypeError|40|ready"
+        );
+    }
+
+    #[test]
+    fn strings_grow_in_place_only_where_nothing_else_holds_them() {
+        let out = run_js(
+            r#"
+            const long = "x".repeat(100);
+            function property(o, t) { o.s += t; return o.s; }
+            function element(a, i, t) { a[i] += t; return a[i]; }
+            function number(o, n) { o.s += n; }
+            let captured = long;
+            const capture = t => { captured += t; };
+            const seen = [];
+            const o = { s: long }, a = [long];
+            for (let i = 0; i < 64; i++) { property(o, "a"); element(a, 0, "b"); capture("c"); number(o, 7); }
+            seen.push(o.s === long + "a7".repeat(64), a[0] === long + "b".repeat(64), captured === long + "c".repeat(64));
+            const before = o.s, first = a[0], kept = captured;
+            property(o, "z"); element(a, 0, "z"); capture("z");
+            seen.push(before === long + "a7".repeat(64), first === long + "b".repeat(64), kept === long + "c".repeat(64));
+            seen.push(o.s === before + "z", a[0] === first + "z", captured === kept + "z");
+            const frozen = Object.freeze({ s: long });
+            property(frozen, "y"); seen.push(frozen.s === long);
+            const accessor = { get s() { return this.held ?? long; }, set s(v) { this.held = v + "!"; } };
+            property(accessor, "y"); seen.push(accessor.s === long + "y!");
+            const inherits = Object.create({ s: long });
+            property(inherits, "y"); seen.push(inherits.s === long + "y", Object.getPrototypeOf(inherits).s === long);
+            property(o, { toString() { seen.push(o.s === before + "z"); return "w"; } });
+            seen.push(o.s === before + "zw");
+            const fixed = "f".repeat(100);
+            const change = t => { try { fixed += t; } catch (error) { return error.name; } };
+            for (let i = 0; i < 64; i++) change("a"); seen.push(change("a") === "TypeError", fixed === "f".repeat(100));
+            document.getElementById("out").textContent = seen.join();
+            "#,
+        );
+        assert_eq!(out.unwrap(), ["true"; 17].join(","));
+    }
+
+    #[test]
+    fn classes_with_plain_fields_are_built_as_with_any_other() {
+        let out = run_js(
+            r#"
+            class Plain { constructor(x) { this.x = x; } }
+            class Fields { a = 1; b; #c = "c"; 5 = null; #m() { return this.#c + this.a; } constructor(x) { this.x = x; if (x === 63) return { other: x }; if (x === 62) return 9; } read() { return this.#m(); } }
+            class Computed { list = []; own = this; constructor() { this.n = this.list.length; } }
+            class Child extends Fields { d = 4; constructor(x) { super(x); this.target = new.target.name; } }
+            function make(C, x) { return new C(x); }
+            const seen = [];
+            let last;
+            for (let i = 0; i < 64; i++) { make(Plain, i); last = make(Fields, i); make(Computed, i); make(Child, i % 60); if (i == 62) seen.push(last instanceof Fields); }
+            seen.push(last.other, make(Plain, 1).x);
+            const f = make(Fields, 1);
+            seen.push(Object.keys(f), JSON.stringify(f), f.read(), f instanceof Fields);
+            const c = make(Computed); seen.push(c.own === c, c.list !== make(Computed).list);
+            const d = make(Child, 2); seen.push(Object.keys(d), d.target, d.read());
+            try { Fields(); } catch (error) { seen.push(error.name); }
+            const old = Plain.prototype; Plain.prototype.late = 1; seen.push(make(Plain, 1).late);
+            document.getElementById("out").textContent = seen.join("|");
+            "#,
+        );
+        assert_eq!(
+            out.unwrap(),
+            r#"true|63|1|5,a,b,x|{"5":null,"a":1,"x":1}|c1|true|true|true|5,a,b,x,d,target|Child|c1|TypeError|1"#
+        );
+    }
+
+    #[test]
+    fn natives_over_plain_values_answer_as_the_full_call_does() {
+        let out = run_js(
+            r#"
+            const radix = { valueOf() { return 16; } };
+            let out;
+            for (let i = 0; i < 64; i++) {
+                out = [String.fromCharCode(72, 105, 65536 + 33, -65503.5), String.fromCharCode(), String.fromCharCode("65", 0x1F600).length,
+                    String.fromCharCode(0xD83D, 0xDE00), parseInt("12px"), parseInt("ff", 16), parseInt("11", radix), parseInt(15.9),
+                    parseInt("0x1f"), parseInt("z", 36), parseInt("9", 8), parseInt(null, 36), parseInt("7", 1), parseFloat("1.5e2x"), parseFloat(2.5), parseFloat("")];
+            }
+            document.getElementById("out").textContent = out.join("|");
+            "#,
+        );
+        assert_eq!(
+            out.unwrap(),
+            "Hi!!||2|\u{1f600}|12|255|17|15|31|35|NaN|1112745|NaN|150|2.5|NaN"
+        );
+    }
+
+    #[test]
+    fn arguments_objects_are_read_and_passed_on_as_they_stand() {
+        let out = run_js(
+            r#"
+            function target(a, b, c) { return this.k + ":" + [].slice.call(arguments).join() + ":" + arguments.length; }
+            function pass() { return target.apply({ k: 1 }, arguments); }
+            function at(i) { "use strict"; return arguments[i]; }
+            function changed() { arguments[0] = "new"; arguments.length = 1; return target.apply({ k: 2 }, arguments); }
+            function gone() { delete arguments[0]; return target.apply({ k: 3 }, arguments); }
+            function mapped(a) { a = "param"; return target.apply({ k: 4 }, arguments); }
+            function getter() { Object.defineProperty(arguments, 1, { get() { return "got"; } }); return target.apply({ k: 5 }, arguments); }
+            let out;
+            for (let i = 0; i < 64; i++) {
+                out = [pass(1, "b", null), pass(), pass(1, 2, 3, 4, 5, 6, 7, 8, 9), at(1, "x"), at(2, "x"), at(-1),
+                    changed(1, 2), gone(1, 2), mapped(1, 2), getter(1, 2)];
+            }
+            document.getElementById("out").textContent = out.join("|");
+            "#,
+        );
+        assert_eq!(
+            out.unwrap(),
+            "1:1,b,:3|1::0|1:1,2,3,4,5,6,7,8,9:9|x|||2:new:1|3:,2:2|4:param,2:2|5:1,got:2"
+        );
+    }
+
+    #[test]
+    fn typed_arrays_answer_compiled_reads_and_writes() {
+        let out = run_js(
+            r#"
+            function read(a, i) { return a[i]; }
+            function write(a, i, v) { a[i] = v; return a[i]; }
+            const seen = [];
+            const kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array];
+            for (const Kind of kinds) {
+                const a = new Kind(4);
+                for (let i = 0; i < 40; i++) write(a, i & 3, i);
+                seen.push([write(a, 1, 300.7), write(a, 2, -1), read(a, 4), read(a, -1), read(a, 1.5), read(a, "3"), write(a, 9, 1)].join());
+            }
+            const buffer = new ArrayBuffer(16, { maxByteLength: 32 });
+            const whole = new Uint8Array(buffer), part = new Uint8Array(buffer, 8, 8);
+            write(whole, 8, 3); seen.push(read(part, 0));
+            buffer.resize(12); seen.push(read(part, 0), read(whole, 8), read(whole, 12));
+            buffer.resize(32); write(whole, 31, 4); seen.push(read(whole, 31), read(part, 0));
+            const big = new BigInt64Array(1); big[0] = 5n; seen.push(typeof read(big, 0));
+            const moved = new Uint8Array([1, 2]); moved.buffer.transfer(); seen.push(read(moved, 0), write(moved, 0, 1));
+            document.getElementById("out").textContent = seen.join("|");
+            "#,
+        );
+        assert_eq!(
+            out.unwrap(),
+            "44,-1,,,,39,|44,255,,,,39,|255,0,,,,39,|300,-1,,,,39,|300,65535,,,,39,|300,-1,,,,39,|300,4294967295,,,,39,|300.70001220703125,-1,,,,39,|300.7,-1,,,,39,|3||3||4|3|bigint||"
+        );
     }
 
     #[test]

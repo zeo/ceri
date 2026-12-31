@@ -95,7 +95,9 @@ impl Scope {
 
 #[derive(Clone)]
 pub(super) enum FieldKind {
-    Field(Option<Value>),
+    // a field whose initializer is a literal, or that has none
+    Constant(Value),
+    Field(Value),
     Method(Value),
     Getter(Value),
     Setter(Value),
@@ -104,7 +106,7 @@ pub(super) enum FieldKind {
 
 #[derive(Clone)]
 pub(super) struct FieldDefinition {
-    pub(super) key: String,
+    pub(super) key: Rc<str>,
     pub(super) private: bool,
     pub(super) kind: FieldKind,
 }
@@ -113,7 +115,7 @@ pub(super) struct FieldDefinition {
 // and the static ones it installs on itself
 #[derive(Default)]
 pub(super) struct ClassFields {
-    pub(super) fields: Vec<FieldDefinition>,
+    pub(super) fields: Rc<Vec<FieldDefinition>>,
     pub(super) statics: Vec<FieldDefinition>,
 }
 
@@ -243,17 +245,14 @@ impl Closure {
         self.with_meta_mut(|meta| meta.lexical_this = Some(this));
     }
 
-    pub(super) fn class_fields(&self) -> Vec<FieldDefinition> {
+    pub(super) fn class_fields(&self) -> Option<Rc<Vec<FieldDefinition>>> {
         let ptr = self.meta.get();
         if ptr.is_null() {
-            return Vec::new();
+            return None;
         }
         // safety: non-null meta pointer is valid for self's lifetime
-        unsafe { &*ptr }
-            .class
-            .as_ref()
-            .map(|class| class.fields.clone())
-            .unwrap_or_default()
+        let class = unsafe { &*ptr }.class.as_ref()?;
+        (!class.fields.is_empty()).then(|| class.fields.clone())
     }
 
     pub(super) fn take_statics(&self) -> Vec<FieldDefinition> {
@@ -275,17 +274,18 @@ impl Closure {
             if is_static {
                 class.statics.push(definition);
             } else {
-                class.fields.push(definition);
+                Rc::make_mut(&mut class.fields).push(definition);
             }
         });
     }
 
     pub(super) fn insert_private_method(&self, definition: FieldDefinition) {
         self.with_meta_mut(|meta| {
-            let fields = &mut meta.class.get_or_insert_with(Default::default).fields;
+            let class = meta.class.get_or_insert_with(Default::default);
+            let fields = Rc::make_mut(&mut class.fields);
             let position = fields
                 .iter()
-                .position(|field| matches!(field.kind, FieldKind::Field(_)))
+                .position(|field| matches!(field.kind, FieldKind::Constant(_) | FieldKind::Field(_)))
                 .unwrap_or(fields.len());
             fields.insert(position, definition);
         });
@@ -333,12 +333,12 @@ impl Closure {
             }
             for field in class.fields.iter().chain(class.statics.iter()) {
                 match &field.kind {
-                    FieldKind::Field(Some(value))
+                    FieldKind::Constant(value)
+                    | FieldKind::Field(value)
                     | FieldKind::Method(value)
                     | FieldKind::Getter(value)
                     | FieldKind::Setter(value)
                     | FieldKind::StaticBlock(value) => tracer.trace_value(value),
-                    FieldKind::Field(None) => {}
                 }
             }
         }
@@ -1856,11 +1856,37 @@ impl ScriptRuntime {
         closure: &Rc<Closure>,
         instance: &Value,
     ) -> Result<(), ScriptError> {
-        let fields = closure.class_fields();
-        for field in fields {
-            self.install_field(&field, instance)?;
+        for field in closure.class_fields().iter().flat_map(|fields| fields.iter()) {
+            self.install_field(field, instance)?;
         }
         Ok(())
+    }
+
+    fn private_method(method: &Value) -> Property {
+        Property {
+            slot: Slot::Data(method.clone()),
+            enumerable: false,
+            writable: false,
+            configurable: false,
+        }
+    }
+
+    // gives an instance just made its fields, or says that one of them needs script to run
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    pub(super) fn plain_fields(object: &mut JsObject, fields: &[FieldDefinition]) -> bool {
+        fields.iter().all(|field| {
+            let property = match &field.kind {
+                FieldKind::Constant(value) if field.private => Property::hidden(value.clone()),
+                FieldKind::Constant(value) => Property::data(value.clone()),
+                FieldKind::Method(method) => Self::private_method(method),
+                _ => return false,
+            };
+            object.define_key(&field.key, property);
+            true
+        })
     }
 
     fn install_field(
@@ -1872,12 +1898,13 @@ impl ScriptRuntime {
             return Err(self.type_error("fields need an object"));
         };
         match &field.kind {
-            FieldKind::Field(initializer) => {
-                let value = match initializer {
-                    Some(initializer) => {
+            FieldKind::Constant(_) | FieldKind::Field(_) => {
+                let value = match &field.kind {
+                    FieldKind::Field(initializer) => {
                         self.call_function(initializer.clone(), target.clone(), Vec::new())?
                     }
-                    None => Value::Undefined,
+                    FieldKind::Constant(value) => value.clone(),
+                    _ => unreachable!("only fields come here"),
                 };
                 if field.private {
                     if !object.borrow().extensible {
@@ -1890,9 +1917,9 @@ impl ScriptRuntime {
                     }
                     object
                         .borrow_mut()
-                        .define(field.key.clone(), Property::hidden(value));
-                } else {
-                    self.create_data_property_or_throw(target, field.key.clone(), value)?;
+                        .define_key(&field.key, Property::hidden(value));
+                } else if !object.borrow_mut().add_plain_data(&field.key, &value) {
+                    self.create_data_property_or_throw(target, field.key.to_string(), value)?;
                 }
             }
             FieldKind::Method(method) => {
@@ -1901,15 +1928,9 @@ impl ScriptRuntime {
                         self.type_error("Cannot add private member to non-extensible object")
                     );
                 }
-                object.borrow_mut().define(
-                    field.key.clone(),
-                    Property {
-                        slot: Slot::Data(method.clone()),
-                        enumerable: false,
-                        writable: false,
-                        configurable: false,
-                    },
-                );
+                object
+                    .borrow_mut()
+                    .define_key(&field.key, Self::private_method(method));
             }
             FieldKind::Getter(getter) => {
                 if field.private && !object.borrow().extensible {
@@ -3802,7 +3823,7 @@ impl ScriptRuntime {
                 if (idx == 0 && text.as_bytes()[0] < 0x80) || text.is_ascii_fast() {
                     Some(Value::String(JsStr::new_ascii(&text[idx..idx + 1])))
                 } else {
-                    None
+                    super::strings::unit_at(text, idx)
                 }
             }
             _ => None,
@@ -6973,18 +6994,17 @@ impl ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[inline]
-    pub(super) fn jit_get_global_fast(&self, key: &str) -> Option<(Value, bool)> {
+    pub(super) fn jit_get_global_fast(&self, key: &str) -> Option<Value> {
         if self.active_realm != 0 {
-            return self.frame_global_fast(key).map(|value| (value, false));
+            return self.frame_global_fast(key);
         }
         let global = self.global.borrow();
         if !global.lexicals.is_empty() && global.lexicals.contains(key) {
-            let held = global
+            let value = global
                 .values
-                .get(&super::operations::global_lexical_key(key))?;
-            let value = held.resolve();
-            return (!matches!(value, Value::Uninitialized))
-                .then_some((value, matches!(held, Value::ConstBinding(_))));
+                .get(&super::operations::global_lexical_key(key))?
+                .resolve();
+            return (!matches!(value, Value::Uninitialized)).then_some(value);
         }
         let value = match global.values.get(key) {
             Some(value) => value,
@@ -6996,8 +7016,7 @@ impl ScriptRuntime {
         if matches!(value, Value::Uninitialized) {
             return None;
         }
-        let cacheable = !matches!(value, Value::Binding(_) | Value::ConstBinding(_));
-        Some((value.resolve(), cacheable))
+        Some(value.resolve())
     }
 
     // a plain global of the frame whose code runs, found on its global object or what that
@@ -7080,6 +7099,32 @@ impl ScriptRuntime {
         }
         // safety: nothing here writes to the heap
         unsafe { heap.object_ref(&held.holder) }?.plain_slot(held.index)
+    }
+
+    // writes a plain global of the running frame where it is held, and says whether it could
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    pub(super) fn jit_write_held(
+        &self,
+        heap: &super::heap::Heap,
+        held: &HeldGlobal,
+        value: &Value,
+    ) -> bool {
+        held.epoch == super::object::chain_epoch()
+            && held.version == self.global.version()
+            && held.holder == held.global
+            && self
+                .active_extra_realm()
+                .is_some_and(|realm| realm.global_object == held.global)
+            // safety: no other reference to the object is held here
+            && unsafe { heap.object_mut(&held.holder) }
+                .and_then(|object| object.plain_write_slot(held.index))
+                .is_some_and(|slot| {
+                    *slot = value.clone();
+                    true
+                })
     }
 
     #[cfg(all(
@@ -10182,11 +10227,20 @@ impl ScriptRuntime {
                 let kind = if name == u32::MAX {
                     FieldKind::StaticBlock(initializer)
                 } else if matches!(initializer, Value::Undefined) {
-                    FieldKind::Field(None)
+                    FieldKind::Constant(Value::Undefined)
                 } else {
-                    FieldKind::Field(Some(initializer))
+                    match Self::closure_of(&initializer)
+                        .and_then(|closure| closure.code.returned_literal())
+                    {
+                        Some(value) => FieldKind::Constant(value),
+                        None => FieldKind::Field(initializer),
+                    }
                 };
-                let definition = FieldDefinition { key, private, kind };
+                let definition = FieldDefinition {
+                    key: key.into(),
+                    private,
+                    kind,
+                };
                 closure.add_class_field(is_static, definition);
             }
             Op::RunStaticInit => {
@@ -11163,7 +11217,7 @@ impl ScriptRuntime {
                     _ => FieldKind::Method(function),
                 };
                 let definition = FieldDefinition {
-                    key,
+                    key: key.into(),
                     private: true,
                     kind: field_kind,
                 };
