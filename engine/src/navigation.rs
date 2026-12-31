@@ -25977,6 +25977,125 @@ b</code></pre>
     }
 
     #[test]
+    fn a_frame_opens_dialogs_and_popovers_and_hears_of_its_sizes() {
+        let logs = framed(
+            vec![
+                (
+                    "/",
+                    "",
+                    "",
+                    "<iframe src='/in/one.html' width=300 height=150></iframe>",
+                ),
+                (
+                    "/in/one.html",
+                    "",
+                    "",
+                    "<style>#box { width: 50px; height: 20px }</style><div id=box></div>
+                     <dialog id=modal>m</dialog><div id=pop popover>p</div>
+                     <script>
+                       const log = (...said) => parent.console.log(...said);
+                       new ResizeObserver(([entry]) => log(entry.target.id, entry.contentRect.width,
+                           entry.contentRect.height)).observe(box);
+                       modal.showModal();
+                       log(modal.open, modal.matches(':modal'), modal.getBoundingClientRect().width > 0);
+                       modal.close();
+                       log(modal.open, modal.matches(':modal'), modal.offsetWidth);
+                       pop.showPopover();
+                       log(pop.matches(':popover-open'), pop.offsetWidth > 0);
+                       pop.hidePopover();
+                       log(pop.matches(':popover-open'), pop.offsetWidth);
+                       try { document.createElement('dialog').showModal(); } catch (error) { log(error.name); }
+                     </script>",
+                ),
+            ],
+            "const wait = () => new Promise(done => requestAnimationFrame(() => setTimeout(done)));
+             onload = async () => {
+               await wait(), await wait();
+               frames[0].document.getElementById('box').style.height = '40px';
+               await wait(), await wait();
+               console.log('done');
+             }",
+        );
+        assert_eq!(
+            logs,
+            [
+                "true true true",
+                "false false 0",
+                "true true",
+                "false 0",
+                "InvalidStateError",
+                "box 50 20",
+                "box 50 40",
+                "done",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_frame_hears_that_the_page_gave_it_another_size() {
+        let logs = framed(
+            vec![
+                (
+                    "/",
+                    "",
+                    "",
+                    "<iframe id=f src='/in/one.html' width=400 height=300></iframe>
+                     <iframe src='/in/one.html' width=400 height=300></iframe>",
+                ),
+                (
+                    "/in/one.html",
+                    "",
+                    "",
+                    "<p>one</p><script>
+                       const log = (...said) => parent.console.log(...said);
+                       onresize = function (event) {
+                           log(event.type, this === window, innerWidth, innerHeight);
+                       };
+                       matchMedia('(min-width: 450px)').addEventListener('change',
+                           event => log(event.matches));
+                     </script>",
+                ),
+            ],
+            "const frame = () => new Promise(done => requestAnimationFrame(() => setTimeout(done)));
+             onload = async () => {
+               await frame(), f.width = 500;
+               await frame(), await frame(), f.style.height = '40px';
+               await frame(), console.log('done');
+             }",
+        );
+        assert_eq!(
+            logs,
+            ["resize true 500 300", "true", "resize true 500 40", "done"]
+        );
+    }
+
+    #[test]
+    fn a_select_in_a_frame_starts_with_its_marked_option() {
+        let logs = framed(
+            vec![
+                ("/", "", "", "<iframe id=f src='/in/one.html'></iframe>"),
+                (
+                    "/in/one.html",
+                    "",
+                    "",
+                    "<select id=a><option>a<option selected>b</select>
+                     <select id=b><option disabled>a<option>b<option>c</select>
+                     <select id=c><option selected>a<option selected>b<option>c</select>
+                     <select id=d multiple><option selected>a<option selected>b<option>c</select>
+                     <select id=e size=3><option>a<option>b</select><script>
+                       parent.console.log([a, b, c, d, e].map(list => [...list.selectedOptions]
+                           .map(option => option.text).join('+')).join());
+                       a.selectedIndex = 0;
+                       parent.console.log(a.value, a.selectedOptions.length);
+                     </script>",
+                ),
+            ],
+            "",
+        );
+        assert_eq!(logs, ["b,b,b,a+b,", "a 1"]);
+    }
+
+    #[test]
     fn a_frame_and_its_page_are_each_measured_again_after_a_write_to_either() {
         let logs = framed(
             vec![

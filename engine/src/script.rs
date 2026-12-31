@@ -9736,19 +9736,24 @@ impl ScriptRuntime {
         if let Some(selected) = self.option_selected.get(&node) {
             return *selected;
         }
-        if element.attr("selected").is_some() {
-            return true;
-        }
-        let Some(select_node) = self.document.borrow().select_ancestor(node) else {
-            return false;
+        let marked = element.attr("selected").is_some();
+        let Some(select_node) = document.select_ancestor(node) else {
+            return marked;
         };
         if !self.drops_down(select_node) {
-            return false;
+            return marked;
         }
-        self.options_of(select_node)
-            .into_iter()
-            .find(|candidate| !self.is_option_disabled(*candidate))
-            .is_some_and(|candidate| candidate == node)
+        // of the options marked in a select that shows one, the last is chosen, and the first
+        // that can be where none is
+        let options = self.options_of(select_node);
+        let chosen = |option: &&NodeId| {
+            (self.option_selected.get(*option).copied()).unwrap_or_else(|| {
+                (document.element(**option)).is_some_and(|option| option.attr("selected").is_some())
+            })
+        };
+        (options.iter().rev().find(chosen))
+            .or_else(|| (options.iter()).find(|option| !self.is_option_disabled(**option)))
+            == Some(&node)
     }
 
     fn is_select_multiple(&self, node: NodeId) -> bool {
