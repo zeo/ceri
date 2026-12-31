@@ -148,10 +148,7 @@ impl ResourceProvider for NativeHttpProvider {
         if !(200..300).contains(&response.status()) {
             return Ok(None);
         }
-        Ok(Some(Resource::new(
-            response.mime_type(),
-            response.body().to_vec(),
-        )))
+        Ok(Some(Resource::from(response)))
     }
 
     fn provide_response(

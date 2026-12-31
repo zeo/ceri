@@ -129,17 +129,7 @@ impl ModuleRecord {
     }
 }
 
-pub(super) fn decode_utf8_text(bytes: Vec<u8>) -> String {
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(&bytes[3..]).into_owned();
-    }
-    match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    }
-}
-
-fn module_cache_key(url: &AppUrl, kind: &ast::ImportKind) -> String {
+pub(super) fn module_cache_key(url: &impl std::fmt::Display, kind: &ast::ImportKind) -> String {
     match kind {
         ast::ImportKind::Script => url.to_string(),
         ast::ImportKind::Json => format!("json:{url}"),
@@ -1160,21 +1150,14 @@ impl ScriptRuntime {
         Ok(Value::Undefined)
     }
 
-    fn instantiate_synthetic(
+    pub(super) fn synthetic_module(
         &mut self,
-        graph: &mut ModuleGraph,
         bytes: Vec<u8>,
-        url: AppUrl,
         kind: &ast::ImportKind,
-        key: String,
-    ) -> Result<(), ScriptError> {
+    ) -> Result<BTreeMap<String, Value>, ScriptError> {
         let value = match kind {
-            ast::ImportKind::Json => {
-                let text = String::from_utf8(bytes)
-                    .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
-                self.parse_json(&text)?
-            }
-            ast::ImportKind::Text => Value::String(decode_utf8_text(bytes).into()),
+            ast::ImportKind::Json => self.parse_json(&utf8_text(bytes))?,
+            ast::ImportKind::Text => Value::String(utf8_text(bytes).into()),
             ast::ImportKind::Bytes => {
                 let length = bytes.len();
                 let buffer = Rc::new(RefCell::new(ByteBuffer::from(bytes)));
@@ -1185,8 +1168,18 @@ impl ScriptRuntime {
                 return Err(runtime_error("unexpected synthetic module kind"));
             }
         };
-        let mut locals = BTreeMap::new();
-        locals.insert("default".to_string(), value);
+        Ok(BTreeMap::from([("default".to_string(), value)]))
+    }
+
+    fn instantiate_synthetic(
+        &mut self,
+        graph: &mut ModuleGraph,
+        bytes: Vec<u8>,
+        url: AppUrl,
+        kind: &ast::ImportKind,
+        key: String,
+    ) -> Result<(), ScriptError> {
+        let locals = self.synthetic_module(bytes, kind)?;
         graph.order.push(key.clone());
         graph.records.insert(
             key,
@@ -1369,12 +1362,9 @@ impl ScriptRuntime {
                     module_cache_key(candidate_url.as_ref().unwrap_or(&dependency_url), &kind);
                 if !graph.records.contains_key(&dep) && !self.modules.cache.contains_key(&dep) {
                     if matches!(kind, ast::ImportKind::Script) {
-                        let dependency_source = String::from_utf8(bytes).map_err(|_| {
-                            runtime_error(format!("module {} is not UTF-8", dependency_url.path()))
-                        })?;
                         self.instantiate(
                             graph,
-                            compiler::compile_module_cached(&dependency_source)?,
+                            compiler::compile_module_cached(&utf8_text(bytes))?,
                             dependency_url,
                             dep.clone(),
                             loader,

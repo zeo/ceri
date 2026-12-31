@@ -4,8 +4,8 @@
 
 use super::{
     AppUrl, Browser, DocumentResponse, ExternalReport, ExternalRequest, FramePage, HistoryCommit,
-    LoadedResource, NavigationError, Resource, ResourceProvider, ResourceRequest, ResourceResponse,
-    SocketConnector,
+    LoadedResource, NavigationError, PageText, Resource, ResourceProvider, ResourceRequest,
+    ResourceResponse, SocketConnector,
 };
 use crate::dom::NodeId;
 use crate::host::{EngineHost, InputEvent, InputResult, PointerButton};
@@ -279,7 +279,8 @@ impl Browser {
     // back to be opened there
     pub(super) fn keeps_page(
         &mut self,
-        loaded: &LoadedResource,
+        url: &AppUrl,
+        text: &mut Option<PageText>,
         response: &DocumentResponse,
         referrer: &str,
     ) -> Result<bool, String> {
@@ -289,12 +290,12 @@ impl Browser {
         let Some(around) = embedding.link.parent() else {
             return Ok(false);
         };
-        let page = FramePage {
+        let mut page = FramePage {
             frame_context: response.frame_context,
             origin_policy: response.origin_policy.clone(),
             user_agent: response.user_agent.clone(),
-            url: loaded.url.clone(),
-            html: String::from_utf8_lossy(&loaded.resource.body).into_owned(),
+            url: url.clone(),
+            text: PageText::default(),
             policy: response
                 .policy
                 .clone()
@@ -304,9 +305,10 @@ impl Browser {
         };
         around.admits(&page)?;
         embedding.link.set_frame_context(page.frame_context);
-        if around.origin() != page.url.origin() {
+        if around.origin() != page.url.origin() || text.is_none() {
             return Ok(true);
         }
+        page.text = text.take().unwrap_or_default();
         embedding.returned = Some((page, referrer.to_string()));
         Ok(false)
     }
@@ -416,6 +418,7 @@ impl Browser {
             .map(|_| super::OverlayScrollbars::new());
         child.fonts = Rc::new(self.fonts.without_web_faces());
         let url = page.url.clone();
+        let html = page.text.html.clone();
         let answer = DocumentResponse {
             frame_context: page.frame_context,
             origin_policy: page.origin_policy,
@@ -423,6 +426,7 @@ impl Browser {
             policy: page.policy,
             frame_options: page.frame_options,
             referrer_policy: page.referrer_policy,
+            text: Some(page.text),
             ..DocumentResponse::default()
         };
         child.embedding = Some(Embedding {
@@ -431,7 +435,7 @@ impl Browser {
             site,
             allow,
             first: Some((
-                LoadedResource::new(page.url, Resource::new("text/html", page.html)),
+                LoadedResource::new(page.url, Resource::new("text/html", html)),
                 answer,
             )),
             returned: None,

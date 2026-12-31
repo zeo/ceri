@@ -1245,6 +1245,63 @@ impl<'a> XmlView<'a> {
         }
     }
 
+    // the nodes under one as markup that shows their source, each on lines of its own
+    fn write_tree(&self, root: NodeId, output: &mut String) {
+        enum Step {
+            Open(NodeId),
+            Close(String),
+        }
+        let mut steps = vec![Step::Open(root)];
+        while let Some(step) = steps.pop() {
+            let node = match step {
+                Step::Open(node) => node,
+                Step::Close(name) => {
+                    output.push_str("</div>");
+                    escape(output, &format!("</{name}>"), false);
+                    output.push_str("</details>");
+                    continue;
+                }
+            };
+            let children = self.document.children(node);
+            let line = match self.document.kind(node) {
+                Some(NodeKind::Document) => {
+                    steps.extend(children.iter().rev().map(|&child| Step::Open(child)));
+                    continue;
+                }
+                Some(NodeKind::Element(element)) => {
+                    let name = match self.prefix(node) {
+                        Some(prefix) => format!("{prefix}:{}", element.name),
+                        None => element.name.clone(),
+                    };
+                    let mut start = format!("<{name}");
+                    for (key, value) in element.attrs.iter() {
+                        start.push_str(&format!(" {key}=\""));
+                        escape(&mut start, value, true);
+                        start.push('"');
+                    }
+                    if children.iter().any(|&child| !self.document.is_text(child)) {
+                        output.push_str("<details open><summary>");
+                        escape(output, &format!("{start}>"), false);
+                        output.push_str("</summary><div>");
+                        steps.push(Step::Close(name));
+                        steps.extend(children.iter().rev().map(|&child| Step::Open(child)));
+                        continue;
+                    }
+                    match children.is_empty() {
+                        true => format!("{start}/>"),
+                        false => format!("{start}>{}</{name}>", self.serialize_children(node)),
+                    }
+                }
+                Some(NodeKind::Text(text)) if text.trim().is_empty() => continue,
+                Some(_) => self.serialize(node),
+                None => continue,
+            };
+            output.push_str("<div>");
+            escape(output, &line, false);
+            output.push_str("</div>");
+        }
+    }
+
     fn write_start(
         &self,
         node: NodeId,
@@ -1311,6 +1368,55 @@ impl<'a> XmlView<'a> {
         }
         name
     }
+}
+
+// an XML document a page or a frame was sent, as the markup that shows it, and whether that is
+// the document's own: XHTML and drawings are, while of any other the tree is shown
+pub(crate) fn shown_xml(source: &str, mime: &str) -> (String, bool) {
+    let mut document = Document::new();
+    let Some(parsed) = parse(&mut document, source, mime) else {
+        return (source.to_string(), true);
+    };
+    if parsed.malformed && mime == "application/xhtml+xml" {
+        return (source.to_string(), true);
+    }
+    let nodes = parsed.nodes.into_iter().collect();
+    let documents = HashMap::from_iter([(parsed.root, parsed.facts)]);
+    let view = XmlView {
+        document: &document,
+        nodes: &nodes,
+        documents: &documents,
+    };
+    let top = (document.children(parsed.root).iter())
+        .find(|&&node| document.element(node).is_some())
+        .and_then(|&node| view.namespace(node))
+        .filter(|_| !parsed.malformed);
+    if top == Some(XHTML) {
+        let own = document.inner_html(parsed.root);
+        return (format!("<!DOCTYPE html>{own}"), true);
+    }
+    if top == Some(Namespace::Svg.uri()) {
+        let own = document.inner_html(parsed.root);
+        let style = "<style>html, body { margin: 0; height: 100% } body > svg { display: block } \
+                     body > svg:not([height]) { height: 100% }</style>";
+        return (format!("<!DOCTYPE html>{style}{own}"), true);
+    }
+    let note = match parsed.malformed {
+        true => "This XML file is malformed. What could be read of it is shown below.",
+        false => {
+            "This XML file does not appear to have any style information associated with it. The \
+             document tree is shown below."
+        }
+    };
+    let mut shown = format!(
+        "<!DOCTYPE html><meta name=\"color-scheme\" content=\"light dark\"><style>body {{ margin: 0 \
+         }} header {{ margin: 10px; padding-bottom: 5px; border-bottom: 2px solid }} main {{ \
+         margin: 1em 20px; font: 13px monospace; white-space: pre-wrap; overflow-wrap: break-word \
+         }} details > div {{ margin-left: 2em }}</style><header>{note}</header><main>"
+    );
+    view.write_tree(parsed.root, &mut shown);
+    shown.push_str("</main>");
+    (shown, false)
 }
 
 fn write_prolog(facts: &XmlDocument, output: &mut String) {

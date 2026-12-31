@@ -4464,14 +4464,15 @@ impl ScriptRuntime {
                 Value::String(self.location.borrow().to_string().into())
             }
             ("characterSet" | "charset" | "inputEncoding", Access::Get) => {
-                Value::String("UTF-8".into())
+                Value::String(self.document.borrow().encoding(node).name().into())
             }
-            ("contentType", Access::Get) => Value::String(
-                self.xml_documents
-                    .get(&node)
-                    .map_or("text/html", |facts| facts.mime.as_str())
-                    .into(),
-            ),
+            ("contentType", Access::Get) => Value::String(match self.xml_documents.get(&node) {
+                Some(facts) => facts.mime.as_str().into(),
+                None => {
+                    let document = self.document.borrow();
+                    document.content_type(node).unwrap_or("text/html").into()
+                }
+            }),
             ("compatMode", Access::Get) => Value::String("CSS1Compat".into()),
             ("implementation", Access::Get) => self.dom_implementation_object(),
             ("referrer", Access::Get) => Value::String(self.referrer_text(node).into()),

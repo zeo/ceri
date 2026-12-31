@@ -402,6 +402,10 @@ pub(crate) struct ElementLoad {
     referral: Referral,
     // whether drawing the page waits for it
     blocking: bool,
+    // the encoding of the page, or of the sheet, that asks for it
+    encoding: Encoding,
+    // the encoding a script element says its script is in
+    charset: Option<Encoding>,
 }
 
 impl ElementLoad {
@@ -420,7 +424,36 @@ impl ElementLoad {
                 .to_string(),
             referral: (None, asked_policy(document, node)),
             blocking: holds_up_drawing(document, node),
+            charset: (document.element(node))
+                .filter(|element| element.name == "script")
+                .and_then(|element| Encoding::for_label(element.attr("charset")?)),
+            ..Self::in_page(document, node)
         }
+    }
+
+    // what an inline sheet hands on to the sheets it imports
+    pub(crate) fn in_page(document: &Document, node: NodeId) -> Self {
+        Self {
+            encoding: document.encoding(document.document_of(node)),
+            ..Self::default()
+        }
+    }
+
+    // the load of what a sheet that is in an encoding asks for
+    pub(crate) fn within(&self, encoding: Encoding) -> Self {
+        Self {
+            encoding,
+            ..Self::default()
+        }
+    }
+
+    // the encoding of what asks
+    pub(crate) fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    pub(crate) fn script_charset(&self) -> Encoding {
+        self.charset.unwrap_or(self.encoding)
     }
 
     pub(crate) fn blocking(&self) -> bool {

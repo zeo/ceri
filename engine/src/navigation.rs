@@ -1,6 +1,7 @@
 use crate::csp::{Directive, Initiator, Policies};
 use crate::css::{ColorScheme, FontFaceSource, Shared, StyleState, Stylesheet};
 use crate::dom::{AccessibilityNode, Boundary, Document, NodeId, ScriptSource, StylesheetSource};
+use crate::encoding::{Encoding, utf8_text};
 use crate::font::FontSet;
 use crate::host::InputEvent;
 use crate::image::{Image, Natural};
@@ -38,6 +39,10 @@ pub(crate) use logins::{FormPress, LoginStamp};
 pub(crate) use names::KnownNames;
 mod menu;
 pub(crate) mod observe;
+mod shown;
+use shown::is_shown;
+pub use shown::source_text;
+pub(crate) use shown::{PageText, page_encoding, page_text};
 mod opened;
 pub use opened::{WindowLine, WindowRequest};
 
@@ -80,14 +85,24 @@ pub const FILES_ORIGIN: &str = "https://files.ceri.invalid";
 // what a page opened from disk has for an origin
 const LOCAL_ORIGIN: &str = "file://";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct AppUrl {
     files: bool,
+    // the encoding of the page this is the base address of, for the queries it writes
+    encoding: Encoding,
     custom_origin: Option<String>,
     path: String,
     query: Option<String>,
     fragment: Option<String>,
 }
+
+impl PartialEq for AppUrl {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_resource(other) && self.same_fragment(other)
+    }
+}
+
+impl Eq for AppUrl {}
 
 impl AppUrl {
     pub fn parse(input: &str) -> Result<Self, NavigationError> {
@@ -122,6 +137,7 @@ impl AppUrl {
 
         Ok(Self {
             files,
+            encoding: Encoding::Utf8,
             custom_origin: None,
             path: decode_path(raw_path, files)?,
             query,
@@ -136,6 +152,7 @@ impl AppUrl {
         let (query, fragment) = url.into_query_fragment();
         Self {
             files: false,
+            encoding: Encoding::Utf8,
             custom_origin: Some(origin),
             path,
             query,
@@ -206,6 +223,7 @@ impl AppUrl {
         let (query, fragment) = parsed.into_query_fragment();
         Ok(Self {
             files: false,
+            encoding: Encoding::Utf8,
             custom_origin: Some(LOCAL_ORIGIN.to_string()),
             path,
             query,
@@ -342,6 +360,7 @@ impl AppUrl {
     ) -> Self {
         Self {
             files: self.files,
+            encoding: self.encoding,
             custom_origin: self.custom_origin.clone(),
             path: self.path.clone(),
             query: Some(query.into()).filter(|s| !s.is_empty()),
@@ -362,7 +381,18 @@ impl AppUrl {
         }
     }
 
+    pub(crate) fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    // the same address as the base of a page in an encoding
+    pub(crate) fn written_in(mut self, encoding: Encoding) -> Self {
+        self.encoding = encoding;
+        self
+    }
+
     pub fn resolve(&self, reference: &str) -> Result<Self, NavigationError> {
+        let reference = &*crate::encoding::encode_query(reference, self.encoding);
         if self.custom_origin.is_some() {
             let trimmed = reference.trim();
             let local = self.is_local();
@@ -422,6 +452,7 @@ impl AppUrl {
         };
         Ok(Self {
             files: self.files,
+            encoding: Encoding::Utf8,
             custom_origin: None,
             path: resolve_reference_path(&path, self.files)?,
             query: if raw_path.is_empty() && query.is_none() {
@@ -492,18 +523,54 @@ fn host_of(origin: &'static str) -> &'static str {
 pub struct Resource {
     mime_type: String,
     body: Vec<u8>,
+    charset: Option<Encoding>,
+}
+
+impl From<ResourceResponse> for Resource {
+    fn from(mut response: ResourceResponse) -> Self {
+        response.take_resource()
+    }
 }
 
 impl Resource {
     pub fn new(mime_type: impl Into<String>, body: impl Into<Vec<u8>>) -> Self {
+        let mime_type = mime_type.into();
         Self {
-            mime_type: mime_type.into(),
+            charset: Encoding::of_type(&mime_type),
+            mime_type,
             body: body.into(),
         }
     }
 
+    // what a data: address holds
+    pub(crate) fn held_in(address: &str) -> Option<Self> {
+        let (mime_type, body) = crate::image::decode_data_url(address)?;
+        let mut resource = Self::new(mime_type, body);
+        resource.charset = Encoding::of_type(address.split(',').next().unwrap_or_default());
+        Some(resource)
+    }
+
     pub fn mime_type(&self) -> &str {
         &self.mime_type
+    }
+
+    // the encoding its server says it is in
+    pub(crate) fn charset(&self) -> Option<Encoding> {
+        self.charset
+    }
+
+    // the text of a style sheet and the encoding it is in: the one it is served in, that it
+    // names itself, or that of what asks for it
+    pub(crate) fn sheet_text(&self, fallback: Encoding) -> (String, Encoding) {
+        self.charset
+            .or_else(|| crate::encoding::sheet_encoding(&self.body))
+            .unwrap_or(fallback)
+            .decode(&self.body)
+    }
+
+    // the text of a script, in the encoding it is served in or the one it is asked for in
+    pub(crate) fn script_text(&self, fallback: Encoding) -> String {
+        self.charset.unwrap_or(fallback).decode(&self.body).0
     }
 
     pub fn body(&self) -> &[u8] {
@@ -552,9 +619,13 @@ impl ResourceResponse {
     }
 
     pub(crate) fn from_resource(resource: Resource) -> Self {
-        let headers = match resource.mime_type.as_str() {
-            "" => BTreeMap::new(),
-            named => BTreeMap::from([("content-type".to_string(), named.to_string())]),
+        let headers = match (resource.mime_type.as_str(), resource.charset) {
+            ("", _) => BTreeMap::new(),
+            (named, Some(charset)) if !named.contains(';') => BTreeMap::from([(
+                "content-type".to_string(),
+                format!("{named}; charset={}", charset.name()),
+            )]),
+            (named, _) => BTreeMap::from([("content-type".to_string(), named.to_string())]),
         };
         Self {
             status: 200,
@@ -565,6 +636,18 @@ impl ResourceResponse {
             headers,
             body: resource.body,
         }
+    }
+
+    // what the answer holds, with what its headers say of how to read it
+    fn take_resource(&mut self) -> Resource {
+        let named = self.headers.get("content-type");
+        let charset = named.and_then(|named| Encoding::of_type(named));
+        let mut resource = Resource::new(
+            std::mem::take(&mut self.mime_type),
+            std::mem::take(&mut self.body),
+        );
+        resource.charset = charset.or(resource.charset);
+        resource
     }
 
     // request metadata stays separate from headers controlled by the server
@@ -1791,7 +1874,6 @@ pub enum NavigationError {
     Clipboard(String),
     Storage(String),
     UnsupportedMimeType { path: String, mime_type: String },
-    InvalidUtf8(String),
     Script(String),
     Stylesheet(String),
     NoPage,
@@ -1867,7 +1949,6 @@ impl fmt::Display for NavigationError {
                     "unsupported resource type for {path}: {mime_type}"
                 )
             }
-            Self::InvalidUtf8(path) => write!(formatter, "resource is not UTF-8: {path}"),
             Self::Script(detail) => write!(formatter, "script execution failed: {detail}"),
             Self::Stylesheet(detail) => write!(formatter, "stylesheet parsing failed: {detail}"),
             Self::NoPage => formatter.write_str("the browser has no loaded page"),
@@ -1904,6 +1985,8 @@ struct DocumentResponse {
     frame_context: u64,
     origin_policy: ResponsePolicy,
     head: Option<Referring>,
+    // the text of a page that was read before it came here
+    text: Option<PageText>,
     user_agent: Option<Arc<str>>,
     status: u16,
     policy: Option<String>,
@@ -1922,6 +2005,7 @@ impl Default for DocumentResponse {
         Self {
             frame_context: 0,
             head: None,
+            text: None,
             user_agent: None,
             status: 200,
             policy: None,
@@ -1997,7 +2081,7 @@ pub(crate) struct FramePage {
     pub(crate) origin_policy: ResponsePolicy,
     pub(crate) user_agent: Option<Arc<str>>,
     pub(crate) url: AppUrl,
-    pub(crate) html: String,
+    pub(crate) text: PageText,
     pub(crate) policy: Option<String>,
     pub(crate) frame_options: Option<String>,
     pub(crate) referrer_policy: Option<String>,
@@ -2009,6 +2093,8 @@ pub(crate) fn load_frame_page(
     provider: Option<&dyn ResourceProvider>,
     web_mode: bool,
     request: &ResourceRequest,
+    // of an address, the encoding a page there is taken to be in that does not say
+    fallback: &dyn Fn(&AppUrl) -> Encoding,
 ) -> Result<FramePage, NavigationError> {
     let sent = crate::netlog::send();
     let started = std::time::Instant::now();
@@ -2032,21 +2118,20 @@ pub(crate) fn load_frame_page(
         Ok(reply)
     });
     let LoadedResource { url, resource, .. } = loaded?;
-    if !is_html(&resource) {
-        return Err(NavigationError::ResourceProvider(format!(
-            "unsupported frame resource: {}",
-            resource.mime_type
-        )));
+    if matches!(served.status, 204 | 205) {
+        return Err(NavigationError::EmptyResponse);
     }
-    let html = String::from_utf8(resource.body).map_err(|error| {
-        NavigationError::ResourceProvider(format!("HTML resource is not UTF-8: {error}"))
+    let mime_type = resource.mime_type.clone();
+    let fallback = fallback(&url);
+    let text = page_text(resource, &url, fallback).ok_or_else(|| {
+        NavigationError::ResourceProvider(format!("unsupported frame resource: {mime_type}"))
     })?;
     Ok(FramePage {
         frame_context: served.frame_context,
         origin_policy: served.origin_policy,
         user_agent: served.user_agent,
         url,
-        html,
+        text,
         policy: served.policy,
         frame_options: served.frame_options,
         referrer_policy: served.referrer_policy,
@@ -2120,14 +2205,11 @@ fn load_provider_document_at(
         }
         return Ok(loaded);
     }
-    let resource = Resource::new(
-        std::mem::take(&mut response.mime_type),
-        std::mem::take(&mut response.body),
-    );
+    let resource = response.take_resource();
     let own_page = served.is_some()
         && request.url().is_web()
         && !resource.body.is_empty()
-        && is_html(&resource);
+        && is_shown(&resource);
     if !(200..300).contains(&response.status()) && !own_page {
         return Err(NavigationError::HttpStatus {
             path: request.url().path().to_string(),
@@ -4330,7 +4412,13 @@ impl Browser {
         if bytes.len() > 64 * 1024 {
             return None;
         }
-        let mut document = Document::parse_head(std::str::from_utf8(bytes).ok()?)?;
+        let served = headers
+            .get("content-type")
+            .and_then(|it| Encoding::of_type(it));
+        let (source, encoding) =
+            page_encoding(bytes, served, self.assumed_encoding(url, bytes)).decode(bytes);
+        let mut document = Document::parse_head(&source)?;
+        document.set_source(document.root(), encoding, None);
         let header = headers.get("content-security-policy").map(String::as_str);
         document.set_content_security_policy(self.document_policies(url, &document, header));
         let base = document_base(url, &document, document.root());
@@ -4356,6 +4444,15 @@ impl Browser {
             );
         }
         Some(provider)
+    }
+
+    // the encoding a page is taken to be in that does not say; what an app holds and an
+    // extension is made of is utf-8
+    fn assumed_encoding(&self, url: &AppUrl, bytes: &[u8]) -> Encoding {
+        match url.is_web() || url.is_local() && std::str::from_utf8(bytes).is_err() {
+            true => Encoding::of_locale(self.locale.as_deref().unwrap_or("en-US")),
+            false => Encoding::Utf8,
+        }
     }
 
     fn navigate_request(
@@ -4480,7 +4577,18 @@ impl Browser {
         if loaded.url.origin() != requested_url.origin() {
             commit.state_mut().redirect_referrer(&loaded.url);
         }
-        match self.keeps_page(&loaded, &response, commit.state_mut().referrer()) {
+        let LoadedResource { url, resource, .. } = loaded;
+        let mime_type = resource.mime_type.clone();
+        let size = match &response.text {
+            Some(text) => text.html.len(),
+            None => resource.body.len(),
+        };
+        let mut text = response.text.take().or_else(|| {
+            let fallback = self.assumed_encoding(&url, &resource.body);
+            page_text(resource, &url, fallback)
+        });
+        let referrer = commit.state_mut().referrer().to_string();
+        match self.keeps_page(&url, &mut text, &response, &referrer) {
             Ok(true) => {}
             Ok(false) => {
                 if let Some(embedding) = &mut self.embedding
@@ -4494,33 +4602,29 @@ impl Browser {
                 if let Some(watch) = &mut observation {
                     watch.fail("net::ERR_BLOCKED_BY_RESPONSE");
                 }
-                self.install_error_page(&loaded.url, 403, &refused);
-                self.commit_new_document(loaded.url, commit);
+                self.install_error_page(&url, 403, &refused);
+                self.commit_new_document(url, commit);
                 return Ok(NavigationStatus::ErrorPage { status: 403 });
             }
         }
-        let LoadedResource { url, resource, .. } = loaded;
-        if !is_html(&resource) {
+        let Some(text) = text else {
             self.install_error_page(
                 &url,
                 415,
-                &format!("unsupported top-level resource: {}", resource.mime_type),
+                &format!("unsupported top-level resource: {mime_type}"),
             );
             self.commit_new_document(url, commit);
             return Ok(NavigationStatus::ErrorPage { status: 415 });
-        }
-
-        let size = resource.body.len();
-        let source = match String::from_utf8(resource.body) {
-            Ok(source) => source,
-            Err(error) => {
-                self.install_error_page(&url, 500, &format!("HTML resource is not UTF-8: {error}"));
-                self.commit_new_document(url, commit);
-                return Ok(NavigationStatus::ErrorPage { status: 500 });
-            }
         };
+        if text.made {
+            response.policy = None;
+        }
+        let source = text.html;
         let document = match Document::parse(&source) {
-            Ok(document) => Rc::new(RefCell::new(document)),
+            Ok(mut document) => {
+                document.set_source(document.root(), text.encoding, text.content_type);
+                Rc::new(RefCell::new(document))
+            }
             Err(error) => {
                 self.install_error_page(&url, 500, &error.to_string());
                 self.commit_new_document(url, commit);
@@ -8927,32 +9031,27 @@ impl Browser {
             ScriptSource::Inline(source) => runtime
                 .execute_reporting_at(source, Some(ScriptBase::Address(Rc::new(base.clone())))),
             ScriptSource::External(reference) => {
-                let (label, resource, script_base) = if let Some((mime_type, body)) =
-                    crate::image::decode_data_url(reference.trim())
-                {
-                    asks.admit(base, &body).map_err(NavigationError::Refused)?;
-                    (
-                        "data:".to_string(),
-                        Resource::new(mime_type, body),
-                        ScriptBase::Opaque,
-                    )
-                } else {
-                    let url = base.resolve(reference)?;
-                    let (response, resource, opaque) = load(&url, &asks)?;
-                    (
-                        url.path().to_string(),
-                        resource,
-                        ScriptBase::external(response, opaque),
-                    )
-                };
+                let (label, resource, script_base) =
+                    if let Some(resource) = Resource::held_in(reference.trim()) {
+                        asks.admit(base, &resource.body)
+                            .map_err(NavigationError::Refused)?;
+                        ("data:".to_string(), resource, ScriptBase::Opaque)
+                    } else {
+                        let url = base.resolve(reference)?;
+                        let (response, resource, opaque) = load(&url, &asks)?;
+                        (
+                            url.path().to_string(),
+                            resource,
+                            ScriptBase::external(response, opaque),
+                        )
+                    };
                 if !is_javascript(&resource) {
                     return Err(NavigationError::UnsupportedMimeType {
                         path: label,
                         mime_type: resource.mime_type,
                     });
                 }
-                let source = String::from_utf8(resource.body)
-                    .map_err(|_| NavigationError::InvalidUtf8(label))?;
+                let source = resource.script_text(asks.script_charset());
                 runtime.execute_reporting_at(&source, Some(script_base))
             }
             ScriptSource::ImportMap(source) => {
@@ -8981,8 +9080,7 @@ impl Browser {
                         mime_type: resource.mime_type,
                     });
                 }
-                let source = String::from_utf8(resource.body)
-                    .map_err(|_| NavigationError::InvalidUtf8(loaded_url.path().to_string()))?;
+                let source = utf8_text(resource.body);
                 runtime.run_page_module(&source, loaded_url, key, module_loader, pending)
             }
         };
@@ -9341,9 +9439,7 @@ impl ModuleLoader<'_> {
         let loaded = self.load(&client.0, reference, &ImportKind::Script, asks);
         self.failed |= loaded.is_err();
         let (url, bytes) = loaded?;
-        let source = String::from_utf8(bytes)
-            .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
-        Ok((url, source))
+        Ok((url, utf8_text(bytes)))
     }
 
     fn load(
@@ -9459,12 +9555,14 @@ fn recorded(
     }
 }
 
+// a type without its parameters
+fn mime_essence(mime_type: &str) -> String {
+    let essence = mime_type.split(';').next().unwrap_or_default();
+    essence.trim().to_ascii_lowercase()
+}
+
 fn is_html(resource: &Resource) -> bool {
-    resource
-        .mime_type
-        .split(';')
-        .next()
-        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+    mime_essence(&resource.mime_type) == "text/html"
 }
 
 pub(crate) enum SheetLoader<'a> {
@@ -9509,7 +9607,7 @@ impl SheetLoader<'_> {
         &self,
         url: &AppUrl,
         asks: &ElementLoad,
-    ) -> Result<(AppUrl, String), NavigationError> {
+    ) -> Result<(AppUrl, String, Encoding), NavigationError> {
         let (url, resource) = self.fetch(url, asks)?;
         if !is_css(&resource) {
             return Err(NavigationError::UnsupportedMimeType {
@@ -9517,15 +9615,14 @@ impl SheetLoader<'_> {
                 mime_type: resource.mime_type,
             });
         }
-        let text = String::from_utf8(resource.body)
-            .map_err(|_| NavigationError::InvalidUtf8(url.path().to_string()))?;
+        let (text, encoding) = resource.sheet_text(asks.encoding());
         // each imported sheet has its own base, including after a redirect
         let text = crate::css::absolutize_urls(&text, &|reference| {
             url.resolve(reference)
                 .ok()
                 .map(|absolute| absolute.to_string())
         });
-        Ok((url, text))
+        Ok((url, text, encoding))
     }
 }
 
@@ -9630,7 +9727,7 @@ fn sheet_entries(document: &Document) -> impl Iterator<Item = (NodeId, SheetSour
         let scoped = document.shadow_host(root).is_some().then_some(root);
         let asks = match source {
             StylesheetSource::External(_) => ElementLoad::of(document, node),
-            _ => ElementLoad::default(),
+            _ => ElementLoad::in_page(document, node),
         };
         (
             node,
@@ -9727,8 +9824,9 @@ fn sealed_sheet(mut text: String) -> String {
 // the address a page's relative references resolve against: the first base element's href, or
 // the page's own
 pub(crate) fn document_base(url: &AppUrl, document: &Document, root: NodeId) -> AppUrl {
+    let encoding = document.encoding(root);
     if !document.has_base_element() {
-        return url.clone();
+        return url.clone().written_in(encoding);
     }
     document
         .descendants(root)
@@ -9739,6 +9837,7 @@ pub(crate) fn document_base(url: &AppUrl, document: &Document, root: NodeId) -> 
             url.resolve(element.attr("href")?).ok()
         })
         .unwrap_or_else(|| url.clone())
+        .written_in(encoding)
 }
 
 // one style element's or stylesheet link's text with its imports spliced in, or none when the
@@ -9786,15 +9885,22 @@ fn begin_sheet(
             if !policies.permits(policies.inline(Directive::StyleElem, source, element)) {
                 return Ok(None);
             }
-            SheetImports::parse(source.clone(), base, 0, &[], policies)
+            SheetImports::parse(
+                source.clone(),
+                base,
+                asks.within(asks.encoding()),
+                0,
+                &[],
+                policies,
+            )
         }
         StylesheetSource::External(reference) => {
             let url = base.resolve(reference)?;
             if !policies.permits(policies.url(Directive::StyleElem, &url.to_string(), element)) {
                 return Ok(None);
             }
-            let (url, text) = load.external(&url, asks)?;
-            SheetImports::parse(text, &url, 0, &[&url], policies)
+            let (url, text, encoding) = load.external(&url, asks)?;
+            SheetImports::parse(text, &url, asks.within(encoding), 0, &[&url], policies)
         }
     };
     Ok(Some(text))
@@ -9911,6 +10017,7 @@ fn origin_storage_key(origin: &str) -> String {
 #[derive(Default)]
 struct SheetImports {
     url: Option<AppUrl>,
+    asks: ElementLoad,
     statements: String,
     pending: Vec<(crate::css::StyleImport, AppUrl)>,
     children: Vec<(crate::css::StyleImport, SheetImports)>,
@@ -9929,6 +10036,7 @@ impl SheetImports {
     fn parse(
         text: String,
         base: &AppUrl,
+        asks: ElementLoad,
         depth: usize,
         ancestors: &[&AppUrl],
         policies: &Policies,
@@ -9960,6 +10068,7 @@ impl SheetImports {
         }
         Self {
             url: ancestors.last().map(|url| (*url).clone()),
+            asks,
             statements,
             pending,
             rest,
@@ -9975,9 +10084,10 @@ impl SheetImports {
             ..
         } = load
         {
-            let asks = client
-                .map(|client| ElementLoad::default().requested_by(client))
-                .unwrap_or_default();
+            let asks = match client {
+                Some(client) => self.asks.clone().requested_by(client),
+                None => self.asks.clone(),
+            };
             for (_, url) in &self.pending {
                 if url.is_web() {
                     requests.extend(read_element_ahead(
@@ -10008,7 +10118,7 @@ impl SheetImports {
         chain.extend(self.url.as_ref());
         let before = requests.len();
         for (import, url) in self.pending.drain(..) {
-            let Ok((url, body)) = load.external(&url, &ElementLoad::default()) else {
+            let Ok((url, body, encoding)) = load.external(&url, &self.asks) else {
                 continue;
             };
             if Self::circular(&chain, &url) {
@@ -10016,7 +10126,8 @@ impl SheetImports {
             }
             let mut parents = chain.clone();
             parents.push(&url);
-            let child = Self::parse(body, &url, depth + 1, &parents, policies);
+            let asks = self.asks.within(encoding);
+            let child = Self::parse(body, &url, asks, depth + 1, &parents, policies);
             child.start(load, requests);
             self.children.push((import, child));
         }
@@ -10300,11 +10411,7 @@ pub(crate) fn refresh_stylesheet(
 }
 
 pub(crate) fn is_css(resource: &Resource) -> bool {
-    resource
-        .mime_type
-        .split(';')
-        .next()
-        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/css"))
+    mime_essence(&resource.mime_type) == "text/css"
 }
 
 pub(crate) fn is_javascript(resource: &Resource) -> bool {
@@ -35433,35 +35540,35 @@ c</pre>
         impl ResourceProvider for CountingProvider {
             fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
                 match url.path() {
-                    "/" | "/index.html" => Ok(Some(Resource {
-                        mime_type: "text/html".into(),
-                        body: br#"<!doctype html><script type="module" src="/entry.js"></script>"#
+                    "/" | "/index.html" => Ok(Some(Resource::new(
+                        "text/html",
+                        br#"<!doctype html><script type="module" src="/entry.js"></script>"#
                             .to_vec(),
-                    })),
-                    "/entry.js" => Ok(Some(Resource {
-                        mime_type: "text/javascript".into(),
-                        body: br#"
+                    ))),
+                    "/entry.js" => Ok(Some(Resource::new(
+                        "text/javascript",
+                        br#"
                             import { a } from '/a.js';
                             import { b } from '/b.js';
                             window.__mods = [a, b];
                             import('/shared.js').then((m) => { window.__dyn = m.n; });
                         "#
                         .to_vec(),
-                    })),
-                    "/a.js" => Ok(Some(Resource {
-                        mime_type: "text/javascript".into(),
-                        body: b"import { n } from '/shared.js'; export const a = n + 1;".to_vec(),
-                    })),
-                    "/b.js" => Ok(Some(Resource {
-                        mime_type: "text/javascript".into(),
-                        body: b"import { n } from '/shared.js'; export const b = n + 2;".to_vec(),
-                    })),
+                    ))),
+                    "/a.js" => Ok(Some(Resource::new(
+                        "text/javascript",
+                        b"import { n } from '/shared.js'; export const a = n + 1;".to_vec(),
+                    ))),
+                    "/b.js" => Ok(Some(Resource::new(
+                        "text/javascript",
+                        b"import { n } from '/shared.js'; export const b = n + 2;".to_vec(),
+                    ))),
                     "/shared.js" => {
                         self.0.fetch_add(1, Ordering::Relaxed);
-                        Ok(Some(Resource {
-                            mime_type: "text/javascript".into(),
-                            body: b"export const n = 40;".to_vec(),
-                        }))
+                        Ok(Some(Resource::new(
+                            "text/javascript",
+                            b"export const n = 40;".to_vec(),
+                        )))
                     }
                     _ => Ok(None),
                 }
@@ -35491,10 +35598,10 @@ c</pre>
         impl ResourceProvider for PdfSite {
             fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
                 match url.path() {
-                    "/" => Ok(Some(Resource {
-                        mime_type: "text/html".into(),
-                        body: b"<!doctype html><html><body><h1>Wave 7 PDF</h1><p>Page body</p></body></html>".to_vec(),
-                    })),
+                    "/" => Ok(Some(Resource::new(
+                        "text/html",
+                        b"<!doctype html><html><body><h1>Wave 7 PDF</h1><p>Page body</p></body></html>".to_vec(),
+                    ))),
                     _ => Ok(None),
                 }
             }

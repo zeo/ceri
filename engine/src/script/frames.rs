@@ -765,7 +765,10 @@ impl ScriptRuntime {
                 origin_policy: Default::default(),
                 user_agent: None,
                 url: url.clone(),
-                html: std::str::from_utf8(resource.body()).ok()?.into(),
+                text: crate::navigation::PageText {
+                    html: crate::encoding::utf8_text(resource.into_parts().1),
+                    ..Default::default()
+                },
                 policy: None,
                 frame_options: None,
                 referrer_policy: None,
@@ -774,6 +777,14 @@ impl ScriptRuntime {
             return Some(page);
         }
         let resources = self.resources.clone().unwrap_or_default();
+        let around = {
+            let document = self.document.borrow();
+            document.encoding(document.document_of(owner))
+        };
+        let fallback = |url: &AppUrl| match url.origin() == parent.origin() {
+            true => around,
+            false => Encoding::of_locale(&self.locale),
+        };
         let loaded = crate::navigation::load_frame_page(
             &resources,
             self.resource_provider.clone().as_deref(),
@@ -782,6 +793,7 @@ impl ScriptRuntime {
                 .clone()
                 .framed_by(link.origins())
                 .with_frame_context(link.frame_context()),
+            &fallback,
         );
         let page = match loaded {
             Ok(page) => page,
@@ -963,7 +975,7 @@ impl ScriptRuntime {
         &mut self,
         owner: NodeId,
         source: FrameSource,
-        page: Option<FramePage>,
+        mut page: Option<FramePage>,
         load_pending: bool,
         observation: Option<Box<Observer>>,
     ) -> Result<(), ScriptError> {
@@ -1029,10 +1041,28 @@ impl ScriptRuntime {
         let document = if source.opaque {
             None
         } else {
-            let root = self.document.borrow_mut().parse_document(match &page {
-                Some(page) => &page.html,
-                None => source.srcdoc.as_deref().unwrap_or_default(),
-            });
+            let mut document = self.document.borrow_mut();
+            let root = match &mut page {
+                Some(page) => {
+                    let text = std::mem::take(&mut page.text);
+                    if text.made {
+                        page.policy = None;
+                    }
+                    let root = document.parse_document(&text.html);
+                    document.set_source(root, text.encoding, text.content_type);
+                    root
+                }
+                None => {
+                    let root =
+                        document.parse_document(source.srcdoc.as_deref().unwrap_or_default());
+                    if source.srcdoc.is_none() {
+                        let around = document.encoding(document.document_of(owner));
+                        document.set_source(root, around, None);
+                    }
+                    root
+                }
+            };
+            drop(document);
             Some(self.node_handle(root))
         };
         let (inner, realm, location, custom_registry, old_document) =
@@ -1688,6 +1718,7 @@ impl ScriptRuntime {
             Some(owner) => self.frame_base(owner),
             None => self.document_base(),
         }
+        .map(|base| base.written_in(Encoding::Utf8))
     }
 
     // the frame whose script runs
@@ -1712,8 +1743,10 @@ impl ScriptRuntime {
     pub(super) fn resolve_node_url(&self, node: NodeId, value: &str) -> Option<crate::weburl::Url> {
         match self.frame_around(node) {
             Some(owner) => {
-                let base = self.frame_base(owner)?.to_string();
-                crate::weburl::Url::parse(value, crate::weburl::Url::parse(&base, None).as_ref())
+                let base = self.frame_base(owner)?;
+                let value = crate::encoding::encode_query(value, base.encoding());
+                let base = crate::weburl::Url::parse(&base.to_string(), None);
+                crate::weburl::Url::parse(&value, base.as_ref())
             }
             None => self.resolve_document_url(value),
         }

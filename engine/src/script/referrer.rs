@@ -222,10 +222,8 @@ impl ResourceProvider for SharedReferring {
         if !request.url().is_web() {
             return self.inner.provide_request(request);
         }
-        self.provide_response(request).map(|response| {
-            response
-                .map(|reply| Resource::new(reply.mime_type().to_string(), reply.body().to_vec()))
-        })
+        self.provide_response(request)
+            .map(|response| response.map(Resource::from))
     }
 
     fn provide_response(
@@ -280,10 +278,8 @@ impl ResourceProvider for Referring {
         if !request.url().is_web() {
             return self.inner.provide_request(request);
         }
-        self.provide_response(request).map(|response| {
-            response
-                .map(|reply| Resource::new(reply.mime_type().to_string(), reply.body().to_vec()))
-        })
+        self.provide_response(request)
+            .map(|response| response.map(Resource::from))
     }
 
     fn provide_response(

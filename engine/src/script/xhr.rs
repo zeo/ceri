@@ -5,6 +5,7 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_obj
 use super::operations::plain_object;
 use super::realm::{Builder, Native};
 use super::*;
+use crate::encoding::declared_encoding;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum XhrMember {
@@ -212,6 +213,11 @@ impl XhrState {
             tracer.trace_value(object);
         }
     }
+}
+
+fn is_xml_type(kind: &str) -> bool {
+    let kind = kind.to_ascii_lowercase();
+    matches!(kind.as_str(), "text/xml" | "application/xml") || kind.ends_with("+xml")
 }
 
 impl ScriptRuntime {
@@ -435,10 +441,24 @@ impl ScriptRuntime {
     }
 
     fn response_text(&self, xhr: &XhrState) -> String {
-        xhr.response
-            .as_ref()
-            .map(|response| String::from_utf8_lossy(&response.body).into_owned())
+        let Some(response) = &xhr.response else {
+            return String::new();
+        };
+        let kind = xhr.mime_override.as_ref().unwrap_or(&response.mime_type);
+        let kind = kind.split(';').next().unwrap_or_default().trim();
+        let served = (xhr.mime_override.as_deref())
+            .and_then(Encoding::of_type)
+            .or_else(|| Encoding::of_type(response.headers.get("content-type")?));
+        let says_itself = match xhr.response_type.as_str() {
+            "" => is_xml_type(kind),
+            "document" => is_xml_type(kind) || kind.eq_ignore_ascii_case("text/html"),
+            _ => false,
+        };
+        served
+            .or_else(|| says_itself.then(|| declared_encoding(&response.body))?)
             .unwrap_or_default()
+            .decode(&response.body)
+            .0
     }
 
     fn response_document(&mut self, id: u32) -> Value {
@@ -456,7 +476,7 @@ impl ScriptRuntime {
         let readable = if html {
             xhr.response_type == "document"
         } else {
-            matches!(kind.as_str(), "" | "text/xml" | "application/xml") || kind.ends_with("+xml")
+            kind.is_empty() || is_xml_type(&kind)
         };
         let text = readable.then(|| self.response_text(xhr));
         let url = response.url.clone();
@@ -671,12 +691,10 @@ impl ScriptRuntime {
                 match xhr.response_type.as_str() {
                     "" | "text" => Value::String(self.response_text(xhr).into()),
                     "json" => {
-                        let text = self.response_text(xhr);
-                        if xhr.response.is_none() {
-                            Value::Null
-                        } else {
-                            self.parse_json(&text).unwrap_or(Value::Null)
-                        }
+                        let body = xhr.response.as_ref().map(|response| response.body.clone());
+                        body.map_or(Value::Null, |body| {
+                            self.parse_json(&utf8_text(body)).unwrap_or(Value::Null)
+                        })
                     }
                     "arraybuffer" => self.response_object(id, |bytes, _| {
                         Value::Bytes(Rc::new(RefCell::new(bytes.into())))

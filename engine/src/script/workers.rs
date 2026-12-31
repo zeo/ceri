@@ -683,13 +683,7 @@ impl WorkerStart {
                 ));
             }
             self.policy.embedder = embedder;
-            (
-                reply.url,
-                Resource::new(
-                    reply.response.mime_type().to_string(),
-                    reply.response.body().to_vec(),
-                ),
-            )
+            (reply.url, Resource::from(reply.response))
         } else {
             resolve_runtime_request(&self.resources, provider, &request, None)?
                 .ok_or_else(missing)?
@@ -794,8 +788,7 @@ fn worker_source(body: Vec<u8>, address: &str) -> Result<String, ScriptError> {
             "worker script {address} exceeds {WORKER_SOURCE_LIMIT}"
         )));
     }
-    String::from_utf8(body)
-        .map_err(|_| runtime_error(format!("worker script {address} is not UTF-8")))
+    Ok(crate::encoding::utf8_text(body))
 }
 
 impl ScriptRuntime {

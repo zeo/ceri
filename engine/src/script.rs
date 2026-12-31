@@ -226,12 +226,13 @@ pub(crate) use interfaces::content_editable_state;
 pub use pattern::{NetworkRegex, NetworkRegexError};
 pub(crate) use websocket::accept_key;
 pub use workers::ExtensionWorker;
+pub(crate) use xml::shown_xml;
 
 use crate::Color;
 use crate::csp::{Directive, Initiator, Policies};
 use crate::css::{Shared, StyleState};
 use crate::dom::{Boundary, Document, DomError, Element, LiveRange, NodeId, NodeKind};
-use crate::encoding::Encoding;
+use crate::encoding::{Encoding, encode_query, utf8_text};
 use crate::hashing::{HashMap, HashSet};
 use crate::navigation::isolation::{PagePolicy, RequestMode};
 use crate::navigation::{
@@ -2370,10 +2371,7 @@ fn resolve_runtime_request(
         return resolved.map(|opt| {
             opt.filter(|r| (200..300).contains(&r.response.status()))
                 .map(|r| {
-                    let resource = Resource::new(
-                        r.response.mime_type().to_string(),
-                        r.response.body().to_vec(),
-                    );
+                    let resource = Resource::from(r.response);
                     (r.url, resource)
                 })
         });
@@ -5261,8 +5259,14 @@ impl ScriptRuntime {
         let target = mapped.as_deref().unwrap_or(&reference);
         let import_type = parse_dynamic_import_type(attributes)?;
         let policies = self.content_security_policy();
+        let kind = match import_type {
+            None => ast::ImportKind::Script,
+            Some(DynamicImportType::Json) => ast::ImportKind::Json,
+            Some(DynamicImportType::Text) => ast::ImportKind::Text,
+            Some(DynamicImportType::Bytes) => ast::ImportKind::Bytes,
+        };
         if import_type.is_none()
-            && let Some((mime_type, body)) = crate::image::decode_data_url(target.trim())
+            && let Some(resource) = Resource::held_in(target.trim())
         {
             let key = target.trim().to_string();
             let check = policies.url(Directive::ScriptElem, &key, Initiator::default());
@@ -5277,15 +5281,13 @@ impl ScriptRuntime {
                 let promises = self.start_cached_module_evaluation(&key, defer_phase);
                 return Ok((cached, promises));
             }
-            let resource = Resource::new(mime_type, body);
             if !is_javascript(&resource) {
                 return Err(runtime_error(format!(
                     "a data: module has unsupported MIME type {}",
                     resource.mime_type()
                 )));
             }
-            let source = String::from_utf8(resource.body().to_vec())
-                .map_err(|_| runtime_error("a data: module is not UTF-8"))?;
+            let source = utf8_text(resource.into_parts().1);
             let resources = self.resources.clone().unwrap_or_default();
             let provider = self.resource_provider.clone();
             let mut loader = ModuleLoader {
@@ -5316,12 +5318,7 @@ impl ScriptRuntime {
                 "dynamic import is unavailable without resources",
             ));
         }
-        let cache_key = match import_type {
-            None => url.to_string(),
-            Some(DynamicImportType::Json) => format!("json:{url}"),
-            Some(DynamicImportType::Text) => format!("text:{url}"),
-            Some(DynamicImportType::Bytes) => format!("bytes:{url}"),
-        };
+        let cache_key = modules::module_cache_key(&url, &kind);
         if let Some(cached) = self.modules.cache.get(&cache_key).cloned() {
             let promises = if import_type.is_none() {
                 self.start_cached_module_evaluation(&cache_key, defer_phase)
@@ -5356,72 +5353,41 @@ impl ScriptRuntime {
         if response_url.is_local() && import_type.is_some() {
             return Err(runtime_error("a local page cannot import a file as data"));
         }
-        match import_type {
-            None => {
-                if !is_javascript(&resource) {
-                    return Err(runtime_error(format!(
-                        "module {} has unsupported MIME type {}",
-                        url.path(),
-                        resource.mime_type()
-                    )));
-                }
-                let source = String::from_utf8(resource.body().to_vec())
-                    .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
-                let mut loader = ModuleLoader {
-                    resources: &resources,
-                    provider: provider.as_deref(),
-                    policies: &policies,
-                    page: self.cors_page(),
-                    failed: false,
-                };
-                let result = self.load_and_start_module_graph(
-                    &source,
-                    response_url,
-                    Some(cache_key),
-                    &mut loader,
-                    defer_phase,
-                );
-                self.report_refusals();
-                result
-            }
-            Some(DynamicImportType::Json) => {
-                if !is_json(&resource) {
-                    return Err(runtime_error(format!(
-                        "module {} has unsupported MIME type {}",
-                        url.path(),
-                        resource.mime_type()
-                    )));
-                }
-                let source = String::from_utf8(resource.body().to_vec())
-                    .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
-                let value = self.parse_json(&source)?;
-                let mut values = BTreeMap::new();
-                values.insert("default".to_string(), value);
-                let ns = ModuleNamespace::with_key(cache_key.as_str(), values);
-                self.modules.cache.insert(cache_key, ns.clone());
-                Ok((ns, Vec::new()))
-            }
-            Some(DynamicImportType::Text) => {
-                let source = modules::decode_utf8_text(resource.body().to_vec());
-                let mut values = BTreeMap::new();
-                values.insert("default".to_string(), Value::String(source.into()));
-                let ns = ModuleNamespace::with_key(cache_key.as_str(), values);
-                self.modules.cache.insert(cache_key, ns.clone());
-                Ok((ns, Vec::new()))
-            }
-            Some(DynamicImportType::Bytes) => {
-                let bytes = resource.body().to_vec();
-                let length = bytes.len();
-                let buffer = Rc::new(RefCell::new(ByteBuffer::from(bytes)));
-                self.set_buffer_flag(&buffer, realm::BUFFER_FLAG_IMMUTABLE);
-                let value = typed::new_typed(typed::ElementKind::Uint8, buffer, 0, length);
-                let mut values = BTreeMap::new();
-                values.insert("default".to_string(), value);
-                let ns = ModuleNamespace::with_key(cache_key.as_str(), values);
-                self.modules.cache.insert(cache_key, ns.clone());
-                Ok((ns, Vec::new()))
-            }
+        let fits = match import_type {
+            None => is_javascript(&resource),
+            Some(DynamicImportType::Json) => is_json(&resource),
+            Some(_) => true,
+        };
+        if !fits {
+            return Err(runtime_error(format!(
+                "module {} has unsupported MIME type {}",
+                url.path(),
+                resource.mime_type()
+            )));
         }
+        let body = resource.into_parts().1;
+        if import_type.is_some() {
+            let values = self.synthetic_module(body, &kind)?;
+            let namespace = ModuleNamespace::with_key(cache_key.as_str(), values);
+            self.modules.cache.insert(cache_key, namespace.clone());
+            return Ok((namespace, Vec::new()));
+        }
+        let mut loader = ModuleLoader {
+            resources: &resources,
+            provider: provider.as_deref(),
+            policies: &policies,
+            page: self.cors_page(),
+            failed: false,
+        };
+        let result = self.load_and_start_module_graph(
+            &utf8_text(body),
+            response_url,
+            Some(cache_key),
+            &mut loader,
+            defer_phase,
+        );
+        self.report_refusals();
+        result
     }
 
     // a <script type="importmap">; one that does not parse is reported and ignored
@@ -7189,6 +7155,13 @@ impl ScriptRuntime {
         {
             return Ok(());
         }
+        let reference = match self.script_frame() {
+            Some(_) => reference,
+            None => {
+                let document = self.document.borrow();
+                encode_query(&reference, document.encoding(document.root())).into_owned()
+            }
+        };
         let mut state = self.next_entry_state();
         let current = self.location.borrow().clone();
         let mut replace_history = replace_history;
@@ -9294,7 +9267,11 @@ impl ScriptRuntime {
         let base = base
             .and_then(|href| crate::weburl::Url::parse(&href, Some(&address)))
             .unwrap_or(address);
-        crate::weburl::Url::parse(value, Some(&base))
+        let encoding = {
+            let document = self.document.borrow();
+            document.encoding(document.root())
+        };
+        crate::weburl::Url::parse(&encode_query(value, encoding), Some(&base))
     }
 
     // the tabindex attribute as an integer, or what the element's kind gives without one
@@ -11268,10 +11245,15 @@ impl ScriptRuntime {
             None | Some(Value::Undefined | Value::Null) => None,
             Some(value) => Some(self.submitter_argument(handle.id, &value)?),
         };
-        self.form_data(handle.id, submitter)
+        self.form_data(handle.id, submitter, Encoding::Utf8)
     }
 
-    fn form_data(&self, form: NodeId, submitter: Option<NodeId>) -> Result<Value, ScriptError> {
+    fn form_data(
+        &self,
+        form: NodeId,
+        submitter: Option<NodeId>,
+        encoding: Encoding,
+    ) -> Result<Value, ScriptError> {
         let controls = self
             .form_listed(form, false)
             .ok_or_else(|| runtime_error("FormData constructor requires a form element"))?;
@@ -11354,7 +11336,10 @@ impl ScriptRuntime {
                 }
                 continue;
             }
-            let value = self.submitted_value(node).unwrap_or_default();
+            let value = match input_type == "hidden" && name.eq_ignore_ascii_case("_charset_") {
+                true => encoding.name().to_string(),
+                false => self.submitted_value(node).unwrap_or_default(),
+            };
             pairs.push((name.to_string(), FormDataEntry::Text(value)));
         }
         Ok(Value::FormData(Rc::new(RefCell::new(FormDataData {
@@ -11811,7 +11796,19 @@ impl ScriptRuntime {
                 "only GET and POST form submission are available in the packaged engine",
             ));
         }
-        let Value::FormData(form_data) = self.form_data(node, submitter)? else {
+        let (written_in, encoding) = {
+            let document = self.document.borrow();
+            let own = document.encoding(document.document_of(node));
+            let accepted = document
+                .attribute(node, "accept-charset")
+                .and_then(|labels| {
+                    labels
+                        .split_ascii_whitespace()
+                        .find_map(Encoding::for_label)
+                });
+            (own, accepted.unwrap_or(own).for_output())
+        };
+        let Value::FormData(form_data) = self.form_data(node, submitter, encoding)? else {
             unreachable!("form data constructor returns form data");
         };
         let base = match self.frame_of_node(node) {
@@ -11830,6 +11827,7 @@ impl ScriptRuntime {
         let apart = self.target_link(node, &target);
         let frame = self.target_frame(node, &target);
         let url = base
+            .written_in(written_in)
             .resolve(&action)
             .map_err(|error| runtime_error(error.to_string()))?;
         let pairs = form_data
@@ -11841,7 +11839,7 @@ impl ScriptRuntime {
                 FormDataEntry::File(_) => None,
             })
             .collect::<Vec<_>>();
-        let encoded = serialize_form_urlencoded(&pairs);
+        let encoded = serialize_form(&pairs, encoding);
         if method == "get" {
             let url = if encoded.is_empty() {
                 url
@@ -11873,7 +11871,7 @@ impl ScriptRuntime {
                     "application/x-www-form-urlencoded".to_string(),
                 ),
                 "multipart/form-data" => {
-                    let (body, content_type) = multipart_form_data_body(&form_data);
+                    let (body, content_type) = multipart_form_data_body(&form_data, encoding);
                     (body, content_type)
                 }
                 _ => return Err(runtime_error(format!("unsupported form enctype {enctype}"))),
@@ -17921,15 +17919,14 @@ fn dataset_attribute_name(property: &str) -> String {
 }
 
 fn serialize_form_urlencoded(pairs: &[(String, String)]) -> String {
+    serialize_form(pairs, Encoding::Utf8)
+}
+
+fn serialize_form(pairs: &[(String, String)], encoding: Encoding) -> String {
+    let encode = |text| encode_form_component(&encoding.encode(text, ("&#", ";")));
     pairs
         .iter()
-        .map(|(name, value)| {
-            format!(
-                "{}={}",
-                encode_form_component(name),
-                encode_form_component(value)
-            )
-        })
+        .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
         .collect::<Vec<_>>()
         .join("&")
 }
@@ -17957,7 +17954,7 @@ fn body_init_bytes(value: Value) -> Result<(Vec<u8>, Option<String>), ScriptErro
             Some("application/x-www-form-urlencoded;charset=UTF-8".to_string()),
         )),
         Value::FormData(form_data) => {
-            let (body, boundary) = multipart_form_data_body(&form_data);
+            let (body, boundary) = multipart_form_data_body(&form_data, Encoding::Utf8);
             Ok((body, Some(boundary)))
         }
         _ => Err(runtime_error(
@@ -18965,7 +18962,8 @@ fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
         .map(|offset| start + offset)
 }
 
-fn multipart_form_data_body(form_data: &FormDataHandle) -> (Vec<u8>, String) {
+fn multipart_form_data_body(form_data: &FormDataHandle, encoding: Encoding) -> (Vec<u8>, String) {
+    let encode = |text: &str| encoding.encode(text, ("&#", ";"));
     let pairs = form_data.borrow().pairs.clone();
     let mut boundary = "----ceri-form-data-boundary".to_string();
     while pairs
@@ -18979,14 +18977,11 @@ fn multipart_form_data_body(form_data: &FormDataHandle) -> (Vec<u8>, String) {
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
         match value {
             FormDataEntry::Text(value) => {
-                body.extend_from_slice(
-                    format!(
-                        "Content-Disposition: form-data; name=\"{}\"\r\n\r\n",
-                        multipart_parameter(&name)
-                    )
-                    .as_bytes(),
-                );
-                body.extend_from_slice(value.as_bytes());
+                body.extend(encode(&format!(
+                    "Content-Disposition: form-data; name=\"{}\"\r\n\r\n",
+                    multipart_parameter(&name)
+                )));
+                body.extend(encode(&value));
             }
             FormDataEntry::File(file) => {
                 let mime_type = if file.mime_type.is_empty() {
@@ -18994,14 +18989,11 @@ fn multipart_form_data_body(form_data: &FormDataHandle) -> (Vec<u8>, String) {
                 } else {
                     &file.mime_type
                 };
-                body.extend_from_slice(
-                    format!(
-                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {mime_type}\r\n\r\n",
-                        multipart_parameter(&name),
-                        multipart_parameter(&file.name)
-                    )
-                    .as_bytes(),
-                );
+                body.extend(encode(&format!(
+                    "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {mime_type}\r\n\r\n",
+                    multipart_parameter(&name),
+                    multipart_parameter(&file.name)
+                )));
                 body.extend_from_slice(&file.bytes);
             }
         }
@@ -19032,9 +19024,9 @@ fn multipart_parameter(value: &str) -> String {
         .replace('\n', "%0A")
 }
 
-fn encode_form_component(value: &str) -> String {
+fn encode_form_component(value: &[u8]) -> String {
     let mut encoded = String::new();
-    for byte in value.as_bytes() {
+    for byte in value {
         match *byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
                 encoded.push(*byte as char)

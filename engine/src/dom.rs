@@ -1,3 +1,4 @@
+use crate::encoding::Encoding;
 use crate::hashing::{HashMap, HashSet};
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -940,6 +941,8 @@ pub struct Document {
     parsed_forms: HashMap<NodeId, NodeId>,
     // document nodes whose markup asks for the ways of old browsers
     quirks_documents: HashSet<NodeId>,
+    // the encoding and type of what document nodes were read from, where that is not utf-8 html
+    sources: HashMap<NodeId, (Encoding, Option<Box<str>>)>,
     // shadow roots by host, and each root's host and whether script may reach it from the host
     shadow_roots: HashMap<NodeId, NodeId>,
     pub(crate) frame_hosts: HashSet<NodeId>,
@@ -1213,6 +1216,7 @@ impl Document {
             template_contents: HashMap::default(),
             parsed_forms: HashMap::default(),
             quirks_documents: HashSet::default(),
+            sources: HashMap::default(),
             shadow_roots: HashMap::default(),
             frame_hosts: HashSet::default(),
             has_iframes: false,
@@ -3246,6 +3250,36 @@ impl Document {
         self.ancestors(id).last().unwrap_or(id)
     }
 
+    // the root of the document a node is in, out of any shadow trees
+    pub(crate) fn document_of(&self, node: NodeId) -> NodeId {
+        let mut root = self.tree_root(node);
+        while let Some((host, _)) = self.shadow_host(root) {
+            root = self.tree_root(host);
+        }
+        root
+    }
+
+    pub(crate) fn set_source(
+        &mut self,
+        document: NodeId,
+        encoding: Encoding,
+        content_type: Option<Box<str>>,
+    ) {
+        if encoding != Encoding::Utf8 || content_type.is_some() {
+            self.sources.insert(document, (encoding, content_type));
+        }
+    }
+
+    pub(crate) fn encoding(&self, document: NodeId) -> Encoding {
+        self.sources
+            .get(&document)
+            .map_or(Encoding::Utf8, |(encoding, _)| *encoding)
+    }
+
+    pub(crate) fn content_type(&self, document: NodeId) -> Option<&str> {
+        self.sources.get(&document)?.1.as_deref()
+    }
+
     // connected through any number of shadow roots to their hosts, as the DOM's
     // shadow-including root defines it
     pub(crate) fn in_flat_tree(&self, mut node: NodeId) -> bool {
@@ -4169,6 +4203,7 @@ impl Document {
             self.template_contents.remove(&node);
             self.parsed_forms.remove(&node);
             self.quirks_documents.remove(&node);
+            self.sources.remove(&node);
             self.frame_policies.remove(&node);
             self.content_css.remove(&node);
             self.adopted_sheets.remove(&node);

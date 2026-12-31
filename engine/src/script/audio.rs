@@ -5202,10 +5202,10 @@ impl ScriptRuntime {
     fn resolve_worklet_module_source(&mut self, reference: &str) -> Result<String, String> {
         let trimmed = reference.trim();
         if let Some((_, bytes)) = crate::image::decode_data_url(trimmed) {
-            return String::from_utf8(bytes).map_err(|_| "worklet module is not UTF-8".to_string());
+            return Ok(crate::encoding::utf8_text(bytes));
         }
         if let Some((_, bytes)) = self.object_url(trimmed) {
-            return String::from_utf8(bytes).map_err(|_| "worklet module is not UTF-8".to_string());
+            return Ok(crate::encoding::utf8_text(bytes));
         }
         let base_url = self
             .base_url
@@ -5230,8 +5230,7 @@ impl ScriptRuntime {
                 super::workers::WORKER_SOURCE_LIMIT
             ));
         }
-        String::from_utf8(resource.body().to_vec())
-            .map_err(|_| "worklet module is not UTF-8".to_string())
+        Ok(crate::encoding::utf8_text(resource.into_parts().1))
     }
 
     #[cfg_attr(debug_assertions, inline(never))]

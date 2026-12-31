@@ -366,9 +366,10 @@ impl ScriptRuntime {
                     runtime: &mut Self|
          -> Option<(AppUrl, Option<String>, String, bool)> {
             let reference = reference.trim();
-            let written = crate::image::decode_data_url(reference)
-                .or_else(|| runtime.object_url(reference))
-                .map(|(mime_type, body)| crate::navigation::Resource::new(mime_type, body));
+            let written = Resource::held_in(reference).or_else(|| {
+                let (mime_type, body) = runtime.object_url(reference)?;
+                Some(Resource::new(mime_type, body))
+            });
             let url = match &written {
                 Some(_) => base.clone(),
                 None => base.resolve(reference).ok()?,
@@ -412,7 +413,10 @@ impl ScriptRuntime {
                 ));
                 return None;
             }
-            let text = String::from_utf8(resource.body().to_vec()).ok()?;
+            let text = match module {
+                true => crate::encoding::utf8_text(resource.into_parts().1),
+                false => resource.script_text(asks.script_charset()),
+            };
             Some((url, key, text, opaque))
         };
         let mut loader = ModuleLoader {
@@ -637,9 +641,9 @@ impl ScriptRuntime {
             if !self.permits(check) {
                 return false;
             }
-            return crate::image::decode_data_url(&href).is_some_and(|(mime, body)| {
+            return Resource::held_in(&href).is_some_and(|resource| {
                 directive != crate::csp::Directive::StyleElem
-                    || crate::navigation::is_css(&crate::navigation::Resource::new(mime, body))
+                    || crate::navigation::is_css(&resource)
             });
         }
         let Some(base) = self.node_base(node) else {
