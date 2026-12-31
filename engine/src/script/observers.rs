@@ -1134,7 +1134,7 @@ impl ScriptRuntime {
                 continue;
             };
             let node = *node;
-            if !self.document.borrow().is_connected(node) {
+            if !self.stands_in_a_page(node) {
                 sizes = ResizeSizes::default();
             }
             *last = observed.size(&sizes);

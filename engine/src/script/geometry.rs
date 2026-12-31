@@ -5124,6 +5124,11 @@ impl ScriptRuntime {
         }
     }
 
+    pub(super) fn queries_media_in(&self, frame: NodeId) -> bool {
+        (self.media_queries.iter())
+            .any(|record| record.frame == Some(frame) && record.object.is_alive())
+    }
+
     pub(crate) fn evaluate_media_queries(&mut self) -> Result<(), ScriptError> {
         let frames = &self.frame_windows;
         self.media_queries.retain(|record| {

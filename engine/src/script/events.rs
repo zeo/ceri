@@ -1906,7 +1906,7 @@ impl ScriptRuntime {
 
     // whether a node or the window has a handler, set by script or by an attribute; a null
     // that script set stands in the attribute's way
-    fn has_handler(&self, target: ListenerTarget, event: &str) -> bool {
+    pub(super) fn has_handler(&self, target: ListenerTarget, event: &str) -> bool {
         if target == ListenerTarget::Window
             && self
                 .page_global()

@@ -177,7 +177,7 @@ impl ScriptRuntime {
         let held: Vec<_> = open.iter().map(|(closable, _)| *closable).collect();
         open.retain(|(closable, _)| match closable {
             Closable::Element(node) => {
-                self.document.borrow().is_connected(*node)
+                self.stands_in_a_page(*node)
                     && (self.popovers.contains(node) || self.dialog_open(*node))
             }
             Closable::Watcher(id) => {

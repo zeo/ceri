@@ -73,9 +73,17 @@ impl ScriptRuntime {
             Some("any") => "any",
             Some("closerequest") => "closerequest",
             Some("none") => "none",
-            _ if self.modal_dialogs().contains(&node) => "closerequest",
+            _ if self.is_modal(node) => "closerequest",
             _ => "none",
         }
+    }
+
+    // whether a dialog of the page or of a frame is open as a modal one
+    pub(super) fn is_modal(&self, node: NodeId) -> bool {
+        self.top_layer.contains(&node)
+            && !self.popovers.contains(&node)
+            && self.dialog_open(node)
+            && self.stands_in_a_page(node)
     }
 
     // the connected open modal dialogs, bottom first
@@ -274,13 +282,13 @@ impl ScriptRuntime {
         if self.popovers.contains(&node) {
             return Ok(());
         }
-        if !self.document.borrow().is_connected(node) {
+        if !self.stands_in_a_page(node) {
             return Err(self.throw_value(dom_exception(
                 "InvalidStateError",
                 "Invalid on disconnected popover elements.",
             )));
         }
-        if self.modal_dialogs().contains(&node) {
+        if self.is_modal(node) {
             return Err(self.throw_value(dom_exception(
                 "InvalidStateError",
                 "Invalid on popover elements that are open modal dialogs.",
@@ -292,7 +300,7 @@ impl ScriptRuntime {
         // a listener may have shown it, removed it or taken the attribute away
         if self.popovers.contains(&node)
             || self.popover_kind(node).is_none()
-            || !self.document.borrow().is_connected(node)
+            || !self.stands_in_a_page(node)
         {
             return Ok(());
         }
@@ -574,7 +582,7 @@ impl ScriptRuntime {
         event.set_field("command", Value::String(command.as_str().into()));
         event.set_field("source", self.node_value(node));
         self.dispatch(&event, events::ListenerTarget::Node(target))?;
-        if event.canceled() || !self.document.borrow().is_connected(target) {
+        if event.canceled() || !self.stands_in_a_page(target) {
             return Ok(());
         }
         let result = self
@@ -584,9 +592,7 @@ impl ScriptRuntime {
             .map(str::to_string);
         let source = Some(node);
         let showing = self.popovers.contains(&target);
-        let can_show = !showing
-            && self.popover_kind(target).is_some()
-            && !self.modal_dialogs().contains(&target);
+        let can_show = !showing && self.popover_kind(target).is_some() && !self.is_modal(target);
         match command.as_str() {
             "show-modal" if !showing && !self.dialog_open(target) => {
                 self.open_dialog(target, true, source)
@@ -667,7 +673,7 @@ impl ScriptRuntime {
     ) -> Result<(), ScriptError> {
         let _heap = super::heap::enter(self.heap_id);
         // the backdrop of a modal dialog is hit as the dialog, but is outside it
-        let on_backdrop = self.modal_dialogs().contains(&target)
+        let on_backdrop = self.is_modal(target)
             && self.bounding_box(target).is_some_and(|rect| {
                 let (x, y) = (self.pointer.x, self.pointer.y);
                 x < rect.x || y < rect.y || x >= rect.x + rect.width || y >= rect.y + rect.height
@@ -702,7 +708,7 @@ impl ScriptRuntime {
     }
 
     fn show_dialog(&mut self, node: NodeId, modal: bool) -> Result<Value, ScriptError> {
-        let is_modal = self.modal_dialogs().contains(&node);
+        let is_modal = self.is_modal(node);
         if self.dialog_open(node) {
             if is_modal == modal {
                 return Ok(Value::Undefined);
@@ -717,7 +723,7 @@ impl ScriptRuntime {
             };
             return Err(self.throw_value(dom_exception("InvalidStateError", message)));
         }
-        if modal && !self.document.borrow().is_connected(node) {
+        if modal && !self.stands_in_a_page(node) {
             return Err(self.throw_value(dom_exception(
                 "InvalidStateError",
                 "The element is not in a Document.",
@@ -739,7 +745,7 @@ impl ScriptRuntime {
         // a listener may have opened it, removed it or shown it as a popover
         if self.dialog_open(node)
             || self.popovers.contains(&node)
-            || (modal && !self.document.borrow().is_connected(node))
+            || (modal && !self.stands_in_a_page(node))
         {
             return Ok(());
         }
@@ -813,9 +819,7 @@ impl ScriptRuntime {
             .is_some_and(|focused| self.document.borrow().is_inclusive_ancestor(node, focused));
         if was_modal || focus_inside {
             let restored = match previous {
-                Some(previous) if self.document.borrow().is_connected(previous) => {
-                    self.focus_node(previous)?
-                }
+                Some(previous) if self.stands_in_a_page(previous) => self.focus_node(previous)?,
                 _ => false,
             };
             // a closed dialog isn't rendered, so focus inside it falls back to the body

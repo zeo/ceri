@@ -49,7 +49,7 @@ impl ScriptRuntime {
         })
     }
 
-    fn measure_frame_box(&mut self, owner: NodeId) -> Option<Size> {
+    pub(super) fn measure_frame_box(&mut self, owner: NodeId) -> Option<Size> {
         if self.document.borrow().is_connected(owner) {
             self.frame_box_size(owner)
         } else {

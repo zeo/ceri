@@ -577,9 +577,7 @@ impl ScriptRuntime {
     }
 
     fn can_select(&self, selection: &SelectionHandle, node: NodeId) -> bool {
-        let attached =
-            self.document.borrow().is_connected(node) || self.frame_of_node(node).is_some();
-        attached && Rc::ptr_eq(selection, &self.selection_of(node))
+        self.stands_in_a_page(node) && Rc::ptr_eq(selection, &self.selection_of(node))
     }
 
     fn range_node_argument(

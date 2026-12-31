@@ -944,7 +944,7 @@ impl ScriptRuntime {
         ("object", subtype, class_name, description)
     }
 
-    fn class_name(&mut self, value: &Value) -> String {
+    pub(super) fn class_name(&mut self, value: &Value) -> String {
         if matches!(value, Value::Window) {
             return "Window".to_string();
         }

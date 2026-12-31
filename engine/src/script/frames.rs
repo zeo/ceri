@@ -160,6 +160,8 @@ pub(super) struct FrameWindow {
     pub(super) opened: u64,
     pub(super) selection: SelectionHandle,
     pub(super) reported_selection: SelectionSnapshot,
+    // the size its window last heard of, once something there asks
+    reported_size: Option<crate::layout::Size>,
     pub(super) custom_registry: Value,
 }
 
@@ -1183,6 +1185,7 @@ impl ScriptRuntime {
                 opened: self.clock,
                 selection: new_selection(&self.intrinsics),
                 reported_selection: None,
+                reported_size: None,
             },
         );
         if let Some(realm) = realm {
@@ -1374,6 +1377,7 @@ impl ScriptRuntime {
                 opened: source.opened,
                 selection: new_selection(&self.intrinsics),
                 reported_selection: None,
+                reported_size: None,
             },
         );
         self.name_frames(source.parent);
@@ -1490,7 +1494,7 @@ impl ScriptRuntime {
         if !self.live_frame_target(owner, id) {
             return Ok(Value::Undefined);
         }
-        let state = super::clone_for_storage(&state.resolve())?;
+        let state = self.clone_for_storage(&state.resolve())?;
         let page = self.frame_windows[&owner].page_location().cloned();
         // a srcdoc or blank document keeps its address
         if let Some(page) = page {
@@ -1862,6 +1866,60 @@ impl ScriptRuntime {
         }
         let root = self.document.borrow().shadow_including_root(node);
         self.frame_owner(root)
+    }
+
+    // the frames whose windows want to know their size: one listens for resize or has a media query
+    fn frames_minding_size(&self) -> impl Iterator<Item = (NodeId, u32)> + '_ {
+        self.frame_windows
+            .iter()
+            .filter(|(owner, frame)| {
+                let target = ListenerTarget::Object(frame.target);
+                frame.document.is_some()
+                    && (self.event_listeners.get(&target).is_some_and(|heard| {
+                        heard.iter().any(|listener| listener.event == "resize")
+                    }) || self.has_handler(target, "resize")
+                        || self.queries_media_in(**owner))
+            })
+            .map(|(owner, frame)| (*owner, frame.target))
+    }
+
+    pub(super) fn frames_mind_size(&self) -> bool {
+        self.frames_minding_size().next().is_some()
+    }
+
+    // the resize steps of the frames, whose viewports are the boxes the page gives them
+    pub(super) fn run_frame_resize_steps(&mut self) -> Result<(), ScriptError> {
+        let mut minding: Vec<_> = self.frames_minding_size().collect();
+        minding.sort_unstable();
+        for (owner, target) in minding {
+            let Some(size) = self.measure_frame_box(owner) else {
+                continue;
+            };
+            let Some(frame) =
+                (self.frame_windows.get_mut(&owner)).filter(|frame| frame.target == target)
+            else {
+                continue;
+            };
+            let previous = frame.reported_size.replace(size);
+            if previous.is_none_or(|previous| previous == size) {
+                continue;
+            }
+            self.fire(
+                ListenerTarget::Object(target),
+                "resize",
+                HostEventFields::default(),
+            )?;
+            self.drain_microtasks()?;
+            if self.queries_media_in(owner) {
+                self.evaluate_media_queries()?;
+            }
+        }
+        Ok(())
+    }
+
+    // whether a node is in the document of the page or of one of its frames
+    pub(super) fn stands_in_a_page(&self, node: NodeId) -> bool {
+        self.document.borrow().is_connected(node) || self.frame_of_node(node).is_some()
     }
 
     // the frame whose document a node is in, when that frame may run scripts

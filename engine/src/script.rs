@@ -2889,8 +2889,8 @@ struct AbortControllerData {
 
 const MAX_CLONE_DEPTH: usize = 64;
 const MAX_CLONE_NODES: usize = 1 << 20;
-const MAX_CLONE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CLONE_STRING_BYTES: usize = 1024 * 1024;
+const MAX_CLONE_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_CLONE_STRING_BYTES: usize = 128 * 1024 * 1024;
 const MAX_RUNTIME_ARRAY_LENGTH: usize = 1 << 22;
 const SPARSE_ARRAY_GAP: usize = 65_536;
 const MAX_RUNTIME_STRING_UNITS: usize = 1 << 28;
@@ -6068,7 +6068,12 @@ impl ScriptRuntime {
         if reads_the_tree {
             StyleState::default()
         } else {
-            self.selector_state(self.hovered_node)
+            let mut state = self.selector_state(self.hovered_node);
+            // a query may ask about the elements of a frame, which the looks of the page leave out
+            let framed = (self.top_layer.iter().copied())
+                .filter(|&node| self.is_modal(node) && self.frame_of_node(node).is_some());
+            state.top_layer.make_mut().extend(framed);
+            state
         }
     }
 
@@ -7523,11 +7528,8 @@ impl ScriptRuntime {
         {
             let _profile = crate::profile::scope("script: observers");
             // a wake-up for input or network work may precede the next animation frame
-            let waiting = if one_frame
-                && next_frame.is_none()
-                && self.visible
-                && !self.observers.is_empty()
-            {
+            let watching = !self.observers.is_empty() || self.frames_mind_size();
+            let waiting = if one_frame && next_frame.is_none() && self.visible && watching {
                 self.tasks
                     .iter()
                     .filter(|task| matches!(task.kind, TaskKind::AnimationFrame))
@@ -7541,13 +7543,14 @@ impl ScriptRuntime {
                 .observed_at
                 .map(|at| at.saturating_add(self.frame_interval));
             let soon = next.filter(|&due| one_frame && next_frame.is_none() && self.clock < due);
-            self.observers_due = soon.filter(|_| waiting.is_none() && !self.observers.is_empty());
+            self.observers_due = soon.filter(|_| waiting.is_none() && watching);
             if let Some(frame) = waiting.or(soon) {
                 if let Some(retry) = &mut self.resize_retry {
                     *retry = (*retry).max(frame);
                 }
             } else {
                 self.observed_at = Some(self.clock);
+                self.run_frame_resize_steps()?;
                 self.run_layout_observers()?;
             }
             match soon {
