@@ -2,6 +2,7 @@
 // pickers, and the handles a page reads and writes files through. A page only ever sees names;
 // where a file is on disk stays on this side
 
+use super::disk;
 use super::object::{
     DataViewRange, JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object,
 };
@@ -13,6 +14,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const MAX_ORIGIN_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+// for files that are held in memory
+const MAX_HELD_BYTES: u64 = 512 * 1024 * 1024;
 // getFile() holds the whole file in memory
 const MAX_READ_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_NAMES: usize = 256;
@@ -59,7 +62,7 @@ impl From<io::Error> for Refusal {
     }
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -81,7 +84,7 @@ impl OriginState {
         let path = &self.path;
         *self
             .used
-            .get_or_insert_with(|| path.as_deref().map_or(0, size_on_disk))
+            .get_or_insert_with(|| path.as_deref().map_or(0, disk::size))
     }
 }
 
@@ -96,7 +99,8 @@ impl OriginFiles {
         }
     }
 
-    // files that last as long as the browser does
+    // files that last as long as the browser does and are in memory alone, so that nothing of a
+    // private window is left on the disk where it ends without warning
     pub(super) fn temporary() -> Self {
         Self {
             temporary: true,
@@ -107,7 +111,7 @@ impl OriginFiles {
     fn folder(&self) -> io::Result<PathBuf> {
         let mut state = locked(&self.state);
         match &state.path {
-            Some(path) if self.temporary && path.is_dir() => return Ok(path.clone()),
+            Some(path) if disk::is_folder(path) => return Ok(path.clone()),
             Some(path) if !self.temporary => {
                 fs::create_dir_all(path)?;
                 return Ok(path.clone());
@@ -116,12 +120,7 @@ impl OriginFiles {
         }
         let mut seed = [0; 16];
         fill_random(&mut seed)?;
-        let path = std::env::temp_dir().join(format!("ceri-files-{}", uuid_v4(seed)));
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&path)?;
+        let path = disk::new_folder(&uuid_v4(seed))?;
         state.path = Some(path.clone());
         Ok(path)
     }
@@ -133,7 +132,11 @@ impl OriginFiles {
     fn charge(&self, bytes: u64) -> Result<(), Refusal> {
         let mut state = locked(&self.state);
         let used = state.used().saturating_add(bytes);
-        if used > MAX_ORIGIN_BYTES {
+        let most = match self.temporary {
+            true => MAX_HELD_BYTES,
+            false => MAX_ORIGIN_BYTES,
+        };
+        if used > most {
             return Err(FULL);
         }
         state.used = Some(used);
@@ -152,21 +155,8 @@ impl Drop for OriginFiles {
         if self.temporary
             && let Some(path) = &locked(&self.state).path
         {
-            let _ = fs::remove_dir_all(path);
+            let _ = disk::remove_folder(path, true);
         }
-    }
-}
-
-fn size_on_disk(path: &Path) -> u64 {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => metadata.len(),
-        Ok(metadata) if metadata.is_dir() => fs::read_dir(path)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| size_on_disk(&entry.path()))
-            .sum(),
-        _ => 0,
     }
 }
 
@@ -372,6 +362,9 @@ static LOCKS: Mutex<BTreeMap<PathBuf, (LockMode, usize)>> = Mutex::new(BTreeMap:
 struct Lock(PathBuf);
 
 fn lock_key(path: &Path) -> PathBuf {
+    if disk::is_held(path) {
+        return path.to_path_buf();
+    }
     fs::canonicalize(path).unwrap_or_else(|_| {
         let parent = path.parent().and_then(|parent| parent.canonicalize().ok());
         match (parent, path.file_name()) {
@@ -416,7 +409,7 @@ fn in_use(path: &Path) -> bool {
 // the file a writable stream fills, which takes the place of the real one when it closes
 pub(super) struct Swap {
     // none once the stream has closed or failed
-    open: Option<(fs::File, Lock)>,
+    open: Option<(disk::File, Lock)>,
     path: PathBuf,
     target: PathBuf,
     position: u64,
@@ -467,16 +460,19 @@ impl Swap {
     fn finish(&mut self) -> Result<(), Refusal> {
         let (file, _lock) = self.open.take().ok_or(NOT_FOUND)?;
         drop(file);
-        let replaced = match fs::metadata(&self.target) {
-            Ok(metadata) if metadata.is_dir() => return Err(WRONG_KIND),
-            Ok(metadata) => {
+        let replaced = match disk::find(&self.target) {
+            Ok(found) if found.folder => return Err(WRONG_KIND),
+            Ok(found) => {
                 #[cfg(unix)]
-                fs::set_permissions(&self.path, metadata.permissions())?;
-                metadata.len()
+                if !disk::is_held(&self.target) {
+                    let permissions = fs::metadata(&self.target)?.permissions();
+                    fs::set_permissions(&self.path, permissions)?;
+                }
+                found.size
             }
             Err(_) => 0,
         };
-        fs::rename(&self.path, &self.target)?;
+        disk::rename(&self.path, &self.target)?;
         self.path = PathBuf::new();
         if let Some(origin) = &self.origin {
             origin.release(replaced);
@@ -489,7 +485,7 @@ impl Swap {
         if self.path.as_os_str().is_empty() {
             return;
         }
-        let _ = fs::remove_file(std::mem::take(&mut self.path));
+        let _ = disk::remove_file(&std::mem::take(&mut self.path));
         if let Some(origin) = &self.origin {
             origin.release(self.size);
         }
@@ -513,7 +509,7 @@ enum Command {
 
 pub(super) struct SyncHandle {
     // none once closed
-    open: Option<(fs::File, Lock)>,
+    open: Option<(disk::File, Lock)>,
     mode: &'static str,
     position: u64,
     origin: Arc<OriginFiles>,
@@ -794,18 +790,16 @@ pub(super) fn new_handle(entry: Entry) -> Value {
 
 fn list(files: &FileAccess, directory: &Entry) -> Result<Vec<Entry>, Refusal> {
     let mut entries = Vec::new();
-    for found in fs::read_dir(files.locate(directory)?)? {
-        let found = found?;
-        let kind = found.file_type()?;
-        let name = found.file_name().into_string().ok();
+    for (name, is_file, is_folder) in disk::list(&files.locate(directory)?)? {
+        let name = name.into_string().ok();
         let name = match directory.root {
             Root::Origin => name.and_then(|name| page_name(&name)),
             Root::Picked(_) => name.filter(|name| allowed_name(name, true)),
         };
         if let Some(name) = name
-            && (kind.is_file() || kind.is_dir())
+            && (is_file || is_folder)
         {
-            entries.push(directory.child(name, kind.is_dir()));
+            entries.push(directory.child(name, is_folder));
         }
     }
     entries.sort_by(|a, b| a.names.last().cmp(&b.names.last()));
@@ -813,22 +807,15 @@ fn list(files: &FileAccess, directory: &Entry) -> Result<Vec<Entry>, Refusal> {
 }
 
 // makes the file a stream writes into, next to the one it will replace
-fn new_swap(path: &Path, origin: Option<&OriginFiles>) -> Result<(fs::File, PathBuf), Refusal> {
-    let create = |path: &Path| {
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)
-    };
+fn new_swap(path: &Path, origin: Option<&OriginFiles>) -> Result<(disk::File, PathBuf), Refusal> {
     if let Some(origin) = origin {
-        if !path.parent().is_some_and(Path::is_dir) {
+        if !path.parent().is_some_and(disk::is_folder) {
             return Err(NOT_FOUND);
         }
         let mut seed = [0; 16];
         fill_random(&mut seed)?;
         let swap = origin.folder()?.join(format!("swap-{}", uuid_v4(seed)));
-        return Ok((create(&swap)?, swap));
+        return Ok((disk::File::create_new(&swap)?, swap));
     }
     let name = path.file_name().ok_or(NOT_FOUND)?;
     for attempt in 0..100 {
@@ -838,7 +825,7 @@ fn new_swap(path: &Path, origin: Option<&OriginFiles>) -> Result<(fs::File, Path
             _ => swap_name.push(format!(".{attempt}.crswap")),
         }
         let swap = path.with_file_name(swap_name);
-        match create(&swap) {
+        match disk::File::create_new(&swap) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             made => return Ok((made?, swap)),
         }
@@ -865,23 +852,21 @@ fn file_type(name: &str) -> &'static str {
 
 fn read_file(path: &Path, name: String) -> Result<FileData, Refusal> {
     // a folder does not open as a file everywhere, and a pipe would block
-    if !fs::metadata(path)?.is_file() {
+    if !disk::find(path)?.file {
         return Err(WRONG_KIND);
     }
-    let file = fs::File::open(path)?;
-    let metadata = file.metadata()?;
+    let file = disk::File::open(path, false)?;
+    let found = file.find()?;
     let too_large = Refusal("NotReadableError", "The file is too large to read.");
-    if metadata.len() > MAX_READ_BYTES {
+    if found.size > MAX_READ_BYTES {
         return Err(too_large);
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let mut bytes = Vec::with_capacity(found.size as usize);
     file.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_READ_BYTES {
         return Err(too_large);
     }
-    let last_modified = metadata
-        .modified()
-        .ok()
+    let last_modified = (found.modified)
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |elapsed| elapsed.as_millis() as i64);
     Ok(FileData {
@@ -1176,7 +1161,10 @@ impl ScriptRuntime {
                 let name = self.file_name_argument(&entry, argument(0))?;
                 let recursive = self.flag_option(&argument(1), "recursive")?;
                 let mut child = entry.child(name, false);
-                child.directory = self.files.locate(&child).is_ok_and(|path| path.is_dir());
+                child.directory = self
+                    .files
+                    .locate(&child)
+                    .is_ok_and(|path| disk::is_folder(&path));
                 self.remove_file_entry(&child, recursive)
             }
             F::GetFileHandle | F::GetDirectoryHandle => {
@@ -1302,20 +1290,16 @@ impl ScriptRuntime {
             Ok(path) => path,
             Err(refusal) => return Err(self.refuse(refusal)),
         };
-        let opened = match fs::metadata(&path) {
-            Ok(found) if child.directory && found.is_dir() => Ok(()),
-            Ok(found) if !child.directory && found.is_file() => Ok(()),
+        let opened = match disk::find(&path) {
+            Ok(found) if child.directory && found.folder => Ok(()),
+            Ok(found) if !child.directory && found.file => Ok(()),
             Ok(_) => Err(WRONG_KIND),
             Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
                 self.require_access(&child, true)?;
                 let made = if child.directory {
-                    fs::create_dir(&path)
+                    disk::create_folder(&path)
                 } else {
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)
-                        .map(drop)
+                    disk::File::create_new(&path).map(drop)
                 };
                 made.map_err(Refusal::from)
             }
@@ -1335,13 +1319,12 @@ impl ScriptRuntime {
                 return Err(LOCKED);
             }
             let size = match entry.root {
-                Root::Origin => size_on_disk(&path),
+                Root::Origin => disk::size(&path),
                 Root::Picked(_) => 0,
             };
-            match (entry.directory, recursive) {
-                (false, _) => fs::remove_file(&path)?,
-                (true, true) => fs::remove_dir_all(&path)?,
-                (true, false) => fs::remove_dir(&path)?,
+            match entry.directory {
+                true => disk::remove_folder(&path, recursive)?,
+                false => disk::remove_file(&path)?,
             }
             files.origin.release(size);
             Ok(())
@@ -1378,7 +1361,7 @@ impl ScriptRuntime {
                 return Err(NOT_MODIFIABLE);
             }
             let (from, to) = (files.locate(entry)?, files.locate(&target)?);
-            if !fs::metadata(&from)?.is_file() || to.is_dir() {
+            if !disk::find(&from)?.file || disk::is_folder(&to) {
                 return Err(WRONG_KIND);
             }
             if from == to {
@@ -1387,8 +1370,8 @@ impl ScriptRuntime {
             if in_use(&from) || in_use(&to) {
                 return Err(LOCKED);
             }
-            let replaced = size_on_disk(&to);
-            fs::rename(&from, &to)?;
+            let replaced = disk::size(&to);
+            disk::rename(&from, &to)?;
             if target.root == Root::Origin {
                 files.origin.release(replaced);
             }
@@ -1431,9 +1414,9 @@ impl ScriptRuntime {
         self.require_access(entry, true)?;
         let open = |files: &FileAccess| -> Result<Swap, Refusal> {
             let target = files.locate(entry)?;
-            match fs::metadata(&target) {
-                Ok(found) if !found.is_file() => return Err(WRONG_KIND),
-                Ok(found) if found.permissions().readonly() => return Err(LOCKED),
+            match disk::find(&target) {
+                Ok(found) if !found.file => return Err(WRONG_KIND),
+                Ok(found) if found.read_only => return Err(LOCKED),
                 _ => {}
             }
             let lock_mode = match mode {
@@ -1452,10 +1435,10 @@ impl ScriptRuntime {
                 origin,
             };
             if keep
-                && let Ok(mut existing) = fs::File::open(&swap.target)
+                && let Ok(mut existing) = disk::File::open(&swap.target, false)
                 && let Some((file, _)) = &mut swap.open
             {
-                let size = existing.metadata()?.len();
+                let size = existing.find()?.size;
                 resize_charge(swap.origin.as_deref(), 0, size)?;
                 swap.size = size;
                 io::copy(&mut existing, file)?;
@@ -1615,10 +1598,7 @@ impl ScriptRuntime {
                 _ => LockMode::Sync,
             };
             let lock = Lock::take(&path, lock_mode).ok_or(HANDLE_BUSY)?;
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(mode != "read-only")
-                .open(&path)?;
+            let file = disk::File::open(&path, mode != "read-only")?;
             Ok(SyncHandle {
                 open: Some((file, lock)),
                 mode,
@@ -1706,7 +1686,7 @@ impl ScriptRuntime {
         }
         let mut run = || -> Result<Value, Refusal> {
             // asked each time, as another handle in readwrite-unsafe mode may have changed it
-            let length = file.metadata()?.len();
+            let length = file.find()?.size;
             let start = at.unwrap_or(*position);
             Ok(match (&member, &window) {
                 (F::SyncGetSize, _) => Value::Number(length as f64),
@@ -2182,6 +2162,57 @@ mod tests {
     }
 
     #[test]
+    fn a_private_window_puts_no_file_on_the_disk() {
+        let on_disk = || {
+            (fs::read_dir(std::env::temp_dir()).unwrap().flatten())
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("ceri-files-")
+                })
+                .count()
+        };
+        let before = on_disk();
+        let mut runtime = page(None);
+        let logs = run(
+            &mut runtime,
+            r#"
+            const root = await navigator.storage.getDirectory();
+            const inner = await root.getDirectoryHandle("in", { create: true });
+            const file = await inner.getFileHandle("a", { create: true });
+            let writer = await file.createWritable();
+            await writer.write("secret words");
+            await writer.close();
+            writer = await file.createWritable({ keepExistingData: true });
+            await writer.write({ type: "write", position: 7, data: "names" });
+            await writer.close();
+            log(await (await file.getFile()).text());
+            await file.move("b");
+            const held = [];
+            for await (const name of inner.keys()) held.push(name);
+            log(held.join());
+            await fails(() => inner.getFileHandle("a"));
+            await fails(() => root.removeEntry("in"));
+            await root.removeEntry("in", { recursive: true });
+            await fails(() => root.getDirectoryHandle("in"));
+            "#,
+        );
+        assert_eq!(
+            logs,
+            [
+                "secret names",
+                "b",
+                "NotFoundError",
+                "InvalidModificationError",
+                "NotFoundError"
+            ]
+        );
+        assert!(disk::is_held(&runtime.files.origin.folder().unwrap()));
+        assert_eq!(on_disk(), before);
+    }
+
+    #[test]
     fn temporary_files_leave_with_the_browser() {
         let mut runtime = page(None);
         run(
@@ -2192,9 +2223,9 @@ mod tests {
             "#,
         );
         let folder = runtime.files.origin.folder().unwrap();
-        assert!(folder.join("-a").is_file());
+        assert!(disk::find(&folder.join("-a")).is_ok_and(|found| found.file));
         drop(runtime);
-        assert!(!folder.exists());
+        assert!(disk::find(&folder).is_err());
     }
 
     #[test]
