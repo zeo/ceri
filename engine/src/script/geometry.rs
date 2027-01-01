@@ -2389,7 +2389,7 @@ impl ScriptRuntime {
                 continue;
             }
             let preferred = scrolls.anchors.get(&node).copied();
-            let Some((anchor, offset)) = layout.scroll_adjustment(
+            let Some(followed) = layout.scroll_adjustment(
                 &document,
                 &last.layout,
                 node,
@@ -2400,8 +2400,12 @@ impl ScriptRuntime {
                 scrolls.anchors.remove(&node);
                 continue;
             };
-            scrolls.anchors.insert(node, anchor);
-            if let Some(offset) = offset {
+            scrolls.anchors.insert(node, followed.anchor);
+            if followed.moved != (0.0, 0.0) {
+                let way = scrolls.followed.entry(node).or_default();
+                *way = (way.0 + followed.moved.0, way.1 + followed.moved.1);
+            }
+            if let Some(offset) = followed.offset {
                 state.scroll_offsets.make_mut().insert(node, offset);
                 scrolls.offsets.insert(node, offset);
                 if !scrolls.adjusted.contains(&node) {
@@ -2417,6 +2421,10 @@ impl ScriptRuntime {
         {
             *layout = rebuild(state);
         }
+    }
+
+    pub(crate) fn take_followed(&self) -> BTreeMap<NodeId, (f32, f32)> {
+        std::mem::take(&mut self.scrolls.borrow_mut().followed)
     }
 
     // a fresh layout when the document or its state changed since the last measurement

@@ -616,7 +616,8 @@ impl Canvas {
         // the rect snaps whole before the clip cuts it, so a sliver the clip leaves of a box
         // never grows into a row the box does not cover
         let edge = |at: f32, shift: f32, limit: u32| {
-            ((at - shift) * self.scale).round().clamp(0.0, limit as f32) as u32
+            let device = layout_units((at - shift) * self.scale);
+            device.round().clamp(0.0, limit as f32) as u32
         };
         let within = [
             edge(clip.x, self.shift.0, self.width),
@@ -7908,8 +7909,8 @@ fn border_pixel(style: BorderStyle, color: Color, side: usize, spot: BorderSpot)
 
 // the device pixels a span covers once its edges snap, never thinner than one pixel
 fn snap_span(start: f32, length: f32, limit: u32) -> (u32, u32) {
-    let first = start.round();
-    let last = (start + length).round().max(first + 1.0);
+    let first = layout_units(start).round();
+    let last = layout_units(start + length).round().max(first + 1.0);
     (
         (first.max(0.0) as u32).min(limit),
         (last.max(0.0) as u32).min(limit),
@@ -8789,9 +8790,10 @@ pub(crate) enum Damage {
     Everything,
 }
 
-// the rectangles a frame changed; ones that touch or sit close merge, and past a couple of
-// dozen the pair that wastes the least area merges: a repaint culls what lies outside its
-// rectangle, so another walk costs less than painting the space between two changes
+// the rectangles a frame changed; ones that touch or sit close merge where that adds little to
+// both, and past a couple of dozen the pair that wastes the least area merges: a repaint culls
+// what lies outside its rectangle, so another walk costs less than painting the space between two
+// changes
 #[derive(Default)]
 struct Region {
     rects: Vec<Rect>,
@@ -8801,12 +8803,23 @@ impl Region {
     const LIMIT: usize = 24;
     // a repaint reaches a few device pixels past its rectangle, so near neighbours join
     const NEAR: f32 = 8.0;
+    // as much as is painted in the time that another walk takes
+    const LITTLE: f32 = 16_384.0;
 
-    fn add_coalesced(&mut self, mut rect: Rect) {
+    fn add_coalesced(&mut self, rect: Rect) {
+        self.join(rect, |other, rect| {
+            let size = |rect: Rect| rect.width * rect.height;
+            let both = size(*other) + size(*rect);
+            let more = size(union_rect(*other, *rect)) - both;
+            Self::near(other, rect) && more <= (both * 0.25).max(Self::LITTLE)
+        });
+    }
+
+    fn join(&mut self, mut rect: Rect, joins: impl Fn(&Rect, &Rect) -> bool) {
         if rect.width < 0.0 || rect.height < 0.0 {
             return;
         }
-        while let Some(index) = (self.rects.iter()).position(|other| Self::near(other, &rect)) {
+        while let Some(index) = (self.rects.iter()).position(|other| joins(other, &rect)) {
             rect = union_rect(rect, self.rects.swap_remove(index));
         }
         self.rects.push(rect);
@@ -8861,8 +8874,9 @@ impl Region {
             .iter()
             .position(|reader| self.rects.iter().any(|rect| Self::near(rect, reader)))
         {
+            // painted in two goes it would read what the first left there of itself
             let reader = found.swap_remove(index);
-            self.add_coalesced(reader);
+            self.join(reader, Self::near);
         }
         true
     }
@@ -9243,8 +9257,35 @@ fn readers(
     (layout_box.children.iter()).all(|child| readers(child, inside, viewport, found))
 }
 
+// whether two places on the screen are one but for the float error of the offsets that add up to
+// them, and take the same pixels
+fn in_place(was: Rect, now: Rect) -> bool {
+    let scale = crate::font::device_scale();
+    let same = |was: f32, now: f32| {
+        let (was, now) = (was * scale, now * scale);
+        was == now
+            || (was - now).abs() < 1.0 / 128.0
+                && layout_units(was).round() == layout_units(now).round()
+    };
+    same(was.x, now.x)
+        && same(was.y, now.y)
+        && same(was.right(), now.right())
+        && same(was.bottom(), now.bottom())
+}
+
+fn run_in_place(was: (&TextRun, Around), now: (&TextRun, Around)) -> bool {
+    let corner = |(run, around): (&TextRun, Around)| Rect {
+        x: run.x + around.0,
+        y: run.y + around.1,
+        width: 0.0,
+        height: 0.0,
+    };
+    was.0.draws_like(now.0) && in_place(corner(was), corner(now))
+}
+
 // false when a change cannot be bounded: under a transform, or on the boxes that give the
-// canvas its background
+// canvas its background. a box that is somewhere else in the page has not changed when the page
+// is scrolled by as much
 fn changed_area(
     old: &LayoutBox,
     new: &LayoutBox,
@@ -9263,77 +9304,82 @@ fn changed_area(
     } else {
         PaintDiff::Visual
     };
+    let own = (
+        visual_offset_for(old, offsets.0),
+        visual_offset_for(new, offsets.1),
+    );
+    let inner = (old.inside(own.0), new.inside(own.1));
+    let (old_rect, new_rect) = (
+        translate_rect(old.rect, own.0),
+        translate_rect(new.rect, own.1),
+    );
+    let stands = in_place(old_rect, new_rect);
+    let text_stands = old.text.len() == new.text.len()
+        && (old.text.iter().zip(&new.text))
+            .all(|(old, new)| run_in_place((old, inner.0), (new, inner.1)));
+    let children = |clip: Rect, skip_cells: bool, area: &mut Region| {
+        old.children
+            .iter()
+            .zip(&new.children)
+            .all(|(old, new)| changed_area(old, new, inner, depth + 1, clip, skip_cells, area))
+    };
+    let clips = || {
+        (
+            translate_rect(overflow_clip_rect(old), own.0),
+            translate_rect(overflow_clip_rect(new), own.1),
+        )
+    };
+    // what is in a box that cuts it off shows nowhere else
+    let child_clip = || match bounds_children(old) && bounds_children(new) {
+        true => {
+            let (was, now) = clips();
+            intersect_clip(Some(clip), union_rect(was, now))
+        }
+        false => Some(clip),
+    };
+    let same_clip = || {
+        let (was, now) = clips();
+        in_place(was, now)
+    };
     match diff {
-        PaintDiff::Same => {
-            if old.transform.is_some() || !old.filters.own().is_empty() {
-                if old.children == new.children && offsets.0 == offsets.1 {
+        PaintDiff::Same | PaintDiff::RectOrTextOnly if stands && text_stands => {
+            if old.transform.is_none() && old.filters.own().is_empty() {
+                let Some(child_clip) = child_clip() else {
                     return true;
-                }
-            } else {
-                let own = (
-                    visual_offset_for(old, offsets.0),
-                    visual_offset_for(new, offsets.1),
-                );
-                let inner = (old.inside(own.0), new.inside(own.1));
-                let child_clip = if (bounds_children(old) && bounds_children(new))
-                    && inner.0 == inner.1
-                {
-                    let Some(next) =
-                        intersect_clip(Some(clip), translate_rect(overflow_clip_rect(new), own.1))
-                    else {
-                        return true;
-                    };
-                    next
-                } else {
-                    clip
                 };
                 let skip_cells = old.tag == "tr"
                     && inner.0 == inner.1
                     && uniform_contiguous_cells(&old.children, &new.children);
-                return old.children.iter().zip(&new.children).all(|(old, new)| {
-                    changed_area(old, new, inner, depth + 1, child_clip, skip_cells, area)
-                });
+                return children(child_clip, skip_cells, area);
+            }
+            // where its parts come out is not where they are laid out
+            let everywhere = Rect {
+                x: -1.0e9,
+                y: -1.0e9,
+                width: 2.0e9,
+                height: 2.0e9,
+            };
+            let mut changed = Region::default();
+            if children(everywhere, false, &mut changed) && changed.rects.is_empty() {
+                return true;
             }
         }
         PaintDiff::ScrollContentOnly
             if old.transform.is_none()
                 && old.filters.own().is_empty()
-                && offsets.0 == offsets.1
-                && overflow_clip_rect(old) == overflow_clip_rect(new)
+                && stands
+                && text_stands
+                && same_clip()
                 && (user_scroll_span(old) != ScrollSpan::default())
                     == (user_scroll_span(new) != ScrollSpan::default()) =>
         {
-            let own = (
-                visual_offset_for(old, offsets.0),
-                visual_offset_for(new, offsets.1),
-            );
-            let inner = (old.inside(own.0), new.inside(own.1));
             add_scrollbar_damage(area, clip, old, own.0);
             add_scrollbar_damage(area, clip, new, own.1);
-            let child_clip = if bounds_children(old) && bounds_children(new) {
-                let Some(next) =
-                    intersect_clip(Some(clip), translate_rect(overflow_clip_rect(new), own.1))
-                else {
-                    return true;
-                };
-                next
-            } else {
-                clip
-            };
-            return old.children.iter().zip(&new.children).all(|(old, new)| {
-                changed_area(old, new, inner, depth + 1, child_clip, false, area)
-            });
+            return child_clip().is_none_or(|clip| children(clip, false, area));
         }
         // a solid canvas background stays the same when only the root box grows
-        PaintDiff::RectOrTextOnly if can_split_rect_or_text(old) => {
-            let own = (
-                visual_offset_for(old, offsets.0),
-                visual_offset_for(new, offsets.1),
-            );
-            let inner = (old.inside(own.0), new.inside(own.1));
-            let old_rect = visual_rect_for(old, offsets.0);
-            let new_rect = visual_rect_for(new, offsets.1);
-            if old.visible && old_rect != new_rect && !skip_own_surface {
+        PaintDiff::Same | PaintDiff::RectOrTextOnly if can_split_rect_or_text(old) => {
+            if old.visible && !stands && !skip_own_surface {
                 if old.background.alpha > 0 {
                     add_rect_diff(area, clip, old_rect, new_rect, 1.0);
                 }
@@ -9347,29 +9393,25 @@ fn changed_area(
                     }
                 }
             }
-            if old.visible && (old.text != new.text || inner.0 != inner.1) {
+            if old.visible && !text_stands {
                 let (was, now) = ((inner.0.0, inner.0.1), (inner.1.0, inner.1.1));
-                if old.text.len() == new.text.len() && was == now {
-                    for (o, n) in old.text.iter().zip(&new.text) {
-                        if o != n {
-                            add_clipped(area, clip, text_run_ink(o, was));
-                            add_clipped(area, clip, text_run_ink(n, now));
-                        }
+                let one_by_one = old.text.len() == new.text.len();
+                let stood = |at: usize| {
+                    one_by_one && run_in_place((&old.text[at], inner.0), (&new.text[at], inner.1))
+                };
+                for (at, run) in old.text.iter().enumerate().filter(|(at, _)| !stood(*at)) {
+                    add_clipped(area, clip, text_run_ink(run, was));
+                    if one_by_one {
+                        add_clipped(area, clip, text_run_ink(&new.text[at], now));
                     }
-                } else {
-                    for o in &old.text {
-                        add_clipped(area, clip, text_run_ink(o, was));
-                    }
-                    for n in &new.text {
-                        add_clipped(area, clip, text_run_ink(n, now));
+                }
+                if !one_by_one {
+                    for run in &new.text {
+                        add_clipped(area, clip, text_run_ink(run, now));
                     }
                 }
             }
-            return old
-                .children
-                .iter()
-                .zip(&new.children)
-                .all(|(old, new)| changed_area(old, new, inner, depth + 1, clip, false, area));
+            return children(clip, false, area);
         }
         _ => {}
     }
@@ -16079,14 +16121,14 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
     let Some(bounds) = intersect_clip(clip, bounds) else {
         return;
     };
-    let left = ((bounds.x - shift.0) * scale).floor().max(0.0) as u32;
-    let top = ((bounds.y - shift.1) * scale).floor().max(0.0) as u32;
-    let right = ((bounds.x - shift.0 + bounds.width) * scale)
-        .ceil()
-        .clamp(0.0, canvas.width as f32) as u32;
-    let bottom = ((bounds.y - shift.1 + bounds.height) * scale)
-        .ceil()
-        .clamp(0.0, canvas.height as f32) as u32;
+    // float error puts an edge that was snapped to a pixel a little to either side of it
+    const ERROR: f32 = 1.0 / 128.0;
+    let first = |at: f32| (at * scale + ERROR).floor().max(0.0) as u32;
+    let end = |at: f32, limit: u32| (at * scale - ERROR).ceil().clamp(0.0, limit as f32) as u32;
+    let left = first(bounds.x - shift.0);
+    let top = first(bounds.y - shift.1);
+    let right = end(bounds.x - shift.0 + bounds.width, canvas.width);
+    let bottom = end(bounds.y - shift.1 + bounds.height, canvas.height);
     let origin = (
         (placement.x - shift.0) * scale,
         (placement.y - shift.1) * scale,
@@ -21189,6 +21231,58 @@ mod tests {
             );
         }
         assert_eq!((board.level(2).width, board.level(9).width), (16, 1));
+    }
+
+    #[test]
+    fn what_scrolls_by_whole_pixels_keeps_its_rows() {
+        let mut red = Image::new(4, 4);
+        red.pixels.fill(Color::opaque(255, 0, 0));
+        let scale = 1.5;
+        let rows = |draw: &dyn Fn(&mut Canvas)| {
+            let mut canvas = Canvas::scaled(4.0, 120.0, scale, Color::WHITE);
+            draw(&mut canvas);
+            let pixels = canvas.rgba_pixels().as_chunks::<4>().0;
+            let red = |row: usize| pixels[row * canvas.width() as usize + 2][1] < 128;
+            (0..canvas.height() as usize)
+                .filter(|row| red(*row))
+                .count()
+        };
+        // heights with half a device pixel, and offsets that no float holds to the fraction
+        for (height, down) in [(33.0, 40.0), (41.0, 7.0), (52.666_668, 21.0), (17.5, 3.5)] {
+            let mut seen = Vec::new();
+            for step in 0..900 {
+                let way = step as f32 * (11.0 / scale) + 0.123_4;
+                let rect = Rect {
+                    x: 0.0,
+                    y: (way + down) - way,
+                    width: 4.0,
+                    height,
+                };
+                seen.push([
+                    rows(&|canvas| {
+                        canvas.fill_rect(0.0, rect.y, 4.0, height, Color::opaque(255, 0, 0))
+                    }),
+                    rows(&|canvas| {
+                        let placement = canvas.snap_rect(rect);
+                        paint_image(
+                            canvas,
+                            ImageDraw {
+                                image: &red,
+                                placement,
+                                area: Shape::from_rect(placement, CornerRadii::default()),
+                                clip: None,
+                                opacity: 1.0,
+                                repeat: (false, false),
+                                video: None,
+                                nearest: false,
+                            },
+                        );
+                    }),
+                ]);
+            }
+            let other = seen.iter().position(|rows| *rows != [seen[0][0]; 2]);
+            assert_eq!(other, None, "{height} high at {down}: {:?}", seen[0]);
+        }
     }
 
     #[test]

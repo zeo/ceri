@@ -92,6 +92,46 @@ pub struct TextRun {
 }
 
 impl TextRun {
+    // whether two runs draw the same, wherever each of them stands
+    pub(crate) fn draws_like(&self, other: &Self) -> bool {
+        let Self {
+            text,
+            x: _,
+            y: _,
+            width,
+            font_size,
+            letter_spacing,
+            font_stack,
+            color,
+            font,
+            rtl,
+            writing_mode,
+            text_orientation,
+            decoration,
+            node,
+            node_offset,
+            source_len,
+            line_advance,
+            relative_y,
+        } = self;
+        *text == other.text
+            && *width == other.width
+            && *font_size == other.font_size
+            && *letter_spacing == other.letter_spacing
+            && *font_stack == other.font_stack
+            && *color == other.color
+            && *font == other.font
+            && *rtl == other.rtl
+            && *writing_mode == other.writing_mode
+            && *text_orientation == other.text_orientation
+            && *decoration == other.decoration
+            && *node == other.node
+            && *node_offset == other.node_offset
+            && *source_len == other.source_len
+            && *line_advance == other.line_advance
+            && *relative_y == other.relative_y
+    }
+
     // the top of the word where its line put it
     pub(crate) fn line_y(&self) -> f32 {
         self.y - self.relative_y
@@ -34187,6 +34227,15 @@ impl AnchorSearch {
     }
 }
 
+// how a scroller keeps what shows in it in view
+pub(crate) struct Followed {
+    pub(crate) anchor: NodeId,
+    // where that takes it, when it is not there
+    pub(crate) offset: Option<(f32, f32)>,
+    // how far what shows went in the page
+    pub(crate) moved: (f32, f32),
+}
+
 impl LayoutDocument {
     pub(crate) fn scroll_adjustment(
         &self,
@@ -34196,7 +34245,7 @@ impl LayoutDocument {
         preferred: Option<NodeId>,
         prior: &StyleState,
         state: &StyleState,
-    ) -> Option<(NodeId, Option<(f32, f32)>)> {
+    ) -> Option<Followed> {
         let before = previous.scroller(node)?;
         let after = self.scroller(node)?;
         let requested = |s: &StyleState| s.scroll_offsets.get(&node).copied().unwrap_or_default();
@@ -34207,8 +34256,8 @@ impl LayoutDocument {
             None
         };
         let anchored = anchor_adjustment(document, before, after, asked, preferred);
-        let (anchor, offset) = match (snapped, anchored) {
-            (Some((_, snap)), Some((node, pos))) => {
+        let (anchor, offset, moved) = match (snapped, anchored) {
+            (Some((_, snap)), Some((node, [pos, moved]))) => {
                 let vertical = before.anchor_style.as_ref()?.writing_mode.is_vertical();
                 (
                     node,
@@ -34217,15 +34266,18 @@ impl LayoutDocument {
                     } else {
                         (snap.0, pos.1)
                     },
+                    moved,
                 )
             }
-            (Some(found), None) | (None, Some(found)) => found,
+            (Some((node, snap)), None) => (node, snap, (0.0, 0.0)),
+            (None, Some((node, [pos, moved]))) => (node, pos, moved),
             (None, None) => return None,
         };
-        Some((
+        Some(Followed {
             anchor,
-            (offset != asked || offset != after.scroll_offset).then_some(offset),
-        ))
+            offset: (offset != asked || offset != after.scroll_offset).then_some(offset),
+            moved,
+        })
     }
 
     pub(crate) fn apply_scroll_adjustment(&mut self, node: NodeId, offset: (f32, f32)) -> bool {
@@ -34244,13 +34296,14 @@ impl LayoutDocument {
     }
 }
 
+// the anchor, where it takes the scroller and how far it went in the page
 fn anchor_adjustment(
     document: &Document,
     before: &LayoutBox,
     after: &LayoutBox,
     asked: (f32, f32),
     preferred: Option<NodeId>,
-) -> Option<(NodeId, (f32, f32))> {
+) -> Option<(NodeId, [(f32, f32); 2])> {
     let style = before.anchor_style.as_ref()?;
     let vertical = style.writing_mode.is_vertical();
     let requested = scroll_span(before).clamp(asked);
@@ -34296,24 +34349,16 @@ fn anchor_adjustment(
     if anchor.suppressed {
         return None;
     }
-    // rounding each movement independently accumulates drift on fractional scales
-    let scale = crate::font::device_scale();
-    let edge = |position: f32, scroller: &LayoutBox| {
-        ((position - search.start(scroller.rect)) * scale).round()
-    };
-    let delta = (edge(anchor.current, after) - edge(anchor.previous, before)) / scale;
+    // followed to the fraction, what shows stays on the pixels it is on and is not painted again
+    let edge = |position: f32, scroller: &LayoutBox| position - search.start(scroller.rect);
+    let delta = edge(anchor.current, after) - edge(anchor.previous, before);
     if delta != 0.0 && changed_flow(before, after) {
         return None;
     }
-    let proposed = if vertical {
-        (requested.0 + delta, requested.1)
-    } else {
-        (requested.0, requested.1 + delta)
-    };
-    Some((
-        anchor.node,
-        settle_container_scroll_snap(after, proposed, scroll_span(after), None),
-    ))
+    let moved = if vertical { (delta, 0.0) } else { (0.0, delta) };
+    let proposed = (requested.0 + moved.0, requested.1 + moved.1);
+    let offset = settle_container_scroll_snap(after, proposed, scroll_span(after), None);
+    Some((anchor.node, [offset, moved]))
 }
 
 // what laying out again with only the scroll offsets changed would give, by moving each
@@ -40504,8 +40549,6 @@ impl LayoutBox {
             && *resize == other.resize
             && *control_insets == other.control_insets
             && *position == other.position
-            && *visual_offset == other.visual_offset
-            && self.held_back() == other.held_back()
             && *z_index == other.z_index
             && *creates_stacking_context == other.creates_stacking_context
             && *font_size == other.font_size
@@ -40517,24 +40560,30 @@ impl LayoutBox {
             && *control == other.control
             && *selection == other.selection
             && *selection_color == other.selection_color
-            && *scroll_offset == other.scroll_offset
             && *svg == other.svg
             && (*scrollbar == other.scrollbar
                 || scrollbar.overlays() && other.scrollbar.overlays())
             && *stable_gutter == other.stable_gutter
             && *from_right == other.from_right;
+        let same_offset = *scroll_offset == other.scroll_offset;
         if !style_same
-            || (*scroll_content != other.scroll_content
+            || (!(same_offset && *scroll_content == other.scroll_content)
                 && backgrounds
                     .iter()
                     .any(|layer| layer.attachment == crate::css::Attachment::Local))
+            // a control scrolls the text it draws itself
+            || (!same_offset && control.is_some())
         {
             return PaintDiff::Visual;
         }
         let scroll_same = *scrollbar == other.scrollbar
+            && same_offset
             && (*scroll_content == other.scroll_content
                 || (!self.is_document() && *overflow != Overflow::Auto));
-        match (*rect == other.rect, *text == other.text, scroll_same) {
+        let same_place = *rect == other.rect
+            && *visual_offset == other.visual_offset
+            && self.held_back() == other.held_back();
+        match (same_place, *text == other.text, scroll_same) {
             (true, true, true) => PaintDiff::Same,
             (true, true, false) => PaintDiff::ScrollContentOnly,
             (_, _, true) => PaintDiff::RectOrTextOnly,

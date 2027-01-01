@@ -3679,6 +3679,9 @@ struct ScrollState {
     offsets: Watched<BTreeMap<NodeId, (f32, f32)>>,
     anchors: BTreeMap<NodeId, NodeId>,
     adjusted: Vec<NodeId>,
+    // how far what shows in a scroller went in the page since the last frame, which the scroller
+    // followed
+    followed: BTreeMap<NodeId, (f32, f32)>,
 }
 
 fn settled_scroll(asked: (f32, f32), range: Option<Option<ScrollRange>>) -> (f32, f32) {
@@ -4581,6 +4584,7 @@ impl ScriptRuntime {
             .anchors
             .retain(|node, target| !gone(*node) && !gone(*target));
         scrolls.adjusted.retain(|node| !gone(*node));
+        scrolls.followed.retain(|node, _| !gone(*node));
         self.scrolled.retain(|node| !gone(*node));
         self.canvas_contexts.retain(|node, _| !gone(*node));
         self.canvas_links.forget(&gone);

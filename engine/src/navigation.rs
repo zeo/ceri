@@ -8641,6 +8641,9 @@ impl Browser {
         } else {
             layout.canvas_base
         };
+        let followed = (self.page.as_ref())
+            .map(|page| page.runtime.take_followed())
+            .unwrap_or_default();
         let mut painted = self.painted.borrow_mut();
         let reusable = |last: &Painted| {
             last.scale == device_pixel_ratio
@@ -8670,18 +8673,25 @@ impl Browser {
                     )?;
                     return Some((plan, Vec::new()));
                 }
-                let offsets = {
+                let mut offsets = {
                     let cached = self.layout_cache.borrow();
                     cached.as_ref()?.key.state.scroll_offsets.clone()
                 };
-                // after a reflow the scroll offset can change while the visible rows stand still
-                if *last.offsets == *offsets
-                    || offsets.iter().any(|(node, pos)| {
-                        last.offsets.get(node) != Some(pos)
-                            && last.layout.scroll_range(*node).map(|(range, _)| range)
-                                != layout.scroll_range(*node).map(|(range, _)| range)
-                    })
-                {
+                // a scroller that followed what shows in it was scrolled, but that is where it was
+                for (node, way) in &followed {
+                    let was = last.offsets.get(node).copied().unwrap_or_default();
+                    let now = offsets.get(node).copied().unwrap_or_default();
+                    let gone = |was: f32, now: f32, way: f32| {
+                        let device = (now - way - was) * last.scale;
+                        match (device - device.round()).abs() < 1.0e-2 {
+                            true => was + device.round() / last.scale,
+                            false => now - way,
+                        }
+                    };
+                    let without = (gone(was.0, now.0, way.0), gone(was.1, now.1, way.1));
+                    offsets.make_mut().insert(*node, without);
+                }
+                if *last.offsets == *offsets {
                     return None;
                 }
                 let moved = crate::layout::rescroll(&last.layout, &offsets)?;
@@ -30428,6 +30438,75 @@ rustup</i></span></p>
         }
         assert!(moved > 100, "pixels were moved only {moved} times");
         assert!(with_sheet > 30, "only {with_sheet} frames had a sheet");
+    }
+
+    #[test]
+    fn what_a_scroller_keeps_in_view_is_not_painted_again() {
+        use crate::css::random_pages::{Dice, page, seeds};
+        let size = Size {
+            width: 240.0,
+            height: 180.0,
+        };
+        let (mut share, mut frames) = (0.0, 0);
+        for seed in seeds(40) {
+            let mut dice = Dice(0x9e37_79b9_7f4a_7c15_u64.rotate_left(seed as u32) ^ seed);
+            let scale = [1.0, 1.25, 1.5, 2.0][dice.below(4)];
+            let rows: String = (0..60)
+                .map(|row| {
+                    let style = dice.pick(&[
+                        "",
+                        "background: #cde",
+                        "border: 1px solid #753",
+                        "border-radius: 7px; background: #fd8",
+                        "box-shadow: 0 2px 5px #0006; background: #fff",
+                        "background: linear-gradient(90deg, #fdd, #ddf)",
+                        "opacity: 0.6; background: #8cf",
+                        "transform: translateX(3px); background: #dfd",
+                        "overflow: hidden; height: 21px; background: #eee",
+                        "position: relative; left: 4px",
+                    ]);
+                    let margin = dice.below(9);
+                    format!("<div style='margin: {margin}px 6px; {style}'>row <b>{row}</b></div>")
+                })
+                .collect();
+            let mut browser = page(&format!(
+                "<style>* {{ scrollbar-width: none }} body {{ font: 13px/1.4 sans-serif }}
+                #head {{ position: sticky; top: 0; height: 30px; z-index: 1; background: #235 }}
+                </style><div id=head></div>{rows}"
+            ));
+            browser.set_viewport(size, scale);
+            browser.allow_sheets(seed % 2 == 1);
+            browser.evaluate_script("scrollTo(0, 400)").unwrap();
+            browser.render_planes(size, scale, false).unwrap();
+            let mut height = 30.0;
+            for step in 0..12 {
+                height -= [0.35, 0.52, 1.0, 0.07][dice.below(4)];
+                let way = [0.0, 12.0, -7.0, 25.0][dice.below(4)] / scale;
+                browser
+                    .evaluate_script(&format!("head.style.height = '{height}px'"))
+                    .unwrap();
+                browser.scroll_at(size, 99.0, 99.0, 0.0, way).unwrap();
+                let (shown, _) = browser.render_planes(size, scale, false).unwrap();
+                let layout = browser.layout(size).unwrap();
+                let _fonts = crate::font::use_fonts(browser.fonts.clone(), scale);
+                let fresh = crate::paint::paint_frame(&layout, &[], scale, false, Color::WHITE);
+                let together = shown.flattened();
+                let pairs = (together.rgba_pixels().iter()).zip(fresh.rgba_pixels());
+                let most = pairs.map(|(one, other)| one.abs_diff(*other)).max();
+                assert!(
+                    most.is_some_and(|most| most <= 3),
+                    "seed {seed}, step {step}, scale {scale}: {most:?}"
+                );
+                let (_, _, boxes) = shown.change().expect("a change of the last picture");
+                let area = |[left, top, right, bottom]: [u32; 4]| (right - left) * (bottom - top);
+                let painted: u32 = boxes.into_iter().map(area).sum();
+                share += f64::from(painted) / f64::from(shown.width() * shown.height());
+                frames += 1;
+            }
+        }
+        // its head takes a sixth of the view, and up to a tenth scrolls into it
+        let share = share / f64::from(frames);
+        assert!(share < 0.35, "{:.0}% of each picture", share * 100.0);
     }
 
     #[test]
