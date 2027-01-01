@@ -288,29 +288,40 @@ pub(super) fn raisable(document: &LayoutDocument, names: &[Name], scale: f32) ->
 
 // where boxes of these names are drawn in the view
 pub(super) fn areas_of(document: &LayoutDocument, names: &[Name]) -> Vec<Rect> {
+    areas_in(
+        &document.root,
+        Around::NOTHING,
+        (names, whole_view(document)),
+    )
+}
+
+// the same of those in a box
+pub(super) fn areas_in(
+    layout_box: &LayoutBox,
+    around: Around,
+    (names, view): (&[Name], Rect),
+) -> Vec<Rect> {
     fn look(
         layout_box: &LayoutBox,
         around: Around,
         (names, view): (&[Name], Rect),
         found: &mut Vec<Rect>,
     ) {
-        if names.iter().any(|name| name.is_of(layout_box)) {
-            if !draws_in(layout_box, around, view, found) {
-                found.push(view);
-            }
+        if !layout_box.has_stacking_descendant {
             return;
         }
-        if layout_box.has_stacking_descendant {
-            let inside = layout_box.inside(visual_offset_for(layout_box, around));
-            for child in &layout_box.children {
+        let inside = layout_box.inside(visual_offset_for(layout_box, around));
+        for child in &layout_box.children {
+            if !names.iter().any(|name| name.is_of(child)) {
                 look(child, inside, (names, view), found);
+            } else if !draws_in(child, inside, view, found) {
+                found.push(view);
             }
         }
     }
     let mut found = Vec::new();
     if !names.is_empty() {
-        let looked_for = (names, whole_view(document));
-        look(&document.root, Around::NOTHING, looked_for, &mut found);
+        look(layout_box, around, (names, view), &mut found);
     }
     found
 }

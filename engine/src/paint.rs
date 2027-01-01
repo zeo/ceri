@@ -10249,6 +10249,24 @@ pub(crate) fn scroll_repaint(
     {
         return None;
     }
+    // a box on the sheet that no longer stands still moves along unchanged with what holds it
+    for name in standing::names_of(canvas.raised()) {
+        if stood.iter().any(|stood| stood.name == name) {
+            continue;
+        }
+        let looked_for = (std::slice::from_ref(&name), viewport);
+        let was = standing::areas_in(old, scroller_offset, looked_for);
+        let now = standing::areas_in(scroller, scroller_offset, looked_for);
+        if !was.is_empty() || !now.is_empty() {
+            stood.push(Stood {
+                name,
+                stays: false,
+                still: false,
+                was,
+                now,
+            });
+        }
+    }
     let raised = if sheets {
         standing::raised_from(canvas, after, &stood)
     } else {

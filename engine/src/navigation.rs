@@ -30431,6 +30431,40 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn a_box_that_stands_no_longer_leaves_the_sheet() {
+        let size = Size {
+            width: 200.0,
+            height: 150.0,
+        };
+        let mut browser = crate::css::random_pages::page(
+            "<style>* { scrollbar-width: none }
+            #head { position: fixed; z-index: 1; top: 0; width: 100%; height: 30px;
+                background: blue }</style>
+            <div id=head></div><div style='height: 900px'></div>",
+        );
+        browser.set_viewport(size, 1.0);
+        browser.allow_sheets(true);
+        browser.render_planes(size, 1.0, false).unwrap();
+        for (script, sheet, is_blue) in [
+            ("scrollTo(0, 40)", true, [true, true]),
+            ("head.style.position = 'relative'", true, [false, false]),
+            ("scrollTo(0, 10)", false, [true, false]),
+            ("scrollTo(0, 50)", false, [false, false]),
+            ("scrollTo(0, 0)", false, [true, true]),
+        ] {
+            browser.evaluate_script(script).unwrap();
+            let (shown, _) = browser.render_planes(size, 1.0, false).unwrap();
+            assert_eq!(shown.sheet().is_some(), sheet, "after {script}");
+            let together = shown.flattened();
+            let seen = [5, 25].map(|y| {
+                let at = (y * 200 + 5) * 4;
+                together.rgba_pixels()[at..at + 3] == [0, 0, 255]
+            });
+            assert_eq!(seen, is_blue, "after {script}");
+        }
+    }
+
+    #[test]
     fn a_page_in_motion_scrolls_without_being_laid_out_again() {
         let size = Size {
             width: 200.0,
