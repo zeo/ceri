@@ -287,6 +287,30 @@ impl SharedReferring {
         );
         told_worker(request, signed, self.client.as_deref())
     }
+
+    // what a document's address answers, and every one it is sent on to
+    fn follow(
+        &self,
+        mut request: ResourceRequest,
+    ) -> Vec<(
+        ResourceRequest,
+        Result<Option<ResourceResponse>, NavigationError>,
+    )> {
+        let mut answers = Vec::new();
+        loop {
+            let signed = self.signed(&request).unwrap_or_else(|| request.clone());
+            let answer = self.inner.provide_response(&signed);
+            let next = (answer.as_ref().ok())
+                .and_then(Option::as_ref)
+                .and_then(|reply| crate::navigation::sent_on(&request, reply))
+                .filter(|_| answers.len() < crate::navigation::MAX_NAVIGATION_REDIRECTS);
+            answers.push((signed, answer));
+            match next {
+                Some(next) => request = next,
+                None => return answers,
+            }
+        }
+    }
 }
 
 impl ResourceProvider for SharedReferring {
@@ -352,6 +376,19 @@ impl ResourceProvider for SharedReferring {
     }
 }
 
+impl Referring {
+    fn to_share(&self) -> Option<SharedReferring> {
+        Some(SharedReferring {
+            inner: self.inner.shared()?,
+            origin_policy: self.origin_policy.clone(),
+            page: self.page.borrow().clone(),
+            policy: self.page_policy(),
+            cleartext: self.cleartext(),
+            client: self.client.borrow().clone(),
+        })
+    }
+}
+
 impl ResourceProvider for Referring {
     fn asks_worker(&self) -> bool {
         self.client.borrow().is_some()
@@ -392,19 +429,17 @@ impl ResourceProvider for Referring {
     }
 
     fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
-        Some(Arc::new(SharedReferring {
-            inner: self.inner.shared()?,
-            origin_policy: self.origin_policy.clone(),
-            page: self.page.borrow().clone(),
-            policy: self.page_policy(),
-            cleartext: self.cleartext(),
-            client: self.client.borrow().clone(),
-        }))
+        self.to_share().map(|shared| Arc::new(shared) as _)
     }
 
     fn read_ahead(&self, request: &ResourceRequest, urgent: bool) -> Option<u64> {
         if !request.url().is_web() {
             return None;
+        }
+        if request.destination() == ResourceDestination::Frame {
+            let (shared, asked) = (self.to_share()?, request.clone());
+            let origin = request.url().origin();
+            return (self.ahead).send_through(origin, move || shared.follow(asked));
         }
         let shared = self.inner.shared()?;
         let signed = self.signed(request).unwrap_or_else(|| request.clone());

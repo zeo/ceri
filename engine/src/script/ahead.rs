@@ -225,14 +225,22 @@ struct Early {
     id: u64,
     tentative: bool,
     request: ResourceRequest,
-    incoming: Incoming<Answer>,
+    // none for one that came with others
+    incoming: Option<Incoming<Answer>>,
     arrived: Option<Result<Answer, ()>>,
+}
+
+// a document that is sent on from address to address, with what each of them answers
+struct Passage {
+    id: u64,
+    incoming: Incoming<Vec<(ResourceRequest, Answer)>>,
 }
 
 #[derive(Default)]
 pub(super) struct Ahead {
     lines: Lines,
     early: RefCell<Vec<Early>>,
+    passages: RefCell<Vec<Passage>>,
     next_id: Cell<u64>,
     waker: RefCell<Option<crate::bridge::Waker>>,
 }
@@ -341,26 +349,65 @@ impl Ahead {
         let incoming = self.run(request.url().origin(), urgent, move || {
             provider.provide_response(&asked)
         })?;
-        let id = self.next_id.get();
-        self.next_id.set(id + 1);
+        let id = self.name();
         self.early.borrow_mut().push(Early {
             id,
             tentative: false,
             request,
-            incoming,
+            incoming: Some(incoming),
             arrived: None,
         });
         Some(id)
     }
 
+    fn name(&self) -> u64 {
+        self.next_id.replace(self.next_id.get() + 1)
+    }
+
+    // sends for a document the page will ask for, which comes once it is not sent on any more
+    pub(super) fn send_through(
+        &self,
+        origin: &str,
+        follow: impl FnOnce() -> Vec<(ResourceRequest, Answer)> + Send + 'static,
+    ) -> Option<u64> {
+        let incoming = self.run(origin, true, follow)?;
+        let id = self.name();
+        self.passages.borrow_mut().push(Passage { id, incoming });
+        Some(id)
+    }
+
+    // lets go of what nobody will ask for after all
+    pub(super) fn forget(&self, id: u64) {
+        self.passages
+            .borrow_mut()
+            .retain(|passage| passage.id != id);
+        self.early.borrow_mut().retain(|early| early.id != id);
+    }
+
     pub(super) fn is_coming(&self, id: u64) -> bool {
+        let mut passages = self.passages.borrow_mut();
+        if let Some(at) = passages.iter().position(|passage| passage.id == id) {
+            let Some(came) = passages[at].incoming.poll() else {
+                return true;
+            };
+            passages.swap_remove(at);
+            let answers = came.unwrap_or_default().into_iter();
+            (self.early.borrow_mut()).extend(answers.map(|(request, answer)| Early {
+                id,
+                tentative: false,
+                request,
+                incoming: None,
+                arrived: Some(Ok(answer)),
+            }));
+            return false;
+        }
         self.early
             .borrow_mut()
             .iter_mut()
             .find(|early| early.id == id)
             .is_some_and(|early| {
                 if early.arrived.is_none() {
-                    early.arrived = early.incoming.poll();
+                    early.arrived = early.incoming.as_ref().and_then(Incoming::poll);
                 }
                 early.arrived.is_none()
             })
@@ -379,10 +426,11 @@ impl Ahead {
         if let Some(arrived) = early.arrived.take() {
             return arrived.ok();
         }
-        if early.incoming.call_off() {
+        let incoming = early.incoming?;
+        if incoming.call_off() {
             return None;
         }
-        early.incoming.answer.recv().ok()
+        incoming.answer.recv().ok()
     }
 }
 
@@ -621,6 +669,15 @@ mod tests {
                     headers.insert("location".to_string(), "/data".to_string());
                     (302, "text/plain", String::new())
                 }
+                "/away" => {
+                    headers.insert("location".to_string(), "/further?ms=40".to_string());
+                    (302, "text/plain", String::new())
+                }
+                "/further" => {
+                    headers.insert("location".to_string(), "/inside?ms=40".to_string());
+                    (307, "text/plain", String::new())
+                }
+                "/inside" => (200, "text/html", "<p id=it>in</p>".to_string()),
                 "/left.css" => (200, "text/css", "@import 'children/left.css?ms=0';".into()),
                 "/right.css" => (
                     200,
@@ -698,6 +755,38 @@ mod tests {
                        import '/leaf3.js?ms=150'; log.push('tree'); export const n = 5;"
                 .to_string(),
             name => format!("log.push('{name}');"),
+        }
+    }
+
+    #[test]
+    fn a_page_goes_on_while_its_frames_are_on_their_way() {
+        let site = Site::new(
+            "<iframe id=f src='/away?ms=40'></iframe><iframe id=g></iframe><script>
+                const log = [];
+                f.onload = () => log.push('frame ' + f.contentDocument.getElementById('it').textContent
+                    + ' ' + f.contentWindow.location.pathname);
+                g.onload = () => log.push('other ' + g.contentWindow.location.pathname);
+                onload = () => log.push('page');
+                g.src = '/inside?ms=5000';
+                setTimeout(() => {
+                    log.push('still here');
+                    g.src = '/inside?ms=1';
+                }, 1);
+            </script>",
+        );
+        let started = Instant::now();
+        let mut browser = site.open();
+        let log = settle(&mut browser, "log.includes('page')");
+        assert!(started.elapsed() < Duration::from_secs(4), "{log}");
+        assert_eq!(log, "still here|other /inside|frame in /inside|page");
+        // each address once, and the one that was given up
+        for (part, times) in [
+            ("/away", 1),
+            ("/further", 1),
+            ("/inside?ms=40", 1),
+            ("ms=5000", 1),
+        ] {
+            assert_eq!(site.asked(part), times, "{part}");
         }
     }
 

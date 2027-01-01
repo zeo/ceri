@@ -2312,7 +2312,7 @@ impl fmt::Display for NavigationError {
 
 impl std::error::Error for NavigationError {}
 
-const MAX_NAVIGATION_REDIRECTS: usize = 16;
+pub(crate) const MAX_NAVIGATION_REDIRECTS: usize = 16;
 
 fn recovery_status(error: &NavigationError) -> u16 {
     match error {
@@ -2454,6 +2454,21 @@ impl FramePage {
 }
 
 // the page an iframe asks for; the runtime decides whether it may show
+fn frame_request(request: &ResourceRequest) -> ResourceRequest {
+    request
+        .clone()
+        .with_destination(ResourceDestination::Frame)
+        .for_mode(RequestMode::Frame, false)
+}
+
+// sends for what load_frame_page will ask for, and names it while it is on its way
+pub(crate) fn read_frame_ahead(
+    provider: Option<&dyn ResourceProvider>,
+    request: &ResourceRequest,
+) -> Option<u64> {
+    provider?.read_ahead(&frame_request(request), true)
+}
+
 pub(crate) fn load_frame_page(
     resources: &ResourceBundle,
     provider: Option<&dyn ResourceProvider>,
@@ -2467,15 +2482,11 @@ pub(crate) fn load_frame_page(
     let started = std::time::Instant::now();
     let mut route = Route::new(page);
     let mut served = DocumentResponse::default();
-    let frame = request
-        .clone()
-        .with_destination(ResourceDestination::Frame)
-        .for_mode(RequestMode::Frame, false);
     let loaded = load_document(
         resources,
         provider,
         page.is_some(),
-        &frame,
+        &frame_request(request),
         &mut served,
         None,
         &mut route,
@@ -2647,6 +2658,20 @@ fn load_provider_document_at(
     let url = answer.and_then(|answer| AppUrl::parse_web(&answer.url).ok());
     let url = url.unwrap_or_else(|| request.url().clone());
     Ok(Some(LoadedResource::new(url, resource)))
+}
+
+// the request that goes on with a document where an answer sends it, as above
+pub(crate) fn sent_on(
+    request: &ResourceRequest,
+    response: &ResourceResponse,
+) -> Option<ResourceRequest> {
+    if !is_http_redirect(response.status()) || response.landed.is_some() {
+        return None;
+    }
+    let location = response.headers().get("location")?;
+    let target = request.url().resolve(location).ok()?;
+    request.may_go_on_to(&target).ok()?;
+    Some(request.clone().redirected(target, response.status()))
 }
 
 pub(crate) fn is_http_redirect(status: u16) -> bool {

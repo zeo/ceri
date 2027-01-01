@@ -21,6 +21,14 @@ pub(super) enum FrameLoad {
     // with what the document learns of the one that asked for it
     Blank(String, Cow<'static, str>),
     Page(Box<ResourceRequest>, String),
+    // the same once it was sent for, and what its answer goes by
+    Coming(Box<ResourceRequest>, String, u64),
+}
+
+// what there is of a page that a frame asked for
+enum FrameAnswer {
+    Coming(u64),
+    Came(Option<FramePage>),
 }
 
 pub(super) struct FrameSource {
@@ -347,6 +355,7 @@ impl ScriptRuntime {
     }
 
     fn discard_frame(&mut self, owner: NodeId, keep_window: bool) {
+        self.call_off_frame(owner);
         if let Some(frame) = self.frame_windows.remove(&owner) {
             for world in &mut self.content_worlds {
                 world.runtime.discard_frame(owner, false);
@@ -659,8 +668,10 @@ impl ScriptRuntime {
     // has a frame load something else; what it shows stays until then
     pub(super) fn request_frame(&mut self, owner: NodeId, load: FrameLoad) {
         if let Some(frame) = self.frame_windows.get_mut(&owner) {
-            if frame.next.replace(load).is_some() {
-                return;
+            match frame.next.replace(load) {
+                Some(FrameLoad::Coming(_, _, sent)) => self.ahead.forget(sent),
+                Some(_) => return,
+                None => {}
             }
             frame.progress = FrameProgress::Loading;
             let id = frame.target;
@@ -668,6 +679,19 @@ impl ScriptRuntime {
             if let Err(error) = self.set_frame_readiness(owner, "complete") {
                 self.report_exception(error);
             }
+        }
+    }
+
+    // lets go of a page that is on its way to a frame
+    fn call_off_frame(&mut self, owner: NodeId) {
+        let next = self
+            .frame_windows
+            .get_mut(&owner)
+            .map(|frame| &mut frame.next);
+        let coming =
+            next.and_then(|next| next.take_if(|next| matches!(next, FrameLoad::Coming(..))));
+        if let Some(FrameLoad::Coming(_, _, sent)) = coming {
+            self.ahead.forget(sent);
         }
     }
 
@@ -684,6 +708,14 @@ impl ScriptRuntime {
             return Ok(());
         };
         let mut observation = None;
+        let mut sent = None;
+        let load = match load {
+            FrameLoad::Coming(request, referrer, id) => {
+                sent = Some(id);
+                FrameLoad::Page(request, referrer)
+            }
+            load => load,
+        };
         let (mut source, page) = match load {
             FrameLoad::Attributes => return self.navigate_frame(owner),
             FrameLoad::Srcdoc(source) => {
@@ -702,8 +734,28 @@ impl ScriptRuntime {
                 source.opaque = source.sandboxed;
                 (source, None)
             }
+            FrameLoad::Coming(..) => return Ok(()),
             FrameLoad::Page(request, referrer) => {
                 let mut source = self.frame_source(owner);
+                let led = (*request).clone().led_from(&referrer);
+                let answer = match source.sandboxed {
+                    true => FrameAnswer::Came(None),
+                    false => self.load_frame_page(owner, &led, sent.is_some()),
+                };
+                let mut page = match answer {
+                    FrameAnswer::Came(page) => page,
+                    FrameAnswer::Coming(sent) => {
+                        if let Some(frame) = self.frame_windows.get_mut(&owner) {
+                            frame.next = Some(FrameLoad::Coming(request, referrer, sent));
+                        }
+                        let fetch = Builtin::native(Native::Frame(FrameMethod::Fetch(owner, id)));
+                        self.schedule_after(Some(sent), Some(owner), false, Value::builtin(fetch));
+                        return Ok(());
+                    }
+                };
+                if let Some(sent) = sent {
+                    self.ahead.forget(sent);
+                }
                 if request.url().is_web()
                     && let Some(frame) = self.frame_windows.get(&owner)
                     && let Some(watch) = self.frame_observer(frame.parent)
@@ -711,11 +763,6 @@ impl ScriptRuntime {
                     observation = Some(watch.child(frame.link.id(), request.url().to_string()));
                 }
                 let asked = request.url().origin().to_string();
-                let mut page = if source.sandboxed {
-                    None
-                } else {
-                    self.load_frame_page(owner, &(*request).led_from(&referrer))
-                };
                 let own = page.as_ref().map(FramePage::sandbox).unwrap_or_default();
                 if let Some(page) = page.take_if(|page| {
                     page.url.origin() != self.location.borrow().origin()
@@ -747,8 +794,25 @@ impl ScriptRuntime {
         self.install_frame(owner, source, page, true, observation)
     }
 
-    // the page a frame asked for, unless a policy or its origin keeps it from the frame
-    fn load_frame_page(&mut self, owner: NodeId, request: &ResourceRequest) -> Option<FramePage> {
+    // the page a frame asked for, unless a policy or its origin keeps it from the frame. until it
+    // came it is on its way, with the page around it going on
+    fn load_frame_page(
+        &mut self,
+        owner: NodeId,
+        request: &ResourceRequest,
+        came: bool,
+    ) -> FrameAnswer {
+        let mut coming = None;
+        let page = self.framed_page(owner, request, (!came).then_some(&mut coming));
+        coming.map_or(FrameAnswer::Came(page), FrameAnswer::Coming)
+    }
+
+    fn framed_page(
+        &mut self,
+        owner: NodeId,
+        request: &ResourceRequest,
+        coming: Option<&mut Option<u64>>,
+    ) -> Option<FramePage> {
         let parent = self.location.borrow().clone();
         let link = self.frame_windows[&owner].link.parent()?;
         let policies = self.script_policies(owner);
@@ -817,15 +881,24 @@ impl ScriptRuntime {
             false => Encoding::of_locale(&self.locale),
         };
         let guard = policies.guard(Directive::Frame, Initiator::default());
+        let asked = request
+            .clone()
+            .guarded(guard.clone())
+            .framed_by(link.origins())
+            .with_frame_context(link.frame_context());
+        let provider = self.resource_provider.clone();
+        if let Some(coming) = coming {
+            *coming = crate::navigation::read_frame_ahead(provider.as_deref(), &asked)
+                .filter(|sent| self.ahead.is_coming(*sent));
+            if coming.is_some() {
+                return None;
+            }
+        }
         let loaded = crate::navigation::load_frame_page(
             &resources,
-            self.resource_provider.clone().as_deref(),
+            provider.as_deref(),
             self.cors_page().as_deref(),
-            &request
-                .clone()
-                .guarded(guard.clone())
-                .framed_by(link.origins())
-                .with_frame_context(link.frame_context()),
+            &asked,
             &fallback,
         );
         let page = match loaded {
@@ -1018,6 +1091,7 @@ impl ScriptRuntime {
         load_pending: bool,
         observation: Option<Box<Observer>>,
     ) -> Result<(), ScriptError> {
+        self.call_off_frame(owner);
         self.leave_frame(owner);
         let parent = self.frame_of_node(owner);
         let retained = self.document.borrow_mut().frame_hosts.remove(&owner);
@@ -2869,6 +2943,7 @@ impl ScriptRuntime {
             Some(parent) => self.frame_windows[&parent].page_location().cloned(),
             None => Some(self.location.clone()),
         };
+        self.call_off_frame(owner);
         let frame = self
             .frame_windows
             .get_mut(&owner)
