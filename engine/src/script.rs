@@ -15018,27 +15018,47 @@ impl ScriptRuntime {
                 Ok(Value::String(joined.into()))
             }
             Builtin::TokenListAdd(handle, kind) => {
-                for argument in arguments {
-                    let token = class_name(&self.coerce_string(argument.clone())?)?;
-                    self.token_list_add(&handle, kind, &token)?;
+                let added = self.tokens(&arguments)?;
+                let raw = self.element_attribute(&handle, kind.attr_name());
+                let mut tokens = unique_tokens(raw.as_deref().unwrap_or_default());
+                for token in &added {
+                    if !tokens.contains(&&**token) {
+                        tokens.push(token);
+                    }
                 }
+                self.write_tokens(&handle, kind, &tokens);
                 Ok(Value::Undefined)
             }
             Builtin::TokenListRemove(handle, kind) => {
-                for argument in arguments {
-                    let token = class_name(&self.coerce_string(argument.clone())?)?;
-                    self.token_list_remove(&handle, kind, &token)?;
-                }
+                let removed = self.tokens(&arguments)?;
+                let raw = self.element_attribute(&handle, kind.attr_name());
+                let mut tokens = unique_tokens(raw.as_deref().unwrap_or_default());
+                tokens.retain(|token| !removed.iter().any(|removed| removed == token));
+                self.write_tokens(&handle, kind, &tokens);
                 Ok(Value::Undefined)
             }
             Builtin::TokenListContains(handle, kind) => {
-                let token = class_name(&self.coerce_string(first_class_name(&arguments)?)?)?;
+                let token = self.coerce_string(first_class_name(&arguments)?)?;
                 Ok(Value::Bool(self.token_list_contains(&handle, kind, &token)))
             }
             Builtin::TokenListToggle(handle, kind) => {
-                let token = class_name(&self.coerce_string(first_class_name(&arguments)?)?)?;
-                let force = arguments.get(1).map(Value::truthy);
-                Ok(Value::Bool(self.token_list_toggle(&handle, kind, &token, force)?))
+                let token = self.coerce_string(first_class_name(&arguments)?)?;
+                self.check_token(&token)?;
+                let present = self.token_list_contains(&handle, kind, &token);
+                let wanted = match arguments.get(1) {
+                    None | Some(Value::Undefined) => !present,
+                    Some(force) => force.truthy(),
+                };
+                if wanted != present {
+                    let raw = self.element_attribute(&handle, kind.attr_name());
+                    let mut tokens = unique_tokens(raw.as_deref().unwrap_or_default());
+                    match wanted {
+                        true => tokens.push(&token),
+                        false => tokens.retain(|other| *other != token),
+                    }
+                    self.write_tokens(&handle, kind, &tokens);
+                }
+                Ok(Value::Bool(wanted))
             }
             Builtin::TokenListItem(handle, kind) => {
                 let index = arguments.first().map_or(Ok(0.0), Value::number)?;
@@ -15051,24 +15071,24 @@ impl ScriptRuntime {
                     .flatten()
                     .unwrap_or(Value::Null))
             }
-            // the new token takes the place of the old one, or goes if it is there already
+            // the new token takes the place of the first of the two
             Builtin::TokenListReplace(handle, kind) => {
-                let old = class_name(&self.coerce_string(first_class_name(&arguments)?)?)?;
-                let new = class_name(&self.coerce_string(arguments.get(1).cloned().unwrap_or(Value::Undefined))?)?;
-                let tokens = self.token_list_values(&handle, kind.attr_name());
-                let found = tokens
-                    .iter()
-                    .any(|token| token.string_value() == old);
+                let old = self.coerce_string(first_class_name(&arguments)?)?;
+                let new = self.coerce_string(arguments.get(1).cloned().unwrap_or(Value::Undefined))?;
+                if new.is_empty() {
+                    self.check_token(&new)?;
+                }
+                self.check_token(&old)?;
+                self.check_token(&new)?;
+                let raw = self.element_attribute(&handle, kind.attr_name());
+                let tokens = unique_tokens(raw.as_deref().unwrap_or_default());
+                let found = tokens.contains(&&*old);
                 if found {
-                    let mut names: Vec<String> = Vec::new();
-                    for token in tokens {
-                        let name = token.string_value();
-                        let name = if name == old { new.clone() } else { name };
-                        if !names.contains(&name) {
-                            names.push(name);
-                        }
-                    }
-                    self.set_element_attribute(&handle, kind.attr_name(), names.join(" "));
+                    let replaced = (tokens.iter())
+                        .map(|token| if *token == old { &new } else { *token })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    self.write_tokens(&handle, kind, &unique_tokens(&replaced));
                 }
                 Ok(Value::Bool(found))
             }
@@ -16305,14 +16325,7 @@ impl ScriptRuntime {
     // the element's unique tokens in order for a whitespace-delimited attribute
     fn token_list_values(&self, handle: &ElementHandle, attr: &str) -> Vec<Value> {
         let raw = self.element_attribute(handle, attr).unwrap_or_default();
-        let mut names: Vec<&str> = Vec::new();
-        for name in raw.split_ascii_whitespace() {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        names
-            .into_iter()
+        (unique_tokens(&raw).into_iter())
             .map(|name| Value::String(name.into()))
             .collect()
     }
@@ -16333,85 +16346,56 @@ impl ScriptRuntime {
         }
     }
 
-    fn token_list_add(
-        &mut self,
-        handle: &ElementHandle,
-        kind: TokenAttr,
-        token: &str,
-    ) -> Result<(), ScriptError> {
-        match kind {
-            TokenAttr::Class => {
-                self.document
-                    .borrow_mut()
-                    .edit_element(handle.id, "class", |element| element.add_class(token));
-            }
-            kind => {
-                let raw = self
-                    .element_attribute(handle, kind.attr_name())
-                    .unwrap_or_default();
-                let mut names: Vec<&str> = raw.split_ascii_whitespace().collect();
-                if !names.contains(&token) {
-                    names.push(token);
-                    self.set_element_attribute(handle, kind.attr_name(), names.join(" "));
-                }
-            }
-        }
-        Ok(())
+    fn check_token(&mut self, token: &str) -> Result<(), ScriptError> {
+        let (name, message) = if token.is_empty() {
+            let message = "The token provided must not be empty.".to_string();
+            ("SyntaxError", message)
+        } else if token.contains(|character: char| character.is_ascii_whitespace()) {
+            let message = format!(
+                "The token provided ('{token}') contains HTML space characters, which are not valid in tokens."
+            );
+            ("InvalidCharacterError", message)
+        } else {
+            return Ok(());
+        };
+        Err(self.throw_value(dom_exception(name, &message)))
     }
 
-    fn token_list_remove(
-        &mut self,
-        handle: &ElementHandle,
-        kind: TokenAttr,
-        token: &str,
-    ) -> Result<(), ScriptError> {
-        match kind {
-            TokenAttr::Class => {
-                self.document
-                    .borrow_mut()
-                    .edit_element(handle.id, "class", |element| element.remove_class(token));
-            }
-            kind => {
-                let raw = self
-                    .element_attribute(handle, kind.attr_name())
-                    .unwrap_or_default();
-                let next: Vec<&str> = raw
-                    .split_ascii_whitespace()
-                    .filter(|t| *t != token)
-                    .collect();
-                self.set_element_attribute(handle, kind.attr_name(), next.join(" "));
-            }
+    fn tokens(&mut self, arguments: &[Value]) -> Result<Vec<String>, ScriptError> {
+        let tokens = (arguments.iter())
+            .map(|argument| self.coerce_string(argument.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        for token in &tokens {
+            self.check_token(token)?;
         }
-        Ok(())
+        Ok(tokens)
     }
 
-    fn token_list_toggle(
-        &mut self,
-        handle: &ElementHandle,
-        kind: TokenAttr,
-        token: &str,
-        force: Option<bool>,
-    ) -> Result<bool, ScriptError> {
-        match kind {
-            TokenAttr::Class => self
-                .document
-                .borrow_mut()
-                .edit_element(handle.id, "class", |element| {
-                    element.toggle_class(token, force)
-                })
-                .ok_or_else(|| runtime_error("classList requires an element")),
-            _ => {
-                let present = self.token_list_contains(handle, kind, token);
-                let want = force.unwrap_or(!present);
-                if want {
-                    self.token_list_add(handle, kind, token)?;
-                } else {
-                    self.token_list_remove(handle, kind, token)?;
-                }
-                Ok(want)
-            }
+    // observers hear of it also where the attribute stays as it was, but none is made for no token
+    fn write_tokens(&mut self, handle: &ElementHandle, kind: TokenAttr, tokens: &[&str]) {
+        let name = kind.attr_name();
+        if tokens.is_empty() && self.element_attribute(handle, name).is_none() {
+            return;
+        }
+        let value = tokens.join(" ");
+        if kind == TokenAttr::Class {
+            (self.document.borrow_mut())
+                .edit_element(handle.id, name, |element| element.set_class(value));
+        } else {
+            self.set_element_attribute(handle, name, value);
         }
     }
+}
+
+// each of the words once, in the order they come first
+fn unique_tokens(raw: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    for token in raw.split_ascii_whitespace() {
+        if !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    }
+    tokens
 }
 
 // the sandbox keywords an iframe understands
@@ -20249,20 +20233,6 @@ fn encode_form_component(value: &[u8]) -> String {
         }
     }
     encoded
-}
-
-fn class_name(class: &str) -> Result<String, ScriptError> {
-    let trimmed = class.trim();
-    if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|character| character.is_ascii_whitespace())
-    {
-        return Err(runtime_error(
-            "classList token must be a single non-empty name",
-        ));
-    }
-    Ok(trimmed.to_string())
 }
 
 fn first_class_name(arguments: &[Value]) -> Result<Value, ScriptError> {
@@ -30835,6 +30805,46 @@ mod tests {
             document.borrow().element_text_content(status).as_deref(),
             Some(
                 "3 a b  c b b  a  a,b,c 0a1b2cabc 0,a|1,b|2,c true false a z c true c z c z c z 2 true  TypeError"
+            )
+        );
+    }
+
+    #[test]
+    fn a_token_list_takes_whole_tokens_and_writes_each_once() {
+        let document = document("<p id='status' class=' a  b a '></p><p id='bare'></p>");
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r##"
+                const status = document.getElementById("status");
+                const bare = document.getElementById("bare");
+                const list = status.classList;
+                const fails = (work) => { try { work(); return "none"; } catch (error) { return error.name; } };
+                const seen = [
+                    fails(() => list.add("c", "")), fails(() => list.remove("a b")),
+                    fails(() => list.toggle("")), fails(() => list.replace(" ", "")),
+                    status.className === " a  b a ", list.contains(""), list.contains("a "),
+                    list.toggle("a", true), status.className === " a  b a ",
+                ];
+                const observer = new MutationObserver(() => {});
+                observer.observe(status, { attributes: true });
+                list.add("a", "c", "d");
+                seen.push(status.className, observer.takeRecords().length);
+                list.add("a");
+                seen.push(status.className, observer.takeRecords().length);
+                bare.classList.remove("x");
+                seen.push(bare.hasAttribute("class"));
+                status.textContent = seen.join(" ");
+                "##,
+            )
+            .expect("token lists should execute");
+        let status = (document.borrow())
+            .find_element_by_id("status")
+            .expect("status should exist");
+        assert_eq!(
+            document.borrow().element_text_content(status).as_deref(),
+            Some(
+                "SyntaxError InvalidCharacterError SyntaxError SyntaxError true false false true true a b c d 1 a b c d 1 false"
             )
         );
     }

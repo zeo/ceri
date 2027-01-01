@@ -5879,56 +5879,11 @@ impl Element {
     }
 
     pub fn has_class(&self, class: &str) -> bool {
-        let Some(class) = class_token(class) else {
-            return false;
-        };
-        if self.attrs.class_bloom == 0 {
-            return false;
-        }
-        self.has_class_token(class, class_bloom_mask(class))
+        self.attrs.class_bloom != 0 && self.has_class_token(class, class_bloom_mask(class))
     }
 
-    pub fn add_class(&mut self, class: &str) -> bool {
-        let Some(class) = class_token(class) else {
-            return false;
-        };
-        if self.has_class(class) {
-            return false;
-        }
-        let classes = self
-            .classes()
-            .chain(std::iter::once(class))
-            .collect::<Vec<_>>()
-            .join(" ");
-        self.attrs.insert("class".to_string(), classes);
-        true
-    }
-
-    pub fn remove_class(&mut self, class: &str) -> bool {
-        let Some(class) = class_token(class) else {
-            return false;
-        };
-        if !self.has_class(class) {
-            return false;
-        }
-        let classes = self
-            .classes()
-            .filter(|candidate| *candidate != class)
-            .collect::<Vec<_>>()
-            .join(" ");
-        self.attrs.insert("class".to_string(), classes);
-        true
-    }
-
-    pub fn toggle_class(&mut self, class: &str, force: Option<bool>) -> bool {
-        let present = self.has_class(class);
-        let enabled = force.unwrap_or(!present);
-        if enabled {
-            self.add_class(class);
-        } else {
-            self.remove_class(class);
-        }
-        enabled
+    pub(crate) fn set_class(&mut self, value: String) {
+        self.attrs.insert("class".to_string(), value);
     }
 
     pub fn style_property(&self, property: &str) -> Option<String> {
@@ -6070,15 +6025,6 @@ fn is_accessibility_hidden(element: &Element) -> bool {
         .to_ascii_lowercase()
         .replace(' ', "");
     style.contains("display:none") || style.contains("visibility:hidden")
-}
-
-fn class_token(class: &str) -> Option<&str> {
-    let class = if class.is_ascii() {
-        class.trim_ascii()
-    } else {
-        class.trim()
-    };
-    (!class.is_empty() && !class.bytes().any(|byte| byte.is_ascii_whitespace())).then_some(class)
 }
 
 pub(crate) fn is_labelable(element: &Element) -> bool {
@@ -7210,14 +7156,14 @@ mod tests {
         assert_eq!(element.id_attr(), Some("box1"));
         assert!(element.has_class("beta"));
 
-        assert!(element.remove_class("beta"));
+        element.set_class("alpha gamma".to_string());
         assert_eq!(
             element.classes().collect::<Vec<_>>(),
             vec!["alpha", "gamma"]
         );
         assert!(!element.has_class("beta"));
 
-        assert!(element.add_class("delta"));
+        element.set_class("alpha gamma delta".to_string());
         assert!(element.has_class("delta"));
 
         element.attrs.remove("class");
