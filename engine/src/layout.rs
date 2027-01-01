@@ -17408,6 +17408,14 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         }
         let mut open_style = *item.style;
         open_style.height = Length::Auto;
+        if input.size_override.0.is_none()
+            && open_style.aspect_ratio.is_some()
+            && open_style.width == Length::Auto
+            && !input.node.replaced(&open_style)
+        {
+            open_style.aspect_ratio = None;
+            open_style.content_size[0] = ContentSize::Fit;
+        }
         layout_element_fresh(ElementLayoutInput {
             pre_style: Some((Rc::new(open_style), item.style_momentary)),
             ..input
@@ -17465,7 +17473,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                         && !vertical
                         && (!minimum || child.replaced(&item.style))
                         && item.style.aspect_ratio.is_some()
-                        && let Some(room) = available_cross.filter(|_| fills_container(item))
+                        && let Some(room) =
+                            (available_cross.or(percent_height)).filter(|_| fills_container(item))
                     {
                         let inner = match item.style.box_sizing {
                             crate::css::BoxSizing::BorderBox => item.cross_inner(row),
@@ -17485,15 +17494,12 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                             )
                             .unwrap_or(0.0)
                     } else {
-                        let cross_height = if row
-                            && !vertical
-                            && (item.style.writing_mode.is_vertical()
-                                || (item.style.aspect_ratio.is_some()
-                                    && item.style.height != Length::Auto))
-                        {
+                        let known_height = if vertical {
+                            None
+                        } else if row && item.style.writing_mode.is_vertical() {
                             available_cross
                         } else {
-                            None
+                            percent_height.filter(|_| item.style.aspect_ratio.is_some())
                         };
                         (intrinsic_width(
                             MaxContentInput {
@@ -17502,7 +17508,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                                 style_state,
                                 parent: item.parent(&child_parent).clone(),
                                 containing_width: content_width,
-                                containing_height: cross_height,
+                                containing_height: known_height,
                                 own_width: false,
                                 definite: true,
                                 pre_style: Some((item.style.clone(), item.style_momentary)),
@@ -17517,9 +17523,14 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             value
         };
 
-    // the width of a column's item in the room its column has
+    let replaced = |item: &FlexItem<'_>| {
+        (item.source.subject()).is_some_and(|node| node.replaced(&item.style))
+    };
+    // the width of a column's item in the room its column has, which a picture with a ratio
+    // alone takes all of
     let cross_width = |item: &FlexItem<'_>, room: f32, slot: &mut (Option<f32>, Option<f32>)| {
-        if fills_container(item) {
+        let ratio_alone = item.style.natural.is_none() && item.style.aspect_ratio.is_some();
+        if fills_container(item) || ratio_alone && replaced(item) {
             return room;
         }
         if item.style.content_size[0] == ContentSize::Min {
@@ -17585,7 +17596,14 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         let mut content_height =
             |item: &FlexItem<'_>, cache: &mut (Option<f32>, Option<f32>)| -> f32 {
                 let layout = measured.get_or_insert_with(|| {
-                    let cross = col_cross(item, cache);
+                    // what takes its width from its height is measured without either
+                    let sized_by_height = item.style.aspect_ratio.is_some()
+                        && resolve_main(item.style.height).is_some()
+                        && !fills_container(item);
+                    let cross = match sized_by_height {
+                        true => None,
+                        false => col_cross(item, cache),
+                    };
                     if item.style.height == Length::Auto {
                         lay_out(item, None, cross)
                     } else {
@@ -17621,10 +17639,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 && item.style.stretches(0)
                 && resolve_height(item.style.height, percent_height, item.font_size).is_none()
                 && !(available_cross.is_some() && fills_container(item))
-                && item
-                    .source
-                    .subject()
-                    .is_some_and(|node| node.replaced(&item.style)) =>
+                && replaced(item) =>
             {
                 let ratio = item.style.aspect_ratio.unwrap_or(1.0);
                 let most = resolve_height(item.style.max_height, percent_height, item.font_size)
@@ -17841,6 +17856,16 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         };
         let cross = match explicit_cross {
             Some(_) => None,
+            None if !row
+                && !vertical
+                && item.style.width == Length::Auto
+                && item.style.content_size[0] == ContentSize::None
+                && item.style.aspect_ratio.is_some()
+                && !fills_container(item) =>
+            {
+                let inner = (item.cross_inner(row), item.main_inner(row));
+                item.style.ratio_width(item.target, inner)
+            }
             None if !row && available_cross.is_some() => {
                 // a column item without a width is stretched or shrinks to its content
                 let available = (available_cross.unwrap_or(content_width)
@@ -51020,6 +51045,92 @@ mod tests {
         );
         let table = find_box(&result.root, "table").unwrap();
         assert_eq!(table.without_captions(table.rect).height, 36.0);
+    }
+
+    #[test]
+    fn a_column_item_is_as_wide_as_its_height_and_ratio_make_it() {
+        for (markup, expected) in [
+            (
+                "<section><svg id=a viewBox='0 0 5 2' style='height:100%;width:auto'></svg></section>",
+                "a 0,0,150,60",
+            ),
+            (
+                "<section><svg id=a viewBox='0 0 5 2' style='height:50%'></svg></section>",
+                "a 0,0,75,30",
+            ),
+            (
+                "<section><svg id=a viewBox='0 0 5 2' style='flex:1'></svg></section>",
+                "a 0,0,150,60",
+            ),
+            (
+                "<section><svg id=a viewBox='0 0 5 2' style='max-height:50%'></svg></section>",
+                "a 0,0,75,30",
+            ),
+            (
+                "<section><svg id=a viewBox='0 0 5 2' style='height:100%;margin:5px'></svg></section>",
+                "a 5,5,125,50",
+            ),
+            (
+                "<section><svg id=a viewBox='0 0 5 2' style='height:20px;flex-grow:1'></svg></section>",
+                "a 0,0,150,60",
+            ),
+            (
+                "<section><svg id=a viewBox='0 0 5 2' style='height:150px'></svg></section>",
+                "a 0,0,150,60",
+            ),
+            (
+                "<section><svg id=a viewBox='0 0 5 1'></svg></section>",
+                "a 0,0,160,32",
+            ),
+            (
+                "<section><div id=a style='aspect-ratio:2;height:100%'></div></section>",
+                "a 0,0,120,60",
+            ),
+            (
+                "<section><div id=a style='aspect-ratio:2;flex:1;max-width:70px'></div></section>",
+                "a 0,0,70,60",
+            ),
+            (
+                "<section><div id=a style='aspect-ratio:2;height:80px'><i></i></div></section>",
+                "a 0,0,120,60",
+            ),
+            (
+                "<section style='align-items:stretch'><svg id=a viewBox='0 0 5 2' style='height:100%'></svg></section>",
+                "a 0,0,160,60",
+            ),
+        ] {
+            let page = format!(
+                "{PLAIN}<style>section {{ display: flex; flex-direction: column; align-items: flex-start; width: 160px; height: 60px; }}</style>{markup}"
+            );
+            assert_eq!(placed(&page), [expected], "{markup}");
+        }
+    }
+
+    #[test]
+    fn a_height_from_a_ratio_gives_a_row_item_its_width() {
+        for (markup, expected) in [
+            (
+                "<section><div id=a style='aspect-ratio:1.5;height:100%'></div></section>",
+                "a 0,0,150,100",
+            ),
+            (
+                "<section><div id=a style='aspect-ratio:1.5;height:50%;max-width:100%'></div></section>",
+                "a 0,25,75,50",
+            ),
+            (
+                "<section style='align-items:stretch'><div id=a style='aspect-ratio:1.5'></div></section>",
+                "a 0,0,150,100",
+            ),
+            (
+                "<section><svg id=a viewBox='0 0 3 2' style='height:100%'></svg></section>",
+                "a 0,0,150,100",
+            ),
+        ] {
+            let page = format!(
+                "{PLAIN}<style>section {{ display: flex; align-items: center; width: 400px; aspect-ratio: 4; }}</style>{markup}"
+            );
+            assert_eq!(placed(&page), [expected], "{markup}");
+        }
     }
 
     #[test]
