@@ -2383,8 +2383,9 @@ pub struct ScriptRuntime {
     // when the observers of a window next look, once a turn came too soon after the last frame
     observers_due: Option<u64>,
     observed_at: Option<u64>,
-    // whether the last turn left its tasks, and its look at observers, until after an input
-    held_back: bool,
+    // the input that the last turn left its tasks for, and whether it left its look at observers
+    // until after one
+    held_back: Option<u64>,
     looks_late: bool,
     // when the lazy images were last looked for, and when they are to be once more
     lazy_looked: Option<u64>,
@@ -4152,7 +4153,7 @@ impl ScriptRuntime {
             font_requests: Vec::new(),
             observers_took: std::time::Duration::ZERO,
             observers_due: None,
-            held_back: false,
+            held_back: None,
             looks_late: false,
             observed_at: None,
             lazy_looked: None,
@@ -7967,10 +7968,11 @@ impl ScriptRuntime {
         let mut executed = 0;
         let began = Instant::now();
         let turn = TURN.max(self.observers_took * 2);
-        // input goes ahead of the tasks that are due, though not twice in a row
-        let input_waits = || one_frame && crate::host::between::input_waits();
-        self.held_back = !self.held_back && input_waits();
-        let held_back = self.held_back;
+        // input goes ahead of the tasks that are due until it is answered, and then they have a turn
+        let input_waits = || one_frame.then(crate::host::between::input_waits).flatten();
+        let waiting = input_waits();
+        self.held_back = waiting.filter(|_| self.held_back.is_none() || self.held_back == waiting);
+        let held_back = self.held_back.is_some();
         // the first task id an animation frame asked for during this frame would have
         let mut next_frame = None;
         // likewise in a window the idle callbacks asked for once this frame's idle period
@@ -7984,7 +7986,7 @@ impl ScriptRuntime {
                 || (one_frame
                     && (executed == MAX_TASKS_PER_ADVANCE
                         || held_back
-                        || (executed > 0 && (began.elapsed() >= turn || input_waits()))))
+                        || (executed > 0 && (began.elapsed() >= turn || input_waits().is_some()))))
             {
                 break;
             }
@@ -8137,7 +8139,7 @@ impl ScriptRuntime {
                 .observed_at
                 .map(|at| at.saturating_add(self.frame_interval));
             let soon = next.filter(|&due| one_frame && next_frame.is_none() && self.clock < due);
-            self.looks_late = held_back || !self.looks_late && input_waits();
+            self.looks_late = held_back || !self.looks_late && input_waits().is_some();
             let soon = soon.or(self.looks_late.then_some(self.clock));
             self.observers_due = soon.filter(|_| waiting.is_none() && watching);
             if let Some(frame) = waiting.or(soon) {

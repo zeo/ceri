@@ -32,10 +32,9 @@ fn take_turn() {
     }
 }
 
-// whether a hand does something the page has yet to answer, which goes ahead of its own tasks
-pub(crate) fn input_waits() -> bool {
-    TURN.with_borrow(Clone::clone)
-        .is_some_and(|between| between.input_waits())
+// what a hand does that the page has yet to answer, which goes ahead of its own tasks
+pub(crate) fn input_waits() -> Option<u64> {
+    TURN.with_borrow(Clone::clone)?.input_waits()
 }
 
 // what the worker's loop knows and the turns go on with
@@ -52,8 +51,8 @@ pub(super) struct Held {
     pub(super) taken: HashSet<u64>,
     pub(super) wheel_run: Option<WheelRun>,
     pub(super) beat: Beat,
-    // whether the loop has an input in hand that the page has to answer after this work
-    pub(super) input_next: bool,
+    // the input the loop has in hand that the page has to answer after this work
+    pub(super) input_next: Option<u64>,
 }
 
 pub(super) struct Between {
@@ -171,14 +170,14 @@ impl Between {
         }
     }
 
-    fn input_waits(&self) -> bool {
+    fn input_waits(&self) -> Option<u64> {
         let shown = self.shown.borrow();
         let mut held = self.held.borrow_mut();
         if let Some((last, _)) = &*shown {
             self.hear(last, &mut held);
         }
         let waits = |command: &EngineWorkerCommand| needs_the_page(command, held.wheel_run);
-        held.input_next || self.queued.borrow().iter().any(waits)
+        (held.input_next).or_else(|| self.queued.borrow().iter().find_map(waits))
     }
 
     // the wheels that wait behind nothing that moves the page itself. what the browser asks of
@@ -543,6 +542,8 @@ mod tests {
         );
         window.ask("start(); ''");
         window.look_until(|window| window.busy.load(Ordering::Acquire));
+        // a frame that was asked for before is no reason to let them run
+        window.worker.render().expect("a frame");
         let key = InputEvent::KeyDown { key: "a".into() };
         window.worker.input(key).expect("a key");
         let started = Instant::now();

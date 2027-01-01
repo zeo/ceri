@@ -1606,7 +1606,7 @@ fn run_live_engine_worker(
     let mut pending_pointer = 0;
     macro_rules! turns {
         (off_beat: $off_beat:literal) => {
-            turns!(off_beat: $off_beat, input_next: false)
+            turns!(off_beat: $off_beat, input_next: None)
         };
         (off_beat: $off_beat:literal, input_next: $input_next:expr) => {
             Turns {
@@ -1854,7 +1854,7 @@ fn run_live_engine_worker(
                 command = None;
             }
             let run = host.wheel_run;
-            let input_next = (command.as_ref()).is_some_and(|command| needs_the_page(command, run));
+            let input_next = (command.as_ref()).and_then(|command| needs_the_page(command, run));
             let turns = turns!(off_beat: false, input_next: input_next);
             // the clock starts with the first page
             if host.browser.current_url().is_some()
@@ -2104,8 +2104,8 @@ struct Turns<'a> {
     taken: &'a mut HashSet<u64>,
     // whether the work can come at any time, where a tick comes with the beat of the display
     off_beat: bool,
-    // whether an input the page has to answer comes after the work
-    input_next: bool,
+    // the input that comes after the work, if the page has to answer it
+    input_next: Option<u64>,
 }
 
 impl Turns<'_> {
@@ -2405,18 +2405,20 @@ fn is_pointer_move(command: &EngineWorkerCommand) -> bool {
     )
 }
 
-// whether a hand does something there that the page has to answer. where the pointer is can wait
+// the input there, where a hand does something that the page has to answer. where the pointer is can wait
 // for it, and a wheel that is turned on and on moves the page without it. a window of another
 // size shows the wrong part of a page until that has laid itself out for it
-fn needs_the_page(command: &EngineWorkerCommand, run: Option<WheelRun>) -> bool {
+fn needs_the_page(command: &EngineWorkerCommand, run: Option<WheelRun>) -> Option<u64> {
     use InputEvent as E;
     let EngineWorkerCommand::Input {
-        event, queued_at, ..
+        request_id,
+        event,
+        queued_at,
     } = command
     else {
-        return false;
+        return None;
     };
-    match *event {
+    let needed = match *event {
         E::SmoothScroll { x, y, .. } => WheelRun::that_goes_on(run, *queued_at, (x, y)).is_none(),
         E::Resize(_)
         | E::ScaleChanged(_)
@@ -2432,7 +2434,8 @@ fn needs_the_page(command: &EngineWorkerCommand, run: Option<WheelRun>) -> bool 
         | E::CompositionCommit { .. }
         | E::CompositionCancel => true,
         _ => false,
-    }
+    };
+    needed.then_some(*request_id)
 }
 
 fn is_wheel(command: &EngineWorkerCommand) -> bool {
