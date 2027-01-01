@@ -2932,6 +2932,7 @@ impl Compiler {
     }
 
     fn compile_statement(&mut self, statement: &Stmt) -> Result<(), ScriptError> {
+        crate::host::between::pause();
         if let Stmt::Position(offset) = statement {
             let state = self.state();
             let at = state.here();

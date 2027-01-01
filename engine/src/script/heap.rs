@@ -537,6 +537,9 @@ impl<T> Slab<T> {
             (!chunk.is_null()).then(|| unsafe { chunk.add((index as usize) & CHUNK_MASK) })
         };
         for (at, &index) in young.iter().enumerate() {
+            if at % CHUNK_SIZE == 0 {
+                crate::host::between::pause();
+            }
             if let Some(far) = young.get(at + SWEEP_AHEAD).and_then(|&far| entry_of(far)) {
                 fetch_ahead(far);
             }
@@ -659,6 +662,7 @@ impl<T> Slab<T> {
             if ptr.is_null() {
                 continue;
             }
+            crate::host::between::pause();
             let base = *ptr;
             let base_index = (chunk_idx << CHUNK_SHIFT) as u32;
             let free_mark = free_list.len();
@@ -1850,6 +1854,7 @@ pub(super) struct Tracer {
     realms: Vec<bool>,
     // the detached trees this collection tries, which are no roots of it
     pub(super) detached: Option<super::detached::Detached>,
+    followed: usize,
 }
 
 // how far the bytes held outside the heap may grow before a collection is due, at the least
@@ -2001,6 +2006,7 @@ impl Tracer {
             target_handlers: HashMap::default(),
             realms: Vec::new(),
             detached: None,
+            followed: 0,
             seen_rc: RcSet::default(),
         }
     }
@@ -2871,17 +2877,27 @@ impl Tracer {
         }
     }
 
+    // no script runs in a pause, so nothing moves under the tracer
+    fn rest_now_and_then(&mut self) {
+        self.followed = self.followed.wrapping_add(1);
+        if self.followed.is_multiple_of(CHUNK_SIZE) {
+            crate::host::between::pause();
+        }
+    }
+
     fn drain(&mut self) {
         loop {
             let mut progressed = false;
             while let Some(entry) = self.objects.pop() {
                 progressed = true;
+                self.rest_now_and_then();
                 // safety: marked entries stay alive and chunks do not move during marking
                 let object = unsafe { (*(*entry).value.get()).as_ref().unwrap_unchecked() };
                 self.trace_jsobject(object);
             }
             while let Some(entry) = self.arrays.pop() {
                 progressed = true;
+                self.rest_now_and_then();
                 // safety: marked entries stay alive and chunks do not move during marking
                 let array = unsafe { (*(*entry).value.get()).as_ref().unwrap_unchecked() };
                 if array.realm != 0 {
@@ -2914,6 +2930,7 @@ impl Tracer {
             }
             while let Some(entry) = self.scopes.pop() {
                 progressed = true;
+                self.rest_now_and_then();
                 // safety: marked entries stay alive and chunks do not move during marking
                 let scope = unsafe { (*(*entry).value.get()).as_ref().unwrap_unchecked() };
                 for value in &scope.slots {
@@ -3194,6 +3211,7 @@ impl ScriptRuntime {
     }
 
     fn collect_minor(&mut self, young_from: Option<[u64; 3]>) -> usize {
+        let _profile = crate::profile::scope("script: young garbage");
         let Some(heap_ptr) = heap_for(self.heap_id) else {
             return 0;
         };
@@ -3303,6 +3321,7 @@ impl ScriptRuntime {
         young_from: Option<[u64; 3]>,
         detached: &mut Option<super::detached::Detached>,
     ) -> usize {
+        let _profile = crate::profile::scope("script: garbage");
         let Some(heap_ptr) = heap_for(self.heap_id) else {
             return 0;
         };

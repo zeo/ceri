@@ -163,6 +163,7 @@ impl<'a> Gathered<'a> {
         let outermost = starts.iter().copied().filter(|&node| !inside(node));
         let mut pending: Vec<_> = outermost.map(|node| (node, None)).collect();
         while let Some((node, mut active)) = pending.pop() {
+            crate::host::between::pause();
             if let Some(fits) = below.get(&node) {
                 active = Active::with(fits, active);
             }
@@ -201,6 +202,7 @@ impl<'a> Fits<'a> {
         let mut by_class: HashMap<&str, Vec<&Styled>> = HashMap::default();
         let mut without_class = Vec::new();
         for &styled in &all {
+            crate::host::between::pause();
             match styled.fit.classes.first() {
                 Some(class) => by_class.entry(class).or_default().push(styled),
                 None => without_class.push(styled),
@@ -256,6 +258,7 @@ impl Cascades {
         let boxes = [PseudoElement::Before, PseudoElement::After];
         let box_keys = boxes.map(PseudoElement::packed_key);
         for &node in &rematched.alone {
+            crate::host::between::pause();
             let (mut known, mut generated) = (false, [false; 2]);
             take(node, &mut |key, kept| {
                 known |= key.1 == pseudo_cache_key(None);
@@ -281,6 +284,7 @@ impl Cascades {
         let before = &mut dropped.found.before;
         let mut visited = crate::hashing::HashSet::default();
         for &root in &rematched.whole {
+            crate::host::between::pause();
             document.walk_subtree(root, |node| {
                 let new = visited.insert(node);
                 if new {
@@ -330,6 +334,7 @@ impl Stylesheet {
             .collect::<Vec<_>>();
         let mut changed = ChangedKeys::default();
         for &(node, keys) in &changes {
+            crate::host::between::pause();
             if document.stands_since(node, since) {
                 changed.entry(node).or_default().extend(keys);
             }
@@ -429,6 +434,7 @@ impl Stylesheet {
             // is slotted in it
             if (self.shadow_sheets.borrow().values()).any(|sheet| sheet.asks_for(&keyed, &keys)) {
                 for &node in &nodes {
+                    crate::host::between::pause();
                     let around = [Some(node), document.parent(node)];
                     let holders = document
                         .composed_ancestors(node)
@@ -483,6 +489,7 @@ impl Stylesheet {
             (&written.attributed, 2),
         ] {
             for &node in nodes {
+                crate::host::between::pause();
                 let root = document.tree_root(node);
                 if document.shadow_host(root).is_some() {
                     let tree = trees.entry(root).or_default();
@@ -496,10 +503,12 @@ impl Stylesheet {
         }
         let mut changes: HashMap<NodeId, Vec<SelectorChange<'_>>> = HashMap::default();
         for change in document.selector_changes_since(since)? {
+            crate::host::between::pause();
             let root = document.tree_root(change.0);
             changes.entry(root).or_default().push(change);
         }
         for (root, written) in trees {
+            crate::host::between::pause();
             let Some((host, _)) = document.shadow_host(root) else {
                 continue;
             };
@@ -532,6 +541,7 @@ impl Stylesheet {
         };
         let mut slots_ask: HashMap<NodeId, bool> = HashMap::default();
         for child in (relisted.iter()).flat_map(|&parent| document.element_children(parent)) {
+            crate::host::between::pause();
             let hosted = (document.shadow_root(child))
                 .and_then(|root| self.shadow_sheet(document, root))
                 .is_some_and(|sheet| asks_place(&sheet));
@@ -569,6 +579,7 @@ impl Stylesheet {
         };
         let changes = changes.into_values().flatten().collect::<Vec<_>>();
         for &(node, keys) in &changes {
+            crate::host::between::pause();
             let mut slots =
                 std::iter::successors(document.assigned_slot(node), |&s| document.assigned_slot(s));
             if (document.shadow_root(node)).is_some_and(|root| reads(root, false, keys))
@@ -579,6 +590,7 @@ impl Stylesheet {
             }
         }
         for host in self.hosts_looking_at(document, written, &changes, since) {
+            crate::host::between::pause();
             // with its tree, but not with what its slots show
             found.alone.push(host);
             found.alone.extend(shown_in_slots(document, host));
@@ -598,6 +610,7 @@ impl Stylesheet {
         let mut subjects = self.unversioned_subjects(document, &written.nodes, since);
         let mut changed = ChangedKeys::default();
         for &(node, keys) in changes {
+            crate::host::between::pause();
             changed.entry(node).or_default().extend(keys);
         }
         let mut gathered = Gathered::default();
@@ -713,6 +726,7 @@ impl Stylesheet {
         gathered: &mut Gathered<'a>,
     ) {
         for (&node, keys) in changed {
+            crate::host::between::pause();
             // what a selector asks of a host can style what the tree it hosts exposes
             let own = match document.hosts_shadow(node) {
                 true => &Subject::Any,

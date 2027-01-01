@@ -149,6 +149,7 @@ impl Changed {
         }
         let mut joined = ParsedSheet::default();
         for text in &texts {
+            crate::host::between::pause();
             joined.append(text, 0);
         }
         let rules = joined.rules;
@@ -394,6 +395,7 @@ impl Stylesheet {
         if changed.concerns_all {
             let elements = document.connected_elements().map(|(node, _)| node);
             let unknown = elements.filter(|&node| {
+                crate::host::between::pause();
                 let key = (node, pseudo_cache_key(None));
                 !kept.entries.contains_key(&key)
                     && !kept.shadows.entries.contains_key(&key)

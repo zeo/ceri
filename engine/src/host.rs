@@ -499,10 +499,22 @@ impl Beat {
 
     // how long after the last frame the next is due without having been told so
     fn slot(self, frame: Duration) -> Duration {
-        match self.last.is_some_and(|at| at.elapsed() < frame * 3) {
+        match self.goes_on(frame) {
             true => frame + Self::LATE,
             false => frame,
         }
+    }
+
+    fn goes_on(self, frame: Duration) -> bool {
+        self.last.is_some_and(|at| at.elapsed() < frame * 3)
+    }
+
+    // the display took the last frame, so the next is due
+    fn came(&mut self, frame: Duration, last_frame: &mut Option<Instant>) {
+        let now = Instant::now();
+        self.last = Some(now);
+        let before = now.checked_sub(self.slot(frame));
+        *last_frame = last_frame.map(|at| before.map_or(at, |before| at.min(before)));
     }
 }
 
@@ -1591,6 +1603,21 @@ fn run_live_engine_worker(
     let mut moves = PointerMoves::default();
     const MAX_POINTER_BURST: u8 = 8;
     let mut pending_pointer = 0;
+    macro_rules! turns {
+        (off_beat: $off_beat:literal) => {
+            Turns {
+                between: &breaks,
+                shown: shown_frame.as_ref(),
+                held: &mut held,
+                queued: &queued,
+                deferred: &mut deferred,
+                announced: &mut announced,
+                last_frame: &mut last_frame,
+                taken: &mut taken,
+                off_beat: $off_beat,
+            }
+        };
+    }
     while !interrupt::closing() {
         let frame = Duration::from_millis(host.browser.frame_interval());
         // timers, frame callbacks, css animations and the window asking again as each frame
@@ -1685,10 +1712,7 @@ fn run_live_engine_worker(
         let command = command.filter(|_| !taken_now);
         host.beat.now = taken_now;
         if taken_now {
-            let now = Instant::now();
-            host.beat.last = Some(now);
-            let before = now.checked_sub(host.beat.slot(frame));
-            last_frame = last_frame.map(|at| before.map_or(at, |before| at.min(before)));
+            host.beat.came(frame, &mut last_frame);
         }
         // only the newest of a run of queued pointer moves matters, so a fast mouse cannot
         // queue more work than one frame needs
@@ -1777,17 +1801,7 @@ fn run_live_engine_worker(
                     Some((between * 5).clamp(SCRIPTS_TURN, SCRIPTS_TURN * 5))
                 }
             };
-            let turns = Turns {
-                between: &breaks,
-                shown: shown_frame.as_ref(),
-                held: &mut held,
-                queued: &queued,
-                deferred: &mut deferred,
-                announced: &mut announced,
-                last_frame: &mut last_frame,
-                taken: &mut taken,
-                off_beat: false,
-            };
+            let turns = turns!(off_beat: false);
             if let Err(error) = turns.during(host, |host| host.finish_page(time)) {
                 send(EngineWorkerEvent::Failed(error));
                 break;
@@ -1835,17 +1849,7 @@ fn run_live_engine_worker(
                 deferred.push_back(request_id);
                 command = None;
             }
-            let turns = Turns {
-                between: &breaks,
-                shown: shown_frame.as_ref(),
-                held: &mut held,
-                queued: &queued,
-                deferred: &mut deferred,
-                announced: &mut announced,
-                last_frame: &mut last_frame,
-                taken: &mut taken,
-                off_beat: false,
-            };
+            let turns = turns!(off_beat: false);
             // the clock starts with the first page
             if host.browser.current_url().is_some()
                 && let Err(error) = turns.during(host, |host| host.tick(elapsed))
@@ -1889,17 +1893,7 @@ fn run_live_engine_worker(
         let command = match command {
             Some(EngineWorkerCommand::Render { request_id }) => {
                 deferred.push_front(request_id);
-                let turns = Turns {
-                    between: &breaks,
-                    shown: shown_frame.as_ref(),
-                    held: &mut held,
-                    queued: &queued,
-                    deferred: &mut deferred,
-                    announced: &mut announced,
-                    last_frame: &mut last_frame,
-                    taken: &mut taken,
-                    off_beat: false,
-                };
+                let turns = turns!(off_beat: false);
                 // one that is ready within this is shown itself
                 let ready = |host: &mut EngineHost| {
                     host.take_news()?;
@@ -1944,17 +1938,7 @@ fn run_live_engine_worker(
                 host.wheel_taken = taken.remove(&request_id) || host.goes_ahead(&event, queued_at);
                 // others may start, stop or turn a scroll themselves
                 let apart = host.wheel_taken || matches!(event, InputEvent::PointerMove { .. });
-                let turns = Turns {
-                    between: &breaks,
-                    shown: shown_frame.as_ref(),
-                    held: &mut held,
-                    queued: &queued,
-                    deferred: &mut deferred,
-                    announced: &mut announced,
-                    last_frame: &mut last_frame,
-                    taken: &mut taken,
-                    off_beat: true,
-                };
+                let turns = turns!(off_beat: true);
                 let previous = INPUT_TIME.replace(Some(queued_at));
                 let result = if apart {
                     turns.during(host, |host| host.input(event))
@@ -1963,6 +1947,22 @@ fn run_live_engine_worker(
                 };
                 INPUT_TIME.set(previous);
                 Some(EngineWorkerEvent::Input { request_id, result })
+            }
+            // what the browser asks of a page can take long in a large one
+            Some(
+                command @ (EngineWorkerCommand::Evaluate { .. }
+                | EngineWorkerCommand::Inject { .. }),
+            ) => {
+                let turns = turns!(off_beat: true);
+                match turns.during(host, |host| {
+                    Ok(answer(host, command, &accessibility, &send))
+                }) {
+                    Ok(event) => event,
+                    Err(error) => {
+                        send(EngineWorkerEvent::Failed(error));
+                        break;
+                    }
+                }
             }
             Some(command) => answer(host, command, &accessibility, &send),
             None => None,
@@ -2010,6 +2010,10 @@ fn run_live_engine_worker(
             if let EngineWorkerEvent::Frame { result, .. } = &event {
                 announced = false;
                 failed_at = result.is_err().then_some(started);
+                if matches!(result, Ok(None)) {
+                    // nothing goes to the display, so nothing comes back from it
+                    host.beat.last = None;
+                }
                 if let Ok(Some(frame)) = result {
                     // without the pixels, which the next frame can be painted over once nobody
                     // holds them
@@ -2137,15 +2141,24 @@ impl Turns<'_> {
                 moved: BTreeMap::new(),
                 taken: std::mem::take(self.taken),
                 wheel_run: host.wheel_run,
+                beat: host.beat,
             },
             patience,
         );
-        let result = work(host);
+        let mut result = work(host);
+        // the way the page is told of starts from its layout, which scrolling goes on in too
+        if result.is_ok()
+            && opened.scrolls()
+            && let Err(error) = host.browser.layout(host.viewport)
+        {
+            result = Err(error);
+        }
         let (held, sequence) = opened.close();
         *self.deferred = held.deferred;
         *self.announced = held.announced;
         *self.last_frame = held.last_frame;
         *self.taken = held.taken;
+        host.beat = held.beat;
         host.next_frame = sequence.map_or(host.next_frame, |last| host.next_frame.max(last + 1));
         if host.browser.document_id() == page {
             host.smooth_scroll = held.scroll;

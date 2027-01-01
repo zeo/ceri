@@ -128,12 +128,25 @@ pub(super) struct SheetState {
     rules: RefCell<Vec<String>>,
     disabled: Cell<bool>,
     media: RefCell<String>,
+    // what those who adopted it read, which are often many, until one of these changes
+    text: RefCell<Option<Rc<str>>>,
     media_list: OnceCell<ObjectHandle>,
     // what cssRules answers with, once read
     list: RefCell<Option<RuleList>>,
 }
 
 impl SheetState {
+    fn adopted_text(&self) -> Rc<str> {
+        let make = || {
+            let text = self.rules.borrow().join("\n");
+            match &**self.media.borrow() {
+                "" => text.into(),
+                media => format!("@media {media} {{ {text} }}").into(),
+            }
+        };
+        (self.text.borrow_mut()).get_or_insert_with(make).clone()
+    }
+
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         if let Some(list) = &*self.list.borrow() {
             list.trace(tracer);
@@ -434,6 +447,7 @@ impl ScriptRuntime {
                 document: self.active_root(),
                 adopters: RefCell::default(),
                 rules: RefCell::new(Vec::new()),
+                text: RefCell::default(),
                 disabled: Cell::new(false),
                 media: RefCell::new(String::new()),
                 media_list: OnceCell::new(),
@@ -586,6 +600,7 @@ impl ScriptRuntime {
             Some(node) => self.document.borrow_mut().set_cssom_rules(node, rules),
             None => {
                 *state.rules.borrow_mut() = rules;
+                state.text.take();
                 self.refresh_adopters(state);
             }
         }
@@ -606,7 +621,7 @@ impl ScriptRuntime {
         self.document.borrow_mut().set_adopted_sheets(root, texts);
     }
 
-    pub(super) fn adopted_texts(&self, root: NodeId) -> Vec<String> {
+    pub(super) fn adopted_texts(&self, root: NodeId) -> Vec<Rc<str>> {
         let Some(list) = self.adopted_sheets.get(&root) else {
             return Vec::new();
         };
@@ -617,13 +632,7 @@ impl ScriptRuntime {
             .iter()
             .filter_map(Self::sheet_state)
             .filter(|state| !state.disabled.get())
-            .map(|state| {
-                let text = state.rules.borrow().join("\n");
-                match &**state.media.borrow() {
-                    "" => text,
-                    media => format!("@media {media} {{ {text} }}"),
-                }
-            })
+            .map(|state| state.adopted_text())
             .collect()
     }
 
@@ -1046,6 +1055,7 @@ impl ScriptRuntime {
                 None => {
                     if *state.media.borrow() != text {
                         *state.media.borrow_mut() = text;
+                        state.text.take();
                         self.refresh_adopters(&state);
                     }
                 }
@@ -1642,10 +1652,10 @@ mod tests {
         );
         let sheets = document.borrow().stylesheet_sources();
         assert!(
-            matches!(&sheets[0], crate::dom::StylesheetSource::Cssom(text) if text == ".b{font-weight:bold}")
+            matches!(&sheets[0], crate::dom::StylesheetSource::Cssom(text) if **text == *".b{font-weight:bold}")
         );
         assert!(
-            matches!(&sheets[1], crate::dom::StylesheetSource::Cssom(text) if text == ".a { color: blue }")
+            matches!(&sheets[1], crate::dom::StylesheetSource::Cssom(text) if **text == *".a { color: blue }")
         );
     }
 

@@ -2736,6 +2736,16 @@ impl FontSet {
         self.answers.borrow().clone()
     }
 
+    // answers as it did at an earlier moment until the guard goes, for what was laid out then
+    // and is painted once more after another face has come
+    pub(crate) fn answer_as(&self, answers: Rc<FontAnswers>, changes: u64) -> Earlier<'_> {
+        Earlier {
+            fonts: self,
+            answers: self.answers.replace(answers),
+            changes: self.web_face_changes.replace(changes),
+        }
+    }
+
     // the same system faces with no page's web fonts, for a page that runs apart
     pub(crate) fn without_web_faces(&self) -> Self {
         Self {
@@ -4005,6 +4015,19 @@ pub fn builtin_advance(size: f32) -> f32 {
 thread_local! {
     static ACTIVE_FONTS: RefCell<Option<Rc<FontSet>>> = const { RefCell::new(None) };
     static DEVICE_SCALE: Cell<f32> = const { Cell::new(1.0) };
+}
+
+pub(crate) struct Earlier<'a> {
+    fonts: &'a FontSet,
+    answers: Rc<FontAnswers>,
+    changes: u64,
+}
+
+impl Drop for Earlier<'_> {
+    fn drop(&mut self) {
+        self.fonts.answers.replace(self.answers.clone());
+        self.fonts.web_face_changes.set(self.changes);
+    }
 }
 
 pub(crate) struct ActiveFonts {
@@ -5526,6 +5549,33 @@ pub(crate) mod tests {
             let chosen = fonts.primary(stack, FontStyle::NORMAL).unwrap();
             assert!(Rc::ptr_eq(&chosen, &face));
         }
+    }
+
+    #[test]
+    fn a_set_answers_for_what_was_laid_out_before_a_face_came() {
+        struct Installed(Rc<FontFace>);
+        impl FontSource for Installed {
+            fn face(&self, family: &str, _: FontStyle) -> Option<Rc<FontFace>> {
+                (family == "next").then(|| self.0.clone())
+            }
+        }
+        let face = || Rc::new(FontFace::parse(synthetic_font()).unwrap());
+        let (installed, web) = (face(), face());
+        let fonts = FontSet::from_source(Rc::new(Installed(installed.clone())));
+        let stack = intern_font_stack("Mine, Next");
+        let chosen = || fonts.primary(stack, FontStyle::NORMAL).unwrap();
+        assert!(Rc::ptr_eq(&chosen(), &installed));
+        let (answers, changes) = (fonts.answers(), fonts.web_face_changes());
+        fonts.add_web_face("Mine", weights(400, 400), Vec::new(), web.clone());
+        let now = fonts.web_face_changes();
+        assert!(Rc::ptr_eq(&chosen(), &web));
+        {
+            let _earlier = fonts.answer_as(answers, changes);
+            assert!(Rc::ptr_eq(&chosen(), &installed));
+            assert_eq!(fonts.web_face_changes(), changes);
+        }
+        assert!(Rc::ptr_eq(&chosen(), &web));
+        assert_eq!(fonts.web_face_changes(), now);
     }
 
     #[test]

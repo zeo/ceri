@@ -256,6 +256,7 @@ impl Stylesheet {
                         .any(|above| whole.contains(&above)))
         };
         for ((node, pseudo_key), (_, old)) in cascades {
+            crate::host::between::pause();
             if pseudo_key == pseudo_cache_key(None) {
                 found.before.insert(node, old.clone());
             }
@@ -302,6 +303,7 @@ impl Stylesheet {
                 }));
         }
         for (node, pseudo) in plain {
+            crate::host::between::pause();
             if document.is_connected(node)
                 && !told(node)
                 && self.may_generate(document, node, pseudo, state)

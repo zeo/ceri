@@ -9536,6 +9536,7 @@ impl SelectorKeys {
             ..Self::default()
         };
         for selector in all_rule_selectors(rules, scope_chains) {
+            crate::host::between::pause();
             keys.reads_unversioned = keys.reads_unversioned || selector.reads_unversioned();
             keys.unversioned_above = keys.unversioned_above || selector.reads_unversioned_above();
             keys.asks_around_host = keys.asks_around_host.max(selector.asks_around_host());
@@ -9544,6 +9545,7 @@ impl SelectorKeys {
             keys.reach = keys.reach.max(selector.reach());
         }
         for selector in rules.iter().flat_map(|rule| rule.selectors.iter()) {
+            crate::host::between::pause();
             selector.sibling_uses(&mut keys.sibling_uses);
         }
         // where a scope starts and ends can style anything below
@@ -10868,6 +10870,7 @@ impl RuleIndex {
         }
         let mut index = Self::default();
         for position in candidates() {
+            crate::host::between::pause();
             let rule = &rules[position];
             for (selector_index, selector) in rule.selectors.iter().enumerate() {
                 let Some(subject) = selector.parts.last().map(|part| &part.compound) else {
@@ -12511,6 +12514,7 @@ impl Stylesheet {
         let mut offset = 0;
         let mut kept = Vec::new();
         for text in parts {
+            crate::host::between::pause();
             let (part, lost) = parsed_part(&text);
             sheet.append(&part, offset);
             dropped.extend(lost.iter().cloned());
@@ -14096,20 +14100,9 @@ impl Stylesheet {
         // only cascades are asked for here, and they read none of what this pass writes
         let _styles = (!self.has_style_container_queries).then(memoize_styles);
         let shadows = document.has_shadow_roots();
-        let under = (
-            self.identity,
-            document.identity(),
-            document.registered_properties().len(),
-        );
         if self.has_registered_properties || document.has_registered_properties() {
             let regs = self.effective_registrations(document);
-            let mut initial_map = BTreeMap::new();
-            for (&name, &reg) in &regs {
-                if let Some(init) = &reg.initial_value {
-                    initial_map.insert(name.to_string(), init.clone());
-                }
-            }
-            let initial_map = begin_custom_maps(under, initial_map);
+            let initial_map = begin_custom_maps(document.identity(), &regs);
             for node in top {
                 self.populate_element_custom_properties_registered(
                     document,
@@ -14125,7 +14118,7 @@ impl Stylesheet {
                 );
             }
         } else {
-            let inherited = begin_custom_maps(under, BTreeMap::new());
+            let inherited = begin_custom_maps(document.identity(), &BTreeMap::new());
             for node in top {
                 self.populate_element_custom_properties(
                     document,
@@ -17452,6 +17445,7 @@ impl Stylesheet {
                     return;
                 };
                 let key = (candidate, index);
+                crate::host::between::pause();
                 let relative = &anchor.relative;
                 let stands = asked.get(&key).copied();
                 if stands == Some(true) {
@@ -36822,10 +36816,10 @@ impl SizedBy {
 // wherever what it is made from has not changed
 #[derive(Default)]
 struct KeptCustomMaps {
-    // the sheet, the document and how many properties the document has registered
-    under: (u64, u64, usize),
+    document: u64,
+    registered: Box<[PropertyRegistration]>,
     pass: u64,
-    initial: Option<CustomMap>,
+    initial: CustomMap,
     made: HashMap<u64, Vec<MadeCustomMap>>,
 }
 
@@ -36834,28 +36828,39 @@ thread_local! {
     static CUSTOM_MAPS_ASIDE: RefCell<Aside<KeptCustomMaps>> = const { RefCell::new(Aside::new()) };
 }
 
-// starts a pass and gives the map its top elements inherit, the last pass's if it is equal
-fn begin_custom_maps(under: (u64, u64, usize), initial: BTreeMap<String, String>) -> CustomMap {
+// starts a pass and gives the map its top elements inherit. the sheet counts only in what it
+// registers, so the maps outlive the many sheets a page may add one after another
+fn begin_custom_maps(
+    document: u64,
+    registered: &BTreeMap<&str, &PropertyRegistration>,
+) -> CustomMap {
     KEPT_CUSTOM_MAPS.with(|kept| {
         let mut kept = kept.borrow_mut();
         CUSTOM_MAPS_ASIDE.with(|aside| {
             aside.borrow_mut().bring(
                 &mut kept,
-                |kept| kept.under == under,
-                || KeptCustomMaps {
-                    under,
-                    ..KeptCustomMaps::default()
+                |kept| {
+                    kept.document == document
+                        && kept.registered.iter().eq(registered.values().copied())
+                },
+                || {
+                    let initial = registered
+                        .iter()
+                        .filter_map(|(&name, property)| {
+                            Some((name.to_string(), property.initial_value.clone()?))
+                        })
+                        .collect();
+                    KeptCustomMaps {
+                        document,
+                        registered: registered.values().map(|&kept| kept.clone()).collect(),
+                        initial: Rc::new(CustomProps::from_map(initial)),
+                        ..KeptCustomMaps::default()
+                    }
                 },
             );
         });
         kept.pass += 1;
-        match &kept.initial {
-            Some(last) if last.eq_flat(&initial) => last.clone(),
-            _ => kept
-                .initial
-                .insert(Rc::new(CustomProps::from_map(initial)))
-                .clone(),
-        }
+        kept.initial.clone()
     })
 }
 
@@ -45733,13 +45738,23 @@ mod tests {
         assert_eq!(view.get("--b"), Some("3"));
 
         // is_top entry where own is Rc::clone(&inherited) must not stay pinned by self-ref
-        let under = (9_999_999, 9_999_999, 0);
-        let init = begin_custom_maps(under, BTreeMap::from([("--r".into(), "1".into())]));
+        let property = PropertyRegistration {
+            name: "--r".into(),
+            syntax: PropertySyntax::Universal,
+            inherits: true,
+            initial_value: Some("1".into()),
+        };
+        let registered = BTreeMap::from([("--r", &property)]);
+        let init = begin_custom_maps(9_999_999, &registered);
+        assert_eq!(init.get("--r"), Some("1"));
         let own = kept_custom_map(&init, &[], true, None, || Some(init.clone()));
         assert!(Rc::ptr_eq(own.as_ref().unwrap(), &init));
         drop(own);
         // simulate next partial pass without touching this entry
-        begin_custom_maps(under, BTreeMap::from([("--r".into(), "1".into())]));
+        assert!(Rc::ptr_eq(
+            &init,
+            &begin_custom_maps(9_999_999, &registered)
+        ));
         end_custom_maps(false);
         let still_cached = KEPT_CUSTOM_MAPS.with(|kept| !kept.borrow().made.is_empty());
         assert!(!still_cached);

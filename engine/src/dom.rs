@@ -1026,11 +1026,9 @@ pub struct Document {
     frame_policies: HashMap<NodeId, Rc<crate::csp::Policies>>,
     // elements whose markup style attribute the policy refused, until script sets one
     blocked_styles: HashSet<NodeId>,
-    // the rules of a style element's sheet once script changed them through the CSSOM, with
-    // the element's text they were made from; new text replaces them
-    sheet_rules: HashMap<NodeId, (String, Vec<String>)>,
+    sheet_rules: HashMap<NodeId, ScriptedRules>,
     // the text of the sheets script adopted, for the document and for each shadow root
-    adopted_sheets: HashMap<NodeId, Vec<String>>,
+    adopted_sheets: HashMap<NodeId, Vec<Rc<str>>>,
     // explicit CSSOM choices take precedence over the initially preferred sheet set
     disabled_sheets: HashSet<NodeId>,
     enabled_sheets: HashSet<NodeId>,
@@ -1181,10 +1179,19 @@ pub enum ScriptSource {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StylesheetSource {
-    Inline(String),
+    Inline(Rc<str>),
     External(String),
     // rules script gave a sheet through the CSSOM, which no policy checks, as in browsers
-    Cssom(String),
+    Cssom(Rc<str>),
+}
+
+// the rules of an element's sheet once script changed them through the CSSOM
+#[derive(Clone, Debug)]
+struct ScriptedRules {
+    // the element's text they were made from, as new text replaces them
+    from: String,
+    rules: Vec<String>,
+    joined: std::cell::OnceCell<Rc<str>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3820,10 +3827,10 @@ impl Document {
                 if self.disabled_sheets.contains(&child) {
                     return None;
                 }
-                if let Some(rules) = self.cssom_rules(child) {
-                    return Some(rules.join("\n"));
+                if let Some(text) = self.cssom_text(child) {
+                    return Some(text);
                 }
-                let text = self.text_content(child);
+                let text = Rc::<str>::from(self.text_content(child));
                 let check = policies.inline(
                     crate::csp::Directive::StyleElem,
                     &text,
@@ -3847,24 +3854,40 @@ impl Document {
 
     // the rules script set on a style element's sheet, while its text is still what they came from
     pub(crate) fn cssom_rules(&self, node: NodeId) -> Option<&Vec<String>> {
-        let (text, rules) = self.sheet_rules.get(&node)?;
-        (self.text_content(node) == *text).then_some(rules)
+        self.scripted_rules(node).map(|scripted| &scripted.rules)
+    }
+
+    // the same as one text
+    pub(crate) fn cssom_text(&self, node: NodeId) -> Option<Rc<str>> {
+        let scripted = self.scripted_rules(node)?;
+        let joined = || scripted.rules.join("\n").into();
+        Some(scripted.joined.get_or_init(joined).clone())
+    }
+
+    fn scripted_rules(&self, node: NodeId) -> Option<&ScriptedRules> {
+        let scripted = self.sheet_rules.get(&node)?;
+        (self.text_content(node) == scripted.from).then_some(scripted)
     }
 
     pub(crate) fn set_cssom_rules(&mut self, node: NodeId, rules: Vec<String>) {
-        let text = self.text_content(node);
-        self.sheet_rules.insert(node, (text, rules));
+        let scripted = ScriptedRules {
+            from: self.text_content(node),
+            rules,
+            joined: std::cell::OnceCell::new(),
+        };
+        self.sheet_rules.insert(node, scripted);
         self.note_sheets_changed(node);
     }
 
     // puts one rule among those a script has written already, and says whether there were any
     pub(crate) fn insert_cssom_rule(&mut self, node: NodeId, index: usize, rule: &str) -> bool {
         let text = self.text_content(node);
-        let Some((_, rules)) = (self.sheet_rules.get_mut(&node)).filter(|(own, _)| *own == text)
-        else {
+        let scripted = self.sheet_rules.get_mut(&node);
+        let Some(scripted) = scripted.filter(|scripted| scripted.from == text) else {
             return false;
         };
-        rules.insert(index, rule.to_string());
+        scripted.rules.insert(index, rule.to_string());
+        scripted.joined.take();
         self.note_sheets_changed(node);
         true
     }
@@ -3881,7 +3904,7 @@ impl Document {
         }
     }
 
-    pub(crate) fn set_adopted_sheets(&mut self, root: NodeId, sheets: Vec<String>) {
+    pub(crate) fn set_adopted_sheets(&mut self, root: NodeId, sheets: Vec<Rc<str>>) {
         let last = self.adopted_sheets.get(&root);
         if last.map_or(&[][..], Vec::as_slice) == sheets {
             return;
@@ -5226,9 +5249,9 @@ impl Document {
                 return;
             }
             if element.name == "style" {
-                let source = match self.cssom_rules(node) {
-                    Some(rules) => StylesheetSource::Cssom(rules.join("\n")),
-                    None => StylesheetSource::Inline(self.text_content(node)),
+                let source = match self.cssom_text(node) {
+                    Some(text) => StylesheetSource::Cssom(text),
+                    None => StylesheetSource::Inline(self.text_content(node).into()),
                 };
                 stylesheets.push((node, source));
             } else if element.name == "link"

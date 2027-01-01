@@ -3271,6 +3271,7 @@ struct Painted {
     scale: f32,
     fonts: Rc<FontSet>,
     font_changes: u64,
+    font_answers: Rc<crate::font::FontAnswers>,
     canvas: Arc<Canvas>,
     // the frame before `canvas`, kept while whoever was handed `canvas` still holds it, and
     // the areas that changed from it to `canvas`; the next frame is painted over it instead
@@ -3348,10 +3349,6 @@ impl LastFrame {
         let Some(last) = painted.as_mut() else {
             return Scrolled::NotAlone;
         };
-        // its lines were broken for other letters than there are now
-        if last.font_changes != self.fonts.web_face_changes() {
-            return Scrolled::NotAlone;
-        }
         let Some((target, _)) = last.layout.scroll_box(node) else {
             return Scrolled::NotAlone;
         };
@@ -3361,6 +3358,8 @@ impl LastFrame {
             return Scrolled::AtEnd;
         }
         let _fonts = crate::font::use_fonts(self.fonts.clone(), self.scale);
+        // its lines were broken for the letters there were
+        let _answers = (self.fonts).answer_as(last.font_answers.clone(), last.font_changes);
         let mut offsets = last.offsets.clone();
         offsets.make_mut().insert(node, to);
         let moved = Some(crate::layout::rescroll_for_now(&last.layout, &offsets))
@@ -7939,7 +7938,7 @@ impl Browser {
                     _ => None,
                 })
                 .chain(stylesheets.iter().filter_map(|(_, source)| match source {
-                    StylesheetSource::Inline(text) => Some(text.as_str()),
+                    StylesheetSource::Inline(text) => Some(&**text),
                     StylesheetSource::External(_) | StylesheetSource::Cssom(_) => None,
                 }));
             policies.add_bundled(policy, inline);
@@ -8816,6 +8815,7 @@ impl Browser {
             scale: device_pixel_ratio,
             fonts: self.fonts.clone(),
             font_changes: self.fonts.web_face_changes(),
+            font_answers: self.fonts.answers(),
             canvas: canvas.clone(),
             spare,
             behind,
@@ -9772,11 +9772,11 @@ impl Browser {
             .into_iter()
             .map(|source| {
                 let text = match &source.1 {
-                    StylesheetSource::Inline(text) | StylesheetSource::Cssom(text) => text.clone(),
-                    StylesheetSource::External(_) => String::new(),
+                    StylesheetSource::Inline(text) | StylesheetSource::Cssom(text) => &**text,
+                    StylesheetSource::External(_) => "",
                 };
                 let whole = SheetText {
-                    whole: text.as_str().into(),
+                    whole: text.into(),
                     ..SheetText::default()
                 };
                 (source, whole)
@@ -10400,12 +10400,11 @@ fn sheet_entries(document: &Document) -> impl Iterator<Item = (NodeId, SheetSour
     document.prepare_stylesheet_set(&sheets);
     sheets.into_iter().map(|(node, source)| {
         // rules a script wrote into a link's sheet stand in for what the link loaded
-        let source = match (&source, document.cssom_rules(node)) {
-            (StylesheetSource::External(_), Some(rules)) => {
-                StylesheetSource::Cssom(rules.join("\n"))
-            }
-            _ => source,
+        let scripted = match source {
+            StylesheetSource::External(_) => document.cssom_text(node),
+            _ => None,
         };
+        let source = scripted.map_or(source, StylesheetSource::Cssom);
         let root = document.tree_root(node);
         let scoped = document.shadow_host(root).is_some().then_some(root);
         let asks = match source {
@@ -10518,14 +10517,14 @@ fn begin_sheet(
     let text = match source {
         StylesheetSource::Cssom(text) => {
             let asks = asks.within(asks.encoding());
-            SheetImports::parse(text.clone(), base, asks, 0, &[], policies)
+            SheetImports::parse(text.to_string(), base, asks, 0, &[], policies)
         }
         StylesheetSource::Inline(source) => {
             if !policies.permits(policies.inline(Directive::StyleElem, source, element)) {
                 return Ok(None);
             }
             SheetImports::parse(
-                source.clone(),
+                source.to_string(),
                 base,
                 asks.within(asks.encoding()),
                 0,

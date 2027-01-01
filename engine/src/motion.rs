@@ -415,6 +415,7 @@ impl Motion {
             _ => None,
         };
         let may_move = |node: &NodeId| {
+            crate::host::between::pause();
             let element = document.element(*node);
             element.is_some_and(|element| stylesheet.may_move(document, *node, element, &state))
         };

@@ -385,6 +385,7 @@ impl<'a> Parser<'a> {
     fn fill_until(&mut self, offset: usize) -> Result<(), ScriptError> {
         // speculative arrow parameters can still rewind the cursor
         if self.position >= 128 && self.held == 0 {
+            crate::host::between::pause();
             self.tokens.drain(..self.position);
             self.position = 0;
         }

@@ -45,6 +45,7 @@ pub(super) struct Held {
     // the queued wheels whose way is already in the scroll
     pub(super) taken: HashSet<u64>,
     pub(super) wheel_run: Option<WheelRun>,
+    pub(super) beat: Beat,
 }
 
 pub(super) struct Between {
@@ -96,24 +97,38 @@ impl Between {
     }
 
     fn turn(&self) {
-        while let Ok(command) = self.commands.try_recv() {
-            self.queued.borrow_mut().push_back(command);
-        }
         let mut shown = self.shown.borrow_mut();
-        let mut held = self.held.borrow_mut();
         let Some((last, frame)) = &mut *shown else {
             return;
         };
+        let mut held = self.held.borrow_mut();
+        while let Ok(command) = self.commands.try_recv() {
+            match command {
+                // queued, each would have a turn of the page to itself after this work
+                EngineWorkerCommand::Taken => {
+                    let Held {
+                        beat, last_frame, ..
+                    } = &mut *held;
+                    beat.came(last.interval, last_frame);
+                }
+                command => self.queued.borrow_mut().push_back(command),
+            }
+        }
         self.take_wheels(last, &mut held);
         // a frame no scroll is behind can wait for the page
         let now = Instant::now();
-        self.due.set(now + last.interval);
+        // the display asks by itself for the frame after one it took
+        let asked_soon = held.beat.goes_on(last.interval);
+        self.due.set(match asked_soon {
+            true => now + last.interval * 3 / 4,
+            false => now + last.interval,
+        });
         let Some(mut scroll) = held.scroll else {
             return;
         };
         let asked = held.deferred.pop_front().or_else(|| self.take_render());
         let Some(request_id) = asked else {
-            if !held.announced {
+            if !held.announced && !asked_soon {
                 held.announced = (self.send)(EngineWorkerEvent::Invalidated);
             }
             self.due.set(now + Duration::from_millis(1));
@@ -146,13 +161,25 @@ impl Between {
         (self.send)(EngineWorkerEvent::Frame { request_id, result });
     }
 
-    // the wheels that wait behind nothing the page has to answer first
+    // the wheels that wait behind nothing that moves the page itself. what the browser asks of
+    // the page can wait for its scripts, and has no place among what a hand does
     fn take_wheels(&self, last: &LastFrame, held: &mut Held) {
         for command in self.queued.borrow().iter() {
             match command {
                 EngineWorkerCommand::Render { .. }
                 | EngineWorkerCommand::Taken
-                | EngineWorkerCommand::Wake => {}
+                | EngineWorkerCommand::Wake
+                | EngineWorkerCommand::SetUserCss { .. }
+                | EngineWorkerCommand::Evaluate { .. }
+                | EngineWorkerCommand::Inject { .. }
+                | EngineWorkerCommand::QueryMetrics { .. }
+                | EngineWorkerCommand::QueryDom { .. }
+                | EngineWorkerCommand::InspectNode { .. }
+                | EngineWorkerCommand::WatchLogins
+                | EngineWorkerCommand::WatchNames
+                | EngineWorkerCommand::TrimMemory
+                | EngineWorkerCommand::Redraw
+                | EngineWorkerCommand::Sheets(_) => {}
                 command if is_pointer_move(command) => {}
                 EngineWorkerCommand::Input {
                     request_id,
@@ -206,6 +233,11 @@ impl Between {
 pub(super) struct Opened(Rc<Between>);
 
 impl Opened {
+    pub(super) fn scrolls(&self) -> bool {
+        let held = self.0.held.borrow();
+        held.scroll.is_some() || !held.moved.is_empty()
+    }
+
     // what the turns made of what they were given, and the number of the last frame shown
     pub(super) fn close(self) -> (Held, Option<u64>) {
         let shown = self.0.shown.take();
