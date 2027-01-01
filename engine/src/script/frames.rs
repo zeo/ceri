@@ -28,7 +28,7 @@ pub(super) enum FrameLoad {
 // what there is of a page that a frame asked for
 enum FrameAnswer {
     Coming(u64),
-    Came(Option<FramePage>),
+    Came(Option<Box<FramePage>>),
 }
 
 pub(super) struct FrameSource {
@@ -744,7 +744,7 @@ impl ScriptRuntime {
                     false => self.load_frame_page(owner, &led, sent.is_some()),
                 };
                 let mut page = match answer {
-                    FrameAnswer::Came(page) => page,
+                    FrameAnswer::Came(page) => page.map(|page| *page),
                     FrameAnswer::Coming(sent) => {
                         if let Some(frame) = self.frame_windows.get_mut(&owner) {
                             frame.next = Some(FrameLoad::Coming(request, referrer, sent));
@@ -805,7 +805,10 @@ impl ScriptRuntime {
     ) -> FrameAnswer {
         let mut coming = None;
         let page = self.framed_page(owner, request, (!came).then_some(&mut coming));
-        coming.map_or(FrameAnswer::Came(page), FrameAnswer::Coming)
+        coming.map_or_else(
+            || FrameAnswer::Came(page.map(Box::new)),
+            FrameAnswer::Coming,
+        )
     }
 
     fn framed_page(

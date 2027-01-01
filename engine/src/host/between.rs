@@ -52,7 +52,7 @@ pub(super) struct Held {
     pub(super) taken: HashSet<u64>,
     pub(super) wheel_run: Option<WheelRun>,
     pub(super) beat: Beat,
-    // whether the page's work comes before an input that the loop has in hand
+    // whether the loop has an input in hand that the page has to answer after this work
     pub(super) input_next: bool,
 }
 
@@ -177,15 +177,7 @@ impl Between {
         if let Some((last, _)) = &*shown {
             self.hear(last, &mut held);
         }
-        let waits = |command: &EngineWorkerCommand| match command {
-            // one that goes on moves the page without it
-            EngineWorkerCommand::Input {
-                event: InputEvent::SmoothScroll { x, y, .. },
-                queued_at,
-                ..
-            } => WheelRun::that_goes_on(held.wheel_run, *queued_at, (*x, *y)).is_none(),
-            command => is_by_hand(command),
-        };
+        let waits = |command: &EngineWorkerCommand| needs_the_page(command, held.wheel_run);
         held.input_next || self.queued.borrow().iter().any(waits)
     }
 

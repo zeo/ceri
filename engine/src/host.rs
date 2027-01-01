@@ -1853,7 +1853,8 @@ fn run_live_engine_worker(
                 deferred.push_back(request_id);
                 command = None;
             }
-            let input_next = command.as_ref().is_some_and(is_by_hand);
+            let run = host.wheel_run;
+            let input_next = (command.as_ref()).is_some_and(|command| needs_the_page(command, run));
             let turns = turns!(off_beat: false, input_next: input_next);
             // the clock starts with the first page
             if host.browser.current_url().is_some()
@@ -2103,6 +2104,7 @@ struct Turns<'a> {
     taken: &'a mut HashSet<u64>,
     // whether the work can come at any time, where a tick comes with the beat of the display
     off_beat: bool,
+    // whether an input the page has to answer comes after the work
     input_next: bool,
 }
 
@@ -2403,27 +2405,31 @@ fn is_pointer_move(command: &EngineWorkerCommand) -> bool {
     )
 }
 
-// where the pointer is can wait for the page, unlike what a press, a wheel or a key does there
-fn is_by_hand(command: &EngineWorkerCommand) -> bool {
+// whether a hand does something there that the page has to answer. where the pointer is can wait
+// for it, and a wheel that is turned on and on moves the page without it
+fn needs_the_page(command: &EngineWorkerCommand, run: Option<WheelRun>) -> bool {
     use InputEvent as E;
-    matches!(
-        command,
-        EngineWorkerCommand::Input {
-            event: E::PointerDown { .. }
-                | E::PointerUp { .. }
-                | E::Click { .. }
-                | E::Scroll { .. }
-                | E::SmoothScroll { .. }
-                | E::KeyDown { .. }
-                | E::KeyDownWithModifiers { .. }
-                | E::Key { .. }
-                | E::TextInput { .. }
-                | E::CompositionUpdate { .. }
-                | E::CompositionCommit { .. }
-                | E::CompositionCancel,
-            ..
-        }
-    )
+    let EngineWorkerCommand::Input {
+        event, queued_at, ..
+    } = command
+    else {
+        return false;
+    };
+    match *event {
+        E::SmoothScroll { x, y, .. } => WheelRun::that_goes_on(run, *queued_at, (x, y)).is_none(),
+        E::PointerDown { .. }
+        | E::PointerUp { .. }
+        | E::Click { .. }
+        | E::Scroll { .. }
+        | E::KeyDown { .. }
+        | E::KeyDownWithModifiers { .. }
+        | E::Key { .. }
+        | E::TextInput { .. }
+        | E::CompositionUpdate { .. }
+        | E::CompositionCommit { .. }
+        | E::CompositionCancel => true,
+        _ => false,
+    }
 }
 
 fn is_wheel(command: &EngineWorkerCommand) -> bool {
@@ -11558,11 +11564,21 @@ b
         assert_eq!(initial, "36,loading,loading");
         assert_eq!(pending, "loading,loading,,");
         let started = Instant::now();
-        wait_for(&mut worker, |event| {
-            matches!(event, EngineWorkerEvent::Invalidated).then_some(())
-        });
-        worker.render().expect("render");
-        assert!(wait_for(&mut worker, picture) != before);
+        // the window may have been told of it before, so it asks until there is something new
+        let drawn = |event| match event {
+            EngineWorkerEvent::Frame {
+                result: Ok(frame), ..
+            } => Some(frame.map(|frame| frame.canvas.rgba_pixels().to_vec())),
+            _ => None,
+        };
+        loop {
+            worker.render().expect("render");
+            let now = wait_for(&mut worker, drawn);
+            if now.is_some_and(|now| now != before) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20));
+        }
         let log = loop {
             let log = worker_script(&mut worker, "log.join()");
             if log.contains("load,") && log.contains("ready,") {

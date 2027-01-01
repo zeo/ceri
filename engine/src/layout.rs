@@ -29093,7 +29093,7 @@ impl TableRowLayoutCtx<'_> {
         section.mix_blend_mode = section_style.mix_blend_mode;
         section.creates_stacking_context =
             creates_stacking_context(section_style) || section.opacity < 1.0;
-        section.has_anchor_data = is_anchored(&section_style);
+        section.has_anchor_data = is_anchored(section_style);
         section.has_motion_path = section_style.has_motion_path();
         section.anchoring = Anchoring::under_cells_box();
         section

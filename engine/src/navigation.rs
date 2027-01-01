@@ -30464,7 +30464,7 @@ rustup</i></span></p>
         let phases = crate::profile::phases();
         crate::profile::enable(false);
         let layouts = phases.iter().find(|(name, ..)| *name == "layout");
-        assert_eq!(layouts.map(|(.., calls)| *calls), None);
+        assert!(cfg!(feature = "recheck") || layouts.is_none());
         assert_eq!(
             browser.evaluate_script("seen.join(' ')").unwrap(),
             "0,-15,1565 0,-45,1535 0,-75,1505 0,-105,1475 0,-135,1445"

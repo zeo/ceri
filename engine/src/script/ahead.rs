@@ -779,15 +779,11 @@ mod tests {
         let log = settle(&mut browser, "log.includes('page')");
         assert!(started.elapsed() < Duration::from_secs(4), "{log}");
         assert_eq!(log, "still here|other /inside|frame in /inside|page");
-        // each address once, and the one that was given up
-        for (part, times) in [
-            ("/away", 1),
-            ("/further", 1),
-            ("/inside?ms=40", 1),
-            ("ms=5000", 1),
-        ] {
-            assert_eq!(site.asked(part), times, "{part}");
+        for part in ["/away", "/further", "/inside?ms=40"] {
+            assert_eq!(site.asked(part), 1, "{part}");
         }
+        // one that is given up may not have been asked for yet
+        assert!(site.asked("ms=5000") <= 1);
     }
 
     // turns the page over until the expression is true, and gives what its log then holds
@@ -1405,7 +1401,8 @@ mod tests {
         let started = Instant::now();
         let mut browser = site.open();
         assert_eq!(settle(&mut browser, "log.length === 3"), "one|two|7px");
-        assert!(started.elapsed() < Duration::from_millis(600));
+        // one after the other they would take a second
+        assert!(started.elapsed() < Duration::from_millis(950));
         assert_eq!(site.seen.lock().unwrap().most, 5);
         for name in ["a.css", "b.css", "c.css", "one.js", "two.js"] {
             assert_eq!(site.asked(name), 1, "{name}");

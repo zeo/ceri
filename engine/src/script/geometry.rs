@@ -4556,7 +4556,10 @@ impl ScriptRuntime {
             document.element(node)?;
             let declared =
                 |target: NodeId| current_declarations(stylesheet, document, state, target, None);
-            let own = needs_own.then(|| declared(node)).unwrap_or_default();
+            let own = match needs_own {
+                true => declared(node),
+                false => Default::default(),
+            };
             let keyworded = own
                 .get(property)
                 .is_some_and(|value| crate::css::css_wide_keyword(value).is_some());
