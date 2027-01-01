@@ -418,6 +418,8 @@ mod window;
 mod woff;
 mod zoom;
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub use audio::{
     AnalyserTap, AudioDevice, AudioGraph, AudioGraphNode, AudioOutput, AudioRender, BiquadFilter,
     BiquadFilterType, BiquadParams, GainStage,

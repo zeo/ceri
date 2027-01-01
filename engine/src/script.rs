@@ -22073,6 +22073,8 @@ mod tests {
             requestIdleCallback(d=>{ordinary=d;seen.push('idle',d.didTimeout,d.timeRemaining()<=50)},{timeout:0});
             requestIdleCallback(d=>{expired=d;seen.push('late',d.didTimeout,d.timeRemaining())},{timeout:1});
         "#).unwrap();
+        // the timeout goes by the computer's clock, which a fast one reads again within a millisecond
+        std::thread::sleep(std::time::Duration::from_millis(3));
         runtime.advance_tick(20).unwrap();
         runtime.advance_tick(100).unwrap();
         runtime.execute("document.getElementById('status').textContent=seen.concat(expired.timeRemaining(),ordinary.timeRemaining()).join('/')").unwrap();
