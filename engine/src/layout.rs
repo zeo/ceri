@@ -23184,10 +23184,9 @@ fn materialize_fragment_slice(
             }
             FragmentAtomKind::WholeBlock(block) => {
                 let mut placed = (**block).clone();
-                let dx = origin_x + block.margin.left - placed.rect.x;
                 let dy = origin_y + cur_y - placed.rect.y;
-                if dx != 0.0 || dy != 0.0 {
-                    translate_layout_box(&mut placed, dx, dy);
+                if origin_x != 0.0 || dy != 0.0 {
+                    translate_layout_box(&mut placed, origin_x, dy);
                 }
                 cur_y += atom.height;
                 pending_margin = Some(atom.margin_bottom);
@@ -23232,8 +23231,6 @@ fn materialize_fragment_slice(
                 let mut total_h = 0.0_f32;
                 let mut merged_runs = Vec::new();
                 let mut merged_inline = Vec::new();
-                let dest_x = origin_x + template.margin.left;
-                let dx = dest_x - template.rect.x;
                 let base_y = origin_y + cur_y + *pad_top;
                 let dy = base_y - first_band_top;
                 for &slice_idx in &indices[start_k..end_k] {
@@ -23241,19 +23238,19 @@ fn materialize_fragment_slice(
                     if let FragmentAtomKind::BlockLineSlice { band, .. } = &atoms[slice_idx].kind {
                         for run in &band.runs {
                             let mut r = run.clone();
-                            r.x += dx;
+                            r.x += origin_x;
                             r.y += dy;
                             merged_runs.push(r);
                         }
                         for child in &band.inline_boxes {
                             let mut c = (**child).clone();
-                            translate_layout_box(&mut c, dx, dy);
+                            translate_layout_box(&mut c, origin_x, dy);
                             merged_inline.push(Rc::new(c));
                         }
                     }
                 }
                 let mut frag = (**template).clone();
-                frag.rect.x = dest_x;
+                frag.rect.x += origin_x;
                 frag.rect.y = origin_y + cur_y;
                 frag.rect.height = total_h.max(pad_top + pad_bottom);
                 if !*is_first {
@@ -23312,8 +23309,6 @@ fn materialize_fragment_slice(
                 let total_h =
                     (*pad_top + (last_band_bottom - *first_band_top).max(0.0) + pad_bottom)
                         .max(*pad_top + pad_bottom);
-                let dest_x = origin_x + template.margin.left;
-                let dx = dest_x - template.rect.x;
                 let dy = (origin_y + cur_y + *pad_top) - *first_band_top;
                 let mut merged_children = Vec::new();
                 for &slice_idx in &indices[start_k..end_k] {
@@ -23322,13 +23317,13 @@ fn materialize_fragment_slice(
                     {
                         for child in children {
                             let mut c = (**child).clone();
-                            translate_layout_box(&mut c, dx, dy);
+                            translate_layout_box(&mut c, origin_x, dy);
                             merged_children.push(Rc::new(c));
                         }
                     }
                 }
                 let mut frag = (**template).clone();
-                frag.rect.x = dest_x;
+                frag.rect.x += origin_x;
                 frag.rect.y = origin_y + cur_y;
                 frag.rect.height = total_h;
                 if !*is_first {
@@ -51248,6 +51243,37 @@ mod tests {
         ] {
             let page = format!(
                 "{PLAIN}<style>.h {{ display: block; position: absolute; width: 5px; height: 5px; }}</style>{markup}"
+            );
+            assert_eq!(placed(&page), expected, "{markup}");
+        }
+    }
+
+    #[test]
+    fn blocks_in_columns_keep_their_side_margins() {
+        for (markup, expected) in [
+            (
+                "<section><div style='margin-left:30px'><div id=a style='height:20px'></div><div id=b style='height:20px'></div></div></section>",
+                &["a 30,0,120,20", "b 200,0,120,20"][..],
+            ),
+            (
+                "<section><div style='padding-left:30px'><div id=a style='height:20px'></div><div id=b style='height:20px;margin-left:5px'></div></div></section>",
+                &["a 30,0,120,20", "b 205,0,115,20"][..],
+            ),
+            (
+                "<section><div id=a style='height:20px;width:50px;margin:0 auto'></div><div id=b style='height:20px;width:50px;margin-left:auto'></div></section>",
+                &["a 50,0,50,20", "b 270,0,50,20"][..],
+            ),
+            (
+                "<section dir=rtl><div id=a style='height:20px;width:50px'></div><div id=b style='height:20px;margin-right:30px'></div></section>",
+                &["a 270,0,50,20", "b 0,0,120,20"][..],
+            ),
+            (
+                "<section><div style='margin-left:30px'><div style='background:red;margin-left:10px'><div id=a style='height:20px'></div><div id=b style='height:20px'></div></div></div></section>",
+                &["a 40,0,110,20", "b 210,0,110,20"][..],
+            ),
+        ] {
+            let page = format!(
+                "{PLAIN}<style>section {{ column-width: 150px; column-gap: 20px; width: 320px; }}</style>{markup}"
             );
             assert_eq!(placed(&page), expected, "{markup}");
         }
