@@ -2785,7 +2785,7 @@ mod tests {
             assert_eq!(other.listed(), [("notes".to_string(), 1)]);
             // it went through another writing that this copy has not read
             other
-                .catch_up("notes", writing + 1, (!kept).then(|| (true, image)))
+                .catch_up("notes", writing + 1, (!kept).then_some((true, image)))
                 .unwrap();
             assert_eq!(show(&storage.borrow().databases), show(&other));
         }

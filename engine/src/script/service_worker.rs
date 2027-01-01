@@ -233,11 +233,10 @@ pub(super) fn kept(value: &Value, key: &str) -> Option<Value> {
     let Value::Object(object) = value.resolve() else {
         return None;
     };
-    let value = object
+    object
         .borrow()
         .get(&format!("{PRIVATE_PREFIX}{key}"))
-        .cloned();
-    value
+        .cloned()
 }
 
 fn text(value: &Json) -> Value {
