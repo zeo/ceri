@@ -1,5 +1,5 @@
 // BroadcastChannel: a message posted on one channel reaches the others of its name, in this
-// page and, through the host, in the app's other windows
+// page and, through the host, in the other pages and workers of its origin or the app's windows
 
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::realm::{Builder, Native};
@@ -229,6 +229,13 @@ impl ScriptRuntime {
                     let (sender, _) = std::sync::mpsc::channel();
                     state.send(RELAY, payload, CommandReply::new(0, sender));
                 }
+                if !self.extension_page && self.extension_scripts.is_none() {
+                    let mut writer = StorageWriter::new();
+                    if write_clone_value(&mut writer, &message, 0).is_ok() {
+                        let head = serde_json::json!({"do": "channel", "name": name});
+                        self.tell_neighbors(head, writer.bytes);
+                    }
+                }
                 if !destinations.is_empty() {
                     self.channels.inbox.push((destinations, message));
                     self.schedule_native_task(Native::ChannelDeliver);
@@ -249,6 +256,24 @@ impl ScriptRuntime {
             self.deliver_broadcasts()?;
         }
         Ok(count)
+    }
+
+    // one that another page or worker of the origin posted
+    pub(super) fn receive_neighbor_message(
+        &mut self,
+        packet: &crate::navigation::WorkerPacket,
+    ) -> Result<(), ScriptError> {
+        let destinations = self.channels.destinations(packet.text("name"), None);
+        if destinations.is_empty() {
+            return Ok(());
+        }
+        let mut reader = StorageReader::new(&packet.body);
+        let mut context = CloneReadContext::new(MAX_CLONE_BYTES);
+        let message = read_clone_value(&mut reader, &mut context, 0)
+            .map_err(|error| runtime_error(error.to_string()))?;
+        self.channels.inbox.push((destinations, message));
+        self.deliver_broadcasts()?;
+        Ok(())
     }
 
     pub(super) fn receive_broadcast(&mut self, payload: &str) -> Result<usize, ScriptError> {

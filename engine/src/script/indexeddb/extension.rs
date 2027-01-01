@@ -120,42 +120,6 @@ impl State {
     }
 }
 
-fn refresh(current: &DatabaseRef, updated: DatabaseRef) -> Result<(), Failure> {
-    let old = current.borrow();
-    let mut next = updated.borrow_mut();
-    if old.version != next.version || old.stores.len() != next.stores.len() {
-        return Err(FAILED);
-    }
-    for (store, fresh) in old.stores.iter().zip(&next.stores) {
-        let a = store.borrow();
-        let b = fresh.borrow();
-        if a.name != b.name
-            || a.path != b.path
-            || a.auto != b.auto
-            || a.indexes.len() != b.indexes.len()
-            || !a.indexes.iter().zip(&b.indexes).all(|(a, b)| {
-                let a = a.borrow();
-                let b = b.borrow();
-                a.name == b.name && a.path == b.path && a.unique == b.unique && a.multi == b.multi
-            })
-        {
-            return Err(FAILED);
-        }
-    }
-    // existing cursors and object stores keep their identities across transactions
-    for (store, fresh) in old.stores.iter().zip(next.stores.drain(..)) {
-        let mut a = store.borrow_mut();
-        let mut b = fresh.borrow_mut();
-        a.records = std::mem::take(&mut b.records);
-        a.next = b.next;
-        a.bytes = b.bytes;
-        for (one, two) in a.indexes.iter().zip(&b.indexes) {
-            one.borrow_mut().entries = two.borrow_mut().entries.take();
-        }
-    }
-    Ok(())
-}
-
 impl Remote {
     pub(super) fn pending(&self) -> bool {
         !self.lists.is_empty()
@@ -199,7 +163,7 @@ impl Remote {
             if let Some(old) = databases.get(name)
                 && !live_connections(old).is_empty()
             {
-                refresh(old, database)?;
+                data::replace(old, &database).map_err(|_| FAILED)?;
             } else {
                 databases.insert(name.clone(), database);
             }
@@ -247,7 +211,7 @@ impl Remote {
             return Err(FAILED);
         }
         if let Some(database) = update.unpack(&name)? {
-            refresh(&tx.core.database, database)?;
+            data::replace(&tx.core.database, &database).map_err(|_| FAILED)?;
         }
         slot.revision = update.revision;
         Ok(true)

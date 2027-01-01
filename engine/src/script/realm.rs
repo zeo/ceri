@@ -189,6 +189,7 @@ pub(super) enum Native {
     WatcherConstructor,
     // the messages posted on broadcast channels since the last task go out
     ChannelDeliver,
+    StoredDeliver,
     Reader(super::filereader::ReaderMember),
     ReaderConstructor,
     SyncReaderConstructor,
@@ -5692,6 +5693,7 @@ impl ScriptRuntime {
             Native::Notice(member) => self.call_notice(*member, this, arguments),
             Native::Channel(member) => self.call_channel(*member, this, arguments),
             Native::ChannelDeliver => self.deliver_broadcasts(),
+            Native::StoredDeliver => self.deliver_stored(),
             Native::Watcher(member) => self.call_watcher(*member, this),
             Native::Reader(member) => self.call_reader(*member, this, arguments),
             Native::SyncRead(format) => self.read_sync(*format, &this, &arguments),

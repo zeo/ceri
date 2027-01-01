@@ -3,7 +3,7 @@
 use super::super::*;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::ops::Bound;
 
 pub(super) type DatabaseRef = Rc<RefCell<DatabaseData>>;
@@ -16,6 +16,8 @@ const FILE_VERSION: u32 = 1;
 const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_FILE_ITEMS: usize = u32::MAX as usize;
 const MAX_FILE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+// how much of a file is read for its name and version
+const HEAD_BYTES: u64 = 64 * 1024;
 // what a file may carry on top of twice its database before it is written anew
 const FILE_SLACK_BYTES: usize = 1024 * 1024;
 const MAX_DATABASE_BYTES: usize = 256 * 1024 * 1024;
@@ -664,6 +666,39 @@ impl StoreData {
         old
     }
 
+    // moves the index entries of a record from what it was to what it is
+    fn index(&self, key: &Key, was: Option<&[u8]>, now: Option<&[u8]>) -> io::Result<()> {
+        let was = was.map(decode).transpose()?;
+        let now = now.map(decode).transpose()?;
+        for index in &self.indexes {
+            let keys = |value: &Option<CloneValue>| {
+                value
+                    .as_ref()
+                    .map(|value| index.borrow().keys(value))
+                    .unwrap_or_default()
+            };
+            let (old, new) = (keys(&was), keys(&now));
+            if let Some(entries) = &mut index.borrow_mut().entries {
+                for found in old {
+                    entries.remove(&(found, key.clone()));
+                }
+                entries.extend(new.into_iter().map(|found| (found, key.clone())));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_like(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.path == other.path
+            && self.auto == other.auto
+            && self.indexes.len() == other.indexes.len()
+            && self.indexes.iter().zip(&other.indexes).all(|(a, b)| {
+                let (a, b) = (a.borrow(), b.borrow());
+                a.name == b.name && a.path == b.path && a.unique == b.unique && a.multi == b.multi
+            })
+    }
+
     pub(super) fn new(name: String, path: Option<KeyPath>, auto: bool) -> StoreRef {
         Rc::new(RefCell::new(Self {
             name,
@@ -682,6 +717,10 @@ pub(crate) struct DatabaseData {
     pub(super) version: u64,
     pub(super) dirty: bool,
     saved: Option<Saved>,
+    // which writing of the file this is when others use it too, and whether it was written anew
+    // since they last could look
+    writing: Option<u64>,
+    rewritten: bool,
     pub(super) stores: Vec<StoreRef>,
     pub(super) connections: Vec<Weak<super::ConnectionState>>,
     transactions: Vec<Weak<Core>>,
@@ -694,6 +733,8 @@ impl DatabaseData {
             version: 0,
             dirty: false,
             saved: None,
+            writing: None,
+            rewritten: false,
             stores: Vec::new(),
             connections: Vec::new(),
             transactions: Vec::new(),
@@ -710,6 +751,12 @@ impl DatabaseData {
     pub(super) fn bytes(&self) -> usize {
         self.stores.iter().map(|store| store.borrow().bytes).sum()
     }
+
+    fn is_connected(database: &DatabaseRef) -> bool {
+        (database.borrow().connections.iter())
+            .filter_map(Weak::upgrade)
+            .any(|connection| connection.is_open())
+    }
 }
 
 // the file that holds a database, and the commits it does not have yet
@@ -719,22 +766,58 @@ struct Saved {
 }
 
 impl Saved {
-    fn append(&mut self, path: &Path) -> io::Result<()> {
-        let mut file = disk::open(
-            path,
-            disk::FileOpening {
-                append: true,
-                ..Default::default()
-            },
-        )?;
-        if file.metadata()?.len() != self.size as u64 {
-            return Err(storage_invalid("the database file changed"));
+    // gives the commits back where there is no file for them
+    fn append(&mut self, path: Option<&Path>) -> io::Result<Vec<u8>> {
+        if let Some(path) = path {
+            let mut file = disk::open(
+                path,
+                disk::FileOpening {
+                    append: true,
+                    ..Default::default()
+                },
+            )?;
+            if file.metadata()?.len() != self.size as u64 {
+                return Err(storage_invalid("the database file changed"));
+            }
+            file.write_all(&self.commits)?;
         }
-        file.write_all(&self.commits)?;
         self.size += self.commits.len();
-        self.commits.clear();
-        Ok(())
+        let added = std::mem::take(&mut self.commits);
+        Ok(if path.is_some() { Vec::new() } else { added })
     }
+}
+
+fn read_after(path: &Path, from: usize) -> io::Result<Vec<u8>> {
+    let mut file = disk::open(
+        path,
+        disk::FileOpening {
+            read: true,
+            ..Default::default()
+        },
+    )?;
+    file.seek(io::SeekFrom::Start(from as u64))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+// the name and version a file begins with
+fn read_head(path: &Path) -> io::Result<(String, u64)> {
+    let file = disk::open(
+        path,
+        disk::FileOpening {
+            read: true,
+            ..Default::default()
+        },
+    )?;
+    let mut bytes = Vec::new();
+    file.take(HEAD_BYTES).read_to_end(&mut bytes)?;
+    let mut reader = StorageReader::new(&bytes);
+    if reader.take(FILE_MAGIC.len())? != FILE_MAGIC || reader.read_u32()? != FILE_VERSION {
+        return Err(storage_invalid("not a database file of this version"));
+    }
+    let name = reader.read_string(MAX_FILE_TEXT_BYTES, "database name")?;
+    Ok((name, reader.read_u64()?))
 }
 
 // one step of a transaction; applying it gives the step that takes it back
@@ -1062,6 +1145,7 @@ fn build_entries(store: &StoreRef, index: &IndexRef) -> io::Result<BTreeSet<Pair
 
 #[derive(Default)]
 pub(crate) struct Databases {
+    directory: Option<PathBuf>,
     pub(super) open: BTreeMap<String, DatabaseRef>,
     // opens and deletes of one name run in turn; a dead entry is a request that went away
     pub(super) queue: Vec<(String, Weak<()>)>,
@@ -1070,10 +1154,13 @@ pub(crate) struct Databases {
 
 impl Databases {
     pub(in crate::script) fn byte_size(&self) -> usize {
-        self.open
-            .values()
-            .map(|database| database.borrow().bytes())
-            .sum()
+        let open: usize = self.open.values().map(|it| it.borrow().bytes()).sum();
+        let names: BTreeSet<String> = self.open.keys().map(|name| file_name(name)).collect();
+        let kept: u64 = (self.files())
+            .filter(|entry| !entry.name.as_ref().is_some_and(|name| names.contains(name)))
+            .map(|entry| entry.metadata.len())
+            .sum();
+        open + kept as usize
     }
 
     pub(super) fn is_turn(&mut self, name: &str, ticket: &Rc<()>) -> bool {
@@ -1084,50 +1171,30 @@ impl Databases {
             .is_none_or(|(_, first)| std::ptr::eq(first.as_ptr(), Rc::as_ptr(ticket)))
     }
 
-    pub(in crate::script) fn load(&mut self, directory: &Path) -> io::Result<()> {
-        for entry in disk::read_dir(directory)? {
-            let is_database = (entry.name.as_deref())
-                .is_some_and(|name| name.starts_with("idb-") && name.ends_with(".bin"));
-            if !is_database || entry.metadata.len() > MAX_FILE_BYTES as u64 {
-                continue;
-            }
-            // one damaged database does not take the others with it
-            if let Ok(database) = decode_database(&disk::read(&entry.path)?) {
-                let name = database.borrow().name.clone();
-                self.open.insert(name, database);
-            }
+    // those a directory holds are read once they are asked for
+    pub(in crate::script) fn keep_in(&mut self, directory: &Path) {
+        self.directory = Some(directory.to_path_buf());
+    }
+
+    pub(in crate::script) fn directory(&self) -> Option<&Path> {
+        self.directory.as_deref()
+    }
+
+    pub(in crate::script) fn persist(&self) -> io::Result<()> {
+        if self.directory.is_none() {
+            return Ok(());
+        }
+        self.remove_deleted()?;
+        for name in self.open.keys() {
+            self.save(name)?;
         }
         Ok(())
     }
 
-    // another process of the origin, as its service worker has, may have written a database that
-    // nobody has open here
-    pub(super) fn refresh(&mut self, directory: &Path, name: &str) {
-        let path = directory.join(file_name(name));
-        let known = self.open.get(name).map(|database| {
-            let data = database.borrow();
-            (
-                data.dirty,
-                data.saved.as_ref().map(|saved| saved.size as u64),
-            )
-        });
-        let size = disk::metadata(&path).ok().map(|metadata| metadata.len());
-        match (known, size) {
-            (Some((false, saved)), Some(size)) if saved == Some(size) => {}
-            (None | Some((false, _)), Some(size)) if size <= MAX_FILE_BYTES as u64 => {
-                let read = disk::read(&path).ok();
-                if let Some(Ok(database)) = read.map(|bytes| decode_database(&bytes)) {
-                    self.open.insert(name.to_string(), database);
-                }
-            }
-            (Some((false, Some(_))), None) => {
-                self.open.remove(name);
-            }
-            _ => {}
-        }
-    }
-
-    pub(in crate::script) fn persist(&self, directory: &Path) -> io::Result<()> {
+    pub(super) fn remove_deleted(&self) -> io::Result<()> {
+        let Some(directory) = &self.directory else {
+            return Ok(());
+        };
         let mut deleted = self.deleted.borrow_mut();
         while let Some(name) = deleted.last() {
             match disk::remove(&directory.join(file_name(name)), Removal::File) {
@@ -1136,46 +1203,177 @@ impl Databases {
             }
             deleted.pop();
         }
-        for (name, database) in &self.open {
-            if !database.borrow().dirty {
-                continue;
-            }
-            let path = directory.join(file_name(name));
-            let appended = match &mut database.borrow_mut().saved {
-                Some(saved) => saved.append(&path).is_ok(),
-                None => false,
-            };
-            if appended {
-                database.borrow_mut().dirty = false;
-                continue;
-            }
-            let live: Vec<Rc<Core>> = database
-                .borrow()
-                .transactions
-                .iter()
-                .filter_map(Weak::upgrade)
-                .filter(|core| !core.finished.get())
-                .collect();
-            // what running transactions did so far is not on disk until they commit
-            for core in live.iter().rev() {
-                let log = core.log.take();
-                *core.log.borrow_mut() = revert(log, database);
-            }
-            let bytes = encode_database(&database.borrow());
-            for core in &live {
-                let log = core.log.take();
-                *core.log.borrow_mut() = revert(log, database);
-            }
-            if let Some(bytes) = bytes? {
-                atomic_write(&path, &bytes)?;
-                database.borrow_mut().saved = Some(Saved {
-                    size: bytes.len(),
-                    commits: Vec::new(),
-                });
-            }
+        Ok(())
+    }
+
+    // has the file hold all that was committed to a database. without one it gives what whoever
+    // keeps the database in its place has to add, or to have instead
+    pub(super) fn save(&self, name: &str) -> io::Result<Vec<u8>> {
+        let Some(database) = (self.open.get(name)).filter(|database| database.borrow().dirty)
+        else {
+            return Ok(Vec::new());
+        };
+        let path = (self.directory.as_ref()).map(|directory| directory.join(file_name(name)));
+        let appended = match &mut database.borrow_mut().saved {
+            Some(saved) => saved.append(path.as_deref()).ok(),
+            None => None,
+        };
+        if let Some(added) = appended {
             database.borrow_mut().dirty = false;
+            return Ok(added);
+        }
+        let live: Vec<Rc<Core>> = database
+            .borrow()
+            .transactions
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|core| !core.finished.get())
+            .collect();
+        // what running transactions did so far is not on disk until they commit
+        for core in live.iter().rev() {
+            let log = core.log.take();
+            *core.log.borrow_mut() = revert(log, database);
+        }
+        let bytes = encode_database(&database.borrow());
+        for core in &live {
+            let log = core.log.take();
+            *core.log.borrow_mut() = revert(log, database);
+        }
+        let bytes = bytes?;
+        let size = bytes.as_ref().map(Vec::len);
+        let left = match (bytes, path) {
+            (Some(bytes), Some(path)) => {
+                atomic_write(&path, &bytes)?;
+                Vec::new()
+            }
+            (bytes, _) => bytes.unwrap_or_default(),
+        };
+        let mut data = database.borrow_mut();
+        if let Some(size) = size {
+            data.saved = Some(Saved {
+                size,
+                commits: Vec::new(),
+            });
+            data.rewritten = true;
+        }
+        data.dirty = false;
+        Ok(left)
+    }
+
+    // the same once others may go on with the database, which takes them to what is new in it:
+    // whether it was written anew since they last could, and what is to be kept of it elsewhere
+    pub(super) fn hand_over(&self, name: &str) -> io::Result<(bool, Vec<u8>)> {
+        let left = self.save(name)?;
+        let Some(database) = self.open.get(name) else {
+            return Ok((false, left));
+        };
+        let mut data = database.borrow_mut();
+        let anew = std::mem::take(&mut data.rewritten);
+        if anew {
+            data.writing = data.writing.map(|writing| writing + 1);
+        }
+        Ok((anew, left))
+    }
+
+    // which writing of a database this copy is of, and how much of it
+    pub(super) fn known(&self, name: &str) -> Option<(u64, usize)> {
+        let database = self.open.get(name)?.borrow();
+        Some((database.writing?, database.saved.as_ref()?.size))
+    }
+
+    // takes in what others made of a database since. without a file what is new comes along, and
+    // whether that is all of it
+    pub(super) fn catch_up(
+        &mut self,
+        name: &str,
+        writing: u64,
+        sent: Option<(bool, Vec<u8>)>,
+    ) -> io::Result<()> {
+        let known = self.open.get(name).cloned();
+        let path = (self.directory.as_ref()).map(|directory| directory.join(file_name(name)));
+        let from = (self.known(name))
+            .filter(|(known, _)| *known == writing && !matches!(sent, Some((true, _))));
+        if let (Some(database), Some((_, from))) = (&known, from) {
+            let more = match (sent, path) {
+                (Some((_, bytes)), _) => bytes,
+                (None, Some(path)) => read_after(&path, from)?,
+                (None, None) => Vec::new(),
+            };
+            return take_commits(database, &more);
+        }
+        let bytes = match (sent, path) {
+            (Some((_, bytes)), _) => bytes,
+            (None, Some(path)) => match disk::read(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+                read => read?,
+            },
+            (None, None) => Vec::new(),
+        };
+        if bytes.is_empty() {
+            self.open.remove(name);
+            return Ok(());
+        }
+        let fresh = decode_database(&bytes)?;
+        fresh.borrow_mut().writing = Some(writing);
+        // what has it open goes on with the stores it knows
+        match known.filter(DatabaseData::is_connected) {
+            Some(known) => replace(&known, &fresh)?,
+            None => {
+                self.open.insert(name.to_string(), fresh);
+            }
         }
         Ok(())
+    }
+
+    pub(super) fn version(&self, name: &str) -> u64 {
+        self.open
+            .get(name)
+            .map_or(0, |database| database.borrow().version)
+    }
+
+    // a database that is open, or one that its file holds
+    pub(super) fn find(&mut self, name: &str) -> io::Result<Option<DatabaseRef>> {
+        if !self.open.contains_key(name)
+            && let Some(directory) = &self.directory
+            && !self.deleted.borrow().iter().any(|deleted| deleted == name)
+        {
+            match disk::read(&directory.join(file_name(name))) {
+                // one damaged beyond reading is as good as gone
+                Ok(bytes) => {
+                    if let Ok(database) = decode_database(&bytes) {
+                        self.open.insert(name.to_string(), database);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(self.open.get(name).cloned())
+    }
+
+    fn files(&self) -> impl Iterator<Item = disk::DirEntry> {
+        let found = self.directory.as_ref().map(|it| disk::read_dir(it));
+        found.into_iter().flatten().flatten().filter(|entry| {
+            (entry.name.as_deref())
+                .is_some_and(|name| name.starts_with("idb-") && name.ends_with(".bin"))
+        })
+    }
+
+    // the names and versions of all there are. others may have changed what a copy here is of, but
+    // for one that its file does not have yet
+    pub(super) fn listed(&self) -> Vec<(String, u64)> {
+        let deleted = self.deleted.borrow();
+        let own = |database: &DatabaseRef| self.directory.is_none() || database.borrow().dirty;
+        let mut all: BTreeMap<String, u64> = (self.files())
+            .filter_map(|entry| read_head(&entry.path).ok())
+            .filter(|(name, _)| !deleted.contains(name))
+            .collect();
+        for (name, database) in self.open.iter().filter(|(_, database)| own(database)) {
+            all.insert(name.clone(), database.borrow().version);
+        }
+        all.into_iter()
+            .filter(|(_, version)| *version > 0)
+            .collect()
     }
 
     // databases that earlier versions kept inside the storage file
@@ -1297,7 +1495,12 @@ fn encode_commit(log: &[Change]) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(writer.bytes))
 }
 
-fn read_commit(reader: &mut StorageReader<'_>, stores: &[StoreRef]) -> io::Result<()> {
+// with its indexes, unless they are to be built once all is read
+fn read_commit(
+    reader: &mut StorageReader<'_>,
+    stores: &[StoreRef],
+    indexed: bool,
+) -> io::Result<()> {
     let hash = reader.read_u64()?;
     let commit = reader.read_bytes(MAX_FILE_BYTES, "commit")?;
     if fnv1a(&commit) != hash {
@@ -1314,6 +1517,9 @@ fn read_commit(reader: &mut StorageReader<'_>, stores: &[StoreRef]) -> io::Resul
         if reader.read_bool()? {
             store.records.clear();
             store.bytes = 0;
+            for index in store.indexes.iter().filter(|_| indexed) {
+                index.borrow_mut().entries = Some(BTreeSet::new());
+            }
         }
         store.next = reader.read_u64()?.max(1);
         for _ in 0..reader.read_count(MAX_FILE_ITEMS, "records")? {
@@ -1323,9 +1529,59 @@ fn read_commit(reader: &mut StorageReader<'_>, stores: &[StoreRef]) -> io::Resul
             } else {
                 None
             };
-            store.set(key, value);
+            let now = value.clone();
+            let was = store.set(key.clone(), value);
+            if indexed && !store.indexes.is_empty() {
+                store.index(&key, was.as_deref(), now.as_deref())?;
+            }
         }
     }
+    Ok(())
+}
+
+// what others committed to a file, for the copy of it that is open here
+fn take_commits(database: &DatabaseRef, bytes: &[u8]) -> io::Result<()> {
+    let mut reader = StorageReader::new(bytes);
+    let stores = database.borrow().stores.clone();
+    while !reader.is_exhausted() {
+        if read_commit(&mut reader, &stores, true).is_err() {
+            // one that was cut short ends the file, which whoever writes next replaces
+            database.borrow_mut().saved = None;
+            return Ok(());
+        }
+    }
+    if let Some(saved) = &mut database.borrow_mut().saved {
+        saved.size += bytes.len();
+    }
+    Ok(())
+}
+
+// another writing of a database in the place of the one that is open, whose object stores and
+// indexes stay the ones that script holds
+pub(super) fn replace(current: &DatabaseRef, updated: &DatabaseRef) -> io::Result<()> {
+    let mut old = current.borrow_mut();
+    let mut next = updated.borrow_mut();
+    let same = old.version == next.version
+        && old.stores.len() == next.stores.len()
+        && (old.stores.iter().zip(&next.stores)).all(|(a, b)| a.borrow().is_like(&b.borrow()));
+    if !same {
+        return Err(storage_invalid(
+            "the database changed its stores while it was open",
+        ));
+    }
+    for (store, fresh) in old.stores.iter().zip(next.stores.drain(..)) {
+        let mut a = store.borrow_mut();
+        let mut b = fresh.borrow_mut();
+        a.records = std::mem::take(&mut b.records);
+        a.next = b.next;
+        a.bytes = b.bytes;
+        for (one, two) in a.indexes.iter().zip(&b.indexes) {
+            one.borrow_mut().entries = two.borrow_mut().entries.take();
+        }
+    }
+    old.saved = next.saved.take();
+    old.writing = next.writing;
+    old.dirty = false;
     Ok(())
 }
 
@@ -1492,7 +1748,7 @@ pub(super) fn decode_database(bytes: &[u8]) -> io::Result<DatabaseRef> {
     // a commit cut short by a crash is the last one, and the next write replaces the file
     let mut whole = true;
     while whole && !reader.is_exhausted() {
-        whole = read_commit(&mut reader, &stores).is_ok();
+        whole = read_commit(&mut reader, &stores, false).is_ok();
     }
     for store in &stores {
         for index in &store.borrow().indexes {

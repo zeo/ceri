@@ -127,6 +127,20 @@ pub(crate) fn open(path: &Path, opening: FileOpening) -> io::Result<File> {
         .open(path)
 }
 
+// keeps others who ask for the same until the file it gives is dropped, in this process and in
+// all that share the folder
+pub(crate) fn hold(path: &Path) -> Option<File> {
+    create_dir_all(path.parent()?).ok()?;
+    let opening = FileOpening {
+        write: true,
+        create: true,
+        ..FileOpening::default()
+    };
+    let file = open(path, opening).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
     let Some((storage, inner)) = lent(path) else {
         return fs::read(path);

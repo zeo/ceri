@@ -2,6 +2,7 @@
 
 mod data;
 mod extension;
+mod shared;
 
 use super::events::ListenerTarget;
 use super::object::{JsObject, ObjectClass, ObjectHandle, Property, new_object};
@@ -489,6 +490,7 @@ struct Open {
 #[derive(Default)]
 pub(super) struct IndexedDb {
     remote: Option<Box<extension::Remote>>,
+    shared: Option<Box<shared::Shared>>,
     transactions: Vec<Rc<TransactionState>>,
     // made in the running task, and active until it ends
     fresh: Vec<Rc<TransactionState>>,
@@ -507,6 +509,9 @@ impl IndexedDb {
             for (promise, _) in &remote.lists {
                 tracer.trace_promise(promise);
             }
+        }
+        if let Some(shared) = &self.shared {
+            shared.trace(tracer);
         }
         for transaction in self.transactions.iter().chain(&self.fresh) {
             trace_transaction(transaction, tracer);
@@ -539,6 +544,7 @@ impl IndexedDb {
             || !self.opens.is_empty()
             || self.is_asked_to_close()
             || self.remote.as_ref().is_some_and(|remote| remote.pending())
+            || self.shared.as_ref().is_some_and(|shared| shared.is_busy())
     }
 
     // whether another page wants a newer version of a database this one has open
@@ -784,14 +790,13 @@ impl ScriptRuntime {
                     self.schedule_indexed_db();
                     return Ok(Value::Promise(promise));
                 }
-                let entries: Vec<(String, u64)> = storage
-                    .borrow()
-                    .databases
-                    .open
-                    .iter()
-                    .map(|(name, database)| (name.clone(), database.borrow().version))
-                    .filter(|&(_, version)| version > 0)
-                    .collect();
+                // without a file for them the host keeps the databases
+                if storage.borrow().databases.directory().is_none()
+                    && let Some(promise) = self.list_shared()
+                {
+                    return Ok(Value::Promise(promise));
+                }
+                let entries = storage.borrow().databases.listed();
                 let values = self.idb_database_list(entries);
                 Ok(Value::Promise(self.fulfilled_promise(values)))
             }
@@ -1984,6 +1989,7 @@ impl ScriptRuntime {
             moved |= self.step_idb_open(&ticket)?;
         }
         self.release_databases();
+        self.release_shared();
         Ok(moved)
     }
 
@@ -2056,6 +2062,14 @@ impl ScriptRuntime {
                 }
             }
         }
+        match self.begin_shared(transaction) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(error) => {
+                self.idb_abort(transaction, exception(error));
+                return Ok(true);
+            }
+        }
         let queued = transaction.queue.borrow_mut().pop_front();
         let Some(Queued { request, operation }) = queued else {
             if let Some(remote) = &mut self.indexed_db.remote {
@@ -2123,6 +2137,7 @@ impl ScriptRuntime {
         if let Some(remote) = &mut self.indexed_db.remote {
             remote.finish(self.bridge.as_ref().unwrap(), transaction);
         }
+        self.finish_shared(transaction);
         transaction.phase.set(Phase::Finished);
         let connection = &transaction.connection;
         connection.live.set(connection.live.get().saturating_sub(1));
@@ -2155,12 +2170,15 @@ impl ScriptRuntime {
                 if let Some(moved) = self.poll_database_open(index)? {
                     return Ok(moved);
                 }
-                let database = storage.borrow().databases.open.get(&name).cloned();
-                let unused = (database.as_ref())
-                    .is_none_or(|database| live_connections(database).is_empty());
-                let database = match unused {
-                    true => storage.borrow_mut().reread_database(&name),
-                    false => database,
+                if let Some(moved) = self.poll_shared_open(index)? {
+                    return Ok(moved);
+                }
+                let found = storage.borrow_mut().databases.find(&name);
+                let Ok(database) = found else {
+                    let error = ("UnknownError", "The database could not be read");
+                    self.idb_finish_open(index, Err(exception(error)));
+                    self.idb_event("error", request.target)?;
+                    return Ok(true);
                 };
                 if deletes && database.is_none() {
                     self.idb_finish_open(index, Ok(Value::Undefined));
@@ -2229,14 +2247,18 @@ impl ScriptRuntime {
                 if let Some(moved) = self.poll_database_open(index)? {
                     return Ok(moved);
                 }
+                if let Some(moved) = self.poll_shared_open(index)? {
+                    return Ok(moved);
+                }
                 let Some(new) = new else {
                     {
                         let mut storage = storage.borrow_mut();
                         storage.databases.open.remove(&name);
                         if self.indexed_db.remote.is_none() {
-                            storage.databases.deleted.borrow_mut().push(name);
+                            storage.databases.deleted.borrow_mut().push(name.clone());
                         }
                     }
+                    self.shared_deletion(&name);
                     self.idb_finish_open(index, Ok(Value::Undefined));
                     self.idb_version_event("success", request.target, old, None)?;
                     return Ok(true);
@@ -2252,6 +2274,7 @@ impl ScriptRuntime {
                 if let Some(remote) = &mut self.indexed_db.remote {
                     remote.begin_upgrade(&transaction);
                 }
+                self.begin_shared_upgrade(&transaction);
                 transaction.core.change(Change::Version(new));
                 connection.version.set(new);
                 *connection.upgrade.borrow_mut() = Rc::downgrade(&transaction);
@@ -2329,15 +2352,6 @@ impl ScriptRuntime {
             .push(Rc::downgrade(&connection));
         self.indexed_db.connections.push(Rc::downgrade(&connection));
         connection
-    }
-}
-
-impl StorageData {
-    fn reread_database(&mut self, name: &str) -> Option<DatabaseRef> {
-        if let Some(directory) = self.persistence_path.as_deref().and_then(Path::parent) {
-            self.databases.refresh(directory, name);
-        }
-        self.databases.open.get(name).cloned()
     }
 }
 
@@ -2600,17 +2614,20 @@ mod tests {
             let storage: StorageHandle = Rc::new(RefCell::new(
                 StorageData::load_from_directory(&self.0).unwrap(),
             ));
+            (self.over(storage.clone()), storage)
+        }
+
+        fn over(&self, storage: StorageHandle) -> ScriptRuntime {
             let document = Document::parse("<!DOCTYPE html><body></body>").unwrap();
-            let runtime = ScriptRuntime::with_context(
+            ScriptRuntime::with_context(
                 Rc::new(RefCell::new(document)),
                 None,
                 None,
                 None,
-                Some(storage.clone()),
+                Some(storage),
                 None,
                 None,
-            );
-            (runtime, storage)
+            )
         }
 
         fn files(&self) -> usize {
@@ -2710,6 +2727,68 @@ mod tests {
             storage.borrow().persist().unwrap();
         }
         assert_eq!(run_in(&mut folder.runtime().0, read), ["100000 99999"]);
+    }
+
+    // one that another process has open as well, with a file and where the host holds it instead
+    #[test]
+    fn a_copy_of_a_database_follows_what_is_done_to_it_elsewhere() {
+        let make = r#"
+            globalThis.db = await opened("notes", 1, db => {
+                const store = db.createObjectStore("s", { autoIncrement: true });
+                store.createIndex("tag", "tags", { multiEntry: true });
+                for (let n = 0; n < 4; n++) store.put({ n, tags: ["all", "n" + n] });
+            });
+        "#;
+        let change = r#"
+            const store = db.transaction("s", "readwrite").objectStore("s");
+            store.delete(1); store.put({ n: 20, tags: ["new"] }, 3); store.put({ n: 9, tags: ["all"] });
+        "#;
+        let clear = r#"
+            const store = db.transaction("s", "readwrite").objectStore("s");
+            store.clear(); store.put({ n: 7, tags: ["last"] });
+        "#;
+        let show = |databases: &Databases| {
+            let database = databases.open["notes"].borrow();
+            let store = database.stores[0].borrow();
+            let index = store.indexes[0].borrow();
+            let entries: Vec<String> = (index.entries.iter().flatten())
+                .map(|(tag, key)| format!("{tag:?} {key:?}"))
+                .collect();
+            (store.records.clone(), store.bytes, store.next, entries)
+        };
+        for kept in [true, false] {
+            let folder = Folder::new("copies");
+            let (mut runtime, storage) = match kept {
+                true => folder.runtime(),
+                false => {
+                    let storage: StorageHandle = Rc::new(RefCell::new(StorageData::new()));
+                    (folder.over(storage.clone()), storage)
+                }
+            };
+            let mut other = Databases::default();
+            if kept {
+                other.keep_in(&folder.0);
+            }
+            let mut image = Vec::new();
+            let mut writing = 0;
+            for (source, anew) in [(make, true), (change, false), (clear, false)] {
+                run_in(&mut runtime, source);
+                let handed = storage.borrow().databases.hand_over("notes").unwrap();
+                assert_eq!((handed.0, handed.1.is_empty()), (anew, kept));
+                writing += u64::from(anew);
+                let size = other.known("notes").map_or(0, |(_, size)| size);
+                image.extend(handed.1);
+                let sent = (!kept).then(|| (anew, image[size..].to_vec()));
+                other.catch_up("notes", writing, sent).unwrap();
+                assert_eq!(show(&storage.borrow().databases), show(&other));
+            }
+            assert_eq!(other.listed(), [("notes".to_string(), 1)]);
+            // it went through another writing that this copy has not read
+            other
+                .catch_up("notes", writing + 1, (!kept).then(|| (true, image)))
+                .unwrap();
+            assert_eq!(show(&storage.borrow().databases), show(&other));
+        }
     }
 
     #[test]

@@ -2,7 +2,6 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, new_object};
 use super::operations::is_primitive;
 use super::realm::{Builder, Native};
 use super::*;
-use crate::disk::FileOpening;
 use std::sync::{Mutex, MutexGuard, PoisonError, Weak as ArcWeak};
 use std::time::Duration;
 
@@ -308,7 +307,10 @@ impl CacheStore {
     // changes what the index says while no other process does, and writes it at once
     fn change<T>(&self, apply: impl FnOnce(&mut State) -> T) -> T {
         let mut state = locked(&self.state);
-        let _held = self.directory.as_deref().and_then(hold);
+        let _held = self
+            .directory
+            .as_deref()
+            .and_then(|directory| disk::hold(&directory.join(LOCK)));
         self.refresh(&mut state);
         let outcome = apply(&mut state);
         // what cannot be written now stays for persist, which can say so
@@ -438,7 +440,10 @@ impl CacheStore {
         let Some(directory) = &self.directory else {
             return Ok(());
         };
-        let _held = state.dirty.then(|| hold(directory)).flatten();
+        let _held = state
+            .dirty
+            .then(|| disk::hold(&directory.join(LOCK)))
+            .flatten();
         self.write_changes(&mut state)?;
         state.trash.retain(|(name, body)| {
             body.strong_count() > 0
@@ -467,19 +472,6 @@ impl CacheStore {
         }
         atomic_write(&directory.join(INDEX), &writer.bytes)
     }
-}
-
-// keeps other processes from changing the index until the file is dropped
-fn hold(directory: &Path) -> Option<fs::File> {
-    disk::create_dir_all(directory).ok()?;
-    let opening = FileOpening {
-        write: true,
-        create: true,
-        ..FileOpening::default()
-    };
-    let file = disk::open(&directory.join(LOCK), opening).ok()?;
-    file.lock().ok()?;
-    Some(file)
 }
 
 fn decode_index(bytes: &[u8]) -> io::Result<State> {

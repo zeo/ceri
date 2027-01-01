@@ -170,6 +170,10 @@ pub(super) struct ServiceWorkerState {
     pub(super) client: ClientName,
     pub(super) line: Option<ServiceWorkerLine>,
     news: Option<Receiver<WorkerPacket>>,
+    // news that came while the page was at rest
+    held: RefCell<VecDeque<WorkerPacket>>,
+    // what the host knows this page or worker by
+    pub(super) name: Option<String>,
     asked: HashMap<u64, PromiseHandle>,
     last_ask: u64,
     controller: Option<u64>,
@@ -186,6 +190,12 @@ pub(super) struct ServiceWorkerState {
 }
 
 impl ServiceWorkerState {
+    // the number of a question, which its answer comes back with
+    pub(super) fn next_ask(&mut self) -> u64 {
+        self.last_ask += 1;
+        self.last_ask
+    }
+
     pub(super) fn trace(&self, tracer: &mut heap::Tracer) {
         for promise in self.asked.values().chain(&self.ready) {
             tracer.trace_promise(promise);
@@ -256,15 +266,27 @@ fn answers_later(name: &str) -> bool {
 impl ScriptRuntime {
     // the name the host knows this document by, and the registration that controls it
     pub(crate) fn name_client(&mut self, ticket: Option<Box<str>>) {
-        let Some(ticket) = ticket
-            .filter(|_| self.secure_context)
-            .and_then(|ticket| serde_json::from_str::<Json>(&ticket).ok())
+        let Some(ticket) = ticket.and_then(|ticket| serde_json::from_str::<Json>(&ticket).ok())
         else {
             return;
         };
-        let (Some(name), Some(provider)) = (ticket["client"].as_str(), &self.resource_provider)
-        else {
+        let named = ticket["client"].as_str();
+        if !named.is_some_and(|name| self.open_line(name)) {
             return;
+        }
+        self.take_stored_values(&ticket["values"]);
+        if !ticket["controller"].is_null() {
+            let _heap = heap::enter(self.heap_id);
+            self.take_controller(&ticket);
+        }
+        self.tell_visibility();
+    }
+
+    // joins the other pages and workers of the origin under the name the host gave the document,
+    // or under one made from it for a worker of the page
+    pub(super) fn open_line(&mut self, name: &str) -> bool {
+        let Some(provider) = &self.resource_provider else {
+            return false;
         };
         let (sender, news) = channel();
         let waker = self.socket_waker();
@@ -276,15 +298,13 @@ impl ScriptRuntime {
             }
         });
         let Some(line) = provider.service_worker_line(name, sink) else {
-            return;
+            return false;
         };
         self.service_worker.line = Some(line);
         self.service_worker.news = Some(news);
-        if !ticket["controller"].is_null() {
-            let _heap = heap::enter(self.heap_id);
-            self.take_controller(&ticket);
-        }
-        self.tell_visibility();
+        self.service_worker.name = Some(name.to_string());
+        self.share_databases();
+        true
     }
 
     pub(super) fn tell_host(&self, head: Json) {
@@ -313,16 +333,16 @@ impl ScriptRuntime {
 
     pub(super) fn ask_host(&mut self, mut head: Json, body: Vec<u8>) -> PromiseHandle {
         let state = &mut self.service_worker;
+        let ask = state.next_ask();
         let Some(line) = &state.line else {
             return self.rejected_promise_value(dom_exception(
                 "NotSupportedError",
                 "There are no service workers for this page.",
             ));
         };
-        state.last_ask += 1;
-        head["ask"] = state.last_ask.into();
+        head["ask"] = ask.into();
         let promise = Self::pending_promise();
-        state.asked.insert(state.last_ask, promise.clone());
+        state.asked.insert(ask, promise.clone());
         line(WorkerPacket::with_body(head, body));
         promise
     }
@@ -940,17 +960,26 @@ impl ScriptRuntime {
         )
     }
 
+    fn next_news(&self) -> Option<WorkerPacket> {
+        let state = &self.service_worker;
+        (state.held.borrow_mut().pop_front())
+            .or_else(|| state.news.as_ref().and_then(|news| news.try_recv().ok()))
+    }
+
+    // whether others of the origin wait for an answer, which a page at rest gives nobody
+    pub(super) fn is_wanted_by_others(&self) -> bool {
+        let state = &self.service_worker;
+        let mut held = state.held.borrow_mut();
+        held.extend(state.news.iter().flat_map(Receiver::try_iter));
+        (held.iter()).any(|packet| matches!(packet.text("op"), "share" | "version"))
+    }
+
     pub(super) fn pump_service_worker(&mut self) -> Result<usize, ScriptError> {
         if self.service_worker.line.is_none() {
             return Ok(0);
         }
         let mut heard = 0;
-        while let Some(packet) = self
-            .service_worker
-            .news
-            .as_ref()
-            .and_then(|news| news.try_recv().ok())
-        {
+        while let Some(packet) = self.next_news() {
             heard += 1;
             if let Err(error) = self.take_news(packet) {
                 self.report_exception(error);
@@ -961,6 +990,12 @@ impl ScriptRuntime {
     }
 
     pub(super) fn take_news(&mut self, packet: WorkerPacket) -> Result<(), ScriptError> {
+        if packet.head["base"].is_string() {
+            return self.database_news(packet);
+        }
+        if self.take_neighbor_news(&packet)? {
+            return Ok(());
+        }
         if let Some(ask) = packet.head["answer"].as_u64() {
             let outcome = match packet.head["error"].as_array().map(Vec::as_slice) {
                 Some([name, message]) => {
@@ -1054,6 +1089,9 @@ impl ScriptRuntime {
         }
         if head["client"].is_object() {
             return Ok(self.client_object(&head["client"]));
+        }
+        if head["locks"].is_object() {
+            return Ok(self.lock_list(&head["locks"]));
         }
         if let Some(preload) = head["preload"].as_object() {
             return Ok(plain_object([

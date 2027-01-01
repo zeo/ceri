@@ -27680,10 +27680,8 @@ b</code></pre>
         browser
             .navigate("https://app.ceri.invalid/")
             .expect("page should load");
-        assert!(file.is_file());
-        std::fs::remove_file(&file).expect("snapshot should be removable");
         browser.pump().expect("idle pump should succeed");
-        assert!(!file.exists(), "an unchanged store should not be rewritten");
+        assert!(!file.exists(), "an unchanged store should not be written");
         let viewport = Size {
             width: 320.0,
             height: 180.0,

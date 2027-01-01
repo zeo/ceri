@@ -62,6 +62,7 @@ pub(super) enum NavFunction {
     GrantLock(Rc<LockRequest>),
     // the promise a lock's callback handed back settled, and the lock goes
     LockSettled(Rc<LockRequest>, bool),
+    LockGivenUp(Rc<LockRequest>, AbortSignalHandle),
     // a posted task's delay is over
     RunTask(Rc<PostedTask>),
     WakeLock(WakeLockMember),
@@ -82,6 +83,17 @@ pub(super) struct LockRequest {
     callback: Value,
     result: PromiseHandle,
     granted: Cell<bool>,
+    // what the host knows it by, where others of the origin take locks as well
+    id: u64,
+}
+
+// what becomes of a request for a lock that the host decides on
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LockWord {
+    Granted,
+    // somebody has it, and the request does not wait
+    Busy,
+    Stolen,
 }
 
 impl LockRequest {
@@ -98,6 +110,10 @@ impl NavFunction {
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         match self {
             Self::GrantLock(req) | Self::LockSettled(req, _) => req.trace(tracer),
+            Self::LockGivenUp(req, signal) => {
+                req.trace(tracer);
+                tracer.trace_abort_signal(signal);
+            }
             Self::RunTask(task) | Self::Aborted(task) => task.trace(tracer),
             _ => {}
         }
@@ -792,8 +808,25 @@ impl ScriptRuntime {
                     .into(),
                 ),
             ),
-            ("clientId".to_string(), Value::String("ceri".into())),
+            (
+                "clientId".to_string(),
+                Value::String(self.service_worker.name.as_deref().unwrap_or("ceri").into()),
+            ),
         ])
+    }
+
+    // the same of what the host says of all pages and workers of the origin
+    pub(super) fn lock_list(&self, locks: &serde_json::Value) -> Value {
+        let listed = |name: &str| {
+            let items = locks[name].as_array().into_iter().flatten().map(|lock| {
+                plain_object(["name", "mode", "clientId"].map(|key| {
+                    let text = lock[key].as_str().unwrap_or_default();
+                    (key.to_string(), Value::String(text.into()))
+                }))
+            });
+            (name.to_string(), Self::new_array(items.collect()))
+        };
+        plain_object([listed("held"), listed("pending")])
     }
 
     // grants every waiting request whose lock is free, in the order they were made
@@ -801,7 +834,7 @@ impl ScriptRuntime {
         let queue = self.lock_queue.borrow().clone();
         let mut granted_now = Vec::new();
         for (index, request) in queue.iter().enumerate() {
-            if request.granted.get() {
+            if request.granted.get() || request.id != 0 {
                 continue;
             }
             let held = queue
@@ -860,40 +893,139 @@ impl ScriptRuntime {
             }
         };
         let if_available = option(self, "ifAvailable")?.truthy();
+        let steal = option(self, "steal")?.truthy();
+        let signal = match option(self, "signal")? {
+            Value::AbortSignal(signal) => Some(signal),
+            Value::Undefined => None,
+            _ => {
+                return Err(self.type_error("Failed to execute 'request' on 'LockManager': Failed to read the 'signal' property from 'LockOptions': Failed to convert value to 'AbortSignal'."));
+            }
+        };
+        let unsupported = if steal && if_available {
+            Some("The 'steal' and 'ifAvailable' options cannot be used together.")
+        } else if steal && shared {
+            Some("The 'steal' option may only be used with 'exclusive' locks.")
+        } else if signal.is_some() && (steal || if_available) {
+            Some("The 'signal' option may not be used with 'steal' or 'ifAvailable'.")
+        } else {
+            None
+        };
+        if let Some(reason) = unsupported {
+            let error = dom_exception("NotSupportedError", reason);
+            return Ok(Value::Promise(self.rejected_promise_value(error)));
+        }
+        if let Some(signal) = signal.as_ref().filter(|signal| signal.borrow().aborted) {
+            let reason = signal
+                .borrow()
+                .reason
+                .clone()
+                .unwrap_or_else(abort_error_value);
+            return Ok(Value::Promise(self.rejected_promise_value(reason)));
+        }
+        let asks_host = self.service_worker.line.is_some();
         let request = Rc::new(LockRequest {
             name,
             shared,
             callback,
             result: Self::pending_promise(),
             granted: Cell::new(false),
+            id: if asks_host {
+                self.service_worker.next_ask()
+            } else {
+                0
+            },
         });
+        if let Some(signal) = signal {
+            let given_up = NavFunction::LockGivenUp(request.clone(), signal.clone());
+            let listener = self.native_function(native(given_up), "", 1);
+            signal.borrow_mut().steps.push(listener);
+        }
         self.lock_queue.borrow_mut().push(request.clone());
+        if asks_host {
+            self.tell_neighbors(
+                serde_json::json!({
+                    "do": "lock", "lock": request.id, "name": request.name, "shared": shared,
+                    "available": if_available, "steal": steal,
+                }),
+                Vec::new(),
+            );
+            return Ok(Value::Promise(request.result.clone()));
+        }
+        if steal {
+            let held: Vec<_> = (self.lock_queue.borrow().iter())
+                .filter(|other| other.granted.get() && other.name == request.name)
+                .cloned()
+                .collect();
+            for other in held {
+                self.decide_lock(&other, LockWord::Stolen)?;
+            }
+        }
         self.grant_locks();
         if if_available && !request.granted.get() {
-            self.lock_queue
-                .borrow_mut()
-                .retain(|other| !Rc::ptr_eq(other, &request));
-            let outcome = self.call_function(
-                request.callback.clone(),
-                Value::Undefined,
-                vec![Value::Null],
-            );
-            match outcome {
-                Ok(value) => self.resolve_promise(&request.result, value)?,
-                Err(error) => {
-                    let reason = self.take_thrown(error);
-                    self.settle_promise(&request.result, PromiseOutcome::Rejected(reason));
-                }
-            }
+            self.decide_lock(&request, LockWord::Busy)?;
         }
         Ok(Value::Promise(request.result.clone()))
     }
 
-    fn release_lock(&mut self, request: &Rc<LockRequest>) {
+    pub(super) fn hear_of_lock(&mut self, id: u64, word: LockWord) -> Result<(), ScriptError> {
+        let request = (self.lock_queue.borrow().iter())
+            .find(|request| request.id == id)
+            .cloned();
+        match request {
+            Some(request) => self.decide_lock(&request, word),
+            None => Ok(()),
+        }
+    }
+
+    fn decide_lock(
+        &mut self,
+        request: &Rc<LockRequest>,
+        word: LockWord,
+    ) -> Result<(), ScriptError> {
+        if word == LockWord::Granted {
+            request.granted.set(true);
+            self.schedule_native_task(native(NavFunction::GrantLock(request.clone())));
+            return Ok(());
+        }
         self.lock_queue
             .borrow_mut()
             .retain(|other| !Rc::ptr_eq(other, request));
+        if word == LockWord::Stolen {
+            let reason = dom_exception(
+                "AbortError",
+                "Lock broken by another request with the 'steal' option.",
+            );
+            self.settle_promise(&request.result, PromiseOutcome::Rejected(reason));
+            return Ok(());
+        }
+        let outcome = self.call_function(
+            request.callback.clone(),
+            Value::Undefined,
+            vec![Value::Null],
+        );
+        match outcome {
+            Ok(value) => self.resolve_promise(&request.result, value)?,
+            Err(error) => {
+                let reason = self.take_thrown(error);
+                self.settle_promise(&request.result, PromiseOutcome::Rejected(reason));
+            }
+        }
+        Ok(())
+    }
+
+    // whether it was still there to let go of
+    fn release_lock(&mut self, request: &Rc<LockRequest>) -> bool {
+        let before = self.lock_queue.borrow().len();
+        self.lock_queue
+            .borrow_mut()
+            .retain(|other| !Rc::ptr_eq(other, request));
+        let released = self.lock_queue.borrow().len() < before;
+        if released && request.id != 0 {
+            let head = serde_json::json!({"do": "unlock", "lock": request.id});
+            self.tell_neighbors(head, Vec::new());
+        }
         self.grant_locks();
+        released
     }
 
     #[cfg(feature = "media")]
@@ -1037,6 +1169,9 @@ impl ScriptRuntime {
                 "refresh" => Value::Undefined,
                 _ => Value::Null,
             }),
+            NavFunction::LocksQuery if self.service_worker.line.is_some() => Ok(Value::Promise(
+                self.ask_host(serde_json::json!({"do": "locks"}), Vec::new()),
+            )),
             NavFunction::LocksQuery => {
                 let queue = self.lock_queue.borrow().clone();
                 let (held, pending): (Vec<_>, Vec<_>) =
@@ -1089,8 +1224,22 @@ impl ScriptRuntime {
                 self.promise_then(promise, Some(&fulfilled), Some(&rejected))?;
                 Ok(Value::Undefined)
             }
+            NavFunction::LockGivenUp(request, signal) => {
+                if !request.granted.get() && self.release_lock(&request) {
+                    let reason = signal
+                        .borrow()
+                        .reason
+                        .clone()
+                        .unwrap_or_else(abort_error_value);
+                    self.settle_promise(&request.result, PromiseOutcome::Rejected(reason));
+                }
+                Ok(Value::Undefined)
+            }
             NavFunction::LockSettled(request, fulfilled) => {
-                self.release_lock(&request);
+                // one that was stolen has its answer
+                if !self.release_lock(&request) {
+                    return Ok(Value::Undefined);
+                }
                 let outcome = if fulfilled {
                     PromiseOutcome::Fulfilled(first)
                 } else {

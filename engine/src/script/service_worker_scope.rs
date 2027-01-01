@@ -281,9 +281,7 @@ impl Running {
 impl StorageData {
     // the databases and caches, which a service worker shares with the pages of its origin
     pub(super) fn persist_shared(&self) -> io::Result<()> {
-        if let Some(directory) = self.persistence_path.as_deref().and_then(Path::parent) {
-            self.databases.persist(directory)?;
-        }
+        self.databases.persist()?;
         self.caches.persist()
     }
 }

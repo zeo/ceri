@@ -396,6 +396,17 @@ impl ResourceProvider for WorkerResourceProvider {
         self.ask(|provider| provider.shared()).ok().flatten()
     }
 
+    fn service_worker_line(
+        &self,
+        client: &str,
+        news: crate::navigation::PacketSink,
+    ) -> Option<crate::navigation::ServiceWorkerLine> {
+        let client = client.to_string();
+        self.ask(move |provider| provider.service_worker_line(&client, news))
+            .ok()
+            .flatten()
+    }
+
     fn provide_request(
         &self,
         request: &ResourceRequest,
@@ -653,6 +664,9 @@ struct WorkerStart {
     guard: Option<crate::csp::Guard>,
     // the service worker of the page hears of the worker's requests too
     client: Option<Arc<str>>,
+    // what the host knows it by among the others of the origin, and where those have databases
+    neighbor: Option<String>,
+    databases: Option<PathBuf>,
     resources: ResourceBundle,
     provider: Option<WorkerResourceProvider>,
     files: filesystem::FileAccess,
@@ -750,12 +764,16 @@ impl WorkerStart {
         let mut document = Document::parse("<html><body></body></html>")
             .map_err(|error| runtime_error(error.to_string()))?;
         document.set_content_security_policy(Rc::new(self.policies));
+        let mut storage = StorageData::new();
+        if let Some(directory) = self.databases.filter(|_| self.neighbor.is_some()) {
+            storage.databases.keep_in(&directory);
+        }
         let mut runtime = ScriptRuntime::with_context(
             Rc::new(RefCell::new(document)),
             Some(self.resources),
             provider,
             Some(self.url.clone()),
-            None,
+            Some(Rc::new(RefCell::new(storage))),
             None,
             None,
         );
@@ -785,6 +803,9 @@ impl WorkerStart {
         runtime.set_media_decoder(decoder, Some(self.waker.clone()));
         runtime.set_media_encoder(encoder);
         runtime.set_socket_waker(Some(self.waker));
+        if let Some(neighbor) = self.neighbor {
+            runtime.open_line(&neighbor);
+        }
         runtime.follow_real_time();
         runtime.enter_worker_globals(self.name);
         let last = Instant::now();
@@ -916,6 +937,9 @@ impl ScriptRuntime {
                 "worker script {address} was not found"
             ))),
             body => {
+                let ask = self.service_worker.next_ask();
+                let neighbor =
+                    (self.service_worker.name.as_ref()).map(|page| format!("{page}/{ask}"));
                 let start = WorkerStart {
                     user_agent: self.user_agent.clone(),
                     time_zone: self.time_zone.worker_copy(),
@@ -936,6 +960,9 @@ impl ScriptRuntime {
                     guard: policies.guard(Directive::Worker, Initiator::default()),
                     policies: Rc::unwrap_or_clone(policies),
                     client: self.service_worker.client.borrow().clone(),
+                    neighbor,
+                    databases: (self.storage_handles.0.borrow().databases.directory())
+                        .map(Path::to_path_buf),
                     resources: self
                         .resources
                         .clone()
@@ -1348,6 +1375,10 @@ impl ScriptRuntime {
             // the page may be idle and so not write what its worker cached
             if let Err(error) = self.caches.persist() {
                 self.report(format!("the caches could not be written: {error}"));
+            }
+            let written = self.storage_handles.0.borrow().databases.persist();
+            if let Err(error) = written {
+                self.report(format!("the databases could not be written: {error}"));
             }
         }
     }

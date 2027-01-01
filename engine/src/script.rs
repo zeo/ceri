@@ -87,6 +87,7 @@ pub(crate) use navigation_api::EntryRecord;
 pub(crate) use perf_entries::{Load, LoadLog};
 pub(crate) use referrer::{Referring, asked_policy, redirected_referrer};
 mod navigator_apis;
+mod neighbors;
 mod netfetch;
 mod transfer;
 mod traversal;
@@ -2278,6 +2279,7 @@ pub struct ScriptRuntime {
     // the addresses of held pictures whose pixels the page may read
     readable_images: RefCell<HashSet<String>>,
     service_worker: service_worker::ServiceWorkerState,
+    neighbors: neighbors::Neighbors,
     // what has been written to each document a script made and opened, until it is closed
     document_writes: HashMap<NodeId, String>,
     frame_script: Option<frames::FrameScript>,
@@ -2885,14 +2887,12 @@ pub fn seed_local_storage(
         return Ok(false);
     }
     let mut storage = StorageData::load_from_directory(directory)?;
-    storage.values.extend(
-        entries()?
-            .into_iter()
-            .filter(|(key, value)| {
-                key.len() <= MAX_STORAGE_TEXT_BYTES && value.len() <= MAX_STORAGE_VALUE_BYTES
-            })
-            .take(MAX_STORAGE_VALUES),
-    );
+    let fitting = entries()?.into_iter().filter(|(key, value)| {
+        key.len() <= MAX_STORAGE_TEXT_BYTES && value.len() <= MAX_STORAGE_VALUE_BYTES
+    });
+    for (key, value) in fitting.take(MAX_STORAGE_VALUES) {
+        storage.change(Some(key), Some(value));
+    }
     storage.persist()?;
     Ok(true)
 }
@@ -2904,8 +2904,11 @@ pub(crate) struct StorageData {
     databases: indexeddb::Databases,
     files: Arc<filesystem::OriginFiles>,
     persistence_path: Option<PathBuf>,
-    // the bytes last read from or written to the file, so an unchanged store is not rewritten
+    // the bytes last read from or written to the file, and the changes that it does not have yet
     persisted: RefCell<Vec<u8>>,
+    changes: RefCell<Vec<(Option<String>, Option<String>)>>,
+    // the file holds what has files of its own by now
+    outdated: Cell<bool>,
 }
 
 impl StorageData {
@@ -2931,6 +2934,8 @@ impl StorageData {
             files: Arc::new(filesystem::OriginFiles::temporary()),
             persistence_path: None,
             persisted: RefCell::new(Vec::new()),
+            changes: RefCell::default(),
+            outdated: Cell::new(false),
         }
     }
 
@@ -2955,12 +2960,13 @@ impl StorageData {
             }
             let bytes = disk::read(&path)?;
             let storage = decode_storage(&bytes)?;
+            storage.outdated.set(encode_storage(&storage)? != bytes);
             *storage.persisted.borrow_mut() = bytes;
             storage
         } else {
             Self::new()
         };
-        storage.databases.load(&directory)?;
+        storage.databases.keep_in(&directory);
         let caches = caches::CacheStore::under(&directory)?;
         caches.adopt(&storage.caches)?;
         storage.caches = caches;
@@ -2974,18 +2980,10 @@ impl StorageData {
         let Some(path) = self.persistence_path.as_deref() else {
             return Ok(());
         };
-        if let Some(directory) = path.parent() {
-            self.databases.persist(directory)?;
-        }
+        self.databases.persist()?;
         self.caches.persist()?;
         self.cookies.borrow_mut().persist()?;
-        let bytes = encode_storage(self)?;
-        if *self.persisted.borrow() == bytes {
-            return Ok(());
-        }
-        atomic_write(path, &bytes)?;
-        *self.persisted.borrow_mut() = bytes;
-        Ok(())
+        self.persist_values(path)
     }
 }
 
@@ -4064,6 +4062,7 @@ impl ScriptRuntime {
             xml_nodes: HashMap::default(),
             readable_images: RefCell::default(),
             service_worker: Default::default(),
+            neighbors: Default::default(),
             document_writes: HashMap::default(),
             frame_script: None,
             written_scripts: Vec::new(),
@@ -13576,7 +13575,7 @@ impl ScriptRuntime {
                         &format!("Failed to execute 'setItem' on 'Storage': {why}."),
                     )));
                 }
-                storage.borrow_mut().values.insert(key, value);
+                self.change_stored(&storage, Some(key), Some(value));
                 Ok(Value::Undefined)
             }
             Builtin::StorageRemoveItem(storage) => {
@@ -13585,11 +13584,11 @@ impl ScriptRuntime {
                     .map(|value| self.coerce_string(value.clone()))
                     .transpose()?
                     .unwrap_or_else(|| "undefined".to_string());
-                storage.borrow_mut().values.remove(&key);
+                self.change_stored(&storage, Some(key), None);
                 Ok(Value::Undefined)
             }
             Builtin::StorageClear(storage) => {
-                storage.borrow_mut().values.clear();
+                self.change_stored(&storage, None, None);
                 Ok(Value::Undefined)
             }
             _ => unreachable!(),
@@ -21331,6 +21330,7 @@ impl ScriptRuntime {
             xml_nodes: _,
             readable_images: _,
             service_worker: _,
+            neighbors: _,
             document_writes: _,
             frame_script: _,
             written_scripts: _,

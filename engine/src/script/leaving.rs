@@ -123,7 +123,7 @@ impl ScriptRuntime {
 
     // whether another page waits for this one to close a database
     pub(crate) fn is_waited_for(&self) -> bool {
-        self.indexed_db.is_asked_to_close()
+        self.indexed_db.is_asked_to_close() || self.is_wanted_by_others()
     }
 
     // whether the page was told that it may be shown again
@@ -202,7 +202,7 @@ impl ScriptRuntime {
     }
 
     // each iframe with a document, its window and that document, in the order they were made
-    fn open_frames(&self) -> Vec<(NodeId, u32, NodeId)> {
+    pub(super) fn open_frames(&self) -> Vec<(NodeId, u32, NodeId)> {
         let document = self.document.borrow();
         let mut frames: Vec<_> = self
             .frame_windows
