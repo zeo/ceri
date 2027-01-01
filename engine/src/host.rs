@@ -460,6 +460,7 @@ pub struct EngineHost {
     smooth_scroll: Option<SmoothScroll>,
     // the page was scrolled by the next wheel before it could be told of it
     wheel_taken: bool,
+    wheel_run: Option<WheelRun>,
     beat: Beat,
     // bitmask matching w3c mouse event buttons (1=primary, 2=secondary, 4=auxiliary)
     pointer_buttons: u8,
@@ -551,6 +552,42 @@ impl SmoothScroll {
 
     fn is_done(&self) -> bool {
         self.rest() == (0.0, 0.0)
+    }
+}
+
+// turns of a wheel that come close upon each other at one place. what the page let the first of
+// them do the others do without asking it, and all of them move what the first took hold of
+#[derive(Clone, Copy)]
+struct WheelRun {
+    at: Instant,
+    place: (f32, f32),
+    node: Option<crate::dom::NodeId>,
+}
+
+impl WheelRun {
+    const PAUSE: Duration = Duration::from_millis(500);
+    const SLOP: f32 = 10.0;
+
+    fn is_near(&self, place: (f32, f32)) -> bool {
+        (self.place.0 - place.0).abs() <= Self::SLOP && (self.place.1 - place.1).abs() <= Self::SLOP
+    }
+
+    // the run that another turn belongs to, if it is no first one
+    fn that_goes_on(run: Option<Self>, at: Instant, place: (f32, f32)) -> Option<Self> {
+        run.filter(|run| run.is_near(place) && at.saturating_duration_since(run.at) < Self::PAUSE)
+    }
+
+    fn after(
+        run: Option<Self>,
+        at: Instant,
+        place: (f32, f32),
+        scroll: Option<SmoothScroll>,
+    ) -> Self {
+        Self {
+            at,
+            place: run.map_or(place, |run| run.place),
+            node: (scroll.map(|scroll| scroll.node)).or(run.and_then(|run| run.node)),
+        }
     }
 }
 
@@ -1671,6 +1708,16 @@ fn run_live_engine_worker(
                 }
                 Some(command)
             }
+            // what a wheel turned while the page was busy is one turn to it
+            Some(mut command) if is_wheel(&command) => {
+                while let Some(next) = next() {
+                    if let Some(next) = fold_wheel(&mut command, next, &mut taken) {
+                        held = Some(next);
+                        break;
+                    }
+                }
+                Some(command)
+            }
             // a drag resizes many times a frame and each size lays the page out again, so a
             // resize with a newer one already waiting gives way to it
             Some(command) if is_resize(&command) => {
@@ -2075,6 +2122,7 @@ impl Turns<'_> {
                 last_frame: *self.last_frame,
                 moved: BTreeMap::new(),
                 taken: std::mem::take(self.taken),
+                wheel_run: host.wheel_run,
             },
             patience,
         );
@@ -2087,6 +2135,7 @@ impl Turns<'_> {
         host.next_frame = sequence.map_or(host.next_frame, |last| host.next_frame.max(last + 1));
         if host.browser.document_id() == page {
             host.smooth_scroll = held.scroll;
+            host.wheel_run = held.wheel_run;
             host.scroll_in_time(held.moved)?;
         }
         result
@@ -2318,6 +2367,60 @@ fn is_pointer_move(command: &EngineWorkerCommand) -> bool {
             ..
         }
     )
+}
+
+fn is_wheel(command: &EngineWorkerCommand) -> bool {
+    matches!(
+        command,
+        EngineWorkerCommand::Input {
+            event: InputEvent::SmoothScroll { .. },
+            ..
+        }
+    )
+}
+
+// folds a turn of a wheel into the one queued just ahead of it, if both have been gone already or
+// neither has. gives the command back when the two do not go together
+fn fold_wheel(
+    last: &mut EngineWorkerCommand,
+    next: EngineWorkerCommand,
+    taken: &mut HashSet<u64>,
+) -> Option<EngineWorkerCommand> {
+    let (
+        EngineWorkerCommand::Input {
+            request_id: last_id,
+            event:
+                InputEvent::SmoothScroll {
+                    x: last_x,
+                    y: last_y,
+                    delta_x: across,
+                    delta_y: down,
+                },
+            ..
+        },
+        EngineWorkerCommand::Input {
+            request_id,
+            event:
+                InputEvent::SmoothScroll {
+                    x,
+                    y,
+                    delta_x,
+                    delta_y,
+                },
+            ..
+        },
+    ) = (last, &next)
+    else {
+        return Some(next);
+    };
+    if (*last_x, *last_y) != (*x, *y) || taken.contains(last_id) != taken.contains(request_id) {
+        return Some(next);
+    }
+    *across += delta_x;
+    *down += delta_y;
+    taken.remove(last_id);
+    *last_id = *request_id;
+    None
 }
 
 // folds a pointer move into the one queued just ahead of it: the newest place stands for a run
@@ -2619,6 +2722,7 @@ impl EngineHost {
             planes: false,
             smooth_scroll: None,
             wheel_taken: false,
+            wheel_run: None,
             beat: Beat::default(),
             pointer_buttons: 0,
             emulated_metrics: None,
@@ -3196,7 +3300,7 @@ impl EngineHost {
                 self.smooth_scroll = None;
                 let (wheel_handled, prevented) =
                     self.browser
-                        .wheel_at(self.viewport, x, y, delta_x, delta_y)?;
+                        .wheel_at(self.viewport, (x, y), (delta_x, delta_y), true)?;
                 let scrolled = if prevented {
                     false
                 } else {
@@ -3221,16 +3325,21 @@ impl EngineHost {
                 if delta_x == 0.0 && delta_y == 0.0 {
                     InputResult::default()
                 } else {
+                    let at = INPUT_TIME.get().unwrap_or_else(Instant::now);
+                    let taken = std::mem::take(&mut self.wheel_taken);
+                    let run = WheelRun::that_goes_on(self.wheel_run, at, (x, y));
+                    let asks = run.is_none() && !taken;
                     let (wheel_handled, prevented) =
                         self.browser
-                            .wheel_at(self.viewport, x, y, delta_x, delta_y)?;
-                    if std::mem::take(&mut self.wheel_taken) {
+                            .wheel_at(self.viewport, (x, y), (delta_x, delta_y), asks)?;
+                    if taken {
                         InputResult {
                             handled: true,
                             ..InputResult::default()
                         }
                     } else if prevented {
                         self.smooth_scroll = None;
+                        self.wheel_run = None;
                         InputResult {
                             handled: wheel_handled,
                             frame_requested: wheel_handled,
@@ -3254,11 +3363,15 @@ impl EngineHost {
                                 state.add(delta_x, delta_y);
                                 Some(state)
                             }
-                            None => self
-                                .browser
-                                .scroller_at(self.viewport, x, y, delta_x, delta_y)?
-                                .map(|(node, x, y)| SmoothScroll::new(node, x, y)),
+                            None => match run.and_then(|run| run.node) {
+                                Some(node) => Some(SmoothScroll::new(node, delta_x, delta_y)),
+                                None => self
+                                    .browser
+                                    .scroller_at(self.viewport, x, y, delta_x, delta_y)?
+                                    .map(|(node, x, y)| SmoothScroll::new(node, x, y)),
+                            },
                         };
+                        self.wheel_run = Some(WheelRun::after(run, at, (x, y), self.smooth_scroll));
                         let moved = if was_idle {
                             let step_ms = self.browser.frame_interval().max(1);
                             self.step_smooth_scroll(step_ms)?

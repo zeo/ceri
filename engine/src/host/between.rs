@@ -44,6 +44,7 @@ pub(super) struct Held {
     pub(super) moved: BTreeMap<crate::dom::NodeId, (f32, f32)>,
     // the queued wheels whose way is already in the scroll
     pub(super) taken: HashSet<u64>,
+    pub(super) wheel_run: Option<WheelRun>,
 }
 
 pub(super) struct Between {
@@ -162,23 +163,27 @@ impl Between {
                             delta_x,
                             delta_y,
                         },
-                    ..
+                    queued_at,
                 } if delta_x.is_finite() && delta_y.is_finite() => {
                     if held.taken.contains(request_id) {
                         continue;
                     }
-                    if last.wheel_waits((*x, *y)) {
+                    let place = (*x, *y);
+                    let run = WheelRun::that_goes_on(held.wheel_run, *queued_at, place);
+                    if run.is_none() && last.wheel_waits(place) {
                         return;
                     }
                     if let Some(scroll) = &mut held.scroll {
                         scroll.add(*delta_x, *delta_y);
-                    } else if let Some((node, x, y)) =
-                        last.scroller_at((*x, *y), (*delta_x, *delta_y))
+                    } else if let Some(node) = run.and_then(|run| run.node) {
+                        held.scroll = Some(SmoothScroll::new(node, *delta_x, *delta_y));
+                    } else if let Some((node, x, y)) = last.scroller_at(place, (*delta_x, *delta_y))
                     {
                         held.scroll = Some(SmoothScroll::new(node, x, y));
                     } else {
                         return;
                     }
+                    held.wheel_run = Some(WheelRun::after(run, *queued_at, place, held.scroll));
                     held.taken.insert(*request_id);
                 }
                 _ => return,
@@ -427,6 +432,91 @@ mod tests {
     }
 
     #[test]
+    fn only_the_first_turn_of_a_wheel_asks_the_page() {
+        let mut window = Window::open(&rows(
+            "const turns = [];
+             addEventListener('wheel', event => {
+                 turns.push([event.cancelable, event.deltaY]);
+                 if (!scrollY && event.deltaY < 0) event.preventDefault();
+             }, { passive: false });",
+        ));
+        // one that is called off is no beginning
+        window.wheel(-10.0);
+        window.wheel(-10.0);
+        window.look_until(|window| window.before_input.is_some());
+        let started = Instant::now();
+        while window.ask("String(turns.reduce((sum, [asks, way]) => sum + asks * way, 0))") != "-20"
+        {
+            assert!(started.elapsed() < Duration::from_secs(20));
+        }
+        window.ask("turns.length = 0; ''");
+        window.wheel(60.0);
+        window.look_until(|window| window.frames.len() > 1);
+        // the page is asked once, scrolls on while it is busy, and hears of the rest in one
+        window.ask("setTimeout(work, 1); ''");
+        window.look_until(|window| window.busy.load(Ordering::Acquire));
+        window.frames.clear();
+        for _ in 0..4 {
+            window.wheel(30.0);
+        }
+        window.worker.render().expect("a frame");
+        window.look_until(|window| window.frames.len() > 2);
+        let started = Instant::now();
+        while window.ask("String(scrollY)") != "180" {
+            assert!(started.elapsed() < Duration::from_secs(20));
+        }
+        assert_eq!(
+            window.ask("JSON.stringify([turns[0], turns.slice(1).some(([asks]) => asks)])"),
+            "[[true,60],false]"
+        );
+        assert_eq!(
+            window.ask("String(turns.reduce((sum, [, way]) => sum + way, 0))"),
+            "180"
+        );
+        assert!(window.ask("String(turns.length)").parse::<usize>().unwrap() < 5);
+        window.worker.shutdown();
+    }
+
+    #[test]
+    fn a_wheel_goes_on_in_what_it_began_to_scroll() {
+        let mut window = Window::open(&rows(
+            "const box = document.createElement('div');
+             box.style = 'height: 90px; overflow: auto; background: teal';
+             box.innerHTML = '<div style=\"height: 900px\"></div>';
+             document.querySelectorAll('p')[9].after(box);",
+        ));
+        // the box comes to be under the pointer
+        for _ in 0..5 {
+            window.wheel(20.0);
+        }
+        let started = Instant::now();
+        while window.ask("String(scrollY)") != "100" {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            window.look();
+        }
+        assert_eq!(
+            window.ask("String(document.elementFromPoint(50, 150) === box.firstChild)"),
+            "true"
+        );
+        window.wheel(20.0);
+        let started = Instant::now();
+        while window.ask("String(scrollY)") != "120" {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            window.look();
+        }
+        assert_eq!(window.ask("String(box.scrollTop)"), "0");
+        thread::sleep(WheelRun::PAUSE);
+        window.wheel(20.0);
+        let started = Instant::now();
+        while window.ask("String(box.scrollTop)") != "20" {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            window.look();
+        }
+        assert_eq!(window.ask("String(scrollY)"), "120");
+        window.worker.shutdown();
+    }
+
+    #[test]
     fn a_listener_on_the_whole_page_does_not_hold_a_wheel_unless_it_says_so() {
         for (listener, refused) in [
             ("addEventListener('wheel', refuse)", false),
@@ -453,7 +543,7 @@ mod tests {
                 .navigate("https://app.ceri.invalid/")
                 .expect("navigate");
             let (_, prevented) = browser
-                .wheel_at(VIEW, 50.0, 35.0, 0.0, 10.0)
+                .wheel_at(VIEW, (50.0, 35.0), (0.0, 10.0), true)
                 .expect("wheel");
             assert_eq!(prevented, refused, "{listener}");
         }

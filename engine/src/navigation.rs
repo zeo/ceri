@@ -5943,7 +5943,7 @@ impl Browser {
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         let (handled, _) = page
             .runtime
-            .dispatch_wheel_event(node, x, y)
+            .dispatch_wheel_event(node, (x, y), true)
             .map_err(script_error)?;
         Ok(self.process_pending_navigation()?.is_some() || handled)
     }
@@ -6070,14 +6070,14 @@ impl Browser {
         Ok(clicked? | double?)
     }
 
-    // dispatches a cancelable wheel event at a point, returning (handled, default_prevented)
+    // dispatches a wheel event at a point, which the page can call off if it is asked, and returns
+    // (handled, default_prevented)
     pub fn wheel_at(
         &mut self,
         viewport: Size,
-        x: f32,
-        y: f32,
-        delta_x: f32,
-        delta_y: f32,
+        (x, y): (f32, f32),
+        (delta_x, delta_y): (f32, f32),
+        asks: bool,
     ) -> Result<(bool, bool), NavigationError> {
         let (x, y) = self.unzoom_point(x, y);
         let delta_x = if delta_x.is_finite() { delta_x } else { 0.0 };
@@ -6093,7 +6093,7 @@ impl Browser {
                 return Ok((false, false));
             };
             page.runtime
-                .dispatch_wheel_event(node, delta_x, delta_y)
+                .dispatch_wheel_event(node, (delta_x, delta_y), asks)
                 .map_err(script_error)?
         };
         let navigated = self.process_pending_navigation()?.is_some();
@@ -26403,7 +26403,7 @@ b</code></pre>
             match event {
                 "click" => browser.click_at_with_count(size, x, y, 2).unwrap(),
                 "wheel" => {
-                    browser.wheel_at(size, x, y, 0.0, 50.0).unwrap();
+                    browser.wheel_at(size, (x, y), (0.0, 50.0), true).unwrap();
                     browser.scroll_at(size, x, y, 0.0, 50.0).unwrap()
                 }
                 _ => browser.dispatch_at(size, x, y, event).unwrap(),

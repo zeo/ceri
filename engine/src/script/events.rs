@@ -1227,6 +1227,8 @@ pub(super) struct HostEventFields {
     pub(super) ports: Vec<Value>,
     // what an InputEvent's getTargetRanges gives
     pub(super) ranges: Vec<Value>,
+    // whether what it tells of happens anyway, so that it cannot be called off
+    pub(super) inevitable: bool,
 }
 
 impl ScriptRuntime {
@@ -1325,7 +1327,7 @@ impl ScriptRuntime {
             interface,
             event_type.to_string(),
             bubbles,
-            cancelable,
+            cancelable && !fields.inevitable,
             composed,
             true,
         );
@@ -4017,14 +4019,17 @@ impl ScriptRuntime {
     pub(crate) fn dispatch_wheel_event(
         &mut self,
         node: NodeId,
-        delta_x: f32,
-        delta_y: f32,
+        delta: (f32, f32),
+        asks: bool,
     ) -> Result<(bool, bool), ScriptError> {
-        self.pointer.wheel_delta = (delta_x, delta_y);
+        self.pointer.wheel_delta = delta;
         let dispatch = self.fire(
             ListenerTarget::Node(node),
             "wheel",
-            HostEventFields::default(),
+            HostEventFields {
+                inevitable: !asks,
+                ..HostEventFields::default()
+            },
         );
         self.pointer.wheel_delta = (0.0, 0.0);
         let dispatch = dispatch?;

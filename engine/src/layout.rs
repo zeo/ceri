@@ -5081,6 +5081,12 @@ fn replace_at_path(root: &mut LayoutBox, path: &[usize], mut replacement: Box<La
 
 #[cold]
 #[inline(never)]
+// whether a box goes where another one is. one that only has a name for others to go by stays
+// where it was laid out
+fn is_anchored(style: &Style) -> bool {
+    (style.anchor).is_some_and(|anchor| anchor.data().uses_anchor_positioning())
+}
+
 fn resolve_anchor_positioning(
     root: &mut LayoutBox,
     document: &Document,
@@ -15556,7 +15562,7 @@ fn layout_skipped_element_box(
         has_blend_descendant: false,
         has_blend_subtree: style.mix_blend_mode != crate::css::BlendMode::Normal,
         has_auto_visibility,
-        has_anchor_data: style.anchor.is_some(),
+        has_anchor_data: is_anchored(style),
         has_motion_path: style.has_motion_path(),
         anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
@@ -15964,7 +15970,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         has_blend_descendant,
         has_blend_subtree,
         has_auto_visibility: child_has_auto_visibility,
-        has_anchor_data: style.anchor.is_some() || flags.has_anchor_data,
+        has_anchor_data: is_anchored(style) || flags.has_anchor_data,
         has_motion_path: style.has_motion_path() || flags.has_motion_path,
         anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
@@ -18144,7 +18150,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
     let has_auto_visibility =
         style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
-    let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
+    let has_anchor_data = is_anchored(style) || flags.has_anchor_data;
     let has_motion_path = style.has_motion_path() || flags.has_motion_path;
     let mut layout = LayoutBox {
         node: node.node,
@@ -19374,7 +19380,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
     let has_auto_visibility =
         style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
-    let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
+    let has_anchor_data = is_anchored(style) || flags.has_anchor_data;
     let has_motion_path = style.has_motion_path() || flags.has_motion_path;
     let mut layout = LayoutBox {
         node: node.node,
@@ -20695,7 +20701,7 @@ fn layout_vertical_block_element(
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
     let has_auto_visibility =
         style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
-    let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
+    let has_anchor_data = is_anchored(style) || flags.has_anchor_data;
     let has_motion_path = style.has_motion_path() || flags.has_motion_path;
     let mut layout = LayoutBox {
         node: node.node,
@@ -21872,7 +21878,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
             || flags.has_blend_subtree,
         has_auto_visibility: style.content_visibility == ContentVisibility::Auto
             || flags.has_auto_visibility,
-        has_anchor_data: style.anchor.is_some() || flags.has_anchor_data,
+        has_anchor_data: is_anchored(style) || flags.has_anchor_data,
         has_motion_path: style.has_motion_path() || flags.has_motion_path,
         anchoring: Anchoring::default(),
         cached_extent: CachedExtent::default(),
@@ -23857,7 +23863,7 @@ fn layout_multicol_element(
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
     let has_auto_visibility =
         style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
-    let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
+    let has_anchor_data = is_anchored(style) || flags.has_anchor_data;
     let has_motion_path = style.has_motion_path() || flags.has_motion_path;
     let mut layout = LayoutBox {
         node: node.node,
@@ -24551,7 +24557,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
     let has_auto_visibility =
         style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
-    let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
+    let has_anchor_data = is_anchored(style) || flags.has_anchor_data;
     let has_motion_path = style.has_motion_path() || flags.has_motion_path;
     let mut layout = LayoutBox {
         node: node.node,
@@ -26461,7 +26467,7 @@ fn finalize_subgrid(
         sub.style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
     let has_auto_visibility =
         sub.style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
-    let has_anchor_data = sub.style.anchor.is_some() || flags.has_anchor_data;
+    let has_anchor_data = is_anchored(&sub.style) || flags.has_anchor_data;
     let has_motion_path = sub.style.has_motion_path() || flags.has_motion_path;
     let (overflow, overflow_axes) = effective_overflow(&sub.style);
     let mut layout = LayoutBox {
@@ -29087,7 +29093,7 @@ impl TableRowLayoutCtx<'_> {
         section.mix_blend_mode = section_style.mix_blend_mode;
         section.creates_stacking_context =
             creates_stacking_context(section_style) || section.opacity < 1.0;
-        section.has_anchor_data = section_style.anchor.is_some();
+        section.has_anchor_data = is_anchored(&section_style);
         section.has_motion_path = section_style.has_motion_path();
         section.anchoring = Anchoring::under_cells_box();
         section
@@ -30172,7 +30178,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
     let has_auto_visibility =
         style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
-    let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
+    let has_anchor_data = is_anchored(style) || flags.has_anchor_data;
     let has_motion_path = style.has_motion_path() || flags.has_motion_path;
     let mut layout = LayoutBox {
         node: node.node,
