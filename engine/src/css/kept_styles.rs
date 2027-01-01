@@ -16,6 +16,16 @@ pub(super) struct Known {
     text: SharedText,
 }
 
+// what an element declares. a script that copies a style reads each of its properties by itself
+pub(super) struct Declared {
+    inputs: (*const Stylesheet, *const StyleState),
+    environment: LayoutEnvironment,
+    values: Rc<BTreeMap<String, String>>,
+}
+
+// enough for an element and those around it, as each map is some kilobytes
+const MOST_DECLARED: usize = 256;
+
 // runs with the kept styles as the memo and keeps what the run adds; the caller has them follow
 // whatever changed since, and hands the same state each run, as the memo knows a state by its
 // address
@@ -181,6 +191,7 @@ impl KeptStyles {
             entries,
             shared,
             known: elements,
+            declared,
         } = &mut self.0;
         let moved = before.clock != now.clock;
         let mut held = HashMap::default();
@@ -205,6 +216,10 @@ impl KeptStyles {
             known.inputs.0 = sheet;
             untouched || stands(node)
         });
+        declared.retain(|&node, known| {
+            known.inputs.0 = sheet;
+            untouched || stands(node)
+        });
         if shared.len() > entries.len() + 256 {
             shared.clear();
         }
@@ -223,10 +238,69 @@ impl KeptStyles {
                 "a kept computed style of {node:?} went stale"
             );
         }
+        for (&node, declared) in &self.0.declared {
+            let _environment = use_layout_environment(declared.environment);
+            let _styles = memoize_styles();
+            let fresh = sheet.declared_values(StyleContext {
+                document,
+                node,
+                pseudo: None,
+                parent_font_size: 16.0,
+                parent_color: Color::BLACK,
+                parent_weight: FontWeight::NORMAL,
+                parent_text: SharedText::default(),
+                state,
+            });
+            assert_eq!(
+                fresh, *declared.values,
+                "the kept declarations of {node:?} went stale"
+            );
+        }
     }
 }
 
 impl Stylesheet {
+    // what an element declares, kept as long as its style would be
+    pub(super) fn kept_declarations(
+        &self,
+        context: StyleContext<'_>,
+    ) -> Rc<BTreeMap<String, String>> {
+        if context.pseudo.is_some() {
+            return Rc::new(self.declared_values(context));
+        }
+        let node = context.node;
+        let inputs = (std::ptr::from_ref(self), std::ptr::from_ref(context.state));
+        let environment = layout_environment();
+        let known = STYLE_MEMO.with(|memo| {
+            let memo = memo.borrow();
+            let known = memo.as_ref()?.declared.get(&node)?;
+            let stands = known.inputs == inputs && known.environment == environment;
+            stands.then(|| known.values.clone())
+        });
+        known.unwrap_or_else(|| {
+            let values = Rc::new(self.declared_values(context));
+            STYLE_MEMO.with(|memo| {
+                let mut memo = memo.borrow_mut();
+                let Some(StyleMemo { declared, .. }) = memo.as_mut() else {
+                    return;
+                };
+                if declared.len() >= MOST_DECLARED {
+                    declared.clear();
+                }
+                let values = values.clone();
+                declared.insert(
+                    node,
+                    Declared {
+                        inputs,
+                        environment,
+                        values,
+                    },
+                );
+            });
+            values
+        })
+    }
+
     // an element's style and its font size in pixels
     pub(crate) fn computed_style(
         &self,

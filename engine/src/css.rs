@@ -3120,6 +3120,7 @@ impl StyleSlot {
 struct StyleMemo {
     entries: HashMap<(NodeId, u32), MemoSlot>,
     known: HashMap<NodeId, kept_styles::Known>,
+    declared: HashMap<NodeId, kept_styles::Declared>,
     // the distinct styles of the pass by a hash of a few fields, so the many elements a page
     // styles alike hold one style between them
     shared: HashMap<u64, StyleSlot>,
@@ -16231,10 +16232,10 @@ impl Stylesheet {
         result
     }
     // what an element declares, with the values its transitions and animations give it now
-    pub(crate) fn current_values(&self, context: StyleContext<'_>) -> BTreeMap<String, String> {
+    pub(crate) fn current_values(&self, context: StyleContext<'_>) -> Rc<BTreeMap<String, String>> {
         let (document, node, state) = (context.document, context.node, context.state);
         let pseudo = context.pseudo;
-        let mut values = self.declared_values(context);
+        let mut values = self.kept_declarations(context);
         let moves = pseudo.is_none()
             && !state.reduced_motion
             && (values.contains_key("animation")
@@ -16245,7 +16246,7 @@ impl Stylesheet {
             MOVING.with(|moving| *moving.borrow_mut() = Some((node, BTreeMap::new())));
             self.computed_style(document, node, state);
             if let Some((_, moving)) = MOVING.with(|moving| moving.borrow_mut().take()) {
-                values.extend(moving);
+                Rc::make_mut(&mut values).extend(moving);
             }
         }
         values

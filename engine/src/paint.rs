@@ -7,7 +7,7 @@ use crate::css::{
 use crate::hashing::{HashMap, HashSet};
 use crate::image::Image;
 use crate::layout::{
-    BoxBorder, ControlPaint, CornerRadii, ImageLayer, LayoutBox, LayoutDocument, PaintDiff,
+    Around, BoxBorder, ControlPaint, CornerRadii, ImageLayer, LayoutBox, LayoutDocument, PaintDiff,
     ProseSpan, Rect, ResolvedEdges, SQUARE_CORNERS, ScrollSpan, Scrollbar, StackingContextEntry,
     TextRun, ThumbPlacement, collect_3d_planes, for_each_paint_order, overflow_clip_rect, part_box,
     scrollbar_metrics, stacking_context_entries, thumb_placement, top_layer_order, translate_rect,
@@ -2604,7 +2604,7 @@ impl Canvas {
     fn transparent(bounds: Rect, scale: f32) -> Canvas {
         let width = (bounds.width * scale).ceil().max(1.0) as u32;
         let height = (bounds.height * scale).ceil().max(1.0) as u32;
-        let pixels = take_layer_buffer(width as usize * height as usize * 4);
+        let pixels = clear_layer_buffer(width as usize * height as usize * 4);
         Canvas {
             width,
             height,
@@ -3493,7 +3493,7 @@ impl Canvas {
         });
         if expands {
             let offset = (rect.x - layout_box.rect.x, rect.y - layout_box.rect.y);
-            let subtree = subtree_bounds(layout_box, offset);
+            let subtree = subtree_bounds(layout_box, Around(offset.0, offset.1));
             union_rect(rect, subtree)
         } else {
             rect
@@ -3636,15 +3636,16 @@ impl Canvas {
         offset: (f32, f32),
     ) {
         fn silhouettes(layer: &mut Canvas, layout_box: &LayoutBox, offset: (f32, f32)) {
+            let inside = layout_box.inside(offset);
             for run in &layout_box.text {
                 let solid = TextRun {
                     color: Color::opaque(0, 0, 0),
                     ..run.clone()
                 };
-                paint_glyphs(layer, &solid, None, offset, true);
+                paint_glyphs(layer, &solid, None, (inside.0, inside.1), true);
             }
             for child in &layout_box.children {
-                silhouettes(layer, child, offset);
+                silhouettes(layer, child, visual_offset_for(child, inside));
             }
         }
         let mask = match bounds {
@@ -3739,14 +3740,22 @@ impl Canvas {
         blend_rgba(pixel, color);
     }
 
-    // a transparent surface the size of this one, cleared only inside the bounds that will be
-    // composited; buffers are pooled so an animating fade does not allocate every frame
     // a transparent surface covering only the device pixels in bounds, aligned to this one
     // so compositing copies pixel for pixel
     fn layer(&self, bounds: DeviceBounds) -> Canvas {
+        self.layer_shown_in(bounds, bounds)
+    }
+
+    // the same when only the rows of shown, which lie within bounds, are painted and composited
+    fn layer_shown_in(&self, bounds: DeviceBounds, shown: DeviceBounds) -> Canvas {
         let width = bounds.right - bounds.left;
         let height = bounds.bottom - bounds.top;
-        let pixels = take_layer_buffer(width as usize * height as usize * 4);
+        let stride = width as usize * 4;
+        let rows = (shown.top - bounds.top) as usize..(shown.bottom - bounds.top) as usize;
+        let pixels = take_layer_buffer(
+            stride * height as usize,
+            rows.start * stride..rows.end * stride,
+        );
         Canvas {
             width,
             height,
@@ -3775,7 +3784,7 @@ impl Canvas {
         let bottom = ((rect.y + rect.height - self.shift.1) * self.scale).ceil();
         let width = (right - left).max(1.0) as u32;
         let height = (bottom - top).max(1.0) as u32;
-        let pixels = take_layer_buffer(width as usize * height as usize * 4);
+        let pixels = clear_layer_buffer(width as usize * height as usize * 4);
         Canvas {
             width,
             height,
@@ -3861,144 +3870,21 @@ impl Canvas {
             };
             let start = row as usize * stride + bounds.left as usize * 4;
             let end = row as usize * stride + bounds.right as usize * 4;
-            let dst_pixels = self.pixels[start..end].as_chunks_mut::<4>().0;
-            let src_pixels = &source_row.as_chunks::<4>().0[..dst_pixels.len()];
-            if unmasked_all {
-                if factor == 256 {
-                    if dst_pixels.len() >= 16 {
-                        let (dst_quads, dst_tail) = dst_pixels.as_chunks_mut::<4>();
-                        let (src_quads, src_tail) = src_pixels.as_chunks::<4>();
-                        for (dq, sq) in dst_quads.iter_mut().zip(src_quads) {
-                            let w0 = u64::from_le_bytes([
-                                sq[0][0], sq[0][1], sq[0][2], sq[0][3], sq[1][0], sq[1][1],
-                                sq[1][2], sq[1][3],
-                            ]);
-                            let w1 = u64::from_le_bytes([
-                                sq[2][0], sq[2][1], sq[2][2], sq[2][3], sq[3][0], sq[3][1],
-                                sq[3][2], sq[3][3],
-                            ]);
-                            if (w0 | w1) == 0 {
-                                continue;
-                            }
-                            if ((w0 & w1) & 0xFF00_0000_FF00_0000) == 0xFF00_0000_FF00_0000 {
-                                *dq = *sq;
-                                continue;
-                            }
-                            for (target, source) in dq.iter_mut().zip(sq) {
-                                let alpha = u64::from(source[3]);
-                                if alpha == 0 {
-                                    continue;
-                                }
-                                if alpha == 255 {
-                                    *target = *source;
-                                    continue;
-                                }
-                                composite_premul_pixel(target, *source, 255 - alpha);
-                            }
-                        }
-                        for (target, source) in dst_tail.iter_mut().zip(src_tail) {
-                            let alpha = u64::from(source[3]);
-                            if alpha == 0 {
-                                continue;
-                            }
-                            if alpha == 255 {
-                                *target = *source;
-                                continue;
-                            }
-                            composite_premul_pixel(target, *source, 255 - alpha);
-                        }
-                    } else {
-                        for (target, source) in dst_pixels.iter_mut().zip(src_pixels) {
-                            let alpha = u64::from(source[3]);
-                            if alpha == 0 {
-                                continue;
-                            }
-                            if alpha == 255 {
-                                *target = *source;
-                                continue;
-                            }
-                            composite_premul_pixel(target, *source, 255 - alpha);
-                        }
-                    }
-                } else if dst_pixels.len() >= 16 {
-                    let (dst_quads, dst_tail) = dst_pixels.as_chunks_mut::<4>();
-                    let (src_quads, src_tail) = src_pixels.as_chunks::<4>();
-                    for (dq, sq) in dst_quads.iter_mut().zip(src_quads) {
-                        let w0 = u64::from_le_bytes([
-                            sq[0][0], sq[0][1], sq[0][2], sq[0][3], sq[1][0], sq[1][1], sq[1][2],
-                            sq[1][3],
-                        ]);
-                        let w1 = u64::from_le_bytes([
-                            sq[2][0], sq[2][1], sq[2][2], sq[2][3], sq[3][0], sq[3][1], sq[3][2],
-                            sq[3][3],
-                        ]);
-                        if (w0 | w1) == 0 {
-                            continue;
-                        }
-                        for (target, source) in dq.iter_mut().zip(sq) {
-                            if source[3] == 0 {
-                                continue;
-                            }
-                            let alpha = (u32::from(source[3]) * factor) >> 8;
-                            let inverse = 255 - alpha;
-                            for (t, &s) in target.iter_mut().zip(source) {
-                                let faded = (u32::from(s) * factor) >> 8;
-                                let prod = u32::from(*t) * inverse;
-                                let div = (prod + 1 + (prod >> 8)) >> 8;
-                                *t = (faded + div).min(255) as u8;
-                            }
-                        }
-                    }
-                    for (target, source) in dst_tail.iter_mut().zip(src_tail) {
-                        if source[3] == 0 {
-                            continue;
-                        }
-                        let alpha = (u32::from(source[3]) * factor) >> 8;
-                        let inverse = 255 - alpha;
-                        for (t, &s) in target.iter_mut().zip(source) {
-                            let faded = (u32::from(s) * factor) >> 8;
-                            let prod = u32::from(*t) * inverse;
-                            let div = (prod + 1 + (prod >> 8)) >> 8;
-                            *t = (faded + div).min(255) as u8;
-                        }
-                    }
-                } else {
-                    for (target, source) in dst_pixels.iter_mut().zip(src_pixels) {
-                        if source[3] == 0 {
-                            continue;
-                        }
-                        let alpha = (u32::from(source[3]) * factor) >> 8;
-                        let inverse = 255 - alpha;
-                        for (t, &s) in target.iter_mut().zip(source) {
-                            let faded = (u32::from(s) * factor) >> 8;
-                            let prod = u32::from(*t) * inverse;
-                            let div = (prod + 1 + (prod >> 8)) >> 8;
-                            *t = (faded + div).min(255) as u8;
-                        }
-                    }
+            let target = self.pixels[start..end].as_chunks_mut::<4>().0;
+            let source = &source_row.as_chunks::<4>().0[..target.len()];
+            let whole =
+                (unmasked.start - bounds.left) as usize..(unmasked.end - bounds.left) as usize;
+            crate::blend::lay_over(&mut target[whole.clone()], &source[whole.clone()], factor);
+            for column in (0..whole.start).chain(whole.end..target.len()) {
+                if source[column][3] == 0 {
+                    continue;
                 }
-            } else {
-                for (column, (target, source)) in dst_pixels.iter_mut().zip(src_pixels).enumerate()
-                {
-                    if source[3] == 0 {
-                        continue;
-                    }
-                    let px = bounds.left + column as u32;
-                    let factor = if unmasked.contains(&px) {
-                        factor
-                    } else {
-                        let center = (px as f32 + 0.5, row as f32 + 0.5);
-                        (factor as f32 * mask_coverage(&self.masks, center)).round() as u32
-                    };
-                    let alpha = (u32::from(source[3]) * factor) >> 8;
-                    let inverse = 255 - alpha;
-                    for (t, &s) in target.iter_mut().zip(source) {
-                        let faded = (u32::from(s) * factor) >> 8;
-                        let prod = u32::from(*t) * inverse;
-                        let div = (prod + 1 + (prod >> 8)) >> 8;
-                        *t = (faded + div).min(255) as u8;
-                    }
-                }
+                let center = (
+                    (bounds.left as usize + column) as f32 + 0.5,
+                    row as f32 + 0.5,
+                );
+                let factor = (factor as f32 * mask_coverage(&self.masks, center)).round() as u32;
+                crate::blend::lay_one(&mut target[column], source[column], factor);
             }
         }
     }
@@ -4296,31 +4182,31 @@ pub(crate) fn blend_premultiplied_over(
 }
 
 const MAX_POOLED_LAYERS: usize = 4;
-// cap pooled layer buffers above a single 1080p frame to avoid reallocating full-screen layers
-const MAX_POOLED_LAYER_BYTES: usize = 16 * 1024 * 1024;
-const MAX_POOLED_LAYER_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+// a 4k window's worth each, twice for a group in a group
+const MAX_POOLED_LAYER_BYTES: usize = 34 * 1024 * 1024;
+const MAX_POOLED_LAYER_TOTAL_BYTES: usize = 2 * MAX_POOLED_LAYER_BYTES;
 
-fn take_layer_buffer(len: usize) -> Vec<u8> {
-    let mut pixels = LAYER_BUFFERS.with(|pool| {
+fn clear_layer_buffer(len: usize) -> Vec<u8> {
+    take_layer_buffer(len, 0..len)
+}
+
+// only the bytes in clear are sure to be zero: the others may hold what an earlier layer left
+fn take_layer_buffer(len: usize, clear: std::ops::Range<usize>) -> Vec<u8> {
+    let pooled = LAYER_BUFFERS.with(|pool| {
         let mut pool = pool.borrow_mut();
-        // prefer the smallest buffer that already fits so small blurs do not claim full-window buffers
-        let index = pool
-            .iter()
-            .enumerate()
+        // the smallest that fits, so small blurs do not claim full-window buffers
+        let fits = (pool.iter().enumerate())
             .filter(|(_, buffer)| buffer.capacity() >= len)
             .min_by_key(|(_, buffer)| buffer.capacity())
-            .or_else(|| {
-                pool.iter()
-                    .enumerate()
-                    .max_by_key(|(_, buffer)| buffer.capacity())
-            })
             .map(|(index, _)| index);
-        index
-            .map(|index| pool.swap_remove(index))
-            .unwrap_or_default()
+        fits.map(|index| pool.swap_remove(index))
     });
-    pixels.clear();
+    let Some(mut pixels) = pooled else {
+        // the system hands out memory that is zero, and only what is used of it costs time
+        return vec![0; len];
+    };
     pixels.resize(len, 0);
+    pixels[clear].fill(0);
     pixels
 }
 
@@ -4331,21 +4217,22 @@ fn recycle_layer(pixels: Vec<u8>) {
     }
     LAYER_BUFFERS.with(|pool| {
         let mut pool = pool.borrow_mut();
-        let held: usize = pool.iter().map(Vec::capacity).sum();
-        if pool.len() < MAX_POOLED_LAYERS
-            && held.saturating_add(capacity) <= MAX_POOLED_LAYER_TOTAL_BYTES
-        {
-            pool.push(pixels);
+        pool.push(pixels);
+        // the smallest are the cheapest to make again
+        pool.sort_unstable_by_key(|buffer| std::cmp::Reverse(buffer.capacity()));
+        pool.truncate(MAX_POOLED_LAYERS);
+        while pool.iter().map(Vec::capacity).sum::<usize>() > MAX_POOLED_LAYER_TOTAL_BYTES {
+            pool.pop();
         }
     });
 }
 
+pub(crate) fn forget_layer_buffers() {
+    LAYER_BUFFERS.with(|pool| std::mem::take(&mut *pool.borrow_mut()));
+}
+
 pub(crate) fn forget_layers() {
-    LAYER_BUFFERS.with(|pool| {
-        let mut pool = pool.borrow_mut();
-        pool.clear();
-        pool.shrink_to_fit();
-    });
+    forget_layer_buffers();
     SVG_RASTERS.with(|rasters| {
         let mut rasters = rasters.borrow_mut();
         rasters.entries.clear();
@@ -5030,7 +4917,7 @@ fn paint_rows_with_repeat(
         }
         return;
     }
-    let mut prev_src = take_layer_buffer(span_bytes);
+    let mut prev_src = clear_layer_buffer(span_bytes);
     let y0 = y_range.start;
     let base0 = y0 as usize * stride;
     prev_src.copy_from_slice(&canvas.pixels[base0 + byte_start..base0 + byte_end]);
@@ -5724,45 +5611,36 @@ fn memoize_extents() -> MemoizedExtents {
 }
 
 // everything a subtree can paint: its boxes, shadows and text, in layout space
-fn subtree_bounds(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Rect {
+fn subtree_bounds(layout_box: &LayoutBox, ancestor_offset: Around) -> Rect {
     subtree_extent(layout_box, ancestor_offset).0
 }
 
-fn subtree_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent {
-    if ancestor_offset == (0.0, 0.0)
-        && let Some(extent) = layout_box.cached_extent.get()
-    {
-        return extent;
-    }
-    if layout_box.children.is_empty() {
-        let extent = measure_subtree_extent_with(layout_box, ancestor_offset, None);
-        if ancestor_offset == (0.0, 0.0) {
-            layout_box.cached_extent.set(extent);
-        }
-        return extent;
-    }
+fn subtree_extent(layout_box: &LayoutBox, ancestor_offset: Around) -> Extent {
     EXTENTS.with(|extents| {
         let mut cache = extents.borrow_mut();
-        if cache.active {
-            subtree_extent_with(layout_box, ancestor_offset, Some(&mut cache.map))
-        } else {
-            let extent = measure_subtree_extent_with(layout_box, ancestor_offset, None);
-            if ancestor_offset == (0.0, 0.0) {
-                layout_box.cached_extent.set(extent);
-            }
-            extent
-        }
+        let active = cache.active;
+        let kept = active.then_some(&mut cache.map);
+        subtree_extent_with(layout_box, ancestor_offset, kept)
     })
 }
 
+// how far a subtree reaches is kept as it is where layout placed it, and is the same where what is
+// around it carries it to, unless something in it stays behind
 fn subtree_extent_with(
     layout_box: &LayoutBox,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     mut extents: Option<&mut Extents>,
 ) -> Extent {
-    let zero_offset = ancestor_offset == (0.0, 0.0);
+    let zero_offset = ancestor_offset == Around::NOTHING;
     if zero_offset && let Some(extent) = layout_box.cached_extent.get() {
         return extent;
+    }
+    let stands = layout_box.stands_in_viewport();
+    if !zero_offset && (stands || !layout_box.holds_standing()) {
+        let (reach, finite) = subtree_extent_with(layout_box, Around::NOTHING, extents);
+        let Around(x, y) = ancestor_offset;
+        let carried = if stands { (0.0, 0.0) } else { (x, y) };
+        return (translate_rect(reach, carried), finite);
     }
     if layout_box.children.is_empty() {
         let extent = measure_subtree_extent_with(layout_box, ancestor_offset, extents);
@@ -5774,7 +5652,9 @@ fn subtree_extent_with(
     // dual-axis clipping box with no outset decorations bounds its whole subtree without walking or caching
     if !layout_box.preserve_3d
         && (layout_box.is_document()
-            || (layout_box.overflow_axes[0].clips() && layout_box.overflow_axes[1].clips()))
+            || (layout_box.overflow_axes[0].clips()
+                && layout_box.overflow_axes[1].clips()
+                && !layout_box.holds_escaping()))
         && layout_box.outline.is_none()
         && layout_box.control.is_none()
         && layout_box.control_value.is_none()
@@ -5913,28 +5793,8 @@ fn expand_bounds(b: &mut [f32; 4], r: Rect) {
     }
 }
 
-fn measure_subtree_extent_with(
-    layout_box: &LayoutBox,
-    ancestor_offset: (f32, f32),
-    mut extents: Option<&mut Extents>,
-) -> Extent {
-    let offset = visual_offset_for(layout_box, ancestor_offset);
-    let box_rect = translate_rect(layout_box.rect, offset);
-    let own_filters = layout_box.filters.own();
-    if layout_box.children.is_empty()
-        && layout_box.text.is_empty()
-        && layout_box.outline.is_none()
-        && layout_box.control.is_none()
-        && layout_box.control_value.is_none()
-        && layout_box.shadows.is_empty()
-        && own_filters.is_empty()
-        && layout_box
-            .svg
-            .as_ref()
-            .is_none_or(|scene| scene.spill.is_none())
-    {
-        return (box_rect, true);
-    }
+// how far a box's own surface is drawn, without its text and what is in it
+fn own_reach(layout_box: &LayoutBox, box_rect: Rect) -> [f32; 4] {
     let mut b = [
         box_rect.x,
         box_rect.y,
@@ -5977,8 +5837,34 @@ fn measure_subtree_extent_with(
             );
         }
     }
-    let content_clip = (layout_box.overflow.clips() || layout_box.is_document())
-        .then(|| translate_rect(overflow_clip_rect(layout_box), offset));
+    b
+}
+
+fn measure_subtree_extent_with(
+    layout_box: &LayoutBox,
+    ancestor_offset: Around,
+    mut extents: Option<&mut Extents>,
+) -> Extent {
+    let offset = visual_offset_for(layout_box, ancestor_offset);
+    let box_rect = translate_rect(layout_box.rect, offset);
+    let own_filters = layout_box.filters.own();
+    if layout_box.children.is_empty()
+        && layout_box.text.is_empty()
+        && layout_box.outline.is_none()
+        && layout_box.control.is_none()
+        && layout_box.control_value.is_none()
+        && layout_box.shadows.is_empty()
+        && own_filters.is_empty()
+        && layout_box
+            .svg
+            .as_ref()
+            .is_none_or(|scene| scene.spill.is_none())
+    {
+        return (box_rect, true);
+    }
+    let mut b = own_reach(layout_box, box_rect);
+    let content_clip =
+        bounds_children(layout_box).then(|| translate_rect(overflow_clip_rect(layout_box), offset));
     // when a clip rectangle lies completely inside bounds, children and text cannot expand bounds
     if let Some(clip) = content_clip
         && !layout_box.preserve_3d
@@ -5999,16 +5885,17 @@ fn measure_subtree_extent_with(
         return (bounds, true);
     }
     let mut finite = true;
+    let inside = layout_box.inside(offset);
     if let Some(clip) = content_clip {
         for run in &layout_box.text {
-            let glyphs = text_run_ink(run, offset);
+            let glyphs = text_run_ink(run, (inside.0, inside.1));
             if let Some(visible) = intersect_clip(Some(clip), glyphs) {
                 expand_bounds(&mut b, visible);
             }
         }
         for child in &layout_box.children {
             let (child_bounds, child_finite) =
-                placed_extent_with(child, offset, extents.as_deref_mut());
+                placed_extent_with(child, inside, extents.as_deref_mut());
             finite &= child_finite;
             if let Some(visible) = intersect_clip(Some(clip), child_bounds) {
                 expand_bounds(&mut b, visible);
@@ -6016,11 +5903,11 @@ fn measure_subtree_extent_with(
         }
     } else {
         for run in &layout_box.text {
-            expand_bounds(&mut b, text_run_ink(run, offset));
+            expand_bounds(&mut b, text_run_ink(run, (inside.0, inside.1)));
         }
         for child in &layout_box.children {
             let (child_bounds, child_finite) =
-                placed_extent_with(child, offset, extents.as_deref_mut());
+                placed_extent_with(child, inside, extents.as_deref_mut());
             finite &= child_finite;
             expand_bounds(&mut b, child_bounds);
         }
@@ -6040,14 +5927,7 @@ fn measure_subtree_extent_with(
 // a subtree's extent where it lands in its parent's space: a transformed one paints inside
 // where its corners land, as paint maps it about the border box corner, and one that turns
 // away from the viewer is out of reach
-fn placed_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent {
-    if ancestor_offset == (0.0, 0.0)
-        && !layout_box.preserve_3d
-        && layout_box.transform.is_none()
-        && let Some(extent) = layout_box.cached_extent.get()
-    {
-        return extent;
-    }
+fn placed_extent(layout_box: &LayoutBox, ancestor_offset: Around) -> Extent {
     EXTENTS.with(|extents| {
         let mut cache = extents.borrow_mut();
         if cache.active {
@@ -6060,7 +5940,7 @@ fn placed_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent 
 
 fn placed_extent_with(
     layout_box: &LayoutBox,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     extents: Option<&mut Extents>,
 ) -> Extent {
     if layout_box.preserve_3d {
@@ -6104,7 +5984,7 @@ fn placed_extent_with(
     )
 }
 
-fn own_surface_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent {
+fn own_surface_extent(layout_box: &LayoutBox, ancestor_offset: Around) -> Extent {
     EXTENTS.with(|extents| {
         let mut cache = extents.borrow_mut();
         if cache.active {
@@ -6117,7 +5997,7 @@ fn own_surface_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Ex
 
 fn own_surface_extent_with(
     layout_box: &LayoutBox,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     mut extents: Option<&mut Extents>,
 ) -> Extent {
     let offset = visual_offset_for(layout_box, ancestor_offset);
@@ -6145,13 +6025,14 @@ fn own_surface_extent_with(
             },
         );
     }
+    let inside = layout_box.inside(offset);
     for run in &layout_box.text {
-        bounds = union_rect(bounds, text_run_ink(run, offset));
+        bounds = union_rect(bounds, text_run_ink(run, (inside.0, inside.1)));
     }
     let mut finite = true;
     for child in layout_box.children.iter().filter(|child| child.inline) {
         let (child_bounds, child_finite) =
-            placed_extent_with(child, offset, extents.as_deref_mut());
+            placed_extent_with(child, inside, extents.as_deref_mut());
         finite &= child_finite;
         bounds = union_rect(bounds, child_bounds);
     }
@@ -6164,7 +6045,7 @@ fn own_surface_extent_with(
 
 fn placed_3d_extent_with(
     layout_box: &LayoutBox,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     mut extents: Option<&mut Extents>,
 ) -> Extent {
     let planes = collect_3d_planes(layout_box, ancestor_offset);
@@ -8754,7 +8635,7 @@ pub(crate) fn paint_subtree_image(
         Color::transparent(),
     );
     canvas.shift = origin;
-    paint_box(&mut canvas, layout_box, &[], &[], None, (0.0, 0.0));
+    paint_box(&mut canvas, layout_box, &[], &[], None, Around::NOTHING);
     canvas_image(&canvas)
 }
 
@@ -8921,7 +8802,7 @@ impl Region {
             height: document.viewport.height,
         };
         let mut found = Vec::new();
-        if !readers(&document.root, (0.0, 0.0), viewport, &mut found) {
+        if !readers(&document.root, Around::NOTHING, viewport, &mut found) {
             return false;
         }
         while let Some(index) = found
@@ -9186,7 +9067,7 @@ pub(crate) fn damage(
     if !changed_area(
         &old.root,
         &new.root,
-        ((0.0, 0.0), (0.0, 0.0)),
+        (Around::NOTHING, Around::NOTHING),
         0,
         viewport_clip,
         false,
@@ -9207,7 +9088,13 @@ pub(crate) fn damage(
         redrawn.extend(carets.filter_map(|span| span.caret).map(|(host, _)| host));
     }
     if !redrawn.is_empty()
-        && !node_area_clipped(&new.root, (0.0, 0.0), &redrawn, viewport_clip, &mut area)
+        && !node_area_clipped(
+            &new.root,
+            Around::NOTHING,
+            &redrawn,
+            viewport_clip,
+            &mut area,
+        )
     {
         return Damage::Everything;
     }
@@ -9276,7 +9163,7 @@ fn changed_layers<'a>(
 // blend mode; false when one cannot be bounded, under a transform or a filter
 fn readers(
     layout_box: &LayoutBox,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     viewport: Rect,
     found: &mut Vec<Rect>,
 ) -> bool {
@@ -9300,7 +9187,8 @@ fn readers(
         found.extend(intersect_clip(Some(viewport), rect));
     }
     let offset = visual_offset_for(layout_box, ancestor_offset);
-    (layout_box.children.iter()).all(|child| readers(child, offset, viewport, found))
+    let inside = layout_box.inside(offset);
+    (layout_box.children.iter()).all(|child| readers(child, inside, viewport, found))
 }
 
 // false when a change cannot be bounded: under a transform, or on the boxes that give the
@@ -9308,7 +9196,7 @@ fn readers(
 fn changed_area(
     old: &LayoutBox,
     new: &LayoutBox,
-    offsets: ((f32, f32), (f32, f32)),
+    offsets: (Around, Around),
     depth: usize,
     clip: Rect,
     skip_own_surface: bool,
@@ -9330,22 +9218,23 @@ fn changed_area(
                     return true;
                 }
             } else {
-                let inner = (
+                let own = (
                     visual_offset_for(old, offsets.0),
                     visual_offset_for(new, offsets.1),
                 );
-                let child_clip =
-                    if (old.overflow.clips() || old.is_document()) && inner.0 == inner.1 {
-                        let Some(next) = intersect_clip(
-                            Some(clip),
-                            translate_rect(overflow_clip_rect(new), inner.1),
-                        ) else {
-                            return true;
-                        };
-                        next
-                    } else {
-                        clip
+                let inner = (old.inside(own.0), new.inside(own.1));
+                let child_clip = if (bounds_children(old) && bounds_children(new))
+                    && inner.0 == inner.1
+                {
+                    let Some(next) =
+                        intersect_clip(Some(clip), translate_rect(overflow_clip_rect(new), own.1))
+                    else {
+                        return true;
                     };
+                    next
+                } else {
+                    clip
+                };
                 let skip_cells = old.tag == "tr"
                     && inner.0 == inner.1
                     && uniform_contiguous_cells(&old.children, &new.children);
@@ -9362,15 +9251,16 @@ fn changed_area(
                 && (user_scroll_span(old) != ScrollSpan::default())
                     == (user_scroll_span(new) != ScrollSpan::default()) =>
         {
-            let inner = (
+            let own = (
                 visual_offset_for(old, offsets.0),
                 visual_offset_for(new, offsets.1),
             );
-            add_scrollbar_damage(area, clip, old, inner.0);
-            add_scrollbar_damage(area, clip, new, inner.1);
-            let child_clip = if old.overflow.clips() || old.is_document() {
+            let inner = (old.inside(own.0), new.inside(own.1));
+            add_scrollbar_damage(area, clip, old, own.0);
+            add_scrollbar_damage(area, clip, new, own.1);
+            let child_clip = if bounds_children(old) && bounds_children(new) {
                 let Some(next) =
-                    intersect_clip(Some(clip), translate_rect(overflow_clip_rect(new), inner.1))
+                    intersect_clip(Some(clip), translate_rect(overflow_clip_rect(new), own.1))
                 else {
                     return true;
                 };
@@ -9384,10 +9274,11 @@ fn changed_area(
         }
         // a solid canvas background stays the same when only the root box grows
         PaintDiff::RectOrTextOnly if can_split_rect_or_text(old) => {
-            let inner = (
+            let own = (
                 visual_offset_for(old, offsets.0),
                 visual_offset_for(new, offsets.1),
             );
+            let inner = (old.inside(own.0), new.inside(own.1));
             let old_rect = visual_rect_for(old, offsets.0);
             let new_rect = visual_rect_for(new, offsets.1);
             if old.visible && old_rect != new_rect && !skip_own_surface {
@@ -9405,19 +9296,20 @@ fn changed_area(
                 }
             }
             if old.visible && (old.text != new.text || inner.0 != inner.1) {
-                if old.text.len() == new.text.len() && inner.0 == inner.1 {
+                let (was, now) = ((inner.0.0, inner.0.1), (inner.1.0, inner.1.1));
+                if old.text.len() == new.text.len() && was == now {
                     for (o, n) in old.text.iter().zip(&new.text) {
                         if o != n {
-                            add_clipped(area, clip, text_run_ink(o, inner.0));
-                            add_clipped(area, clip, text_run_ink(n, inner.1));
+                            add_clipped(area, clip, text_run_ink(o, was));
+                            add_clipped(area, clip, text_run_ink(n, now));
                         }
                     }
                 } else {
                     for o in &old.text {
-                        add_clipped(area, clip, text_run_ink(o, inner.0));
+                        add_clipped(area, clip, text_run_ink(o, was));
                     }
                     for n in &new.text {
-                        add_clipped(area, clip, text_run_ink(n, inner.1));
+                        add_clipped(area, clip, text_run_ink(n, now));
                     }
                 }
             }
@@ -9443,7 +9335,7 @@ fn changed_area(
 #[cfg(test)]
 fn node_area(
     layout_box: &LayoutBox,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     nodes: &[crate::dom::NodeId],
     area: &mut Region,
 ) -> bool {
@@ -9461,7 +9353,7 @@ fn node_area(
 
 fn node_area_clipped(
     layout_box: &LayoutBox,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     nodes: &HashSet<crate::dom::NodeId>,
     clip: Rect,
     area: &mut Region,
@@ -9517,7 +9409,7 @@ fn node_area_clipped(
                 .any(|child| has_node(child, nodes)));
     }
     let offset = visual_offset_for(layout_box, ancestor_offset);
-    let child_clip = if layout_box.overflow.clips() || layout_box.is_document() {
+    let child_clip = if bounds_children(layout_box) {
         let Some(next) = intersect_clip(
             Some(clip),
             translate_rect(overflow_clip_rect(layout_box), offset),
@@ -9528,10 +9420,11 @@ fn node_area_clipped(
     } else {
         clip
     };
+    let inside = layout_box.inside(offset);
     layout_box
         .children
         .iter()
-        .all(|child| node_area_clipped(child, offset, nodes, child_clip, area))
+        .all(|child| node_area_clipped(child, inside, nodes, child_clip, area))
 }
 
 fn has_node(layout_box: &LayoutBox, nodes: &HashSet<crate::dom::NodeId>) -> bool {
@@ -9544,9 +9437,120 @@ fn has_node(layout_box: &LayoutBox, nodes: &HashSet<crate::dom::NodeId>) -> bool
 
 // everything a box and its subtree can paint where it lands, none when a transform turns it
 // away
-fn ink(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Option<Rect> {
+fn ink(layout_box: &LayoutBox, ancestor_offset: Around) -> Option<Rect> {
     let (bounds, finite) = placed_extent(layout_box, ancestor_offset);
     finite.then_some(bounds)
+}
+
+// whether nothing in a box shows outside of it. one that is placed against something around it can
+fn bounds_children(layout_box: &LayoutBox) -> bool {
+    layout_box.is_document() || layout_box.overflow.clips() && !layout_box.holds_escaping()
+}
+
+// adds an area to few others, which are cheaper to paint than the one around them all: one
+// that lies in another goes, and past the most the two that are nearest become one
+fn gather(areas: &mut Vec<Rect>, first: usize, area: Rect) {
+    const MOST: usize = 12;
+    if (areas[first..].iter()).any(|known| contains_rect(*known, area)) {
+        return;
+    }
+    areas.push(area);
+    if areas.len() <= first + MOST {
+        return;
+    }
+    let size = |rect: Rect| rect.width * rect.height;
+    let mut nearest = (f32::INFINITY, first, first + 1);
+    for one in first..areas.len() {
+        for other in one + 1..areas.len() {
+            let (a, b) = (areas[one], areas[other]);
+            let waste = size(union_rect(a, b)) - size(a) - size(b);
+            if waste < nearest.0 {
+                nearest = (waste, one, other);
+            }
+        }
+    }
+    let other = areas.swap_remove(nearest.2);
+    areas[nearest.1] = union_rect(areas[nearest.1], other);
+}
+
+fn is_replaced(layout_box: &LayoutBox) -> bool {
+    matches!(
+        layout_box.tag.as_str(),
+        "img" | "canvas" | "video" | "frame" | "iframe" | "embed" | "object"
+    )
+}
+
+fn shows_anything(layout_box: &LayoutBox) -> bool {
+    layout_box.opacity > 0.0
+        && (crate::layout::has_own_surface(layout_box)
+            || layout_box.visible && is_replaced(layout_box)
+            || (layout_box.children.iter()).any(|child| shows_anything(child)))
+}
+
+// where a subtree draws anything within a clip, which for a box that only holds others is less
+// than where it reaches. false when a transform turns it away
+fn draws_in(layout_box: &LayoutBox, around: Around, clip: Rect, found: &mut Vec<Rect>) -> bool {
+    fn look(
+        layout_box: &LayoutBox,
+        around: Around,
+        mut clip: Rect,
+        (found, first): (&mut Vec<Rect>, usize),
+    ) -> bool {
+        if layout_box.opacity <= 0.0 {
+            return true;
+        }
+        let Some(reach) = ink(layout_box, around) else {
+            return !shows_anything(layout_box);
+        };
+        let seen = intersect_clip(Some(clip), reach);
+        // a positioned box in it can reach out of what clips the rest
+        if seen.is_none() && !layout_box.has_stacking_descendant {
+            return true;
+        }
+        let offset = visual_offset_for(layout_box, around);
+        let holds_all = layout_box.transform.is_some() || !layout_box.filters.own().is_empty();
+        let as_one = holds_all
+            || layout_box.shows_another()
+            || user_scroll_span(layout_box) != ScrollSpan::default();
+        if as_one {
+            if let Some(seen) = seen
+                && shows_anything(layout_box)
+            {
+                gather(found, first, seen);
+            }
+            if holds_all || !layout_box.has_stacking_descendant {
+                return true;
+            }
+        } else if crate::layout::has_own_surface(layout_box)
+            || layout_box.visible && is_replaced(layout_box)
+        {
+            let mut own = own_reach(layout_box, translate_rect(layout_box.rect, offset));
+            let inside = layout_box.inside(offset);
+            for run in &layout_box.text {
+                expand_bounds(&mut own, text_run_ink(run, (inside.0, inside.1)));
+            }
+            let own = Rect {
+                x: own[0],
+                y: own[1],
+                width: own[2] - own[0],
+                height: own[3] - own[1],
+            };
+            if let Some(own) = intersect_clip(Some(clip), own) {
+                gather(found, first, own);
+            }
+        }
+        if bounds_children(layout_box) {
+            let inner = translate_rect(overflow_clip_rect(layout_box), offset);
+            let Some(inner) = intersect_clip(Some(clip), inner) else {
+                return true;
+            };
+            clip = inner;
+        }
+        let inside = layout_box.inside(offset);
+        (layout_box.children.iter()).all(|child| look(child, inside, clip, (found, first)))
+    }
+    let first = found.len();
+    look(layout_box, around, clip, (found, first))
 }
 
 // paints area again over the frame before, which already shows the rest; a clip rounds its
@@ -9863,60 +9867,56 @@ pub(crate) fn scroll_repaint(
             path.pop();
         }
     }
-    // a positioned box may stay put or escape the scroller's clip; unless it moved with the
-    // content and stays inside the clip, it paints again where it was, where it is, and where
-    // the moving pixels carried its old copy. so does a box that shows something else once it
-    // moves: a fixed background, or what it reads from the pixels beneath it
+    // a positioned box may stay put or go another way. what it draws paints again where it was,
+    // where it is, and where the moving pixels carried its old copy, and so does a box that shows
+    // something else once it moves
     fn settle(
         (old, new): (&LayoutBox, &LayoutBox),
-        offsets: ((f32, f32), (f32, f32)),
+        offsets: (Around, Around),
         (clip, viewport, delta): (Rect, Rect, (f32, f32)),
         repairs: &mut Vec<Rect>,
     ) -> bool {
-        let shows_another = !new.filters.backdrop().is_empty()
-            || new.mix_blend_mode != BlendMode::Normal
-            || has_fixed(new);
-        if shows_another
-            || matches!(
-                new.position,
-                Position::Sticky | Position::Absolute | Position::Fixed
-            )
+        if std::ptr::eq(old, new)
+            && !new.stands_in_viewport()
+            && !new.holds_standing()
+            && !new.shows_another_moved()
         {
-            let (Some(was), Some(now)) = (ink(old, offsets.0), ink(new, offsets.1)) else {
+            return true;
+        }
+        let positioned = matches!(
+            new.position,
+            Position::Sticky | Position::Absolute | Position::Fixed
+        );
+        let (was, now) = (
+            visual_rect_for(old, offsets.0),
+            visual_rect_for(new, offsets.1),
+        );
+        let near = |a: f32, b: f32| (a - b).abs() < 1.0e-2;
+        let goes_along = near(now.x, was.x - delta.0) && near(now.y, was.y - delta.1);
+        let stays = new.shows_another() || positioned && !goes_along;
+        if stays {
+            let (mut was, mut now) = (Vec::new(), Vec::new());
+            if !draws_in(old, offsets.0, viewport, &mut was)
+                || !draws_in(new, offsets.1, viewport, &mut now)
+            {
                 return false;
-            };
-            let carried = translate_rect(was, (-delta.0, -delta.1));
-            let near = |a: f32, b: f32| (a - b).abs() < 1.0e-3;
-            let kept = !shows_another
-                && near(now.x, carried.x)
-                && near(now.y, carried.y)
-                && near(now.width, carried.width)
-                && near(now.height, carried.height)
-                && contains_rect(clip, was)
-                && contains_rect(clip, now);
-            if !kept {
-                repairs.extend(
-                    [was, now]
-                        .map(|rect| intersect_clip(Some(viewport), rect))
-                        .into_iter()
-                        .flatten(),
-                );
-                repairs.extend(intersect_clip(Some(clip), carried));
-                return true;
             }
+            let carried = |rect: &Rect| translate_rect(*rect, (-delta.0, -delta.1));
+            repairs.extend(
+                was.iter()
+                    .filter_map(|rect| intersect_clip(Some(clip), carried(rect))),
+            );
+            repairs.extend(was.into_iter().chain(now));
+            return true;
         }
         let inner = (
-            visual_offset_for(old, offsets.0),
-            visual_offset_for(new, offsets.1),
+            old.inside(visual_offset_for(old, offsets.0)),
+            new.inside(visual_offset_for(new, offsets.1)),
         );
         old.children
             .iter()
             .zip(&new.children)
             .all(|(old, new)| settle((old, new), inner, (clip, viewport, delta), repairs))
-    }
-    fn has_fixed(layout_box: &LayoutBox) -> bool {
-        (layout_box.backgrounds.iter())
-            .any(|layer| layer.attachment == crate::css::Attachment::Fixed)
     }
     if !canvas.planes().is_empty() {
         return None;
@@ -9926,13 +9926,13 @@ pub(crate) fn scroll_repaint(
     let [path] = found.as_slice() else {
         return None;
     };
-    let mut chain = vec![(&after.root, (0.0, 0.0))];
+    let mut chain = vec![(&after.root, Around::NOTHING)];
     let mut old = &before.root;
     for &index in path {
         let (parent, ancestor_offset) = *chain.last()?;
         chain.push((
             &parent.children[index],
-            visual_offset_for(parent, ancestor_offset),
+            parent.inside(visual_offset_for(parent, ancestor_offset)),
         ));
         old = &old.children[index];
     }
@@ -9957,7 +9957,10 @@ pub(crate) fn scroll_repaint(
     let mut clip = viewport;
     let _extents = memoize_extents();
     for &(layout_box, ancestor_offset) in &chain {
+        // what is beneath a see-through scroller stays where it is
         if layout_box.transform.is_some()
+            || layout_box.opacity < 1.0
+            || layout_box.mix_blend_mode != BlendMode::Normal
             || !layout_box.filters.own().is_empty()
             || !layout_box.masks.is_empty()
             || layout_box.clip_path.is_some()
@@ -10013,7 +10016,7 @@ pub(crate) fn scroll_repaint(
     // the page's own backdrop moves with the page
     if !flat
         && canvas_background(&after.root).is_some_and(|root| {
-            !root.backgrounds.is_empty() && (!scroller.is_document() || has_fixed(root))
+            !root.backgrounds.is_empty() && (!scroller.is_document() || root.shows_another())
         })
     {
         return None;
@@ -10056,18 +10059,21 @@ pub(crate) fn scroll_repaint(
         let &[(parent, ancestor_offset), (next, _)] = pair else {
             continue;
         };
-        let offset = visual_offset_for(parent, ancestor_offset);
+        let inside = parent.inside(visual_offset_for(parent, ancestor_offset));
         for child in parent
             .children
             .iter()
             .filter(|child| !std::ptr::eq(&***child, next))
         {
-            stationary.push(ink(child, offset)?);
+            if !draws_in(child, inside, clip, &mut stationary) {
+                return None;
+            }
         }
     }
+    let own = visual_offset_for(scroller, scroller_offset);
     let inner = (
-        visual_offset_for(old, scroller_offset),
-        visual_offset_for(scroller, scroller_offset),
+        old.inside(visual_offset_for(old, scroller_offset)),
+        scroller.inside(own),
     );
     if !old
         .children
@@ -10082,7 +10088,7 @@ pub(crate) fn scroll_repaint(
         .into_iter()
         .flatten()
     {
-        let track = translate_rect(track, inner.1);
+        let track = translate_rect(track, own);
         repairs.push(track);
         stationary.push(track);
     }
@@ -10224,7 +10230,7 @@ fn with_readers(areas: Vec<Rect>, document: &LayoutDocument) -> Vec<Rect> {
         height: document.viewport.height,
     };
     let mut found = Vec::new();
-    if !readers(&document.root, (0.0, 0.0), viewport, &mut found) {
+    if !readers(&document.root, Around::NOTHING, viewport, &mut found) {
         return vec![viewport];
     }
     let mut last = Vec::<Rect>::new();
@@ -10363,7 +10369,7 @@ impl ClipList {
     }
 }
 
-fn narrow_clips(layout_box: &LayoutBox, ancestor_offset: (f32, f32), clips: &[Rect]) -> ClipList {
+fn narrow_clips(layout_box: &LayoutBox, ancestor_offset: Around, clips: &[Rect]) -> ClipList {
     let mut out = ClipList::default();
     let Some(box_ink) = ink(layout_box, ancestor_offset) else {
         for &clip in clips {
@@ -10487,7 +10493,7 @@ fn find_occluder_walk(
     layout_box: &LayoutBox,
     clip: Rect,
     clip_bounds: DeviceBounds,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     is_context: bool,
     stack: &mut Vec<*const LayoutBox>,
     masks: &mut Vec<Shape>,
@@ -10521,6 +10527,7 @@ fn find_occluder_walk(
     stack.push(ptr);
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
+    let inside = layout_box.inside(offset);
     if layout_box.visible
         && !layout_box.background_clip_text
         && !layout_box.is_document()
@@ -10579,7 +10586,7 @@ fn find_occluder_walk(
                     child,
                     child_clip,
                     clip_bounds,
-                    offset,
+                    inside,
                     false,
                     stack,
                     masks,
@@ -10663,7 +10670,7 @@ fn find_occluder(
         root,
         clip,
         clip_bounds,
-        (0.0, 0.0),
+        Around::NOTHING,
         true,
         &mut stack,
         &mut masks,
@@ -10678,7 +10685,7 @@ fn find_occluders_multi_walk(
     layout_box: &LayoutBox,
     active: &[(usize, Rect)],
     clip_bounds: &[Option<DeviceBounds>],
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     is_context: bool,
     stack: &mut Vec<*const LayoutBox>,
     masks: &mut Vec<Shape>,
@@ -10723,6 +10730,7 @@ fn find_occluders_multi_walk(
     stack.push(ptr);
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
+    let inside = layout_box.inside(offset);
     if layout_box.visible
         && !layout_box.background_clip_text
         && !layout_box.is_document()
@@ -10794,7 +10802,7 @@ fn find_occluders_multi_walk(
                     child,
                     content_here,
                     clip_bounds,
-                    offset,
+                    inside,
                     false,
                     stack,
                     masks,
@@ -10894,7 +10902,7 @@ fn find_occluders_multi(
         root,
         &active[..len],
         clip_bounds,
-        (0.0, 0.0),
+        Around::NOTHING,
         true,
         &mut stack,
         &mut masks,
@@ -10966,7 +10974,7 @@ fn paint_document_unoccluded(
         images,
         &document.prose_selections,
         clip,
-        (0.0, 0.0),
+        Around::NOTHING,
     );
 }
 
@@ -10987,7 +10995,7 @@ fn paint_document_from_occluder(
         images,
         &document.prose_selections,
         Some(clip),
-        (0.0, 0.0),
+        Around::NOTHING,
         &mut skip,
     );
     debug_assert!(skip.is_none());
@@ -11010,7 +11018,7 @@ fn paint_document_from_occluder_multi(
         images,
         &document.prose_selections,
         clips,
-        (0.0, 0.0),
+        Around::NOTHING,
         &mut skip,
     );
     debug_assert!(skip.is_none());
@@ -11165,7 +11173,7 @@ fn paint_document_multi(
                     images,
                     &document.prose_selections,
                     normal_clips.as_slice(),
-                    (0.0, 0.0),
+                    Around::NOTHING,
                     &mut None,
                 );
             }
@@ -11202,7 +11210,7 @@ fn paint_document_multi(
         images,
         &document.prose_selections,
         clips,
-        (0.0, 0.0),
+        Around::NOTHING,
         &mut None,
     );
 }
@@ -11213,7 +11221,7 @@ fn paint_context_multi(
     images: &[ImageLayer],
     prose_selections: &[ProseSpan],
     clips: &[Rect],
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     skip: &mut Option<OcclusionSkip<'_>>,
 ) {
     if let Some(guard) = *skip {
@@ -11273,6 +11281,7 @@ fn paint_context_multi(
     }
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
+    let inside = layout_box.inside(offset);
     if skip.is_none() {
         paint_box_surface_multi(
             canvas,
@@ -11315,7 +11324,7 @@ fn paint_context_multi(
         if skip.is_none() {
             let box_selections = prose_selections_for_box(layout_box, prose_selections);
             for &clip in content_clips.as_slice() {
-                paint_inline_fragments(canvas, layout_box, images, Some(clip), offset);
+                paint_inline_fragments(canvas, layout_box, images, Some(clip), inside);
                 paint_box_text(canvas, layout_box, Some(clip), offset, &box_selections);
             }
         }
@@ -11325,7 +11334,7 @@ fn paint_context_multi(
             images,
             prose_selections,
             content_clips.as_slice(),
-            offset,
+            inside,
             skip,
         );
     }
@@ -11449,7 +11458,7 @@ fn paint_non_context_children_multi(
     images: &[ImageLayer],
     prose_selections: &[ProseSpan],
     clips: &[Rect],
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     skip: &mut Option<OcclusionSkip<'_>>,
 ) {
     for_each_paint_order(&layout_box.children, |index| {
@@ -11475,7 +11484,7 @@ fn paint_non_context_subtree_multi(
     images: &[ImageLayer],
     prose_selections: &[ProseSpan],
     clips: &[Rect],
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     skip: &mut Option<OcclusionSkip<'_>>,
 ) {
     if let Some(guard) = *skip {
@@ -11505,6 +11514,7 @@ fn paint_non_context_subtree_multi(
     }
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
+    let inside = layout_box.inside(offset);
     let pushed_clip = if skip.is_none()
         && let Some(region) = &layout_box.clip_path
     {
@@ -11546,7 +11556,7 @@ fn paint_non_context_subtree_multi(
         if skip.is_none() {
             let box_selections = prose_selections_for_box(layout_box, prose_selections);
             for &clip in content_clips.as_slice() {
-                paint_inline_fragments(canvas, layout_box, images, Some(clip), offset);
+                paint_inline_fragments(canvas, layout_box, images, Some(clip), inside);
                 paint_box_text(canvas, layout_box, Some(clip), offset, &box_selections);
             }
         }
@@ -11556,7 +11566,7 @@ fn paint_non_context_subtree_multi(
             images,
             prose_selections,
             content_clips.as_slice(),
-            offset,
+            inside,
             skip,
         );
     }
@@ -11662,7 +11672,7 @@ fn paint_box(
     images: &[ImageLayer],
     prose_selections: &[ProseSpan],
     clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
 ) {
     paint_context(
         canvas,
@@ -11681,7 +11691,7 @@ fn paint_context(
     images: &[ImageLayer],
     prose_selections: &[ProseSpan],
     clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     skip: &mut Option<OcclusionSkip<'_>>,
 ) {
     if let Some(guard) = *skip {
@@ -11878,7 +11888,13 @@ fn paint_context(
             }
             return;
         };
-        let mut layer = canvas.layer(whole);
+        // a backdrop filter in it reads around what is shown
+        let shown = if has_backdrop_descendant(layout_box) {
+            whole
+        } else {
+            bounds
+        };
+        let mut layer = canvas.layer_shown_in(whole, shown);
         if let Some(backdrop) = backdrop_for_layer {
             if let Some(shown) = DeviceBounds::of(&layer, rect, None) {
                 layer.composite(backdrop, shown, 1.0);
@@ -11932,7 +11948,7 @@ fn paint_3d_context(
     images: &[ImageLayer],
     prose_selections: &[ProseSpan],
     clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
 ) {
     let planes = collect_3d_planes(layout_box, ancestor_offset);
     for plane in planes {
@@ -12030,13 +12046,14 @@ fn paint_3d_own_surface(
     images: &[ImageLayer],
     prose_selections: &[ProseSpan],
     clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     opacity: f32,
 ) {
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
+    let inside = layout_box.inside(offset);
     let content_clip = paint_box_surface(canvas, layout_box, images, clip, offset, rect, opacity);
-    paint_inline_fragments(canvas, layout_box, images, content_clip, offset);
+    paint_inline_fragments(canvas, layout_box, images, content_clip, inside);
     paint_box_text(
         canvas,
         layout_box,
@@ -12048,7 +12065,7 @@ fn paint_3d_own_surface(
 }
 
 // a subtree whose ink lies outside the clip paints nothing a repaint keeps
-fn misses(layout_box: &LayoutBox, ancestor_offset: (f32, f32), clip: Option<Rect>) -> bool {
+fn misses(layout_box: &LayoutBox, ancestor_offset: Around, clip: Option<Rect>) -> bool {
     clip.zip(ink(layout_box, ancestor_offset))
         .is_some_and(|(clip, ink)| intersect_clip(Some(clip), ink).is_none())
 }
@@ -12290,7 +12307,7 @@ struct ContextPaint<'a> {
     images: &'a [ImageLayer],
     prose_selections: &'a [ProseSpan],
     clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     // the opacity this box's own surface paints with; a group layer applies it later
     opacity: f32,
     // true when the enclosing group layer applies layout_box.masks after compositing children
@@ -12313,6 +12330,7 @@ fn paint_context_contents(
     } = paint;
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
+    let inside = layout_box.inside(offset);
     let skipping_own = skip.is_some();
     let apply_inline_mask = !skip_mask && !layout_box.masks.is_empty();
     let content_clip = if skipping_own {
@@ -12350,7 +12368,7 @@ fn paint_context_contents(
         paint_context_entry(canvas, entry, images, prose_selections, skip);
     }
     if skip.is_none() {
-        paint_inline_fragments(canvas, layout_box, images, content_clip, offset);
+        paint_inline_fragments(canvas, layout_box, images, content_clip, inside);
         paint_box_text(
             canvas,
             layout_box,
@@ -12365,7 +12383,7 @@ fn paint_context_contents(
         images,
         prose_selections,
         content_clip,
-        offset,
+        inside,
         skip,
     );
     for entry in contexts.iter().filter(|entry| entry.z_index >= 0) {
@@ -12454,7 +12472,7 @@ fn order_for_paint(parent: &LayoutBox, entries: &mut [StackingContextEntry<'_>])
         let covered = opaque(node)
             || (node.text.is_empty()
                 && matches!(node.children.as_slice(), [child] if opaque(child)
-            && !child.paints_positioned() && contains_rect(visual_rect_for(child,visual_offset_for(node,entry.ancestor_offset)),rect)));
+            && !child.paints_positioned() && contains_rect(visual_rect_for(child, node.inside(visual_offset_for(node, entry.ancestor_offset))), rect)));
         entry.grayscale_text = !covered;
         surface = (covered || !node.text.is_empty()).then_some((rect, entry.grayscale_text));
     }
@@ -12465,7 +12483,7 @@ fn scrolls_in_own_layer(canvas: &Canvas, layout_box: &LayoutBox) -> bool {
         && !layout_box.is_document()
         && layout_box.background.alpha < 255
         && user_scroll_span(layout_box) != ScrollSpan::default()
-        && !text_has_backing(layout_box, None, (0.0, 0.0), canvas.scale)
+        && !text_has_backing(layout_box, None, Around::NOTHING, canvas.scale)
 }
 
 fn separate_surface(layout_box: &LayoutBox) -> bool {
@@ -12483,7 +12501,7 @@ fn has_rounded_corners(layout_box: &LayoutBox) -> bool {
 fn text_has_backing(
     layout_box: &LayoutBox,
     backing: Option<Rect>,
-    parent: (f32, f32),
+    parent: Around,
     scale: f32,
 ) -> bool {
     if crate::stack::is_low() {
@@ -12499,6 +12517,7 @@ fn text_has_backing(
     } else {
         backing
     };
+    let inside = layout_box.inside(offset);
     if layout_box.visible
         && layout_box.text.iter().any(|run| {
             if run.color.alpha == 0 || run.text.trim().is_empty() {
@@ -12507,8 +12526,8 @@ fn text_has_backing(
             let Some(rect) = backing else {
                 return true;
             };
-            let left = run.x + offset.0;
-            let top = run.y + offset.1;
+            let left = run.x + inside.0;
+            let top = run.y + inside.1;
             (rect.x * scale).round() > (left * scale).floor()
                 || ((rect.x + rect.width) * scale).round() < ((left + run.width) * scale).ceil()
                 || (rect.y * scale).round() > (top * scale).floor()
@@ -12520,7 +12539,7 @@ fn text_has_backing(
     layout_box
         .children
         .iter()
-        .all(|child| separate_surface(child) || text_has_backing(child, backing, offset, scale))
+        .all(|child| separate_surface(child) || text_has_backing(child, backing, inside, scale))
 }
 
 fn floats_in_own_layer(canvas: &Canvas, layout_box: &LayoutBox) -> bool {
@@ -12542,7 +12561,7 @@ fn floats_in_own_layer(canvas: &Canvas, layout_box: &LayoutBox) -> bool {
     if layout_box.background.alpha == 255 && has_rounded_corners(layout_box) {
         return canvas.scale >= 1.5 || layout_box.top_layer;
     }
-    !text_has_backing(layout_box, None, (0.0, 0.0), canvas.scale)
+    !text_has_backing(layout_box, None, Around::NOTHING, canvas.scale)
 }
 
 fn paint_context_entry(
@@ -12604,7 +12623,7 @@ fn paint_non_context_children(
     images: &[ImageLayer],
     prose_selections: &[ProseSpan],
     clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     skip: &mut Option<OcclusionSkip<'_>>,
 ) {
     for_each_paint_order(&layout_box.children, |index| {
@@ -12630,7 +12649,7 @@ fn paint_non_context_subtree(
     images: &[ImageLayer],
     prose_selections: &[ProseSpan],
     clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     skip: &mut Option<OcclusionSkip<'_>>,
 ) {
     if let Some(guard) = *skip {
@@ -12646,6 +12665,7 @@ fn paint_non_context_subtree(
     }
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
+    let inside = layout_box.inside(offset);
     let pushed_clip = if skip.is_none()
         && let Some(region) = &layout_box.clip_path
     {
@@ -12685,7 +12705,7 @@ fn paint_non_context_subtree(
     canvas.opaque &=
         !scrolls_in_own_layer(canvas, layout_box) && !floats_in_own_layer(canvas, layout_box);
     if skip.is_none() {
-        paint_inline_fragments(canvas, layout_box, images, content_clip, offset);
+        paint_inline_fragments(canvas, layout_box, images, content_clip, inside);
         paint_box_text(
             canvas,
             layout_box,
@@ -12700,7 +12720,7 @@ fn paint_non_context_subtree(
         images,
         prose_selections,
         content_clip,
-        offset,
+        inside,
         skip,
     );
     canvas.opaque = opaque;
@@ -13002,7 +13022,7 @@ pub(crate) fn paint_isolated_box(
     layout_box: &LayoutBox,
     images: &[ImageLayer],
     scale: f32,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
 ) -> crate::dom::ViewTransitionSnapshot {
     let _environment = crate::css::use_layout_environment(document.environment);
     let rect = visual_rect_for(layout_box, ancestor_offset);
@@ -14520,13 +14540,13 @@ fn paint_inline_fragments(
     layout_box: &LayoutBox,
     images: &[ImageLayer],
     clip: Option<Rect>,
-    offset: (f32, f32),
+    inside: Around,
 ) {
     for fragment in layout_box.children.iter().filter(|child| child.inline) {
-        if misses(fragment, offset, clip) {
+        if misses(fragment, inside, clip) {
             continue;
         }
-        let rect = visual_rect_for(fragment, offset);
+        let rect = visual_rect_for(fragment, inside);
         let frag_runs = fragment.background_clip_text.then(|| {
             // an inline fragment stores its glyphs in its parent block's text runs
             layout_box
@@ -14549,7 +14569,7 @@ fn paint_inline_fragments(
             frag_runs.as_deref(),
             images,
             clip,
-            offset,
+            (inside.0, inside.1),
             rect,
             fragment.opacity,
         );
@@ -14608,6 +14628,8 @@ fn paint_box_text(
         }
         _ => clip,
     };
+    let Around(left, top) = layout_box.inside(offset);
+    let offset = (left, top);
     let highlights =
         paint_highlight_backgrounds(canvas, layout_box, prose_selections, clip, offset);
     let mut selected = paint_prose_selection(canvas, layout_box, prose_selections, clip, offset);
@@ -14982,7 +15004,7 @@ fn paint_control_caret(
         return;
     };
     // past text that fills the field, the caret stands on its edge
-    let edge = layout_box.rect.right() - right;
+    let edge = layout_box.rect.right() - right + layout_box.scroll_offset.0;
     let x = x.min(edge - 1.0);
     fill_rect_optional(
         canvas,
@@ -15852,8 +15874,22 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
         && (step.1 - 1.0).abs() < 1e-4
         && origin.0.fract() == 0.0
         && origin.1.fract() == 0.0;
+    let shape = rounded.then_some(&area_device);
+    // a picture shrunk to half or less is drawn from the smallest mip level still as large as
+    // the draw, bilinear from there, as chromium's image decode cache uploads it
+    let level = step.0.min(step.1).log2().floor();
+    let (image, ratio) = if !aligned && !nearest && video.is_none() && level >= 1.0 {
+        let mip = image.level(level as usize);
+        let ratio = (
+            mip.width as f32 / image.width as f32,
+            mip.height as f32 / image.height as f32,
+        );
+        (mip, ratio)
+    } else {
+        (image, (1.0, 1.0))
+    };
     // the taps along each axis are worked out once, so a frame costs its blends alone
-    let taps = |pixel: u32, origin: f32, step: f32, size: u32, repeat: bool| {
+    let taps = |pixel: u32, origin: f32, (step, ratio): (f32, f32), size: u32, repeat: bool| {
         if aligned {
             wrap_or_none(pixel as f32 - origin, size, repeat).map(|at| Tap {
                 near: at,
@@ -15861,42 +15897,11 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
                 fraction: 0.0,
             })
         } else {
-            let tap = Tap::at((pixel as f32 + 0.5 - origin) * step - 0.5, size, repeat);
+            let at = (pixel as f32 + 0.5 - origin) * step * ratio - 0.5;
+            let tap = Tap::at(at, size, repeat);
             Some(if nearest { tap.nearest() } else { tap })
         }
     };
-    let shape = rounded.then_some(&area_device);
-    // a picture shrunk to half or less is drawn from the smallest mip level still as large as
-    // the draw, bilinear from there, as chromium's image decode cache uploads it
-    let level = step.0.min(step.1).log2().floor();
-    if !aligned && !nearest && video.is_none() && level >= 1.0 {
-        let mip = image.level(level as usize);
-        let ratio = (
-            mip.width as f32 / image.width as f32,
-            mip.height as f32 / image.height as f32,
-        );
-        let columns = (left..right)
-            .map(|pixel_x| {
-                Tap::at(
-                    (pixel_x as f32 + 0.5 - origin.0) * step.0 * ratio.0 - 0.5,
-                    mip.width,
-                    repeat.0,
-                )
-            })
-            .collect::<Vec<_>>();
-        for pixel_y in top..bottom {
-            let row = Tap::at(
-                (pixel_y as f32 + 0.5 - origin.1) * step.1 * ratio.1 - 0.5,
-                mip.height,
-                repeat.1,
-            );
-            for (pixel_x, column) in (left..right).zip(&columns) {
-                let color = blend_taps(mip, *column, row);
-                put_image_pixel(canvas, (pixel_x, pixel_y), color, plain, opacity, shape);
-            }
-        }
-        return;
-    }
     if aligned && plain && !repeat.0 && !repeat.1 {
         let ox = origin.0 as i64;
         let oy = origin.1 as i64;
@@ -15926,7 +15931,7 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
         return;
     }
     let columns = (left..right)
-        .map(|pixel_x| taps(pixel_x, origin.0, step.0, image.width, repeat.0))
+        .map(|pixel_x| taps(pixel_x, origin.0, (step.0, ratio.0), image.width, repeat.0))
         .collect::<Vec<_>>();
     // the pixels of a row that nothing covers in part are blended a row at a time
     let solid = (opacity >= 1.0)
@@ -15939,7 +15944,8 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
         .flatten();
     let mut across = [TexelRow::default(), TexelRow::default()];
     for pixel_y in top..bottom {
-        let Some(row) = taps(pixel_y, origin.1, step.1, image.height, repeat.1) else {
+        let along = (step.1, ratio.1);
+        let Some(row) = taps(pixel_y, origin.1, along, image.height, repeat.1) else {
             continue;
         };
         let mut whole = left..left;
@@ -16778,7 +16784,7 @@ fn paint_text_shadow(
         scale: canvas.scale,
         background: Color::transparent(),
         opaque: false,
-        pixels: take_layer_buffer(width as usize * height as usize * 4),
+        pixels: clear_layer_buffer(width as usize * height as usize * 4),
         shift: layer_shift,
         page_scrollbars: canvas.page_scrollbars,
         nudge: canvas.nudge,
@@ -16894,11 +16900,11 @@ fn box_blur_passes(layer: &mut Canvas, radius: usize, passes: usize) {
     if all_white || all_black {
         // monochrome white (r=g=b=a) and black (r=g=b=0) blur identically across one channel
         let area = width * height;
-        let mut mono = take_layer_buffer(area);
+        let mut mono = clear_layer_buffer(area);
         for (dst, src) in mono.iter_mut().zip(pixels.iter()) {
             *dst = src[3];
         }
-        let mut temp = take_layer_buffer(area);
+        let mut temp = clear_layer_buffer(area);
         let mut col_sums = vec![0_u32; width];
         for _ in 0..passes {
             let mut active_min = width;
@@ -16984,7 +16990,7 @@ fn box_blur_passes(layer: &mut Canvas, radius: usize, passes: usize) {
         return;
     }
     let len = layer.pixels.len();
-    let mut buffer = take_layer_buffer(len);
+    let mut buffer = clear_layer_buffer(len);
     let mut col_sums = vec![[0_u32; 4]; width];
     for _ in 0..passes {
         let mut active_min = width;
@@ -19682,7 +19688,7 @@ mod tests {
         assert!(canvas.rgba_pixels() == whole.rgba_pixels());
         let b = document.find_element_by_id("b").expect("canvas");
         let mut unmoved = Region::default();
-        assert!(node_area(&layout.root, (0.0, 0.0), &[b], &mut unmoved));
+        assert!(node_area(&layout.root, Around::NOTHING, &[b], &mut unmoved));
         let apart = |a: &Rect, b: &Rect| {
             a.x + a.width <= b.x
                 || b.x + b.width <= a.x
@@ -19725,7 +19731,7 @@ mod tests {
         }
         let row = find(&layout.root, row_node).expect("row box");
         let knob = &row.children[0];
-        let placed = ink(knob, (0.0, 0.0)).expect("a rotated box has ink");
+        let placed = ink(knob, Around::NOTHING).expect("a rotated box has ink");
         // the diagonal of a 20px square, centered where the square was
         let diagonal = 20.0 * std::f32::consts::SQRT_2;
         assert!((placed.width - diagonal).abs() < 0.5, "{placed:?}");
@@ -19734,7 +19740,7 @@ mod tests {
             "{placed:?}"
         );
         assert!(
-            ink(row, (0.0, 0.0)).is_some(),
+            ink(row, Around::NOTHING).is_some(),
             "the box around it has ink too"
         );
     }
@@ -20387,6 +20393,7 @@ mod tests {
             fonts: None,
             followed_scrollers: Vec::new(),
             scroll_paths: Default::default(),
+            unscrollable: Default::default(),
             marker_sources: Vec::new(),
             topmost_modal: None,
         };
@@ -20731,7 +20738,7 @@ mod tests {
                 },
             );
             let root = &layout.root;
-            let mut entries = stacking_context_entries(root, None, (0.0, 0.0));
+            let mut entries = stacking_context_entries(root, None, Around::NOTHING);
             order_for_paint(root, &mut entries);
             let main = entries.iter().find(|e| e.layout.tag == "main").unwrap();
             assert_eq!(main.grayscale_text, layered, "{style} {height}");
@@ -21676,6 +21683,7 @@ mod tests {
             fonts: None,
             followed_scrollers: Vec::new(),
             scroll_paths: Default::default(),
+            unscrollable: Default::default(),
             marker_sources: Vec::new(),
             topmost_modal: None,
         };
@@ -21890,6 +21898,7 @@ mod tests {
             fonts: None,
             followed_scrollers: Vec::new(),
             scroll_paths: Default::default(),
+            unscrollable: Default::default(),
             marker_sources: Vec::new(),
             topmost_modal: None,
         };
@@ -21913,18 +21922,24 @@ mod tests {
     #[test]
     fn layer_pool_caps_total_bytes_and_clears_on_forget() {
         forget_layers();
-        recycle_layer(Vec::with_capacity(16 * 1024 * 1024));
-        recycle_layer(Vec::with_capacity(16 * 1024 * 1024));
-        recycle_layer(Vec::with_capacity(16 * 1024 * 1024));
+        recycle_layer(Vec::with_capacity(1024));
+        recycle_layer(Vec::with_capacity(MAX_POOLED_LAYER_BYTES));
+        recycle_layer(Vec::with_capacity(MAX_POOLED_LAYER_BYTES));
+        recycle_layer(Vec::with_capacity(MAX_POOLED_LAYER_BYTES + 1));
         LAYER_BUFFERS.with(|pool| {
             let pool = pool.borrow();
             let total: usize = pool.iter().map(Vec::capacity).sum();
             assert!(total <= MAX_POOLED_LAYER_TOTAL_BYTES);
             assert_eq!(pool.len(), 2);
         });
-        let small = take_layer_buffer(4096);
-        assert_eq!(small.len(), 4096);
+        let mut small = clear_layer_buffer(4096);
+        assert_eq!(small, [0; 4096]);
+        small.fill(7);
         recycle_layer(small);
+        let part = take_layer_buffer(4096, 1024..2048);
+        assert_eq!(part.len(), 4096);
+        assert_eq!(part[1024..2048], [0; 1024]);
+        recycle_layer(part);
         forget_layers();
         LAYER_BUFFERS.with(|pool| {
             assert!(pool.borrow().is_empty());

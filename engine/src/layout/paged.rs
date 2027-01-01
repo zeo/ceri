@@ -749,6 +749,7 @@ impl Paged {
             fonts: self.full.fonts.clone(),
             followed_scrollers: Vec::new(),
             scroll_paths: BTreeMap::new(),
+            unscrollable: Default::default(),
             marker_sources: Vec::new(),
             topmost_modal: None,
             environment: self.full.environment,

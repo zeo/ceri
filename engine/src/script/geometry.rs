@@ -12,7 +12,7 @@ use crate::css::{
 };
 use crate::font::FontSet;
 use crate::layout::{
-    BoxGeometry, LayoutDocument, Rect, ResolvedEdges, Size, layout_for_scroll, resolve_edges,
+    BoxGeometry, LayoutDocument, Rect, ResolvedEdges, Size, layout_with_state, resolve_edges,
     resolve_margins, use_unit_font, used_border,
 };
 
@@ -1947,7 +1947,7 @@ fn current_declarations(
     state: &StyleState,
     node: NodeId,
     pseudo: Option<crate::css::PseudoElement>,
-) -> BTreeMap<String, String> {
+) -> Rc<BTreeMap<String, String>> {
     sheet.current_values(crate::css::StyleContext {
         document,
         node,
@@ -2219,8 +2219,7 @@ impl ScriptRuntime {
                 clock,
                 ..state.clone()
             };
-            let mut again = self.run_layout(inputs, &again);
-            again.finish_scroll();
+            let again = self.run_layout(inputs, &again);
             assert!(
                 again.box_index() == last.layout.box_index(),
                 "a write moved a box and was taken not to"
@@ -2279,8 +2278,7 @@ impl ScriptRuntime {
         };
         #[cfg(feature = "recheck")]
         {
-            let mut fresh = self.run_layout(inputs, state);
-            fresh.finish_scroll();
+            let fresh = self.run_layout(inputs, state);
             crate::layout::assert_patched(&layout, &fresh);
         }
         last.state.clock = state.clock;
@@ -2351,16 +2349,6 @@ impl ScriptRuntime {
 
     // script reads and painted frames share one previous layout and one scroll position
     pub(crate) fn anchor_scroll(
-        &self,
-        state: &mut StyleState,
-        layout: &mut LayoutDocument,
-        rebuild: impl FnOnce(&StyleState) -> LayoutDocument,
-    ) {
-        self.adjust_scroll(state, layout, rebuild);
-        layout.finish_scroll();
-    }
-
-    fn adjust_scroll(
         &self,
         state: &mut StyleState,
         layout: &mut LayoutDocument,
@@ -2445,35 +2433,40 @@ impl ScriptRuntime {
         }
         let stylesheet = crate::navigation::SheetIdentity::of(&inputs.stylesheet);
         let version = self.document.borrow().version();
-        let stale = self.measured.borrow().as_ref().is_none_or(|measured| {
+        // whether the time since left every box where it was
+        let stands = |measured: &MeasuredLayout, clock: u64| {
             // a stepping animation shows the same thing until its next step
             let held = measured
                 .holds_until
-                .is_some_and(|until| (measured.state.clock..until).contains(&state.clock));
+                .is_some_and(|until| (measured.state.clock..until).contains(&clock));
             // motion that draws no box elsewhere leaves the geometry as it is, and one that only
             // does that leaves the sizes
             let paint_only = measured.motion.as_ref().is_some_and(|motion| {
                 !motion.moves || self.sizes_only.get() && motion.scenes.is_empty()
             });
+            measured.state.clock == clock || measured.timeless || held || paint_only
+        };
+        let stale = self.measured.borrow().as_ref().is_none_or(|measured| {
             measured.sizes_dirty
                 || measured.version != version
                 || measured.stylesheet != stylesheet
                 || !measured.state.eq_for_measured(&state)
-                || (measured.state.clock != state.clock
-                    && !(measured.timeless || held || paint_only))
+                || !stands(measured, state.clock)
         });
+        // what has moved as well since is followed from where the page is scrolled to
         let scrolled = self.measured.borrow().as_ref().and_then(|measured| {
             if !stale
                 || measured.sizes_dirty
                 || measured.version != version
                 || measured.stylesheet != stylesheet
+                || measured.state.scroll_offsets == state.scroll_offsets
             {
                 return None;
             }
-            let mut then = state.clone();
-            if measured.timeless {
-                then.clock = measured.state.clock;
-            }
+            let then = StyleState {
+                clock: measured.state.clock,
+                ..state.clone()
+            };
             if !measured.state.eq_ignoring_scroll(&then) {
                 return None;
             }
@@ -2481,14 +2474,17 @@ impl ScriptRuntime {
             crate::layout::rescroll(&measured.layout, &state.scroll_offsets)
         });
         if let Some(layout) = scrolled {
-            if let Some(measured) = self.measured.borrow_mut().as_mut() {
-                measured.state.scroll_offsets = state.scroll_offsets;
+            let settled = self.measured.borrow_mut().as_mut().is_some_and(|measured| {
+                measured.state.scroll_offsets = state.scroll_offsets.clone();
                 measured.boxes = RefCell::new(BoxCache::default());
                 measured.lines = RefCell::default();
                 measured.layout = Rc::new(layout);
                 measured.placed = crate::css::next_identity();
+                stands(measured, state.clock)
+            });
+            if settled {
+                return std::cell::Ref::filter_map(self.measured.borrow(), Option::as_ref).ok();
             }
-            return std::cell::Ref::filter_map(self.measured.borrow(), Option::as_ref).ok();
         }
         if stale {
             drop(inputs);
@@ -2759,7 +2755,7 @@ impl ScriptRuntime {
 
     fn run_layout(&self, inputs: &LayoutInputs, state: &StyleState) -> LayoutDocument {
         let _fonts = crate::font::use_fonts(inputs.fonts.clone(), self.viewport.device_pixel_ratio);
-        layout_for_scroll(
+        layout_with_state(
             &self.document.borrow(),
             &inputs.stylesheet,
             Size {
@@ -4280,7 +4276,7 @@ impl ScriptRuntime {
         drop(fonts);
         for &(property, initial) in PLAIN {
             let value = cascaded(
-                std::iter::once(&own).chain(&ancestors),
+                std::iter::once(&own).chain(&ancestors).map(Rc::as_ref),
                 property,
                 false,
                 initial,
@@ -4289,14 +4285,14 @@ impl ScriptRuntime {
         }
         for &(property, initial) in INHERITED {
             let value = cascaded(
-                std::iter::once(&own).chain(&ancestors),
+                std::iter::once(&own).chain(&ancestors).map(Rc::as_ref),
                 property,
                 true,
                 initial,
             );
             values.insert(property.to_string(), value);
         }
-        for (property, value) in &own {
+        for (property, value) in own.iter() {
             values
                 .entry(property.clone())
                 .or_insert_with(|| value.clone());
@@ -4536,11 +4532,7 @@ impl ScriptRuntime {
             document.element(node)?;
             let declared =
                 |target: NodeId| current_declarations(stylesheet, document, state, target, None);
-            let own = if needs_own {
-                declared(node)
-            } else {
-                BTreeMap::new()
-            };
+            let own = needs_own.then(|| declared(node)).unwrap_or_default();
             let keyworded = own
                 .get(property)
                 .is_some_and(|value| crate::css::css_wide_keyword(value).is_some());
@@ -4644,14 +4636,14 @@ impl ScriptRuntime {
             computed_value(property, &computed)
         } else if let Some(initial) = plain_initial {
             cascaded(
-                std::iter::once(&own).chain(&ancestors),
+                std::iter::once(&own).chain(&ancestors).map(Rc::as_ref),
                 property,
                 false,
                 initial,
             )
         } else if let Some(initial) = inherited_initial {
             cascaded(
-                std::iter::once(&own).chain(&ancestors),
+                std::iter::once(&own).chain(&ancestors).map(Rc::as_ref),
                 property,
                 true,
                 initial,

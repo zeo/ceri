@@ -160,24 +160,47 @@ fn clone_vec_fast<T: Clone>(vec: &[T]) -> Vec<T> {
     }
 }
 
-// lazily cached subtree extent at zero ancestor offset, cleared on clone or mutation
+// lazily cached subtree extent at zero ancestor offset, whether a box in it stands in the
+// viewport, and whether one shows something else once it moves, cleared on clone or mutation
 #[derive(Default)]
-pub(crate) struct CachedExtent(std::cell::Cell<Option<(Rect, bool)>>);
+pub(crate) struct CachedExtent(std::cell::Cell<(Rect, u8)>);
 
 impl CachedExtent {
+    const MEASURED: u8 = 1;
+    const FINITE: u8 = 2;
+    const LOOKED: u8 = 4;
+    const STANDING: u8 = 8;
+    const COMPARED: u8 = 16;
+    const SHIFTING: u8 = 32;
+    const FOLLOWED: u8 = 64;
+    const ESCAPING: u8 = 128;
+
     #[inline]
     pub(crate) fn get(&self) -> Option<(Rect, bool)> {
-        self.0.get()
+        let (reach, known) = self.0.get();
+        (known & Self::MEASURED != 0).then_some((reach, known & Self::FINITE != 0))
     }
 
     #[inline]
-    pub(crate) fn set(&self, extent: (Rect, bool)) {
-        self.0.set(Some(extent));
+    pub(crate) fn set(&self, (reach, finite): (Rect, bool)) {
+        let others = self.0.get().1 & !(Self::MEASURED | Self::FINITE);
+        let finite = if finite { Self::FINITE } else { 0 };
+        self.0.set((reach, others | Self::MEASURED | finite));
+    }
+
+    // a fact about the subtree, which is looked for once
+    fn fact(&self, looked: u8, fact: u8, look: impl FnOnce() -> bool) -> bool {
+        if self.0.get().1 & looked == 0 {
+            let holds = if look() { fact } else { 0 };
+            let (reach, known) = self.0.get();
+            self.0.set((reach, known | looked | holds));
+        }
+        self.0.get().1 & fact != 0
     }
 
     #[inline]
     pub(crate) fn clear(&self) {
-        self.0.set(None);
+        self.0.set(Default::default());
     }
 }
 
@@ -318,6 +341,9 @@ pub(crate) struct Placement {
     sticky: Option<Sticky>,
     // the part of the visual offset a translate makes, which offsetLeft and offsetTop leave out
     translated: (f32, f32),
+    // how far the scrollers it is in are scrolled that it does not go along with, as it is placed
+    // against something around them
+    held_back: (f32, f32),
     // a fieldset's legend: how far down the border and background start, so the top border
     // runs through the legend's middle, and the left and right of the gap left in it there,
     // all from the border box corner
@@ -373,6 +399,11 @@ impl Placement {
 }
 
 impl LayoutBox {
+    // what moves the text and the boxes in it, when it is `offset` from where layout placed it
+    pub(crate) fn inside(&self, (x, y): (f32, f32)) -> Around {
+        Around(x - self.scroll_offset.0, y - self.scroll_offset.1)
+    }
+
     // the content box of a replaced element whose border box is at rect
     pub(crate) fn replaced_content(&self, rect: Rect) -> Rect {
         let padding = (self.replaced.as_deref()).map_or(ResolvedEdges::default(), |it| it.padding);
@@ -394,6 +425,20 @@ impl LayoutBox {
         self.placement
             .as_ref()
             .map_or((0.0, 0.0), |placement| placement.translated)
+    }
+
+    fn held_back(&self) -> (f32, f32) {
+        self.placement
+            .as_ref()
+            .map_or((0.0, 0.0), |placement| placement.held_back)
+    }
+
+    fn hold_back(&mut self, (x, y): (f32, f32)) {
+        let held = &mut self.placement.get_or_insert_default().held_back;
+        *held = (held.0 + x, held.1 + y);
+        if self.placement.as_deref() == Some(&Placement::default()) {
+            self.placement = None;
+        }
     }
 
     fn edge_base(&self) -> Option<f32> {
@@ -704,6 +749,16 @@ impl PartialEq for LayoutFonts {
     }
 }
 
+// what was looked for in a layout, which makes it no other one
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Unscrollable(Vec<NodeId>);
+
+impl PartialEq for Unscrollable {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutDocument {
     pub viewport: Size,
@@ -717,6 +772,8 @@ pub struct LayoutDocument {
     // the scrollers whose offsets drive animations
     pub(crate) followed_scrollers: Vec<NodeId>,
     pub(crate) scroll_paths: BTreeMap<NodeId, Vec<usize>>,
+    // the nodes that were scrolled once and have no box here to scroll
+    pub(crate) unscrollable: Unscrollable,
     pub(crate) marker_sources: Vec<crate::image::ImageSource>,
     // topmost open modal dialog in the top layer so content outside it is inert to hit-testing
     pub(crate) topmost_modal: Option<NodeId>,
@@ -3465,18 +3522,6 @@ pub fn layout_with_state(
     viewport: Size,
     style_state: &StyleState,
 ) -> LayoutDocument {
-    let mut layout = layout_for_scroll(document, stylesheet, viewport, style_state);
-    layout.finish_scroll();
-    layout
-}
-
-// the runtime settles the scroll anchor before placing the contents of plain scrollers
-pub(crate) fn layout_for_scroll(
-    document: &Document,
-    stylesheet: &Stylesheet,
-    viewport: Size,
-    style_state: &StyleState,
-) -> LayoutDocument {
     crate::host::between::pause();
     let layout = lay_out_document(document, stylesheet, viewport, style_state);
     // a box as wide as its content widens by the scrollbar it turned out to need
@@ -3703,9 +3748,7 @@ fn lay_out_document(
         root.has_motion_path = flags.has_motion_path;
         root.child_shift = (0.0, 0.0);
         root.has_child_shift = flags.has_child_shift;
-        if style_state.scroll_offsets.is_empty() || !can_shift_contents(root) {
-            flush_child_shifts(root, (0.0, 0.0));
-        }
+        flush_child_shifts(root, (0.0, 0.0));
         // the viewport takes its direction from the body
         let html = root.children.iter().find(|child| child.tag == "html");
         root.from_right = html.is_some_and(|html| {
@@ -3777,9 +3820,6 @@ fn lay_out_document(
     let effective_viewport = scrollport_beside(bars);
     let has_scroll_timeline =
         stylesheet.has_scroll_timelines() || document.has_inline_scroll_timeline();
-    if root.has_child_shift && (has_scroll_timeline || !can_shift_contents(&root)) {
-        flush_child_shifts(&mut root, (0.0, 0.0));
-    }
     if root.has_anchor_data {
         resolve_anchor_positioning(
             &mut root,
@@ -3817,6 +3857,9 @@ fn lay_out_document(
         style_state.top_layer.iter().rev().copied().find(|node| {
             !style_state.popovers.contains(node) && Some(*node) != style_state.fullscreen
         });
+    if root.has_child_shift {
+        flush_child_shifts(&mut root, (0.0, 0.0));
+    }
     fn index(
         layout: &LayoutBox,
         state: &StyleState,
@@ -3863,6 +3906,7 @@ fn lay_out_document(
         root,
         canvas_base,
         scroll_paths,
+        unscrollable: Unscrollable::default(),
         marker_sources,
         images: Vec::new(),
         prose_selections: Vec::new(),
@@ -3892,7 +3936,7 @@ struct AnchoredTarget {
     cb_rect: Rect,
     cb_wm: crate::css::WritingMode,
     cb_rtl: bool,
-    parent_vis_offset: (f32, f32),
+    around: Around,
     position: Position,
     top_layer: bool,
 }
@@ -4120,7 +4164,7 @@ fn collect_anchors_and_targets(
     ctx: &mut AnchorPassContext<'_>,
     layout: &LayoutBox,
     path: &mut Vec<usize>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     scroll_clip: Option<Rect>,
     cb_node: NodeId,
     cb_rect: Rect,
@@ -4195,7 +4239,7 @@ fn collect_anchors_and_targets(
                 cb_rect: eff_cb_rect,
                 cb_wm,
                 cb_rtl,
-                parent_vis_offset: ancestor_offset,
+                around: ancestor_offset,
                 position: layout.position,
                 top_layer: layout.top_layer,
             });
@@ -4258,7 +4302,7 @@ fn collect_anchors_and_targets(
             ctx,
             child,
             path,
-            vis_offset,
+            layout.inside(vis_offset),
             child_clip,
             next_cb_node,
             next_cb_rect,
@@ -5069,7 +5113,7 @@ fn resolve_anchor_positioning(
         &mut ctx,
         root,
         &mut path,
-        (0.0, 0.0),
+        Around::NOTHING,
         None,
         document.root(),
         viewport_rect,
@@ -5297,15 +5341,8 @@ fn resolve_single_anchor_target(
         }
     }
 
-    if target.position != Position::Fixed
-        && !target.top_layer
-        && target.parent_vis_offset != (0.0, 0.0)
-    {
-        translate_layout_box(
-            &mut final_box,
-            -target.parent_vis_offset.0,
-            -target.parent_vis_offset.1,
-        );
+    if target.position != Position::Fixed && !target.top_layer && target.around != Around::NOTHING {
+        translate_layout_box(&mut final_box, -target.around.0, -target.around.1);
     }
     final_box.position = target.position;
     if target.top_layer {
@@ -5566,7 +5603,7 @@ fn eval_view_progress(
 ) -> f32 {
     use crate::css::TimelineRangeName;
     let horiz = axis.is_horizontal(scroller.writing_mode);
-    let (sp_origin, sp_size, scroll_pos, subj_vis_start, subj_size) = if horiz {
+    let (sp_origin, sp_size, scroll_pos, subj_start, subj_size) = if horiz {
         (
             scroller.scrollport.x,
             scroller.scrollport.width,
@@ -5588,8 +5625,7 @@ fn eval_view_progress(
             subject_rect.height,
         )
     };
-    // recover subject position in scroller content coordinates before scroll translation
-    let s = subj_vis_start - sp_origin + scroll_pos;
+    let s = subj_start - sp_origin;
     let h = subj_size;
     let start_inset = inset[0].resolve(sp_size, font_size);
     let end_inset = inset[1].resolve(sp_size, font_size);
@@ -6791,7 +6827,7 @@ impl LayoutDocument {
     // maps a point inside a text control to a UTF-16 offset in its value
     pub fn control_text_offset_at(&self, x: f32, y: f32) -> Option<(NodeId, usize)> {
         let mut found = None;
-        collect_control_at(&self.root, x, y, (0.0, 0.0), &mut found);
+        collect_control_at(&self.root, x, y, Around::NOTHING, &mut found);
         let (node, runs, origin, (x, y)) = found?;
         let (run, base) = control_run_at(&runs, origin, x, y)?;
         let fonts = self.active_fonts();
@@ -6848,9 +6884,10 @@ impl LayoutDocument {
         let down = (port.y + border.top, port.bottom() - border.bottom);
         let span = scroll_span(field);
         let (at_x, at_y) = field.scroll_offset;
+        let (x, top, bottom) = (x - at_x, run.y - at_y, bottom - at_y);
         Some(span.clamp((
             at_x + toward((x, x), across),
-            at_y + toward((run.y, bottom), down),
+            at_y + toward((top, bottom), down),
         )))
     }
 
@@ -6890,7 +6927,7 @@ impl LayoutDocument {
     pub fn caret_at_point(&self, x: f32, y: f32) -> Option<(NodeId, usize, Rect)> {
         let fonts = self.active_fonts();
         let mut control = None;
-        collect_control_at(&self.root, x, y, (0.0, 0.0), &mut control);
+        collect_control_at(&self.root, x, y, Around::NOTHING, &mut control);
         if let Some((node, runs, origin, (lx, ly))) = control
             && let Some((run, base)) = control_run_at(&runs, origin, lx, ly)
         {
@@ -7252,7 +7289,7 @@ impl LayoutDocument {
         let mut runs = Vec::new();
         collect_prose_runs(
             &self.root,
-            (0.0, 0.0),
+            Around::NOTHING,
             true,
             None,
             &mut Vec::new(),
@@ -7266,7 +7303,7 @@ impl LayoutDocument {
         let mut runs = Vec::new();
         collect_prose_runs(
             &self.root,
-            (0.0, 0.0),
+            Around::NOTHING,
             false,
             None,
             &mut Vec::new(),
@@ -7288,7 +7325,7 @@ impl LayoutDocument {
         let mut runs = Vec::new();
         collect_prose_runs(
             &self.root,
-            (0.0, 0.0),
+            Around::NOTHING,
             false,
             Some(&TextsWanted { texts, above }),
             &mut Vec::new(),
@@ -7740,7 +7777,7 @@ fn collect_control_at(
     layout_box: &LayoutBox,
     x: f32,
     y: f32,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     found: &mut Option<ControlHit>,
 ) {
     let Some((x, y)) = local_point(layout_box, ancestor_offset, x, y) else {
@@ -7750,10 +7787,16 @@ fn collect_control_at(
     let rect = visual_rect_for(layout_box, ancestor_offset);
     let inside = x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
     if inside && layout_box.control_value.is_some() && !layout_box.text.is_empty() {
-        *found = Some((layout_box.node, layout_box.text.clone(), offset, (x, y)));
+        let Around(left, top) = layout_box.inside(offset);
+        *found = Some((
+            layout_box.node,
+            layout_box.text.clone(),
+            (left, top),
+            (x, y),
+        ));
     }
     for child in &layout_box.children {
-        collect_control_at(child, x, y, offset, found);
+        collect_control_at(child, x, y, layout_box.inside(offset), found);
     }
 }
 
@@ -7776,13 +7819,13 @@ fn add_all_above(document: &Document, node: NodeId, above: &mut crate::hashing::
 
 fn collect_prose_runs(
     layout_box: &LayoutBox,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     selectable_only: bool,
     within: Option<&TextsWanted<'_>>,
     transforms: &mut Vec<crate::transform::Matrix>,
     found: &mut Vec<ProseRun>,
 ) {
-    let offset = visual_offset_for(layout_box, ancestor_offset);
+    let inside = layout_box.inside(visual_offset_for(layout_box, ancestor_offset));
     let box_rect = visual_rect_for(layout_box, ancestor_offset);
     if let Some(transform) = layout_box.transform.as_deref() {
         transforms.push(transform.about(box_rect.x, box_rect.y));
@@ -7803,8 +7846,8 @@ fn collect_prose_runs(
             continue;
         }
         let mut run = run.clone();
-        run.x += offset.0;
-        run.y += offset.1;
+        run.x += inside.0;
+        run.y += inside.1;
         found.push(ProseRun {
             node,
             keeps_breaks: layout_box.keeps_breaks,
@@ -7816,7 +7859,7 @@ fn collect_prose_runs(
     }
     for child in &layout_box.children {
         if within.is_none_or(|within| within.above.contains(&child.node)) {
-            collect_prose_runs(child, offset, selectable_only, within, transforms, found);
+            collect_prose_runs(child, inside, selectable_only, within, transforms, found);
         }
     }
     if layout_box.transform.is_some() {
@@ -7969,7 +8012,7 @@ impl BoxGeometry {
 #[derive(Clone, Copy)]
 struct Place {
     pixel_origin: (f32, f32),
-    offset: (f32, f32),
+    offset: Around,
     moved: (f32, f32),
     absolute_moved: (f32, f32),
     fixed_moved: (f32, f32),
@@ -7993,7 +8036,7 @@ impl LayoutDocument {
         None
     }
 
-    // the initial containing block, which scrolls with the document, and the viewport, both
+    // the initial containing block as it is before the document scrolls, and the viewport, both
     // the viewport less its scrollbars
     fn initial_blocks(&self) -> (Rect, Rect) {
         let scrollport = scrollbar_metrics(&self.root).scrollport;
@@ -8003,15 +8046,7 @@ impl LayoutDocument {
             width: scrollport.width,
             height: scrollport.height,
         };
-        let (x, y) = self.root.scroll_offset;
-        (
-            Rect {
-                x: -x,
-                y: -y,
-                ..viewport
-            },
-            viewport,
-        )
+        (viewport, viewport)
     }
 
     pub(crate) fn find_node_boxes(&self, target: NodeId) -> Vec<BoxGeometry> {
@@ -8052,7 +8087,7 @@ impl LayoutDocument {
 
     // the box generated for one of an element's pseudo-elements, by its tag such as ::before
     pub(crate) fn find_pseudo_box(&self, target: NodeId, tag: &str) -> Option<BoxGeometry> {
-        find_pseudo_box(&self.root, (0.0, 0.0), target, tag)
+        find_pseudo_box(&self.root, Around::NOTHING, target, tag)
     }
 
     pub(crate) fn box_index(&self) -> HashMap<NodeId, Vec<BoxGeometry>> {
@@ -8072,7 +8107,7 @@ impl LayoutDocument {
     fn place(&self) -> Place {
         Place {
             pixel_origin: (0.0, 0.0),
-            offset: (0.0, 0.0),
+            offset: Around::NOTHING,
             moved: (0.0, 0.0),
             absolute_moved: (0.0, 0.0),
             fixed_moved: (0.0, 0.0),
@@ -8092,7 +8127,7 @@ impl LayoutDocument {
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
-        let hit = hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))?;
+        let hit = hit_test_box(&self.root, x, y, Some(self.root.rect), Around::NOTHING)?;
         if let Some(modal) = self.topmost_modal
             && !self.is_hit_inside_modal_or_above(hit.within.node, modal)
         {
@@ -8103,7 +8138,7 @@ impl LayoutDocument {
 
     // whether user-select lets a press at the point begin a selection
     pub(crate) fn selectable_at(&self, x: f32, y: f32) -> bool {
-        hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
+        hit_test_box(&self.root, x, y, Some(self.root.rect), Around::NOTHING)
             .is_none_or(|hit| hit.layout.selectable)
     }
 
@@ -8175,8 +8210,8 @@ impl LayoutDocument {
     ) -> Result<Vec<crate::dom::ViewTransitionCapture>, &'static str> {
         fn collect<'a>(
             layout: &'a LayoutBox,
-            ancestor_offset: (f32, f32),
-            out: &mut Vec<(String, &'a LayoutBox, Rect, (f32, f32))>,
+            ancestor_offset: Around,
+            out: &mut Vec<(String, &'a LayoutBox, Rect, Around)>,
         ) {
             if layout.tag == "::view-transition" {
                 return;
@@ -8189,13 +8224,13 @@ impl LayoutDocument {
             {
                 out.push((vt_name.as_string(), layout, rect, ancestor_offset));
             }
-            let child_offset = visual_offset_for(layout, ancestor_offset);
+            let inside = layout.inside(visual_offset_for(layout, ancestor_offset));
             for child in &layout.children {
-                collect(child, child_offset, out);
+                collect(child, inside, out);
             }
         }
         let mut found = Vec::new();
-        collect(&self.root, (0.0, 0.0), &mut found);
+        collect(&self.root, Around::NOTHING, &mut found);
         let mut seen = crate::hashing::HashMap::default();
         for (name, layout, ..) in &found {
             if let Some(&prev_node) = seen.get(name.as_str())
@@ -8317,7 +8352,8 @@ impl LayoutDocument {
         if self.resize_grip_at(x, y).is_some() {
             return Cursor::SeResize;
         }
-        let Some(hit) = hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0)) else {
+        let Some(hit) = hit_test_box(&self.root, x, y, Some(self.root.rect), Around::NOTHING)
+        else {
             return Cursor::Default;
         };
         let layout = hit.layout;
@@ -8330,11 +8366,12 @@ impl LayoutDocument {
         }
         let editable =
             layout.tag == "textarea" || (layout.tag == "input" && layout.control_insets.is_some());
+        let inside = layout.inside(hit.offset);
         let over_text = layout.text.iter().any(|run| {
             contains_point(
                 Rect {
-                    x: run.x + hit.offset.0,
-                    y: run.y + hit.offset.1,
+                    x: run.x + inside.0,
+                    y: run.y + inside.1,
                     width: run.width,
                     height: run.font_size * 1.25,
                 },
@@ -8354,9 +8391,11 @@ impl LayoutDocument {
         let mut path = Vec::new();
         box_path(&self.root, find_node_box(&self.root, owner)?, &mut path);
         let (mut point, mut offset) = ((x, y), (0.0, 0.0));
+        let mut around = Around::NOTHING;
         for layout in &path {
-            point = local_point(layout, offset, point.0, point.1)?;
-            offset = visual_offset_for(layout, offset);
+            point = local_point(layout, around, point.0, point.1)?;
+            offset = visual_offset_for(layout, around);
+            around = layout.inside(offset);
         }
         let frame = path.last()?;
         let content = frame.replaced_content(translate_rect(frame.rect, offset));
@@ -8387,7 +8426,7 @@ impl LayoutDocument {
         (mut delta_x, mut delta_y): (f32, f32),
     ) -> Option<(ScrollTarget, (f32, f32))> {
         let mut chain = Vec::new();
-        match hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0)) {
+        match hit_test_box(&self.root, x, y, Some(self.root.rect), Around::NOTHING) {
             Some(hit) => {
                 box_path(&self.root, hit.within, &mut chain);
             }
@@ -8420,13 +8459,13 @@ impl LayoutDocument {
     }
 
     pub(crate) fn is_frame_at(&self, x: f32, y: f32) -> bool {
-        hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
+        hit_test_box(&self.root, x, y, Some(self.root.rect), Around::NOTHING)
             .is_some_and(|hit| hit.within.is_frame())
     }
 
     // a node's box when it scrolls, with where in the viewport its content shows
     pub(crate) fn scroll_box(&self, node: NodeId) -> Option<(ScrollTarget, Rect)> {
-        find_scroll_box(&self.root, node, (0.0, 0.0))
+        find_scroll_box(&self.root, node, Around::NOTHING)
     }
 
     // the room the viewport's scrollbars leave, and the size of what it scrolls over
@@ -8540,7 +8579,7 @@ impl LayoutDocument {
 
     // the element whose resize grip is under a point, and the axes it resizes
     pub(crate) fn resize_grip_at(&self, x: f32, y: f32) -> Option<(NodeId, Resize)> {
-        resize_grip_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))
+        resize_grip_box(&self.root, x, y, Some(self.root.rect), Around::NOTHING)
     }
 
     // maps a pointer over a scrollbar thumb to the drag state that moves it
@@ -8580,7 +8619,7 @@ impl LayoutDocument {
         {
             return Some(drag);
         }
-        let hit = hit_test_context(root, x, y, Some(root.rect), (0.0, 0.0), bars)?;
+        let hit = hit_test_context(root, x, y, Some(root.rect), Around::NOTHING, bars)?;
         if hit.layout.scrollbar.overlays() && !bars.shows(hit.layout.node) {
             return None;
         }
@@ -8599,7 +8638,7 @@ impl LayoutDocument {
         x: f32,
         y: f32,
     ) -> Option<(crate::media_controls::Part, f32)> {
-        let hit = hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))?;
+        let hit = hit_test_box(&self.root, x, y, Some(self.root.rect), Around::NOTHING)?;
         let layout = hit.layout;
         if layout.node != node {
             return None;
@@ -8651,8 +8690,8 @@ impl LayoutDocument {
 
     // an enabled range input under a pointer press, and where its thumb travels
     pub(crate) fn range_drag_at(&self, x: f32, y: f32) -> Option<RangeDrag> {
-        let hit = hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))?;
-        range_drag_box(&self.root, hit.layout.node, x, (0.0, 0.0))
+        let hit = hit_test_box(&self.root, x, y, Some(self.root.rect), Around::NOTHING)?;
+        range_drag_box(&self.root, hit.layout.node, x, Around::NOTHING)
     }
 }
 
@@ -8684,7 +8723,7 @@ fn range_drag_box(
     layout_box: &LayoutBox,
     node: NodeId,
     x: f32,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
 ) -> Option<RangeDrag> {
     if layout_box.node == node
         && let Some(ControlPaint::Range {
@@ -8709,11 +8748,11 @@ fn range_drag_box(
             pressed: String::new(),
         });
     }
-    let offset = visual_offset_for(layout_box, ancestor_offset);
+    let inside = layout_box.inside(visual_offset_for(layout_box, ancestor_offset));
     layout_box
         .children
         .iter()
-        .find_map(|child| range_drag_box(child, node, x, offset))
+        .find_map(|child| range_drag_box(child, node, x, inside))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -9728,6 +9767,7 @@ fn resolve_deferred_abspos(
                 if dx != 0.0 || dy != 0.0 {
                     translate_layout_box(&mut rebuilt_box, dx, dy);
                 }
+                rebuilt_box.hold_back(child.held_back());
                 *child = Rc::new(rebuilt_box);
             }
             continue;
@@ -9980,7 +10020,7 @@ fn walk_boxes(
     };
     let place = Place {
         pixel_origin,
-        offset,
+        offset: layout.inside(offset),
         moved,
         transform,
         ..above
@@ -10034,7 +10074,7 @@ fn walk_boxes(
             let (offset, transform) =
                 foreign_object_geometry_space(origin, fo.transform, transform);
             let place = Place {
-                offset,
+                offset: Around(offset.0, offset.1),
                 transform,
                 ..place
             };
@@ -10103,7 +10143,7 @@ fn client_insets(layout: &LayoutBox) -> (f32, f32) {
 
 fn find_pseudo_box(
     layout: &LayoutBox,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     target: NodeId,
     tag: &str,
 ) -> Option<BoxGeometry> {
@@ -10135,11 +10175,11 @@ fn find_pseudo_box(
     layout
         .children
         .iter()
-        .find_map(|child| find_pseudo_box(child, offset, target, tag))
+        .find_map(|child| find_pseudo_box(child, layout.inside(offset), target, tag))
 }
 
 // the padding boxes absolute and fixed children of a box are placed in, where its children are
-// laid out: moved by its scroll offset, and leaving relative offsets out
+// laid out: before it scrolls, and leaving relative offsets out
 fn inner_blocks(layout: &LayoutBox, (absolute, fixed): (Rect, Rect)) -> (Rect, Rect) {
     if !layout.anchoring.contains_absolute() {
         return (absolute, fixed);
@@ -10147,8 +10187,8 @@ fn inner_blocks(layout: &LayoutBox, (absolute, fixed): (Rect, Rect)) -> (Rect, R
     let border = layout.border.widths;
     let scrollport = scrollbar_metrics(layout).scrollport;
     let padding_box = Rect {
-        x: scrollport.x + border.left - layout.scroll_offset.0,
-        y: scrollport.y + border.top - layout.scroll_offset.1,
+        x: scrollport.x + border.left,
+        y: scrollport.y + border.top,
         width: (scrollport.width - border.left - border.right).max(0.0),
         height: (scrollport.height - border.top - border.bottom).max(0.0),
     };
@@ -10227,7 +10267,7 @@ fn hit_test_drawing(layout: &LayoutBox, rect: Rect, x: f32, y: f32) -> Option<Hi
     scene.parts_at(point).find_map(|part| {
         if let Some(object) = &part.foreign {
             let (x, y) = object.local(point)?;
-            let hit = hit_test_box(&object.layout, x, y, None, (0.0, 0.0))?;
+            let hit = hit_test_box(&object.layout, x, y, None, Around::NOTHING)?;
             return Some(Hit {
                 within: layout,
                 ..hit
@@ -10267,7 +10307,7 @@ fn hit_test_box(
     x: f32,
     y: f32,
     clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
 ) -> Option<Hit<'_>> {
     hit_test_context(layout, x, y, clip, ancestor_offset, OverlayBars::default())
 }
@@ -10277,7 +10317,7 @@ fn hit_test_context(
     x: f32,
     y: f32,
     clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     bars: OverlayBars,
 ) -> Option<Hit<'_>> {
     if let Some(clip) = clip
@@ -10329,7 +10369,7 @@ fn hit_test_context_in_local(
     x: f32,
     y: f32,
     clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     bars: OverlayBars,
 ) -> Option<Hit<'_>> {
     let visual_offset = visual_offset_for(layout, ancestor_offset);
@@ -10398,7 +10438,7 @@ fn hit_test_context_in_local(
 
 pub(crate) struct Plane3d<'a> {
     pub(crate) layout: &'a LayoutBox,
-    pub(crate) ancestor_offset: (f32, f32),
+    pub(crate) ancestor_offset: Around,
     pub(crate) matrix: crate::transform::Matrix,
     pub(crate) z_key: i64,
     pub(crate) order: usize,
@@ -10407,7 +10447,7 @@ pub(crate) struct Plane3d<'a> {
     pub(crate) opacity: f32,
 }
 
-fn box_world_matrix(layout: &LayoutBox, ancestor_offset: (f32, f32)) -> crate::transform::Matrix {
+fn box_world_matrix(layout: &LayoutBox, ancestor_offset: Around) -> crate::transform::Matrix {
     match layout.transform.as_deref() {
         Some(transform) => {
             let rect = visual_rect_for(layout, ancestor_offset);
@@ -10446,7 +10486,7 @@ fn plane_z_key(matrix: &crate::transform::Matrix, rect: Rect) -> Option<i64> {
     Some(scaled.clamp(i64::MIN as f64 / 2.0, i64::MAX as f64 / 2.0) as i64)
 }
 
-fn has_own_surface(layout: &LayoutBox) -> bool {
+pub(crate) fn has_own_surface(layout: &LayoutBox) -> bool {
     layout.visible
         && (layout.background.alpha > 0
             || !layout.backgrounds.is_empty()
@@ -10462,19 +10502,19 @@ fn has_own_surface(layout: &LayoutBox) -> bool {
 
 fn collect_3d_node<'a>(
     layout: &'a LayoutBox,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     matrix: crate::transform::Matrix,
     order: &mut usize,
     planes: &mut Vec<Plane3d<'a>>,
 ) {
-    let visual_offset = visual_offset_for(layout, ancestor_offset);
+    let inside = layout.inside(visual_offset_for(layout, ancestor_offset));
     let ordered = paint_order(&layout.children);
     for &index in &ordered {
         let child = &layout.children[index];
         if child.inline || child.z_index >= 0 {
             continue;
         }
-        collect_3d_child(child, visual_offset, matrix, order, planes);
+        collect_3d_child(child, inside, matrix, order, planes);
     }
     if has_own_surface(layout) {
         let rect = visual_rect_for(layout, ancestor_offset);
@@ -10498,13 +10538,13 @@ fn collect_3d_node<'a>(
         if child.inline || child.z_index < 0 {
             continue;
         }
-        collect_3d_child(child, visual_offset, matrix, order, planes);
+        collect_3d_child(child, inside, matrix, order, planes);
     }
 }
 
 fn collect_3d_child<'a>(
     child: &'a LayoutBox,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     parent_matrix: crate::transform::Matrix,
     order: &mut usize,
     planes: &mut Vec<Plane3d<'a>>,
@@ -10536,10 +10576,7 @@ fn collect_3d_child<'a>(
     });
 }
 
-pub(crate) fn collect_3d_planes(
-    layout: &LayoutBox,
-    ancestor_offset: (f32, f32),
-) -> Vec<Plane3d<'_>> {
+pub(crate) fn collect_3d_planes(layout: &LayoutBox, ancestor_offset: Around) -> Vec<Plane3d<'_>> {
     let mut planes = Vec::new();
     let mut order = 0;
     let root_matrix = box_world_matrix(layout, ancestor_offset);
@@ -10671,12 +10708,13 @@ fn hit_test_non_context_children(
     bars: OverlayBars,
 ) -> Option<Hit<'_>> {
     let child_clip = stacking_child_clip(layout, clip, visual_offset);
+    let inside = layout.inside(visual_offset);
     for index in paint_order(&layout.children).into_iter().rev() {
         let child = &layout.children[index];
         if child.creates_stacking_context || child.paints_positioned() {
             continue;
         }
-        if let Some(path) = hit_test_non_context(child, x, y, child_clip, visual_offset, bars) {
+        if let Some(path) = hit_test_non_context(child, x, y, child_clip, inside, bars) {
             return Some(path);
         }
     }
@@ -10688,7 +10726,7 @@ fn hit_test_non_context(
     x: f32,
     y: f32,
     clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     bars: OverlayBars,
 ) -> Option<Hit<'_>> {
     if let Some(clip) = clip
@@ -10723,8 +10761,8 @@ pub(crate) struct StackingContextEntry<'a> {
     pub(crate) clip: Option<Rect>,
     // clipping boxes between the context and its stacking ancestor, with their ancestor
     // offsets, so their rounded corners still cut the context
-    pub(crate) clippers: Vec<(&'a LayoutBox, (f32, f32))>,
-    pub(crate) ancestor_offset: (f32, f32),
+    pub(crate) clippers: Vec<(&'a LayoutBox, Around)>,
+    pub(crate) ancestor_offset: Around,
     pub(crate) z_index: i32,
     pub(crate) order: usize,
 }
@@ -10732,7 +10770,7 @@ pub(crate) struct StackingContextEntry<'a> {
 pub(crate) fn stacking_context_entries(
     layout: &LayoutBox,
     clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
 ) -> Vec<StackingContextEntry<'_>> {
     let mut entries = Vec::new();
     let mut order = 0;
@@ -10764,15 +10802,15 @@ struct StackingClips {
 fn collect_stacking_contexts<'a>(
     layout: &'a LayoutBox,
     clips: StackingClips,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     order: &mut usize,
-    clippers: &mut Vec<(&'a LayoutBox, (f32, f32))>,
+    clippers: &mut Vec<(&'a LayoutBox, Around)>,
     entries: &mut Vec<StackingContextEntry<'a>>,
 ) {
     if !layout.has_stacking_descendant {
         return;
     }
-    let visual_offset = visual_offset_for(layout, ancestor_offset);
+    let inside = layout.inside(visual_offset_for(layout, ancestor_offset));
     let children = &layout.children;
     let mut in_tree_order = (0..children.len()).collect::<Vec<_>>();
     if children.iter().any(|child| child.paints_before().is_some()) {
@@ -10799,7 +10837,7 @@ fn collect_stacking_contexts<'a>(
                 layout: child,
                 clip,
                 clippers: clippers[..depth].to_vec(),
-                ancestor_offset: visual_offset,
+                ancestor_offset: inside,
                 z_index: child.z_index,
                 order: child_order,
             });
@@ -10807,9 +10845,9 @@ fn collect_stacking_contexts<'a>(
         if !child.creates_stacking_context && child.has_stacking_descendant {
             let skipped = (depth < clippers.len()).then(|| clippers.split_off(depth));
             if child.overflow.clips() {
-                clippers.push((child, visual_offset));
+                clippers.push((child, inside));
             }
-            let flow = stacking_child_clip(child, clip, visual_offset_for(child, visual_offset));
+            let flow = stacking_child_clip(child, clip, visual_offset_for(child, inside));
             let absolute = if child.anchoring.contains_absolute() {
                 (flow, clippers.len())
             } else {
@@ -10822,7 +10860,7 @@ fn collect_stacking_contexts<'a>(
                     absolute,
                     ..clips
                 },
-                visual_offset,
+                inside,
                 order,
                 clippers,
                 entries,
@@ -10860,6 +10898,51 @@ impl LayoutBox {
     // whether it is a fixed box that no box around it holds
     pub(crate) fn stands_in_viewport(&self) -> bool {
         self.position == Position::Fixed && !self.anchoring.is_held()
+    }
+
+    // whether a box in it stands there, and so stays where it is when this one is moved
+    pub(crate) fn holds_standing(&self) -> bool {
+        if !self.has_stacking_descendant {
+            return false;
+        }
+        let known = &self.cached_extent;
+        known.fact(CachedExtent::LOOKED, CachedExtent::STANDING, || {
+            (self.children.iter()).any(|child| child.stands_in_viewport() || child.holds_standing())
+        })
+    }
+
+    // whether a box in it is placed against something around it, so that it clips that one not
+    pub(crate) fn holds_escaping(&self) -> bool {
+        if !self.has_stacking_descendant {
+            return false;
+        }
+        let known = &self.cached_extent;
+        known.fact(CachedExtent::FOLLOWED, CachedExtent::ESCAPING, || {
+            holds_escaping_box(self, true)
+        })
+    }
+
+    // whether it or a box in it shows something else once it moves: a background that is fixed to
+    // the viewport, or what it makes of the pixels beneath it
+    pub(crate) fn shows_another_moved(&self) -> bool {
+        let known = &self.cached_extent;
+        known.fact(CachedExtent::COMPARED, CachedExtent::SHIFTING, || {
+            self.shows_another()
+                || self
+                    .children
+                    .iter()
+                    .any(|child| child.shows_another_moved())
+        })
+    }
+
+    pub(crate) fn shows_another(&self) -> bool {
+        let fixed = crate::css::Attachment::Fixed;
+        !self.filters.backdrop().is_empty()
+            || self.mix_blend_mode != crate::css::BlendMode::Normal
+            || self
+                .backgrounds
+                .iter()
+                .any(|layer| layer.attachment == fixed)
     }
 
     pub(crate) fn moves_with_scroll(&self) -> bool {
@@ -10939,12 +11022,7 @@ pub(crate) fn for_each_paint_order(children: &[Rc<LayoutBox>], mut visit: impl F
 
 // maps a point into a transformed box's untransformed space; None when the point misses
 // the projected plane or the box shows a hidden back face
-fn local_point(
-    layout: &LayoutBox,
-    ancestor_offset: (f32, f32),
-    x: f32,
-    y: f32,
-) -> Option<(f32, f32)> {
+fn local_point(layout: &LayoutBox, ancestor_offset: Around, x: f32, y: f32) -> Option<(f32, f32)> {
     let Some(transform) = layout.transform.as_deref().copied() else {
         return Some((x, y));
     };
@@ -10956,18 +11034,28 @@ fn local_point(
     full.unmap_point(x, y)
 }
 
-pub(crate) fn visual_offset_for(layout: &LayoutBox, ancestor_offset: (f32, f32)) -> (f32, f32) {
-    if layout.stands_in_viewport() {
-        layout.visual_offset
-    } else {
-        (
-            ancestor_offset.0 + layout.visual_offset.0,
-            ancestor_offset.1 + layout.visual_offset.1,
-        )
-    }
+// how far what is around a box moves it from where layout placed it: the offsets of the boxes it
+// is in, and how far those of them are scrolled that scroll
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Around(pub(crate) f32, pub(crate) f32);
+
+impl Around {
+    pub(crate) const NOTHING: Self = Self(0.0, 0.0);
 }
 
-pub(crate) fn visual_rect_for(layout: &LayoutBox, ancestor_offset: (f32, f32)) -> Rect {
+// how far a box is from where layout placed it
+pub(crate) fn visual_offset_for(layout: &LayoutBox, around: Around) -> (f32, f32) {
+    if layout.stands_in_viewport() {
+        return layout.visual_offset;
+    }
+    let (back_x, back_y) = layout.held_back();
+    (
+        around.0 + back_x + layout.visual_offset.0,
+        around.1 + back_y + layout.visual_offset.1,
+    )
+}
+
+pub(crate) fn visual_rect_for(layout: &LayoutBox, ancestor_offset: Around) -> Rect {
     let offset = visual_offset_for(layout, ancestor_offset);
     translate_rect(layout.rect, offset)
 }
@@ -11516,7 +11604,7 @@ fn settle_snap(snap: &ScrollSnapBox, req: (f32, f32), from: Option<(f32, f32)>) 
 fn find_scroll_box(
     layout: &LayoutBox,
     node: NodeId,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
 ) -> Option<(ScrollTarget, Rect)> {
     let visual_offset = visual_offset_for(layout, ancestor_offset);
     if layout.node == node {
@@ -11538,7 +11626,7 @@ fn find_scroll_box(
     layout
         .children
         .iter()
-        .find_map(|child| find_scroll_box(child, node, visual_offset))
+        .find_map(|child| find_scroll_box(child, node, layout.inside(visual_offset)))
 }
 
 fn contains_point(rect: Rect, x: f32, y: f32) -> bool {
@@ -11550,7 +11638,7 @@ fn resize_grip_box(
     x: f32,
     y: f32,
     clip: Option<Rect>,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
 ) -> Option<(NodeId, Resize)> {
     if let Some(clip) = clip
         && !contains_point(clip, x, y)
@@ -11574,8 +11662,9 @@ fn resize_grip_box(
         } else {
             clip
         };
+        let inside = layout_box.inside(visual_offset);
         for child in &layout_box.children {
-            if let Some(target) = resize_grip_box(child, x, y, child_clip, visual_offset) {
+            if let Some(target) = resize_grip_box(child, x, y, child_clip, inside) {
                 return Some(target);
             }
         }
@@ -12110,23 +12199,14 @@ struct KeptAnswers {
     table_auto_rows: KeptMap<NodeId, TableAutoRowInputs, TableAutoRowMeta>,
     counters: KeptCounters,
     writes: Writes,
-    // what shared boxes looked like once moved, by the address of the box and whether a
-    // scroller moved it
-    moved: crate::hashing::HashMap<(*const LayoutBox, bool), MovedBox>,
-}
-
-// how the boxes inside a box follow it: by the shifts left for them on the way, or with what a
-// scroller holds, where it matters whether an absolute box inside belongs to it
-#[derive(Clone, Copy, PartialEq)]
-enum Move {
-    Flush([u32; 2]),
-    Scroll([u32; 2], Holds),
+    // what shared boxes looked like once moved, by the address of the box
+    moved: crate::hashing::HashMap<*const LayoutBox, MovedBox>,
 }
 
 struct MovedBox {
     // two cached moves can share the same source without keeping it alive
     from: std::rc::Weak<LayoutBox>,
-    how: Move,
+    by: [u32; 2],
     to: Rc<LayoutBox>,
 }
 
@@ -14137,9 +14217,7 @@ fn layout_element_with_clamp(
                     containing_block.within(node, style, padding_block(&layout));
                 positioned_block.width = (positioned_block.width - gutter).max(0.0);
                 positioned_block.height = (positioned_block.height - bars.height).max(0.0);
-                // what is placed in a scroller now has missed being scrolled
-                positioned_block.x += bar_before - layout.scroll_offset.0;
-                positioned_block.y -= layout.scroll_offset.1;
+                positioned_block.x += bar_before;
                 if positioned_block.height > 0.0 {
                     let shift = layout.child_shift;
                     layout.has_child_shift |= resolve_deferred_abspos(
@@ -33829,44 +33907,19 @@ fn settle_scroll(
         .copied()
         .unwrap_or_default();
     let offset = settle_container_scroll_snap(layout, requested, span, None);
-    layout.scroll_offset = offset;
-    if offset == (0.0, 0.0) {
-        if layout.children.iter().any(|child| holds_sticky(child)) {
-            if layout.child_shift != (0.0, 0.0) {
-                flush_child_shifts(layout, (0.0, 0.0));
-            } else {
-                for child in &mut layout.children {
-                    if holds_sticky(child) && child.has_child_shift {
-                        flush_sticky_child_shifts(Rc::make_mut(child));
-                    }
+    scroll_to(layout, holds, offset);
+    if layout.children.iter().any(|child| holds_sticky(child)) {
+        if layout.child_shift != (0.0, 0.0) {
+            flush_child_shifts(layout, (0.0, 0.0));
+        } else {
+            for child in &mut layout.children {
+                if holds_sticky(child) && child.has_child_shift {
+                    flush_sticky_child_shifts(Rc::make_mut(child));
                 }
             }
-            stick_contents(layout, padding);
         }
-        return;
+        stick_contents(layout, padding);
     }
-    if can_shift_contents(layout) {
-        shift_contents(layout, (-offset.0, -offset.1));
-        return;
-    }
-    flush_child_shifts(layout, (0.0, 0.0));
-    scroll_contents(layout, holds, (-offset.0, -offset.1), false);
-    stick_contents(layout, padding);
-}
-
-fn can_shift_contents(layout: &LayoutBox) -> bool {
-    !layout.has_sticky
-        && !layout.has_stacking_descendant
-        && !layout.has_anchor_data
-        && !layout.has_auto_visibility
-        && !layout.has_motion_path
-}
-
-fn shift_contents(layout: &mut LayoutBox, shift: (f32, f32)) {
-    translate_text(layout, shift);
-    layout.child_shift.0 += shift.0;
-    layout.child_shift.1 += shift.1;
-    layout.has_child_shift = true;
 }
 
 // settles the sticky boxes a scroller holds where its scroll offset puts them
@@ -33894,12 +33947,13 @@ fn stick_contents(layout: &mut LayoutBox, padding: ResolvedEdges) {
     let scrollport = inner_rect(inner_rect(scrollport, border), padding);
     // the scrollport and its contents share the scroller's own visual offset
     let span = user_scroll_span(layout);
+    let around = layout.inside((0.0, 0.0));
     apply_sticky_descendants(
         &mut layout.children,
         span,
         (scrollport, padding),
         scroll_area,
-        (0.0, 0.0),
+        around,
     );
 }
 
@@ -34057,14 +34111,9 @@ impl AnchorSearch {
         &self,
         before: &LayoutBox,
         after: &LayoutBox,
-        offset: (f32, f32),
-        pending: (f32, f32),
+        around: Around,
         holds: Holds,
     ) -> Option<AnchorMatch> {
-        let shift = (
-            pending.0 + after.child_shift.0,
-            pending.1 + after.child_shift.1,
-        );
         for (index, child) in before.children.iter().enumerate() {
             if matches!(child.position, Position::Fixed | Position::Sticky)
                 || !holds.carries(child)
@@ -34077,7 +34126,7 @@ impl AnchorSearch {
             {
                 continue;
             }
-            let visual = visual_offset_for(child, offset);
+            let visual = visual_offset_for(child, around);
             let mut bounds = translate_rect(child.rect, visual);
             if child.overflow == Overflow::Visible {
                 bounds.width = bounds.width.max(child.scroll_content.width);
@@ -34104,18 +34153,15 @@ impl AnchorSearch {
             else {
                 continue;
             };
-            // match the order of the final placement even at a rounding boundary
-            let mut next = next.clone();
-            let pending = from_origin(&mut next, shift);
             let suppressed =
                 child.position != next.position || child.anchor_style != next.anchor_style;
             let previous = self.along(child.visual_offset);
             let current = self.along(next.visual_offset);
             if (!candidate || visible != bounds)
                 && descend
-                && !is_scroll_container_box(&next)
+                && !is_scroll_container_box(next)
                 && let Some(mut found) =
-                    self.select(child, &next, visual, pending, holds.within(child))
+                    self.select(child, next, child.inside(visual), holds.within(child))
             {
                 found.previous += previous;
                 found.current += current;
@@ -34126,7 +34172,7 @@ impl AnchorSearch {
                 return Some(AnchorMatch {
                     node: child.node,
                     previous: self.start(child.rect) + previous,
-                    current: self.start(translate_rect(next.rect, pending)) + current,
+                    current: self.start(next.rect) + current,
                     suppressed,
                 });
             }
@@ -34136,12 +34182,6 @@ impl AnchorSearch {
 }
 
 impl LayoutDocument {
-    pub(crate) fn finish_scroll(&mut self) {
-        if self.root.has_child_shift {
-            flush_child_shifts(&mut self.root, (0.0, 0.0));
-        }
-    }
-
     pub(crate) fn scroll_adjustment(
         &self,
         document: &Document,
@@ -34242,20 +34282,18 @@ fn anchor_adjustment(
     if let Some(id) = preferred {
         add_all_above(document, id, &mut search.ancestors);
     }
-    let anchor = search
-        .select(before, after, (0., 0.), (0., 0.), contains)
-        .or_else(|| {
-            search.preferred.take()?;
-            search.select(before, after, (0., 0.), (0., 0.), contains)
-        })?;
+    let around = before.inside((0.0, 0.0));
+    let anchor = search.select(before, after, around, contains).or_else(|| {
+        search.preferred.take()?;
+        search.select(before, after, around, contains)
+    })?;
     if anchor.suppressed {
         return None;
     }
     // rounding each movement independently accumulates drift on fractional scales
     let scale = crate::font::device_scale();
     let edge = |position: f32, scroller: &LayoutBox| {
-        let offset = position - search.start(scroller.rect) + search.along(scroller.scroll_offset);
-        (offset * scale).round()
+        ((position - search.start(scroller.rect)) * scale).round()
     };
     let delta = (edge(anchor.current, after) - edge(anchor.previous, before)) / scale;
     if delta != 0.0 && changed_flow(before, after) {
@@ -34285,6 +34323,9 @@ pub(crate) fn rescroll(
     scroll_boxes(&mut moved, offsets, true).then_some(moved)
 }
 
+// scrolls a box, or says that the page has to be laid out again for it: its animations follow the
+// scroller, or what shows in it only once it is near. for a frame shown until the page has its
+// next one ready, which has no list of these, that stays as it is
 fn move_scroll(layout: &mut LayoutBox, offset: (f32, f32), exact: Option<&[NodeId]>) -> bool {
     if offset != layout.scroll_offset {
         let follows = |followed: &[NodeId]| {
@@ -34294,28 +34335,57 @@ fn move_scroll(layout: &mut LayoutBox, offset: (f32, f32), exact: Option<&[NodeI
         if exact.is_some_and(follows) {
             return false;
         }
-        scroll_on(layout, offset, exact.is_none());
+        scroll_on(layout, offset);
     }
     true
 }
 
-// moves what a scroller holds from its last scroll offset to another
-fn scroll_on(layout: &mut LayoutBox, offset: (f32, f32), preview: bool) {
+// scrolls a scroller to another offset and settles what sticks in it there
+fn scroll_on(layout: &mut LayoutBox, offset: (f32, f32)) {
     let port = unstick_contents(&mut layout.children);
-    let shift = (
-        layout.scroll_offset.0 - offset.0,
-        layout.scroll_offset.1 - offset.1,
-    );
     layout.cached_extent.clear();
-    let contains = Holds::of(layout);
-    if layout.has_child_shift && can_shift_contents(layout) {
-        shift_contents(layout, shift);
-    } else {
-        scroll_contents(layout, contains, shift, preview);
-    }
-    layout.scroll_offset = offset;
+    scroll_to(layout, Holds::of(layout), offset);
     if let Some(port) = port {
         stick_contents(layout, port);
+    }
+}
+
+// what is in a scroller goes along with it by being in it, save for the boxes that are placed
+// against something around it
+fn scroll_to(layout: &mut LayoutBox, holds: Holds, offset: (f32, f32)) {
+    let by = (
+        offset.0 - layout.scroll_offset.0,
+        offset.1 - layout.scroll_offset.1,
+    );
+    layout.scroll_offset = offset;
+    if by != (0.0, 0.0) && stays_behind(layout, holds) {
+        hold_back(layout, holds, by);
+    }
+}
+
+// whether a box in this one is placed against something around it, other than the viewport
+fn stays_behind(layout: &LayoutBox, holds: Holds) -> bool {
+    layout.has_stacking_descendant
+        && layout
+            .children
+            .iter()
+            .any(|child| match holds.carries(child) {
+                true => stays_behind(child, holds.within(child)),
+                false => !child.stands_in_viewport(),
+            })
+}
+
+fn hold_back(layout: &mut LayoutBox, holds: Holds, by: (f32, f32)) {
+    layout.cached_extent.clear();
+    for child in &mut layout.children {
+        if !holds.carries(child) {
+            if !child.stands_in_viewport() {
+                Rc::make_mut(child).hold_back(by);
+            }
+        } else if stays_behind(child, holds.within(child)) {
+            let holds = holds.within(child);
+            hold_back(Rc::make_mut(child), holds, by);
+        }
     }
 }
 
@@ -34330,62 +34400,82 @@ pub(crate) fn rescroll_for_now(
     moved
 }
 
+// scrolls everything that is not where the offsets have it, or says that this takes a layout
 fn scroll_boxes(
     document: &mut LayoutDocument,
     offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
     exact: bool,
 ) -> bool {
-    fn scroll_offset_changes(
-        layout: &LayoutBox,
-        offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
-    ) -> bool {
-        if matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) || layout.is_document() {
-            let requested = offsets.get(&layout.node).copied().unwrap_or_default();
-            let offset = settle_container_scroll_snap(
-                layout,
-                requested,
-                scroll_span(layout),
-                Some(layout.scroll_offset),
-            );
-            if offset != layout.scroll_offset {
-                return true;
-            }
+    find_scrollers(document, offsets);
+    let followed = exact.then(|| document.followed_scrollers.clone());
+    let paths = std::mem::take(&mut document.scroll_paths);
+    let done = paths.iter().all(|(node, path)| {
+        let found = (path.iter()).try_fold(&document.root, |layout, &at| {
+            layout.children.get(at).map(Rc::as_ref)
+        });
+        let Some(layout) = found.filter(|layout| is_scroll_container(layout)) else {
+            return true;
+        };
+        let offset = settle_container_scroll_snap(
+            layout,
+            offsets.get(node).copied().unwrap_or_default(),
+            scroll_span(layout),
+            Some(layout.scroll_offset),
+        );
+        if offset == layout.scroll_offset {
+            return true;
         }
-        layout
-            .children
-            .iter()
-            .any(|child| scroll_offset_changes(child, offsets))
-    }
-    fn scroll(
-        layout: &mut LayoutBox,
-        offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
-        exact: Option<&[NodeId]>,
-    ) -> bool {
-        if matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) || layout.is_document() {
-            let requested = offsets.get(&layout.node).copied().unwrap_or_default();
-            let offset = settle_container_scroll_snap(
-                layout,
-                requested,
-                scroll_span(layout),
-                Some(layout.scroll_offset),
-            );
-            if !move_scroll(layout, offset, exact) {
-                return false;
-            }
-        }
-        for child in &mut layout.children {
-            if !scroll_offset_changes(child, offsets) {
-                continue;
-            }
-            if !scroll(Rc::make_mut(child), offsets, exact) {
-                return false;
-            }
+        let mut layout = &mut document.root;
+        for &at in path {
             layout.cached_extent.clear();
+            layout = Rc::make_mut(&mut layout.children[at]);
         }
-        true
+        move_scroll(layout, offset, followed.as_deref())
+    });
+    document.scroll_paths = paths;
+    done
+}
+
+fn is_scroll_container(layout: &LayoutBox) -> bool {
+    matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) || layout.is_document()
+}
+
+// a layout knows the way to the scrollers that were scrolled when it was made, so those that are
+// scrolled for the first time since are looked up once
+fn find_scrollers(
+    document: &mut LayoutDocument,
+    offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
+) {
+    fn find(
+        layout: &LayoutBox,
+        wanted: &mut Vec<NodeId>,
+        path: &mut Vec<usize>,
+        found: &mut BTreeMap<NodeId, Vec<usize>>,
+    ) {
+        if is_scroll_container(layout)
+            && let Some(at) = wanted.iter().position(|node| *node == layout.node)
+        {
+            found.insert(wanted.swap_remove(at), path.clone());
+        }
+        for (at, child) in layout.children.iter().enumerate() {
+            if wanted.is_empty() {
+                return;
+            }
+            path.push(at);
+            find(child, wanted, path, found);
+            path.pop();
+        }
     }
-    let exact = exact.then_some(document.followed_scrollers.as_slice());
-    scroll(&mut document.root, offsets, exact)
+    let mut wanted: Vec<NodeId> = (offsets.keys().copied())
+        .filter(|node| !document.scroll_paths.contains_key(node))
+        .filter(|node| !document.unscrollable.0.contains(node))
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let paths = &mut document.scroll_paths;
+    find(&document.root, &mut wanted, &mut Vec::new(), paths);
+    document.unscrollable.0.extend(wanted);
 }
 
 fn apply_sticky_descendants(
@@ -34393,7 +34483,7 @@ fn apply_sticky_descendants(
     span: ScrollSpan,
     (scrollport, port): (Rect, ResolvedEdges),
     containing_block: Rect,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
 ) {
     for child in children.iter_mut().filter(|child| holds_sticky(child)) {
         let child = Rc::make_mut(child);
@@ -34448,12 +34538,13 @@ fn apply_sticky_descendants(
         let child_offset = visual_offset_for(child, ancestor_offset);
         let child_rect = visual_rect_for(child, ancestor_offset);
         let child_inner = inner_rect(child_rect, child.border.widths);
+        let around = child.inside(child_offset);
         apply_sticky_descendants(
             &mut child.children,
             span,
             (scrollport, port),
             child_inner,
-            child_offset,
+            around,
         );
     }
 }
@@ -34545,7 +34636,6 @@ fn reach_placed(layout: &mut LayoutBox, padding: ResolvedEdges, style_state: &St
     if scrolls {
         // measured before anything in it is scrolled or sticks
         flush_child_shifts(layout, (0.0, 0.0));
-        scroll_on(layout, (0.0, 0.0), false);
         unstick_contents(&mut layout.children);
     }
     let holds = Holds::of(layout);
@@ -34661,67 +34751,36 @@ fn scroll_content_from_raw(layout: &LayoutBox, (far, bottom): (f32, f32), floor:
     }
 }
 
-// moves what a scroller holds: its own text and every box inside, save those placed against
-// something outside it
-fn scroll_contents(layout: &mut LayoutBox, holds: Holds, shift: (f32, f32), preview: bool) {
-    if shift == (0.0, 0.0) {
-        return;
-    }
-    translate_text(layout, shift);
-    for child in &mut layout.children {
-        if !holds.carries(child) {
-            continue;
-        }
-        let move_child = |child: &mut LayoutBox| {
-            child.cached_extent.clear();
-            // a frame shown while the page is busy needs only paint and hit-testing coordinates
-            if preview && !child.has_sticky && !child.has_stacking_descendant {
-                child.visual_offset.0 += shift.0;
-                child.visual_offset.1 += shift.1;
-                return;
-            }
-            child.rect.x += shift.0;
-            child.rect.y += shift.1;
-            scroll_contents(child, holds.within(child), shift, preview);
-        };
-        if preview {
-            move_child(Rc::make_mut(child));
-        } else {
-            let how = Move::Scroll([shift.0.to_bits(), shift.1.to_bits()], holds);
-            move_shared(child, how, move_child);
-        }
-    }
-}
-
 // moves a box that others may hold too. the copy that takes is kept for the next pass, as a kept
 // answer is mostly moved the same way each time
-fn move_shared(layout: &mut Rc<LayoutBox>, how: Move, apply: impl Fn(&mut LayoutBox)) {
+fn flush_shared_child_shifts(layout: &mut Rc<LayoutBox>, shift: (f32, f32)) {
     if layout.children.is_empty() || Rc::strong_count(layout) == 1 {
-        apply(Rc::make_mut(layout));
+        flush_child_shifts(Rc::make_mut(layout), shift);
         return;
     }
-    let key = (Rc::as_ptr(layout), matches!(how, Move::Scroll(..)));
+    let key = Rc::as_ptr(layout);
+    let by = [shift.0.to_bits(), shift.1.to_bits()];
     let known = KEPT.with(|kept| {
         let kept = kept.borrow();
-        let known = kept.moved.get(&key).filter(|known| known.how == how)?;
+        let known = kept.moved.get(&key).filter(|known| known.by == by)?;
         Some(known.to.clone())
     });
     if let Some(known) = known {
         if cfg!(feature = "recheck") {
             let mut fresh = LayoutBox::clone(layout);
-            apply(&mut fresh);
+            flush_child_shifts(&mut fresh, shift);
             assert!(fresh == *known, "a box moved before came out differently");
         }
         *layout = known;
         return;
     }
     let from = Rc::downgrade(layout);
-    apply(Rc::make_mut(layout));
+    flush_child_shifts(Rc::make_mut(layout), shift);
     KEPT.with(|kept| {
         let kept = &mut *kept.borrow_mut();
-        if kept.under.is_some() && (kept.pass.is_some() || matches!(how, Move::Flush(_))) {
+        if kept.under.is_some() {
             let to = layout.clone();
-            kept.moved.insert(key, MovedBox { from, how, to });
+            kept.moved.insert(key, MovedBox { from, by, to });
         }
     });
 }
@@ -34748,34 +34807,6 @@ fn translate_layout_box(layout: &mut LayoutBox, offset_x: f32, offset_y: f32) {
     }
 }
 
-// a kept box can move in flow by exactly the amount its parent scrolls
-fn from_origin(child: &mut Rc<LayoutBox>, shift: (f32, f32)) -> (f32, f32) {
-    if !child.has_child_shift || shift == (0.0, 0.0) || child.children.is_empty() {
-        return shift;
-    }
-    KEPT.with_borrow(|kept| {
-        let Some(entries) = kept.boxes.get(&(child.node, None)) else {
-            return shift;
-        };
-        for entry in entries {
-            if let Some(origin) = &entry.answer.origin
-                && !Rc::ptr_eq(&origin.layout, child)
-                && entry
-                    .answer
-                    .layout
-                    .as_ref()
-                    .is_some_and(|here| Rc::ptr_eq(here, child))
-            {
-                let here = entry.inputs.spot();
-                let delta = |i: usize| f32::from_bits(here.0[i]) - f32::from_bits(origin.spot.0[i]);
-                *child = origin.layout.clone();
-                return (shift.0 + delta(0), shift.1 + delta(1));
-            }
-        }
-        shift
-    })
-}
-
 // applies deferred flex/grid/table translations in one top-down pass so nested containers do
 // not deep-clone shared children at every level
 fn flush_child_shifts(layout: &mut LayoutBox, shift: (f32, f32)) {
@@ -34799,9 +34830,7 @@ fn flush_child_shifts(layout: &mut LayoutBox, shift: (f32, f32)) {
     let moves = child_shift != (0.0, 0.0);
     for child in &mut layout.children {
         if moves || child.has_child_shift {
-            let shift = from_origin(child, child_shift);
-            let how = Move::Flush([shift.0.to_bits(), shift.1.to_bits()]);
-            move_shared(child, how, |child| flush_child_shifts(child, shift));
+            flush_shared_child_shifts(child, child_shift);
         }
     }
 }
@@ -40470,6 +40499,7 @@ impl LayoutBox {
             && *control_insets == other.control_insets
             && *position == other.position
             && *visual_offset == other.visual_offset
+            && self.held_back() == other.held_back()
             && *z_index == other.z_index
             && *creates_stacking_context == other.creates_stacking_context
             && *font_size == other.font_size
@@ -46029,8 +46059,8 @@ mod tests {
             }
         );
         assert_eq!(viewport.scroll_offset, (20.0, 30.0));
-        assert_eq!(content.rect.x, -20.0);
-        assert_eq!(content.rect.y, -30.0);
+        let shown = result.find_node_boxes(content.node)[0].rect;
+        assert_eq!((shown.x, shown.y), (-20.0, -30.0));
         assert_eq!(result.hit_test(10.0, 4.0), Some(document.node_at(&[1, 0])));
         assert_eq!(result.hit_test(50.0, 4.0), None);
         assert_eq!(result.hit_test(10.0, 15.0), Some(document.node_at(&[1])));
@@ -47857,9 +47887,12 @@ mod tests {
             &state,
         );
         let viewport = &result.root.children[0];
-        assert_eq!(viewport.children[0].rect.y, -30.0);
-        assert_eq!(viewport.children[1].rect.x, 70.0);
-        assert_eq!(viewport.children[1].rect.y, 12.0);
+        let shown = |child: usize| {
+            let shown = result.find_node_boxes(viewport.children[child].node)[0].rect;
+            (shown.x, shown.y)
+        };
+        assert_eq!(shown(0).1, -30.0);
+        assert_eq!(shown(1), (70.0, 12.0));
     }
 
     #[test]
@@ -47886,7 +47919,7 @@ mod tests {
         let viewport = &result.root.children[0];
         let sticky = &viewport.children[0];
         assert_eq!(sticky.position, Position::Sticky);
-        assert_eq!(sticky.rect.y, -20.0);
+        assert_eq!(result.find_node_boxes(sticky.node)[0].rect.y, 0.0);
         assert_eq!(sticky.visual_offset, (0.0, 20.0));
         assert_eq!(result.hit_test(10.0, 4.0), Some(sticky.node));
         let canvas = result.paint();
@@ -48054,6 +48087,63 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_leaves_the_boxes_as_they_are() {
+        let document = Document::parse_markup(concat!(
+            "<style>body { margin: 0 } section { height: 300px; position: relative }",
+            "section b { position: absolute; top: 9px; left: 3px } #bar { position: fixed; top: 0;",
+            "height: 5px; width: 50px } #list { height: 50px; overflow: auto }",
+            "#list p { height: 40px; margin: 0 } #away { position: absolute; top: 2px; left: 60px;",
+            "width: 9px; height: 9px }</style><div id='bar'></div><section><b>x</b></section>",
+            "<div id='list'><p>a</p><p>b<i id='away'></i></p><p>c</p></div><section></section>",
+        ))
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let node = |id: &str| document.find_element_by_id(id).expect("an element");
+        let size = Size {
+            width: 120.0,
+            height: 100.0,
+        };
+        let state = |root_to: f32, list_to: f32| {
+            let mut state = StyleState::default();
+            let offsets = state.scroll_offsets.make_mut();
+            offsets.insert(document.root(), (0.0, root_to));
+            offsets.insert(node("list"), (0.0, list_to));
+            state
+        };
+        let first = layout_with_state(&document, &stylesheet, size, &state(0.0, 0.0));
+        let shown = |layout: &LayoutDocument, id: &str| layout.find_node_boxes(node(id))[0].rect.y;
+        let mut last = first.clone();
+        for (root_to, list_to) in [
+            (40.0, 0.0),
+            (310.0, 0.0),
+            (310.0, 30.0),
+            (5.0, 12.0),
+            (0.0, 0.0),
+        ] {
+            let state = state(root_to, list_to);
+            let next = rescroll(&last, &state.scroll_offsets).expect("a scroll needs no layout");
+            assert_eq!(
+                next,
+                layout_with_state(&document, &stylesheet, size, &state)
+            );
+            let moved = last.root.children.iter().zip(&next.root.children);
+            let moved = moved.filter(|(last, next)| !Rc::ptr_eq(last, next)).count();
+            let inner = find_node_box(&last.root, node("list"))
+                .unwrap()
+                .scroll_offset
+                .1
+                != list_to;
+            assert_eq!(moved, usize::from(inner), "to {root_to}, {list_to}");
+            assert_eq!(shown(&next, "bar"), 0.0);
+            assert_eq!(shown(&next, "list"), 300.0 - root_to);
+            // placed against the page, it does not go along with the list
+            assert_eq!(shown(&next, "away"), 2.0 - root_to);
+            last = next;
+        }
+        assert_eq!(last, first);
+    }
+
+    #[test]
     fn a_scroll_keeps_the_answers_a_layout_left() {
         let document = Document::parse_markup(concat!(
             "<style>#list { height: 40px; overflow: auto } #list p { height: 30px; margin: 0 }",
@@ -48119,7 +48209,7 @@ mod tests {
         );
         let sticky = &result.root.children[0];
         assert_eq!(sticky.position, Position::Sticky);
-        assert_eq!(sticky.rect.y, -20.0);
+        assert_eq!(result.find_node_boxes(sticky.node)[0].rect.y, 0.0);
         assert_eq!(sticky.visual_offset, (0.0, 20.0));
         assert_eq!(result.hit_test(10.0, 4.0), Some(sticky.node));
         let canvas = result.paint();
@@ -48150,9 +48240,12 @@ mod tests {
         );
         assert_eq!(result.root.scroll_content.height, 160.0);
         assert_eq!(result.root.scroll_offset, (0.0, 30.0));
-        assert_eq!(result.root.children[0].rect.y, -30.0);
-        assert_eq!(result.root.children[1].rect.x, 70.0);
-        assert_eq!(result.root.children[1].rect.y, 12.0);
+        let shown = |child: usize| {
+            let shown = result.find_node_boxes(result.root.children[child].node)[0].rect;
+            (shown.x, shown.y)
+        };
+        assert_eq!(shown(0).1, -30.0);
+        assert_eq!(shown(1), (70.0, 12.0));
         let metrics = scrollbar_metrics(&result.root);
         assert_eq!(metrics.scrollport.height, 100.0);
         assert!(metrics.horizontal_track.is_none());

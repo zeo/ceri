@@ -4,7 +4,9 @@ use super::{EngineHost, EngineWorkerCommand, InputEvent, KeyModifiers, PointerBu
 use crate::AccessibilityNode;
 use crate::dom::{Document, NodeId};
 use crate::hashing::{HashMap, HashSet};
-use crate::layout::{ControlPaint, LayoutBox, Rect, Size, visual_offset_for, visual_rect_for};
+use crate::layout::{
+    Around, ControlPaint, LayoutBox, Rect, Size, visual_offset_for, visual_rect_for,
+};
 use crate::navigation::NavigationError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
@@ -191,7 +193,7 @@ struct LayoutMeta {
 fn find_range_track(
     layout: &LayoutBox,
     target: NodeId,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
 ) -> Option<(f32, f32, f32, f32)> {
     let rect = visual_rect_for(layout, ancestor_offset);
     if layout.node == target
@@ -207,11 +209,11 @@ fn find_range_track(
         let center_y = rect.y + rect.height / 2.0;
         return Some((track_start, length, fraction, center_y));
     }
-    let offset = visual_offset_for(layout, ancestor_offset);
+    let inside = layout.inside(visual_offset_for(layout, ancestor_offset));
     layout
         .children
         .iter()
-        .find_map(|child| find_range_track(child, target, offset))
+        .find_map(|child| find_range_track(child, target, inside))
 }
 
 fn union_rect(a: Rect, b: Rect) -> Rect {
@@ -229,11 +231,11 @@ fn union_rect(a: Rect, b: Rect) -> Rect {
 
 fn collect_layout(
     layout: &LayoutBox,
-    ancestor_offset: (f32, f32),
+    ancestor_offset: Around,
     out: &mut HashMap<NodeId, LayoutMeta>,
 ) {
     let rect = visual_rect_for(layout, ancestor_offset);
-    let offset = visual_offset_for(layout, ancestor_offset);
+    let inside = layout.inside(visual_offset_for(layout, ancestor_offset));
     let toggle = match layout.control {
         Some(ControlPaint::Checkbox {
             checked,
@@ -284,7 +286,7 @@ fn collect_layout(
             range_fraction,
         });
     for child in &layout.children {
-        collect_layout(child, offset, out);
+        collect_layout(child, inside, out);
     }
 }
 
@@ -400,7 +402,7 @@ impl AccessibilitySnapshot {
         let scale = host.scale;
         let mut layout_map = HashMap::default();
         if let Ok(layout) = host.browser.layout(viewport) {
-            collect_layout(&layout.root, (0.0, 0.0), &mut layout_map);
+            collect_layout(&layout.root, Around::NOTHING, &mut layout_map);
         }
         let document = host.browser.document().ok();
         let mut nodes = Vec::new();
@@ -1055,7 +1057,7 @@ impl EngineHost {
                         .unwrap_or_else(|| (target / 100.0).clamp(0.0, 1.0) as f32);
                     let layout = self.browser.layout(self.viewport)?;
                     let Some((track_start, length, current_fraction, y)) =
-                        find_range_track(&layout.root, node.node, (0.0, 0.0))
+                        find_range_track(&layout.root, node.node, Around::NOTHING)
                     else {
                         return Ok(false);
                     };

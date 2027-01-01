@@ -6,7 +6,7 @@ use crate::font::FontSet;
 use crate::host::InputEvent;
 use crate::image::{Image, Natural};
 use crate::layout::{
-    ImageLayer, LayoutDocument, RangeDrag, Size, ThumbDrag, layout_for_scroll as build_layout,
+    ImageLayer, LayoutDocument, RangeDrag, Size, ThumbDrag, layout_with_state as build_layout,
 };
 use crate::paint::Canvas;
 use crate::script::cors::ElementLoad;
@@ -3157,6 +3157,7 @@ pub struct Browser {
     // the window shows the desktop wherever the page paints nothing
     see_through: bool,
     web_mode: bool,
+    ready_frames: bool,
     local_files: bool,
     zoom: f32,
     muted: bool,
@@ -3799,6 +3800,7 @@ impl Browser {
             display: None,
             see_through: false,
             web_mode: false,
+            ready_frames: false,
             site: |host| host,
             local_files: false,
             zoom: 1.0,
@@ -3968,6 +3970,17 @@ impl Browser {
     pub fn with_content_scripts(mut self, scripts: Arc<dyn ContentScripts>) -> Self {
         self.content_scripts = Some(scripts);
         self
+    }
+
+    // a page that is shown keeps what its last frame left behind however long it stands still, for
+    // hosts that would rather have its next one at once than the memory back
+    pub fn with_ready_frames(mut self, enabled: bool) -> Self {
+        self.ready_frames = enabled;
+        self
+    }
+
+    pub(crate) fn may_rest(&self) -> bool {
+        !(self.ready_frames && self.visible)
     }
 
     pub fn is_web_mode(&self) -> bool {
@@ -7624,7 +7637,7 @@ impl Browser {
 
     fn find_focused_control_rect(
         layout: &crate::layout::LayoutBox,
-        ancestor_offset: (f32, f32),
+        ancestor_offset: crate::layout::Around,
         out: &mut Option<crate::layout::Rect>,
     ) {
         let rect = crate::layout::visual_rect_for(layout, ancestor_offset);
@@ -7645,9 +7658,9 @@ impl Browser {
                 }
             });
         }
-        let offset = crate::layout::visual_offset_for(layout, ancestor_offset);
+        let inside = layout.inside(crate::layout::visual_offset_for(layout, ancestor_offset));
         for child in &layout.children {
-            Self::find_focused_control_rect(child, offset, out);
+            Self::find_focused_control_rect(child, inside, out);
         }
     }
 
@@ -7686,7 +7699,11 @@ impl Browser {
             Some((node, offset)) => tree.host_caret_rect(node, offset),
             None => {
                 let mut bounds = None;
-                Self::find_focused_control_rect(&tree.root, (0.0, 0.0), &mut bounds);
+                Self::find_focused_control_rect(
+                    &tree.root,
+                    crate::layout::Around::NOTHING,
+                    &mut bounds,
+                );
                 bounds
             }
         };
@@ -8102,6 +8119,37 @@ impl Browser {
         Ok(layout)
     }
 
+    // scrolls the last layout to where the page is now, if all that changed besides is the time,
+    // and says whether it did. what the time moves is followed from there
+    fn follow_scroll(&self, key: &LayoutKey) -> bool {
+        let mut cached = self.layout_cache.borrow_mut();
+        let Some(cached) = cached.as_mut() else {
+            return false;
+        };
+        let last = &cached.key;
+        let scroll_only = last.document == key.document
+            && last.stylesheet == key.stylesheet
+            && last.fonts == key.fonts
+            && last.viewport == key.viewport
+            && last.scale == key.scale
+            && last.selections == key.selections
+            && last.state.scroll_offsets != key.state.scroll_offsets
+            && last.state.eq_ignoring_scroll(&StyleState {
+                clock: last.state.clock,
+                ..key.state.clone()
+            });
+        if !scroll_only {
+            return false;
+        }
+        let Some(layout) = crate::layout::rescroll(&cached.layout, &key.state.scroll_offsets)
+        else {
+            return false;
+        };
+        cached.key.state.scroll_offsets = key.state.scroll_offsets.clone();
+        cached.layout = Rc::new(layout);
+        true
+    }
+
     fn layout_inner(&self, viewport: Size) -> Result<(Rc<LayoutDocument>, bool), NavigationError> {
         let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
         let eff_dpr = self.effective_dpr(self.viewport.device_pixel_ratio);
@@ -8191,36 +8239,15 @@ impl Browser {
             selections: page.runtime.prose_selections(),
         };
         self.show_drawn_pictures(page, &document);
+        let scrolled = self.follow_scroll(&key);
         if let Some(cached) = self.layout_cache.borrow().as_ref()
             && cached.key == key
         {
             self.maybe_rest_layout_caches(style_state.clock);
-            return Ok((cached.layout.clone(), true));
+            return Ok((cached.layout.clone(), !scrolled));
         }
         if let Some(cached) = self.layout_cache.borrow().as_ref() {
             cached.key.count_differences(&key);
-        }
-        let scrolled = self.layout_cache.borrow().as_ref().and_then(|cached| {
-            let last = &cached.key;
-            let scroll_only = last.document == key.document
-                && last.stylesheet == key.stylesheet
-                && last.fonts == key.fonts
-                && last.viewport == key.viewport
-                && last.scale == key.scale
-                && last.selections == key.selections
-                && last.state.eq_ignoring_scroll(&key.state);
-            scroll_only
-                .then(|| crate::layout::rescroll(&cached.layout, &key.state.scroll_offsets))?
-                .map(|layout| (Rc::new(layout), cached.motion.clone(), cached.generation))
-        });
-        if let Some((layout, motion, generation)) = scrolled {
-            *self.layout_cache.borrow_mut() = Some(CachedLayout {
-                key,
-                layout: layout.clone(),
-                motion,
-                generation,
-            });
-            return Ok((layout, false));
         }
         // an animation that steps, or one waiting out its delay, shows the same values until the
         // time it said it next changes, so the last layout stands until then
@@ -8425,7 +8452,8 @@ impl Browser {
     fn maybe_rest_layout_caches(&self, clock: u64) {
         const LAYOUT_REST_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
         const LAYOUT_REST_CLOCK_MS: u64 = 5_000;
-        if let Some((at, layout_clock)) = self.last_full_layout.get()
+        if self.may_rest()
+            && let Some((at, layout_clock)) = self.last_full_layout.get()
             && at.elapsed() >= LAYOUT_REST_AFTER
             && clock.saturating_sub(layout_clock) >= LAYOUT_REST_CLOCK_MS
         {
@@ -8438,6 +8466,15 @@ impl Browser {
     // drops what is held only to make the next frame cheaper while frames follow each
     // other closely: the cached layout/paint state and layout answers kept from the last frame
     pub(crate) fn rest(&self) {
+        if self.may_rest() {
+            self.let_go();
+        } else {
+            // what a shown page keeps makes its next scroll begin at once
+            crate::paint::forget_layer_buffers();
+        }
+    }
+
+    fn let_go(&self) {
         self.layout_cache.borrow_mut().take();
         self.painted.borrow_mut().take();
         self.rest_layout_caches();
@@ -8448,7 +8485,7 @@ impl Browser {
     }
 
     pub(crate) fn trim_runtime(&mut self) {
-        self.rest();
+        self.let_go();
         self.fonts.trim_caches();
         if let Some(page) = self.page.as_mut() {
             page.runtime.rest();
@@ -24928,7 +24965,7 @@ b</code></pre>
     }
 
     #[test]
-    fn anchored_rows_keep_their_boxes_when_flow_and_scroll_cancel() {
+    fn anchored_rows_stay_where_they_show_while_what_is_above_them_grows() {
         let mut browser = scrolling_page(
             "<section id=feed style='height:80px;overflow:auto'>
              <header id=cover style='height:120px'></header>
@@ -24946,7 +24983,6 @@ b</code></pre>
         browser
             .evaluate_script("$('feed').scrollTop = 168")
             .unwrap();
-        let mut previous = None;
         for height in [200, 80, 120, 160] {
             let value = browser
                 .evaluate_script(&format!(
@@ -24956,20 +24992,14 @@ b</code></pre>
                 .unwrap();
             assert_eq!(value, format!("8,{}", height + 48));
             let layout = browser.layout(viewport).unwrap();
-            let posts = &find_node_box(&layout.root, feed).unwrap().children[1];
-            assert_eq!(posts.children[1].rect.y, 8.0);
+            assert_eq!(layout.find_node_boxes(story)[0].rect.y, 8.0);
             assert_eq!(layout.hit_test(20.0, 40.0), Some(story));
-            if let Some(known) = previous.as_ref() {
-                assert!(Rc::ptr_eq(known, posts));
-            }
-            previous = Some(posts.clone());
         }
         browser
             .evaluate_script("$('story').textContent = 'updated'")
             .unwrap();
         let layout = browser.layout(viewport).unwrap();
         let posts = &find_node_box(&layout.root, feed).unwrap().children[1];
-        assert!(!Rc::ptr_eq(previous.as_ref().unwrap(), posts));
         assert_eq!(posts.children[1].text[0].text, "updated");
     }
 
@@ -29890,7 +29920,8 @@ rustup</i></span></p>
                 height: 100.0,
             })
             .expect("scrolled page should layout");
-        assert_eq!(layout.body().children[0].children[0].rect.y, -30.0);
+        let content = layout.body().children[0].children[0].node;
+        assert_eq!(layout.find_node_boxes(content)[0].rect.y, -30.0);
         assert!(
             browser
                 .scroll_at(
@@ -29951,7 +29982,7 @@ rustup</i></span></p>
         );
         let layout = browser.layout(viewport).expect("sticky page should layout");
         let sticky = &layout.body().children[0].children[0];
-        assert_eq!(sticky.rect.y, -20.0);
+        assert_eq!(layout.find_node_boxes(sticky.node)[0].rect.y, 0.0);
         assert_eq!(sticky.visual_offset, (0.0, 20.0));
         let canvas = browser.paint(viewport).expect("sticky page should paint");
         let pixel = &canvas.rgba_pixels()[(4 * canvas.width() as usize + 10) * 4..];
@@ -30001,7 +30032,7 @@ rustup</i></span></p>
         );
         let layout = browser.layout(viewport).expect("sticky page should layout");
         let sticky = &layout.body().children[0];
-        assert_eq!(sticky.rect.y, -20.0);
+        assert_eq!(layout.find_node_boxes(sticky.node)[0].rect.y, 0.0);
         assert_eq!(sticky.visual_offset, (0.0, 20.0));
         let canvas = browser.paint(viewport).expect("sticky page should paint");
         let pixel = &canvas.rgba_pixels()[(4 * canvas.width() as usize + 10) * 4..];
@@ -30104,7 +30135,8 @@ rustup</i></span></p>
             .layout(viewport)
             .expect("scrolled scrollbar page should layout");
         assert_eq!(layout.body().children[0].scroll_offset, (0.0, 10.0));
-        assert_eq!(layout.body().children[0].children[0].rect.y, -10.0);
+        let content = layout.body().children[0].children[0].node;
+        assert_eq!(layout.find_node_boxes(content)[0].rect.y, -10.0);
     }
 
     #[test]
@@ -30158,6 +30190,145 @@ rustup</i></span></p>
         }
         host.input(wheel(12.0)).unwrap();
         assert_eq!(visible_green(&mut host), 20);
+    }
+
+    #[test]
+    fn a_scrolled_page_looks_as_if_it_was_painted_anew() {
+        use crate::css::random_pages::{Dice, page, seeds};
+        let size = Size {
+            width: 210.0,
+            height: 160.0,
+        };
+        fn markup(dice: &mut Dice, depth: usize) -> String {
+            let mut style = String::new();
+            for (name, values) in [
+                (
+                    "position",
+                    ["static", "relative", "absolute", "sticky", "fixed"].as_slice(),
+                ),
+                ("top", &["auto", "0", "6px", "-9px", "40px"]),
+                ("left", &["auto", "0", "15px", "60px", "-20px"]),
+                ("width", &["auto", "30px", "100%", "150px", "260px"]),
+                ("height", &["auto", "12px", "45px", "170px", "300px"]),
+                (
+                    "background",
+                    &[
+                        "none",
+                        "none",
+                        "#c42",
+                        "#28c8",
+                        "linear-gradient(red, blue)",
+                    ],
+                ),
+                ("margin", &["0", "0", "4px", "7px 11px", "-5px 0"]),
+                (
+                    "overflow",
+                    &["visible", "visible", "visible", "auto", "hidden"],
+                ),
+                ("opacity", &["1", "1", "1", "1", "0.5"]),
+                ("z-index", &["auto", "auto", "1", "2", "-1"]),
+                (
+                    "border",
+                    &["none", "none", "none", "2px solid green", "1px dashed #777"],
+                ),
+                ("border-radius", &["0", "0", "0", "0", "9px"]),
+                ("color", &["black", "navy", "#fff", "#a11", "inherit"]),
+            ] {
+                // most boxes are plain
+                let plain = dice.below(3) > 0;
+                let value = if plain { values[0] } else { dice.pick(values) };
+                style += &format!("{name}:{value};");
+            }
+            let text = dice.pick(&["", "", "words", "a line that wraps where it is narrow"]);
+            let inner: String = match depth {
+                0 => String::new(),
+                _ => (0..dice.below(4))
+                    .map(|_| markup(dice, depth - 1))
+                    .collect(),
+            };
+            format!("<div style='{style}'>{text}{inner}</div>")
+        }
+        let mut moved = 0;
+        for seed in seeds(60) {
+            let mut dice = Dice(0x9e37_79b9_7f4a_7c15_u64.rotate_left(seed as u32) ^ seed);
+            // between two whole scales an offset rounds single rows of a letter either way
+            let scale = [1.0, 2.0][dice.below(2)];
+            let body: String = (0..5).map(|_| markup(&mut dice, 3)).collect();
+            // an arrow of a scrollbar that is moved half a pixel has other edges
+            let bare = "<style>* { scrollbar-width: none }</style>";
+            let mut browser = page(&format!("{bare}{body}<div style='height: 500px'>end</div>"));
+            browser.set_viewport(size, scale);
+            browser.paint_scaled(size, scale).unwrap();
+            for step in 0..8 {
+                let scrollers = "[document.documentElement, ...document.querySelectorAll('div')]
+                    .filter(it => it.scrollHeight > it.clientHeight + 1)";
+                let way = [3.0, 17.0, -5.0, 48.0, -31.0][dice.below(5)] / scale;
+                let at = if dice.below(3) > 0 { 0 } else { dice.below(9) };
+                browser
+                    .evaluate_script(&format!(
+                        "{{ const all = {scrollers}; if (all.length) all[{at} % all.length].scrollTop += {way} }}"
+                    ))
+                    .unwrap();
+                let shown = browser.paint_scaled(size, scale).unwrap();
+                moved += usize::from(shown.revision().moved.is_some());
+                let layout = browser.layout(size).unwrap();
+                let _fonts = crate::font::use_fonts(browser.fonts.clone(), scale);
+                let fresh = crate::paint::paint_frame(&layout, &[], scale, false, Color::WHITE);
+                let width = shown.width() as usize;
+                let pixels = shown.rgba_pixels().as_chunks::<4>().0;
+                let differs = pixels.iter().zip(fresh.rgba_pixels().as_chunks::<4>().0);
+                let first = differs
+                    .enumerate()
+                    .find(|(_, (shown, fresh))| shown != fresh);
+                let first = first.map(|(at, pair)| (at % width, at / width, pair));
+                assert_eq!(
+                    first, None,
+                    "seed {seed}, step {step}, scale {scale}, {body}"
+                );
+            }
+        }
+        assert!(moved > 50, "pixels were moved only {moved} times");
+    }
+
+    #[test]
+    fn a_page_in_motion_scrolls_without_being_laid_out_again() {
+        let size = Size {
+            width: 200.0,
+            height: 150.0,
+        };
+        let mut browser = Browser::new(bundle(
+            "<style>@keyframes slide { to { transform: translateX(90px) } }
+            body { margin: 0 } p { height: 40px; margin: 0 }
+            #mover { width: 20px; height: 20px; background: red; animation: slide 9s linear infinite }
+            #head { position: sticky; top: 0; height: 15px; background: blue }</style>
+            <div id=head></div><div id=mover></div><div id=rows></div><script>
+            for (let i = 0; i < 40; i++) rows.append(document.createElement('p'));
+            let seen = [];
+            addEventListener('scroll', () => seen.push([head, mover, rows.lastChild]
+                .map(it => Math.round(it.getBoundingClientRect().top)).join()));
+            </script>",
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let scroll = |browser: &mut Browser| {
+            browser.scroll_at(size, 20.0, 60.0, 0.0, 30.0).unwrap();
+            browser.advance_time(16).unwrap();
+            browser.paint(size).unwrap();
+        };
+        // the frame that motion starts with is laid out
+        scroll(&mut browser);
+        scroll(&mut browser);
+        crate::profile::enable(true);
+        for _ in 0..3 {
+            scroll(&mut browser);
+        }
+        let phases = crate::profile::phases();
+        crate::profile::enable(false);
+        let layouts = phases.iter().find(|(name, ..)| *name == "layout");
+        assert_eq!(layouts.map(|(.., calls)| *calls), None);
+        assert_eq!(
+            browser.evaluate_script("seen.join(' ')").unwrap(),
+            "0,-15,1565 0,-45,1535 0,-75,1505 0,-105,1475 0,-135,1445"
+        );
     }
 
     #[test]
@@ -31061,8 +31232,11 @@ rustup</i></span></p>
         let layout = browser
             .layout(viewport)
             .expect("scrolled document should layout");
-        assert_eq!(layout.body().children[0].rect.y, -30.0);
-        assert_eq!(layout.body().children[1].rect.y, 0.0);
+        let shown = |child: usize| {
+            let child = layout.body().children[child].node;
+            layout.find_node_boxes(child)[0].rect.y
+        };
+        assert_eq!((shown(0), shown(1)), (-30.0, 0.0));
         assert!(
             browser
                 .scroll_at(viewport, 10.0, 10.0, 0.0, 100.0)

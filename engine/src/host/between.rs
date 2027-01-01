@@ -72,11 +72,19 @@ impl Between {
         })
     }
 
-    // the page works from here until the guard goes, and scrolling takes its turns in between
-    pub(super) fn open(self: &Rc<Self>, shown: Option<(LastFrame, Frame)>, held: Held) -> Opened {
+    // the page works from here until the guard goes, and scrolling takes its turns in between,
+    // the first of them no sooner than after `patience`
+    pub(super) fn open(
+        self: &Rc<Self>,
+        shown: Option<(LastFrame, Frame)>,
+        held: Held,
+        patience: Duration,
+    ) -> Opened {
         let interval = shown.as_ref().map(|(last, _)| last.interval);
-        let since = held.last_frame.unwrap_or_else(Instant::now);
-        self.due.set(since + interval.unwrap_or_default());
+        let now = Instant::now();
+        let since = held.last_frame.unwrap_or(now);
+        self.due
+            .set((since + interval.unwrap_or_default()).max(now + patience));
         self.shown.replace(shown);
         self.held.replace(held);
         if interval.is_some() {
@@ -141,7 +149,9 @@ impl Between {
     fn take_wheels(&self, last: &LastFrame, held: &mut Held) {
         for command in self.queued.borrow().iter() {
             match command {
-                EngineWorkerCommand::Render { .. } | EngineWorkerCommand::Wake => {}
+                EngineWorkerCommand::Render { .. }
+                | EngineWorkerCommand::Taken
+                | EngineWorkerCommand::Wake => {}
                 command if is_pointer_move(command) => {}
                 EngineWorkerCommand::Input {
                     request_id,

@@ -329,6 +329,7 @@ mod animated;
 mod audio;
 mod autohint;
 mod bidi;
+mod blend;
 mod border;
 mod bridge;
 #[cfg(feature = "media")]

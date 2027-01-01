@@ -486,7 +486,7 @@ fn holds_floating_fixed(layout: &LayoutBox) -> bool {
 // works out how far the content of a box reaches after one inside it moved, or says that it
 // cannot be told from the boxes
 fn settle_reach(last: &LayoutBox, layout: &mut LayoutBox, state: &StyleState) -> bool {
-    let scrolls = is_scroller(layout);
+    let scrolls = is_scroll_container(layout);
     let padding = match content_of(layout) {
         _ if layout.is_document() => ResolvedEdges::default(),
         Some((padding, _)) => padding,
@@ -497,15 +497,10 @@ fn settle_reach(last: &LayoutBox, layout: &mut LayoutBox, state: &StyleState) ->
     if scrolls && !follow_snap_targets(last, layout, state) {
         return false;
     }
-    // before it is scrolled, and without the height of the flow, which the box does not keep
+    // without the height of the flow, which the box does not keep
     let reach = |layout: &LayoutBox| {
         let flow = f32::NEG_INFINITY;
-        let (far, bottom) =
-            raw_scroll_extent(layout, padding, Holds::of(layout), flow, layout.from_right);
-        (
-            far + layout.scroll_offset.0,
-            bottom + layout.scroll_offset.1,
-        )
+        raw_scroll_extent(layout, padding, Holds::of(layout), flow, layout.from_right)
     };
     let [was, now] = [reach(last), reach(layout)];
     if was == now {
@@ -560,11 +555,7 @@ fn settle_reach(last: &LayoutBox, layout: &mut LayoutBox, state: &StyleState) ->
 // moves the places a scroller snaps to along with the boxes, or says that it would scroll
 fn follow_snap_targets(last: &LayoutBox, layout: &mut LayoutBox, state: &StyleState) -> bool {
     let span = scroll_span(layout);
-    // as they stand before the scroll offset moves them
-    let targets = |layout: &LayoutBox| {
-        let ((x, y), offset) = (layout.child_shift, layout.scroll_offset);
-        snap_targets(layout, (x + offset.0, y + offset.1), span)
-    };
+    let targets = |layout: &LayoutBox| snap_targets(layout, layout.child_shift, span);
     let (Some((_, was)), Some((_, now))) = (targets(last), targets(layout)) else {
         return true;
     };
@@ -596,10 +587,6 @@ fn follow_snap_targets(last: &LayoutBox, layout: &mut LayoutBox, state: &StyleSt
         (x - layout.scroll_offset.0).abs() <= 0.01 && (y - layout.scroll_offset.1).abs() <= 0.01
     };
     stays(settled) && retained_snap(last, layout, state).is_none_or(|(_, offset)| stays(offset))
-}
-
-fn is_scroller(layout: &LayoutBox) -> bool {
-    matches!(layout.overflow, Overflow::Auto | Overflow::Hidden) || layout.is_document()
 }
 
 // says where a patched layout differs from one worked out from nothing
