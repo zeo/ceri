@@ -1469,6 +1469,17 @@ pub(crate) enum Clear {
     Both,
 }
 
+impl Clear {
+    pub(crate) fn clears(self, side: Float) -> bool {
+        match self {
+            Self::None => false,
+            Self::Left => side == Float::Left,
+            Self::Right => side == Float::Right,
+            Self::Both => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Position {
     Static,

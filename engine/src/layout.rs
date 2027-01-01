@@ -1929,6 +1929,14 @@ impl FloatArea {
         }
     }
 
+    fn holds_back(&self, clear: Clear, top: f32) -> bool {
+        if clear == Clear::None {
+            return false;
+        }
+        self.look(top);
+        (self.placed.borrow().iter()).any(|it| clear.clears(it.side) && it.rect.bottom() > top)
+    }
+
     // the top a box must move to so that it sits below the floats it clears
     fn clearance(&self, clear: Clear) -> Option<f32> {
         if clear == Clear::None {
@@ -1941,12 +1949,7 @@ impl FloatArea {
         }
         placed
             .iter()
-            .filter(|pf| match clear {
-                Clear::None => false,
-                Clear::Left => pf.side == Float::Left,
-                Clear::Right => pf.side == Float::Right,
-                Clear::Both => true,
-            })
+            .filter(|pf| clear.clears(pf.side))
             .map(|pf| pf.rect.bottom())
             .max_by(f32::total_cmp)
     }
@@ -2580,31 +2583,6 @@ impl<'a> Subject<'a> {
             });
         }
         stylesheet.generated_content_pair(self.document, self.node, state)
-    }
-
-    // whether each generated box is in the flow, where it keeps the margins on either side of
-    // it apart; one that floats or is positioned lets them meet
-    fn generated_in_flow(
-        self,
-        generated: &[Option<String>; 2],
-        parent: impl Fn() -> ParentStyle,
-        stylesheet: &'a Stylesheet,
-        state: &'a StyleState,
-    ) -> [bool; 2] {
-        [
-            (PseudoElement::Before, &generated[0]),
-            (PseudoElement::After, &generated[1]),
-        ]
-        .map(|(pseudo, content)| {
-            content.is_some() && {
-                let subject = Subject {
-                    generated: Some((pseudo, "")),
-                    ..self
-                };
-                let style = stylesheet.style_for_rc(subject.style_context(&parent(), state));
-                !style.position.is_out_of_flow() && style.float == Float::None
-            }
-        })
     }
 
     // the alternative text of an image that has no picture
@@ -14148,16 +14126,6 @@ fn layout_element_with_clamp(
     } else {
         node.generated_content(stylesheet, style_state)
     };
-    let generated_in_flow = if in_block_flow {
-        node.generated_in_flow(
-            &generated,
-            || margin_scan_parent(style, font_size),
-            stylesheet,
-            style_state,
-        )
-    } else {
-        [false, false]
-    };
     // the height that percentages in the children are taken of
     let children_height = |own: Option<f32>| {
         let handed_down = mode == LayoutMode::Flow && hands_height_down(node, style);
@@ -14168,17 +14136,19 @@ fn layout_element_with_clamp(
     let can_pass_top = in_block_flow
         && margins_pass_through(node, style)
         && border.top == 0.0
-        && padding.top == 0.0
-        && !generated_in_flow[0];
+        && padding.top == 0.0;
     let mut top_collapse = MarginCollapse::of(margin.top);
     if can_pass_top {
         let scan = scan_leading_children(
             node,
+            &generated,
             style,
             font_size,
             content_width,
             children_height(explicit_height),
             (stylesheet, style_state),
+            &FloatsAhead::new(floats.as_deref(), containing_y),
+            top_collapse,
         );
         if scan.any {
             top_collapse = top_collapse.join(scan.margin);
@@ -14566,6 +14536,7 @@ fn layout_element_with_clamp(
     let mut positioned = Vec::new();
     // the bottom margin of the last block child, which collapses with the next block's top
     let mut pending_margin: Option<MarginCollapse> = None;
+    let mut ends_cleared = false;
     let mut at_top_edge = can_pass_top;
     let mut has_in_flow_content = control_placeholder.is_some() || control_display_value.is_some();
     let mut has_in_flow_block = false;
@@ -14926,6 +14897,7 @@ fn layout_element_with_clamp(
         children: &mut children,
         positioned: &mut positioned,
         pending_margin: &mut pending_margin,
+        ends_cleared: &mut ends_cleared,
         at_top_edge: &mut at_top_edge,
         has_in_flow_content: &mut has_in_flow_content,
         has_in_flow_block: &mut has_in_flow_block,
@@ -15231,8 +15203,6 @@ fn layout_element_with_clamp(
         && padding.bottom == 0.0
         && style.aspect_ratio.is_none()
         && min_height == 0.0
-        && !generated_in_flow[0]
-        && !generated_in_flow[1]
         && if has_in_flow_block {
             unclamped_height.is_none()
         } else {
@@ -15247,7 +15217,7 @@ fn layout_element_with_clamp(
             && padding.bottom == 0.0
             && unclamped_height.is_none()
             && min_height == 0.0
-            && !generated_in_flow[1]
+            && !ends_cleared
         {
             bottom_collapse = bottom_collapse.join(pending);
             margin.bottom = bottom_collapse.total();
@@ -19824,12 +19794,7 @@ impl VerticalLineState {
     fn clearance(&self, clear: Clear) -> Option<f32> {
         self.floats
             .iter()
-            .filter(|float| match clear {
-                Clear::None => false,
-                Clear::Left => float.side == Float::Left,
-                Clear::Right => float.side == Float::Right,
-                Clear::Both => true,
-            })
+            .filter(|float| clear.clears(float.side))
             .map(|float| float.block_end)
             .reduce(f32::max)
     }
@@ -35526,6 +35491,8 @@ struct FlowBlockHost<'r, 'doc> {
     children: &'r mut Vec<Rc<LayoutBox>>,
     positioned: &'r mut Vec<OutOfFlow<'doc>>,
     pending_margin: &'r mut Option<MarginCollapse>,
+    // whether that margin is of an empty block that was moved clear of floats
+    ends_cleared: &'r mut bool,
     at_top_edge: &'r mut bool,
     has_in_flow_content: &'r mut bool,
     has_in_flow_block: &'r mut bool,
@@ -35604,7 +35571,8 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
         line.bidi = None;
         line.rtl = self.block_style.rtl;
         *self.has_in_flow_block = true;
-        let collapsed_with_top = *self.at_top_edge && child_style.clear == Clear::None;
+        let collapsed_with_top =
+            *self.at_top_edge && !(self.float_area).holds_back(child_style.clear, line.y);
         let prev_pending = self.pending_margin.take();
         let own_context = establishes_formatting_context(&child_style);
         // with no adjoining margin or floats to clear the child's own layout handles its margin
@@ -35627,6 +35595,8 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
                 self.content_width,
                 self.explicit_height,
                 (self.stylesheet, self.style_state),
+                &FloatsAhead::new(Some(self.float_area), line.y),
+                prev_pending.unwrap_or_default(),
             )
             .top
         };
@@ -35639,10 +35609,14 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
         } else {
             line.y
         };
+        let clear_to = self.float_area.clearance(child_style.clear);
+        // an empty block beside floats it clears ends the margins before it even where they
+        // take it past them
+        let beside_cleared = clear_to.is_some_and(|clear_to| clear_to >= line.y);
         // clearance drops the border box below the floats it clears
         let mut had_clearance = false;
-        if let Some(clear_to) = self.float_area.clearance(child_style.clear)
-            && clear_to > child_y + child_top_total
+        if let Some(clear_to) = clear_to
+            && (clear_to > child_y + child_top_total || *self.at_top_edge && !collapsed_with_top)
         {
             child_y = clear_to - child_top_total;
             had_clearance = true;
@@ -35684,10 +35658,10 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
             },
             pre_style: Some((child_style.clone(), child_momentary)),
         }) {
-            if child_style.clear != Clear::None {
-                *self.has_in_flow_content = true;
-            }
-            if child_box.is_self_collapsing() && !had_clearance {
+            if child_box.is_self_collapsing()
+                && !had_clearance
+                && (collapsed_with_top || !beside_cleared)
+            {
                 if !collapsed_with_top {
                     let child_collapse = child_box.bottom_collapse();
                     *self.pending_margin = Some(match prev_pending {
@@ -35701,6 +35675,11 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
                 *self.has_in_flow_content = true;
                 line.y = child_box.rect.bottom();
                 *self.pending_margin = Some(child_box.bottom_collapse());
+                // the margins of an empty one meet where it ends up, and go no further up or out
+                *self.ends_cleared = child_box.is_self_collapsing();
+                if *self.ends_cleared {
+                    line.y -= child_top_total;
+                }
             }
             line.used = 0.0;
             line.height = self.line_height;
@@ -39785,6 +39764,29 @@ struct LeadingScan {
     had_in_flow_block: bool,
 }
 
+// the floats a scan for margins has to reckon with: those placed before, and the sides of those
+// it comes past
+struct FloatsAhead<'a> {
+    placed: Option<&'a FloatArea>,
+    top: f32,
+    passed: Cell<[bool; 2]>,
+}
+
+impl<'a> FloatsAhead<'a> {
+    fn new(placed: Option<&'a FloatArea>, top: f32) -> Self {
+        Self {
+            placed,
+            top,
+            passed: Cell::default(),
+        }
+    }
+
+    fn pass(&self, side: Float) {
+        let [left, right] = self.passed.get();
+        (self.passed).set([left || side == Float::Left, right || side == Float::Right]);
+    }
+}
+
 struct FlowTopInfo {
     top: MarginCollapse,
     through: MarginCollapse,
@@ -39815,11 +39817,14 @@ fn fills_viewport(node: Subject<'_>, style: &Style) -> bool {
 // whether a block is of a kind that lets its children's margins through its edges; its
 // border, padding and height decide the rest
 fn margins_pass_through(node: Subject<'_>, style: &Style) -> bool {
-    node.own().is_some()
+    let block = match node.generated {
+        Some((pseudo, _)) => matches!(pseudo, PseudoElement::Before | PseudoElement::After),
+        None => node.document.document_element() != Some(node.node),
+    };
+    block
         && style.replaced_by.is_none()
         && !establishes_formatting_context(style)
         && !(style.display == Display::ListItem && style.list_inside)
-        && node.document.document_element() != Some(node.node)
         && node.svg_root().is_none()
         && !matches!(
             node.name(),
@@ -39893,13 +39898,17 @@ fn is_empty_inline(node: Subject<'_>, style: &Style, styles: (&Stylesheet, &Styl
 
 // walks leading in-flow block children whose top margins reach this block's top edge,
 // continuing past self-collapsing empty blocks
+#[allow(clippy::too_many_arguments)]
 fn scan_leading_children(
     node: Subject<'_>,
+    generated: &[Option<String>; 2],
     style: &Style,
     font_size: f32,
     width: f32,
     containing_height: Option<f32>,
     styles: (&Stylesheet, &StyleState),
+    floats: &FloatsAhead<'_>,
+    above: MarginCollapse,
 ) -> LeadingScan {
     if crate::stack::is_low() {
         return LeadingScan {
@@ -39910,41 +39919,59 @@ fn scan_leading_children(
         };
     }
     let (stylesheet, style_state) = styles;
-    let raw = node.document.flat_children(node.node);
+    let raw = match node.generated {
+        Some(_) => Default::default(),
+        None => node.document.flat_children(node.node),
+    };
+    let blank = |text: &str| {
+        text.is_empty() || style.space_collapse == SpaceCollapse::Collapse && text.trim().is_empty()
+    };
+    let content = (node.generated).map(|(_, content)| Child::Text(None, content));
+    let [before, after] = [
+        (PseudoElement::Before, &generated[0]),
+        (PseudoElement::After, &generated[1]),
+    ]
+    .map(|(pseudo, content)| {
+        content.as_deref().map(|content| {
+            Child::Element(Subject {
+                generated: Some((pseudo, content)),
+                ..node
+            })
+        })
+    });
+    let own = raw.iter().filter_map(|&id| match node.document.kind(id)? {
+        crate::dom::NodeKind::Text(text) => Some(Child::Text(Some(id), text)),
+        crate::dom::NodeKind::Element(_) => Some(Child::Element(Subject::new(node.document, id))),
+        _ => None,
+    });
     let mut margin = MarginCollapse::default();
     let mut any = false;
     let mut all_self_collapsing = true;
     let mut had_in_flow_block = false;
     let mut parent: Option<ParentStyle> = None;
-    for &child_id in raw.iter() {
-        match node.document.kind(child_id) {
-            Some(crate::dom::NodeKind::Text(text))
-                if text.is_empty()
-                    || (style.space_collapse == SpaceCollapse::Collapse
-                        && text.trim().is_empty()) =>
-            {
-                continue;
-            }
-            Some(crate::dom::NodeKind::Element(_)) => {}
-            Some(crate::dom::NodeKind::Text(_)) => {
+    for child in content.into_iter().chain(before).chain(own).chain(after) {
+        let child = match child {
+            Child::Text(_, text) if blank(text) => continue,
+            Child::Text(..) => {
                 all_self_collapsing = false;
                 break;
             }
-            _ => continue,
-        }
+            Child::Element(child) => child,
+        };
         let parent = parent.get_or_insert_with(|| margin_scan_parent(style, font_size));
-        let child = Subject::new(node.document, child_id);
         let child_style = stylesheet.style_for_rc(child.style_context(parent, style_state));
-        if child_style.display == Display::None
-            || child_style.position.is_out_of_flow()
-            || child_style.float != Float::None
-        {
+        if child_style.display == Display::None || child_style.position.is_out_of_flow() {
+            continue;
+        }
+        if child_style.float != Float::None {
+            floats.pass(child_style.float);
             continue;
         }
         // a child without a box of its own lends the scan its children
         if child_style.display == Display::Contents {
             let inner = scan_leading_children(
                 child,
+                &child.generated_content(stylesheet, style_state),
                 &child_style,
                 child_style
                     .font_size
@@ -39954,6 +39981,8 @@ fn scan_leading_children(
                 width,
                 containing_height,
                 styles,
+                floats,
+                above.join(margin),
             );
             if inner.any {
                 margin = if any {
@@ -39973,12 +40002,13 @@ fn scan_leading_children(
         if is_empty_inline(child, &child_style, styles) {
             continue;
         }
-        // text on a line of its own, or a child moved clear of floats, keeps the margins apart
-        if child_style.display.is_inline_level() || child_style.clear != Clear::None {
+        if child_style.display.is_inline_level() {
             all_self_collapsing = false;
             break;
         }
-        had_in_flow_block = true;
+        let [left, right] = floats.passed.get();
+        let passes_float = left && child_style.clear.clears(Float::Left)
+            || right && child_style.clear.clears(Float::Right);
         let child_font_size = child_style
             .font_size
             .resolve(font_size, font_size)
@@ -39991,7 +40021,17 @@ fn scan_leading_children(
             width,
             containing_height,
             styles,
+            floats,
+            above.join(margin),
         );
+        let child_top = floats.top + above.join(margin).join(info.top).total();
+        if passes_float
+            || (floats.placed).is_some_and(|area| area.holds_back(child_style.clear, child_top))
+        {
+            all_self_collapsing = false;
+            break;
+        }
+        had_in_flow_block = true;
         if info.self_collapsing {
             margin = if any {
                 margin.join(info.through)
@@ -40015,6 +40055,7 @@ fn scan_leading_children(
 }
 
 // the top margin a block child shows above it and whether margins collapse through it
+#[allow(clippy::too_many_arguments)]
 fn flow_top_info(
     node: Subject<'_>,
     style: &Style,
@@ -40022,6 +40063,8 @@ fn flow_top_info(
     width: f32,
     containing_height: Option<f32>,
     styles: (&Stylesheet, &StyleState),
+    floats: &FloatsAhead<'_>,
+    above: MarginCollapse,
 ) -> FlowTopInfo {
     let (stylesheet, style_state) = styles;
     let own_top = style.margin.top.resolve(width, font_size).unwrap_or(0.0);
@@ -40034,19 +40077,6 @@ fn flow_top_info(
         .unwrap_or(0.0)
         .max(0.0);
     if !margins_pass_through(node, style) || border.top != 0.0 || padding_top != 0.0 {
-        return FlowTopInfo {
-            top: own_top_collapse,
-            through: own_top_collapse,
-            self_collapsing: false,
-        };
-    }
-    let generated_in_flow = node.generated_in_flow(
-        &node.generated_content(stylesheet, style_state),
-        || margin_scan_parent(style, font_size),
-        stylesheet,
-        style_state,
-    );
-    if generated_in_flow[0] {
         return FlowTopInfo {
             top: own_top_collapse,
             through: own_top_collapse,
@@ -40079,11 +40109,14 @@ fn flow_top_info(
         unclamped_height.map(|height| height.min(max_height).max(min_height));
     let scan = scan_leading_children(
         node,
+        &node.generated_content(stylesheet, style_state),
         style,
         font_size,
         width,
         child_containing_height,
         styles,
+        floats,
+        above.join(own_top_collapse),
     );
     let top = if scan.any {
         own_top_collapse.join(scan.margin)
@@ -40095,7 +40128,6 @@ fn flow_top_info(
         && padding_bottom == 0.0
         && style.aspect_ratio.is_none()
         && min_height == 0.0
-        && !generated_in_flow[1]
         && if scan.had_in_flow_block {
             unclamped_height.is_none()
         } else {
@@ -51109,6 +51141,68 @@ mod tests {
             assert_eq!(placed(&page), expected, "{markup}");
         }
     }
+
+    #[test]
+    fn margins_of_generated_boxes_and_of_boxes_with_nothing_to_clear_collapse() {
+        for (markup, expected) in [
+            (
+                "<style>#b::after { content: ''; display:block;margin:10px 0 }</style><section><i></i><div id=b><i></i></div><i id=d></i></section>",
+                &["b 0,20,400,20", "d 0,50,30,20"][..],
+            ),
+            (
+                "<style>#b::after { content: ''; display:block;margin:10px 0;clear:both }</style><section><i></i><div id=b><i></i></div><i id=d></i></section>",
+                &["b 0,20,400,20", "d 0,50,30,20"][..],
+            ),
+            (
+                "<style>#b::after { content: ''; display:block;margin:10px 0;clear:both }</style><section><i></i><div id=b><i style='float:left;height:30px'></i><i></i></div><i id=d></i></section>",
+                &["b 0,20,400,30", "d 0,50,30,20"][..],
+            ),
+            (
+                "<style>#b::after { content: ''; display:table;margin:10px 0 }</style><section><i></i><div id=b><i></i></div><i id=d></i></section>",
+                &["b 0,20,400,30", "d 0,60,30,20"][..],
+            ),
+            (
+                "<style>#b::after { content: ''; display:block;margin:10px 0;height:5px }</style><section><i></i><div id=b><i></i></div><i id=d></i></section>",
+                &["b 0,20,400,35", "d 0,65,30,20"][..],
+            ),
+            (
+                "<style>#b::before { content: ''; display:block;margin:10px 0 }</style><section><i></i><div id=b><i></i></div><i id=d></i></section>",
+                &["b 0,30,400,20", "d 0,50,30,20"][..],
+            ),
+            (
+                "<style>#b::before { content: ''; display:block;margin:10px 0;clear:both }</style><section><i></i><div id=b><i></i></div><i id=d></i></section>",
+                &["b 0,30,400,20", "d 0,50,30,20"][..],
+            ),
+            (
+                "<style>#b::before { content: ''; display:block;margin:10px 0 }</style><section><i></i><div id=b></div><i id=d></i></section>",
+                &["b 0,30,400,0", "d 0,30,30,20"][..],
+            ),
+            (
+                "<style>#b::before { content: ''; display:block;margin:4px 0 }</style><section><i></i><div id=b style='margin:3px 0 15px'><i id=c style='margin-top:12px'></i></div><i id=d></i></section>",
+                &["b 0,32,400,20", "c 0,32,30,20", "d 0,67,30,20"][..],
+            ),
+            (
+                "<section><i></i><div id=b><i id=c style='clear:both;margin:10px 0'></i></div><i id=d></i></section>",
+                &["b 0,30,400,20", "c 0,30,30,20", "d 0,60,30,20"][..],
+            ),
+            (
+                "<section><i></i><div id=b><p style='clear:both;margin:10px 0'></p></div><i id=d></i></section>",
+                &["b 0,30,400,0", "d 0,30,30,20"][..],
+            ),
+            (
+                "<section><i></i><div id=b><i style='float:left;height:9px'></i><i id=c style='clear:left;margin:10px 0'></i></div><i id=d></i></section>",
+                &["b 0,20,400,29", "c 0,29,30,20", "d 0,59,30,20"][..],
+            ),
+            (
+                "<section><i></i><div id=b><i style='float:left;height:9px'></i><i id=c style='clear:right;margin:10px 0'></i></div><i id=d></i></section>",
+                &["b 0,30,400,20", "c 0,30,30,20", "d 0,60,30,20"][..],
+            ),
+        ] {
+            let page = format!("{PLAIN}<style>section {{ display: flow-root; }}</style>{markup}");
+            assert_eq!(placed(&page), expected, "{markup}");
+        }
+    }
+
     const PLAIN: &str = "<style>* { margin: 0; padding: 0; } table { border-spacing: 0; } i { display: block; width: 30px; height: 20px; } .t { display: table; } .r { display: table-row; } .c { display: table-cell; }</style>";
 
     #[test]
