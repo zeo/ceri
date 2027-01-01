@@ -4712,17 +4712,45 @@ pub(crate) mod tests {
     // the synthetic font with its square drawn for the space too, kerned against itself, so
     // a space kerns against the letters on either side of it
     pub(crate) fn space_kerning_font() -> Vec<u8> {
+        let mut drawn = [0; 34];
+        drawn[0] = 1;
+        drawn[33] = 1;
+        squares_font(drawn, (b"GPOS", square_kern(false)))
+    }
+
+    // squares for everything up to the A, and the narrower missing glyph for each that stands
+    // between two others
+    pub(crate) fn contextual_font() -> Vec<u8> {
+        let mut gsub = Vec::new();
+        gsub.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        for value in [10_u16, 30, 44, 1] {
+            gsub.extend_from_slice(&value.to_be_bytes());
+        }
+        gsub.extend_from_slice(b"DFLT");
+        for value in [8_u16, 4, 0, 0, 0xFFFF, 1, 0, 1] {
+            gsub.extend_from_slice(&value.to_be_bytes());
+        }
+        gsub.extend_from_slice(b"calt");
+        let lookups = [8_u16, 0, 1, 0, 2, 6, 40];
+        let chained = [6_u16, 0, 1, 8, 3, 1, 20, 1, 20, 1, 20, 1, 0, 1, 1, 1, 1];
+        let narrower = [1_u16, 0, 1, 8, 1, 6, (-1_i16) as u16, 1, 1, 1];
+        for value in lookups.iter().chain(&chained).chain(&narrower) {
+            gsub.extend_from_slice(&value.to_be_bytes());
+        }
+        squares_font([1; 34], (b"GSUB", gsub))
+    }
+
+    // the glyphs for the characters from the space to the A
+    fn squares_font(drawn: [u16; 34], layout: (&[u8; 4], Vec<u8>)) -> Vec<u8> {
         let mut cmap = Vec::new();
         for value in [0_u16, 1, 3, 1] {
             cmap.extend_from_slice(&value.to_be_bytes());
         }
         cmap.extend_from_slice(&12_u32.to_be_bytes());
-        for value in [6_u16, 78, 0, 0x20, 34, 1] {
+        for value in [6_u16, 78, 0, 0x20, 34].iter().chain(&drawn) {
             cmap.extend_from_slice(&value.to_be_bytes());
         }
-        cmap.extend_from_slice(&[0; 64]);
-        cmap.extend_from_slice(&1_u16.to_be_bytes());
-        synthetic_font_with(vec![(b"cmap", cmap), (b"GPOS", square_kern(false))])
+        synthetic_font_with(vec![(b"cmap", cmap), layout])
     }
 
     fn weight(weight: u16) -> FontStyle {

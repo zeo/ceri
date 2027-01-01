@@ -36491,7 +36491,9 @@ impl TextPlacer {
         {
             return 0.0;
         }
-        self.pair_kern(last, first)
+        // a font may set a letter by more than the one beside it, as a hyphen between digits
+        let held = (previous.text.rsplit(char::is_whitespace).next()).unwrap_or_default();
+        self.measure(&[held, word].concat()) - self.measure(held) - self.measure(word)
     }
 
     fn pair_kern(&self, last: char, first: char) -> f32 {
@@ -46793,8 +46795,11 @@ mod tests {
     }
 
     fn measured_in_squares(markup: &str) -> Vec<[f32; 4]> {
-        let face = crate::font::FontFace::parse(crate::font::tests::space_kerning_font())
-            .expect("the font should parse");
+        measured_in(crate::font::tests::space_kerning_font(), markup)
+    }
+
+    fn measured_in(font: Vec<u8>, markup: &str) -> Vec<[f32; 4]> {
+        let face = crate::font::FontFace::parse(font).expect("the font should parse");
         let fonts = Rc::new(crate::font::FontSet::new(Rc::new(face), None));
         let _fonts = crate::font::use_fonts(fonts, 1.0);
         let markup = format!(
@@ -46840,6 +46845,20 @@ mod tests {
             measured_in_squares(
                 "<i style='display: block; width: 15px; word-break: break-all'>AAA</i>"
             ),
+            [[0.0, 0.0, 15.0, 20.0]]
+        );
+    }
+
+    #[test]
+    fn a_box_sized_to_its_text_keeps_a_word_on_one_line_whose_letters_change_by_their_neighbors() {
+        let font = crate::font::tests::contextual_font;
+        // two squares of six pixels around one of five
+        assert_eq!(
+            measured_in(font(), "<i style='display: inline-block'>1-2</i>"),
+            [[0.0, 0.0, 17.0, 10.0]]
+        );
+        assert_eq!(
+            measured_in(font(), "<i style='display: block; width: 15px'>1-2</i>"),
             [[0.0, 0.0, 15.0, 20.0]]
         );
     }
