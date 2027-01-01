@@ -3766,6 +3766,46 @@ impl JsObject {
         self.properties.push(property.slot);
     }
 
+    // takes on the enumerable properties of a plain object, as a spread does. false, with
+    // nothing done, when what the source holds can only be read by running script
+    pub(super) fn spread_plain(&mut self, heap: &super::heap::Heap, source: &Self) -> bool {
+        let is_data = |slot: &Slot| {
+            matches!(slot, Slot::Data(value)
+                if !matches!(value, Value::Binding(_) | Value::ConstBinding(_)))
+        };
+        let from = &source.shape;
+        if !matches!(source.class, ObjectClass::Ordinary)
+            || source.is_orphan()
+            || from.has_integer_key
+            || !source.slots().iter().all(is_data)
+        {
+            return false;
+        }
+        if self.properties.is_empty()
+            && !self.shape.own
+            && !from.own
+            && from.attrs.iter().all(|&attrs| attrs == ATTR_DATA)
+            && !from.keys.iter().any(|key| is_private_key(key))
+        {
+            self.set_shape(from.clone());
+            self.properties
+                .reserve_exact_in(heap, source.properties.len());
+            for slot in source.slots() {
+                self.properties.push(slot.clone());
+            }
+            return true;
+        }
+        for ((key, attrs), slot) in from.keys.iter().zip(&from.attrs).zip(source.slots()) {
+            if let Slot::Data(value) = slot
+                && attrs & ATTR_ENUMERABLE != 0
+                && !is_private_key(key)
+            {
+                self.define_key(key, Property::data(value.clone()));
+            }
+        }
+        true
+    }
+
     // single-lookup accessor merge used by object literals and class definitions
     #[inline]
     pub(super) fn merge_accessor_fast(

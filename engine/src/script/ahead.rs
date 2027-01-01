@@ -110,6 +110,22 @@ impl Lines {
             .is_ok()
     }
 
+    // what a script that came compiles to, so the page's thread goes on meanwhile
+    fn compile(&self, request: &ResourceRequest, answer: &Answer) -> Option<compiler::Ready> {
+        let (ResourceDestination::Script, Ok(Some(response))) = (request.destination(), answer)
+        else {
+            return None;
+        };
+        let source = response.script_text()?;
+        let may_be_module = request.mode == RequestMode::Cors;
+        let (sender, ready) = channel();
+        let job = Box::new(move |_: &Place| {
+            let _ = sender.send(compiler::compile_apart(source, may_be_module));
+        });
+        self.run(OWN_WORK.to_string(), true, job);
+        ready.recv().ok()?
+    }
+
     // the job a thread that is done with one goes on to, or none, which ends it
     fn next(&self, origin: &str) -> Option<Job> {
         let mut lines = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -221,13 +237,16 @@ impl<T> Drop for Incoming<T> {
     }
 }
 
+// an answer, and for a script what it compiled to
+type Served = (Answer, Option<compiler::Ready>);
+
 struct Early {
     id: u64,
     tentative: bool,
     request: ResourceRequest,
     // none for one that came with others
-    incoming: Option<Incoming<Answer>>,
-    arrived: Option<Result<Answer, ()>>,
+    incoming: Option<Incoming<Served>>,
+    arrived: Option<Result<Served, ()>>,
 }
 
 // a document that is sent on from address to address, with what each of them answers
@@ -346,8 +365,12 @@ impl Ahead {
             return Some(early.id);
         }
         let asked = request.clone();
-        let incoming = self.run(request.url().origin(), urgent, move || {
-            provider.provide_response(&asked)
+        let lines = self.lines.clone();
+        let incoming = self.run_in_parts(request.url().origin(), urgent, move |parts| {
+            let answer = provider.provide_response(&asked);
+            parts.leave_line();
+            let ready = lines.compile(&asked, &answer);
+            parts.send((answer, ready));
         })?;
         let id = self.name();
         self.early.borrow_mut().push(Early {
@@ -397,7 +420,7 @@ impl Ahead {
                 tentative: false,
                 request,
                 incoming: None,
-                arrived: Some(Ok(answer)),
+                arrived: Some(Ok((answer, None))),
             }));
             return false;
         }
@@ -423,14 +446,20 @@ impl Ahead {
                 .position(|early| same_request(&early.request, request))?;
             waiting.remove(index)
         };
-        if let Some(arrived) = early.arrived.take() {
-            return arrived.ok();
+        let (answer, ready) = match early.arrived.take() {
+            Some(arrived) => arrived.ok()?,
+            None => {
+                let incoming = early.incoming?;
+                if incoming.call_off() {
+                    return None;
+                }
+                incoming.answer.recv().ok()?
+            }
+        };
+        if let Some(ready) = ready {
+            compiler::keep_ready(ready);
         }
-        let incoming = early.incoming?;
-        if incoming.call_off() {
-            return None;
-        }
-        incoming.answer.recv().ok()
+        Some(answer)
     }
 }
 
@@ -754,6 +783,13 @@ mod tests {
             "tree" => "import '/leaf1.js?ms=150'; import '/leaf2.js?ms=150'; \
                        import '/leaf3.js?ms=150'; log.push('tree'); export const n = 5;"
                 .to_string(),
+            "large" | "typed" => {
+                let filler: String = (0..400)
+                    .map(|i| format!("function f{i}(a) {{ return a + {i}; }}\n"))
+                    .collect();
+                let used = if name == "typed" { "import './leaf.js'; " } else { "" };
+                format!("{used}{filler}log.push('{name}' + f7(1));")
+            }
             name => format!("log.push('{name}');"),
         }
     }
@@ -905,6 +941,33 @@ mod tests {
         ahead.drop_unconfirmed();
         assert!(ahead.take(&original).is_none());
         assert_eq!(ahead.early.borrow().len(), 1);
+    }
+
+    #[test]
+    fn scripts_compile_on_the_way_and_run_as_ever() {
+        let ahead = super::Ahead::default();
+        let site = Arc::new(Site::new(""));
+        let request =
+            ResourceRequest::get(AppUrl::parse_web("https://site.test/large.js").unwrap());
+        for (to, compiles) in [
+            (crate::ResourceDestination::Script, true),
+            (crate::ResourceDestination::Fetch, false),
+        ] {
+            let asked = request.clone().with_destination(to);
+            ahead.send(site.clone(), asked, true).unwrap();
+            let early = ahead.early.borrow_mut().pop().unwrap();
+            let (answer, ready) = early.incoming.unwrap().answer.recv().unwrap();
+            assert_eq!(answer.unwrap().unwrap().body(), script("large").as_bytes());
+            assert_eq!(ready.is_some(), compiles);
+        }
+        let site = Site::new(
+            "<body><script>const log = [];</script><script src=/large.js></script>
+            <script type=module src=/typed.js></script><script async src=/large.js></script></body>",
+        );
+        let log = settle(&mut site.open(), "log.length > 3");
+        let mut log: Vec<&str> = log.split('|').collect();
+        log.sort_unstable();
+        assert_eq!(log, ["large8", "large8", "leaf", "typed8"]);
     }
 
     #[test]

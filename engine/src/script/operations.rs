@@ -3042,20 +3042,17 @@ impl ScriptRuntime {
                 }
                 // an index nothing was put at is no property of the array, though one of its
                 // prototypes may have it
-                if let Some(index) = array_index(key) {
-                    let own = array
-                        .borrow()
-                        .get(index as usize)
-                        .is_some_and(|value| !matches!(value, Value::Uninitialized));
-                    if own {
-                        return Ok(true);
-                    }
-                    return match self.prototype_of(target) {
-                        Some(proto) => self.has_property(&Value::Object(proto), key),
-                        None => Ok(false),
-                    };
+                let own = array_index(key).is_some_and(|index| {
+                    (array.borrow().get(index as usize))
+                        .is_some_and(|value| !matches!(value, Value::Uninitialized))
+                });
+                if own {
+                    return Ok(true);
                 }
-                self.host_has(target, key)
+                match self.prototype_of(target) {
+                    Some(proto) => self.has_property(&Value::Object(proto), key),
+                    None => Ok(false),
+                }
             }
             Value::Window => {
                 if key.starts_with(GLOBAL_LEXICAL_PREFIX) {

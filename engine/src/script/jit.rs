@@ -5364,42 +5364,26 @@ unsafe fn try_fast_leaf_array(
             }
             super::arrays::ArrayMethod::Concat => {
                 let rt = &*ctx.rt;
-                let protos_exact =
-                    heap.object_ref(&rt.intrinsics.array_prototype)
-                        .is_some_and(|p| {
-                            p.shape_id == rt.intrinsics.array_proto_shape
-                                && p.own_prototype().is_some_and(|proto| {
-                                    ObjectHandle::ptr_eq(proto, &rt.intrinsics.object_prototype)
-                                })
-                                && p.array_constructor_intact(heap)
+                let whole = |array: &ArrayHandle| {
+                    (heap.array_ref(array))
+                        .filter(|array| {
+                            rt.is_bare_array(array)
+                                && !array.is_sparse()
+                                && (array.values.iter()).all(|v| !matches!(v, Value::Uninitialized))
                         })
-                        && heap
-                            .object_ref(&rt.intrinsics.object_prototype)
-                            .is_some_and(|o| {
-                                o.shape_id == rt.intrinsics.object_proto_shape
-                                    && o.own_prototype().is_none()
-                            });
-                if protos_exact && let Value::Array(recv_h) = &*stack_ptr.add(return_base) {
-                    let mut total_len = heap.array_ref(recv_h).and_then(|recv| {
-                        (recv.is_plain_in(rt.active_realm)
-                            && recv
-                                .values
-                                .iter()
-                                .all(|v| !matches!(v, Value::Uninitialized)))
-                        .then_some(recv.values.len())
-                    });
+                        .map(|array| array.values.len())
+                };
+                let receiver = &*stack_ptr.add(return_base);
+                if let Value::Array(recv_h) = receiver
+                    && rt.keeps_array_species(receiver)
+                    && rt.bare_arrays_lack(heap, symbol_key!(isConcatSpreadable))
+                {
+                    let mut total_len = whole(recv_h);
                     if let Some(ref mut len) = total_len {
                         let mut ok = true;
                         for i in 0..count_usize {
                             let add = match &*stack_ptr.add(arg_start + i) {
-                                Value::Array(arr_h) => heap.array_ref(arr_h).and_then(|arr| {
-                                    (arr.is_plain_in(rt.active_realm)
-                                        && arr
-                                            .values
-                                            .iter()
-                                            .all(|v| !matches!(v, Value::Uninitialized)))
-                                    .then_some(arr.values.len())
-                                }),
+                                Value::Array(arr_h) => whole(arr_h),
                                 v if super::operations::is_primitive(v)
                                     && !matches!(v, Value::Uninitialized) =>
                                 {
@@ -6922,44 +6906,29 @@ unsafe fn try_rewrite_function_call_apply(
                 Some((new_count, target_kind))
             }
             Native::FunctionApply => {
-                let mut buf: [Value; 8] = [const { Value::Undefined }; 8];
-                let apply_len = if count_usize <= 1 {
-                    0usize
-                } else {
-                    let len = match &*arg_start_ptr.add(1) {
-                        Value::Undefined | Value::Null => 0usize,
-                        Value::Array(arr_h) => {
-                            let arr = heap.array_ref(arr_h)?;
-                            if arr.extra.is_some()
-                                || arr.values.len() > 8
-                                || arr.values.iter().any(|v| matches!(v, Value::Uninitialized))
-                            {
-                                return None;
-                            }
-                            for (i, val) in arr.values.iter().enumerate() {
-                                buf[i] = val.clone();
-                            }
-                            arr.values.len()
+                // what the array holds stays where it is, as nothing collects meanwhile
+                const NONE: (&[Value], &[Slot]) = (&[], &[]);
+                let (list, listed) = match (count_usize > 1).then(|| &*arg_start_ptr.add(1)) {
+                    None | Some(Value::Undefined | Value::Null) => NONE,
+                    Some(Value::Array(arr_h)) => {
+                        let arr = heap.array_ref(arr_h)?;
+                        if arr.extra.is_some()
+                            || arr.values.iter().any(|v| matches!(v, Value::Uninitialized))
+                        {
+                            return None;
                         }
-                        Value::Object(object) => {
-                            let listed = heap.object_ref(object)?.listed_arguments()?;
-                            if listed.len() > buf.len() {
-                                return None;
-                            }
-                            for (value, slot) in buf.iter_mut().zip(listed) {
-                                if let Slot::Data(held) = slot {
-                                    *value = held.clone();
-                                }
-                            }
-                            listed.len()
-                        }
-                        _ => return None,
-                    };
-                    if (ctx.stack_end as usize) < (arg_start_ptr.add(len) as usize) {
-                        return None;
+                        (arr.values.as_slice(), NONE.1)
                     }
-                    len
+                    Some(Value::Object(object)) => {
+                        (NONE.0, heap.object_ref(object)?.listed_arguments()?)
+                    }
+                    _ => return None,
                 };
+                let apply_len = list.len() + listed.len();
+                let room = (ctx.stack_end as usize).saturating_sub(arg_start_ptr as usize);
+                if room / std::mem::size_of::<Value>() < apply_len {
+                    return None;
+                }
                 if count_usize == 0 {
                     let target = std::ptr::replace(this_ptr_slot, Value::Undefined);
                     std::ptr::write(callee_ptr, target);
@@ -6971,11 +6940,9 @@ unsafe fn try_rewrite_function_call_apply(
                     let new_this = std::ptr::read(arg_start_ptr);
                     std::ptr::write(this_ptr_slot, new_this);
                     std::ptr::write(callee_ptr, target);
-                    for (i, item) in buf.iter_mut().take(apply_len).enumerate() {
-                        std::ptr::write(
-                            arg_start_ptr.add(i),
-                            std::mem::replace(item, Value::Undefined),
-                        );
+                    let held = listed.iter().filter_map(Slot::value);
+                    for (i, item) in list.iter().chain(held).enumerate() {
+                        std::ptr::write(arg_start_ptr.add(i), item.clone());
                     }
                 }
                 ctx.sp = arg_start_ptr.add(apply_len);
@@ -14696,6 +14663,146 @@ mod tests {
             out.unwrap(),
             "1:1,b,:3|1::0|1:1,2,3,4,5,6,7,8,9:9|x|||2:new:1|3:,2:2|4:param,2:2|5:1,got:2"
         );
+    }
+
+    #[test]
+    fn concat_and_apply_give_what_their_steps_do() {
+        let out = run_js(
+            r#"
+            const spread = Symbol.isConcatSpreadable;
+            // the steps of Array.prototype.concat as the standard writes them
+            function steps(receiver, items) {
+                let species;
+                if (Array.isArray(receiver)) {
+                    species = receiver.constructor;
+                    if (Object(species) === species) species = species[Symbol.species] ?? undefined;
+                }
+                const out = species === undefined ? [] : new species(0);
+                let at = 0;
+                const put = (value) => Object.defineProperty(out, at, { value, writable: true, enumerable: true, configurable: true });
+                for (const item of [receiver, ...items]) {
+                    const told = Object(item) === item ? item[spread] : false;
+                    if (told === undefined ? Array.isArray(item) : told) {
+                        for (let i = 0; i < item.length; i++, at++) if (i in item) put(item[i]);
+                    } else {
+                        put(item);
+                        at++;
+                    }
+                }
+                out.length = at;
+                return out;
+            }
+            const show = (made) => [made.constructor.name, made.length, Object.isFrozen(made), Object.keys(made).map((key) => key + ":" + String(made[key]))].join();
+            let seed = 7;
+            const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
+            class Sub extends Array {}
+            const values = () => Array.from({ length: random(12) }, () => [random(99), "s" + random(9), null, undefined, true][random(5)]);
+            const kinds = [
+                values, values,
+                () => Object.freeze(values()),
+                () => { const a = values(); a[random(20)] = "late"; return a; },
+                () => { const a = values(); a.name = "named"; return a; },
+                () => { const a = new Array(70000); a[69999] = "end"; return random(20) ? values() : a; },
+                () => Sub.from(values()),
+                () => { const a = values(); a.constructor = random(2) ? Sub : undefined; return a; },
+                () => { const a = values(); a[spread] = random(2) > 0; return a; },
+                () => ({ length: 2, 1: "like", [spread]: random(2) > 0 }),
+                () => Object.setPrototypeOf(values(), { constructor: Array, [spread]: random(2) > 0 }),
+                () => "text", () => random(50), () => null,
+            ];
+            const pick = () => kinds[random(kinds.length)]();
+            function tail(receiver, items) { "use strict"; return [].concat.apply(receiver, items); }
+            function direct(receiver, items) { const made = receiver.concat(items[0], items[1]); return made; }
+            function listed() { return arguments.length + ":" + Array.prototype.join.call(arguments); }
+            function tailListed(items) { "use strict"; return listed.apply(null, items); }
+            function first(a, b) { return a + "," + b; }
+            function rest(a, ...others) { return a + "," + others.length; }
+            function called(items) { const a = listed.apply(null, items), b = first.apply(null, items), c = rest.apply(null, items); return [a, b, c].join("/"); }
+            const wrong = [];
+            function round(count) {
+                for (let i = 0; i < count; i++) {
+                    const receiver = kinds[random(9)](), items = Array.from({ length: random(14) }, pick);
+                    if (show(tail(receiver, items)) !== show(steps(receiver, items))) wrong.push("tail " + show(receiver));
+                    const two = [pick(), pick()];
+                    if (show(direct(receiver, two)) !== show(steps(receiver, two))) wrong.push("direct " + show(receiver));
+                    const list = Array.from({ length: random(3) ? random(12) : random(400) }, () => random(9));
+                    const held = (i) => i < list.length ? list[i] : undefined;
+                    if (tailListed(list) !== list.length + ":" + list.join()) wrong.push("list " + list.length);
+                    if (called(list) !== [list.length + ":" + list.join(), held(0) + "," + held(1), held(0) + "," + Math.max(list.length - 1, 0)].join("/")) wrong.push("called " + list.length);
+                }
+            }
+            const inside = (key, a) => key in a;
+            const has = (key, a) => { for (let o = a; o; o = Object.getPrototypeOf(o)) if (Object.hasOwn(o, key)) return true; return false; };
+            function keys() {
+                for (const key of ["length", "map", "name", "last", "0", "1", "-1", "01", "constructor", "absent"]) {
+                    for (const kind of kinds.slice(0, 9)) { const a = kind(); if (inside(key, a) !== has(key, a)) wrong.push("in " + key); }
+                }
+            }
+            for (let i = 0; i < 5; i++) keys();
+            round(150);
+            Object.defineProperty(Array.prototype, "last", { get() { return this[this.length - 1]; }, configurable: true });
+            round(100);
+            keys(); Array.prototype[1] = "inherited"; keys(); round(50); delete Array.prototype[1];
+            Object.prototype[spread] = false; round(50); delete Object.prototype[spread];
+            Object.defineProperty(Array, Symbol.species, { value: Sub, configurable: true });
+            const frozen = Object.freeze([1]);
+            for (let i = 0; i < 30; i++) if (show(tail(frozen, [2])) !== "Sub,2,false,0:1,1:2") wrong.push("species " + show(tail(frozen, [2])));
+            if (Math.max.apply(null, Array(30000).fill(3)) !== 3) wrong.push("long list");
+            document.getElementById("out").textContent = wrong.length + " " + wrong.slice(0, 5).join(" | ");
+            "#,
+        );
+        assert_eq!(out.unwrap(), "0 ");
+    }
+
+    #[test]
+    fn spreads_copy_the_same_compiled_and_interpreted() {
+        let out = run_js(
+            r#"
+            let seed = 11;
+            const random = (n) => (seed = (seed * 48271) % 2147483647) % n;
+            const mark = Symbol("mark");
+            class Held { #secret = 1; open = 2; static of() { return new Held(); } }
+            const keys = ["a", "b", "c", "d", "__proto__x", mark, "e", "3", "1"];
+            function source() {
+                switch (random(14)) {
+                    case 0: return null;
+                    case 1: return undefined;
+                    case 2: return "text";
+                    case 3: return [1, , 3];
+                    case 4: return Held.of();
+                    case 5: return { get a() { return "got " + this.b; }, b: 1 };
+                    case 6: return Object.defineProperty({ a: 1, c: 3 }, "b", { value: 2, enumerable: false });
+                    case 7: return Object.freeze({ b: 1, a: 2 });
+                    case 8: return Object.assign(Object.create({ inherited: 1 }), { d: 4 });
+                    case 9: { const o = {}; for (let i = 0; i < 200; i++) o["k" + i] = i; delete o.k7; return o; }
+                    case 10: return new Proxy({ a: 1, b: 2 }, { get: (o, key) => key + "!" });
+                    default: {
+                        const o = {};
+                        for (let i = random(7); i > 0; i--) o[keys[random(keys.length)]] = random(100);
+                        return o;
+                    }
+                }
+            }
+            const show = (o) => JSON.stringify(Reflect.ownKeys(o).map((key) => {
+                const { value, writable, enumerable, configurable } = Object.getOwnPropertyDescriptor(o, key);
+                return [String(key), value, writable, enumerable, configurable];
+            }));
+            const text = "return [{ ...one }, { a: 0, ...one, ...two }, { ...one, b: 9, ...two, e: 8 }]";
+            const hot = new Function("one", "two", text);
+            const wrong = [];
+            for (let i = 0; i < 400; i++) {
+                const one = source(), two = source();
+                const made = hot(one, two), expected = new Function("one", "two", text)(one, two);
+                const before = one && typeof one === "object" ? show(one) : "";
+                if (made.map(show).join() !== expected.map(show).join()) wrong.push(made.map(show).join());
+                made[0].added = 1; made[0].a = "changed"; delete made[0].b;
+                if (before && before !== show(one)) wrong.push("source changed " + before);
+                if (show({ ...expected[0], added: 1 }) !== show({ ...hot(one, two)[0], added: 1 })) wrong.push("later");
+            }
+            document.getElementById("out").textContent = wrong.length + " " + wrong.slice(0, 3).join(" | ");
+            "#,
+        );
+        assert_eq!(out.unwrap(), "0 ");
     }
 
     #[test]

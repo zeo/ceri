@@ -7093,6 +7093,8 @@ fn is_using_finalizer(finalizer: Option<&[Stmt]>) -> bool {
 const CODE_CACHE_MIN_BYTES: usize = 64;
 const CODE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const CODE_CACHE_MAX_ENTRIES: usize = 256;
+// a source shorter than this is compiled sooner than a thread starts
+const APART_MIN_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CodeCacheKey {
@@ -7185,6 +7187,50 @@ pub(super) fn clear_code_cache() {
         cache.order.shrink_to_fit();
         cache.bytes = 0;
     });
+}
+
+// what another thread compiled of a script the page's own is about to run
+pub(super) struct Ready {
+    key: CodeCacheKey,
+    template: CachedTemplate,
+}
+
+// safety: the thread that made it has ended, and with it all that shared a count with a template
+unsafe impl Send for Ready {}
+
+// compiles a source on a thread of its own, which is gone once this returns. a source that may
+// be a module is one when it is no script; one that is neither is left for the page to refuse
+pub(super) fn compile_apart(source: String, may_be_module: bool) -> Option<Ready> {
+    if !(APART_MIN_BYTES..=CODE_CACHE_MAX_BYTES).contains(&source.len()) {
+        return None;
+    }
+    let compile = move || {
+        let script = super::parser::parse_script(&source)
+            .and_then(|script| Compiler::new(&source).compile_script(&script));
+        let template = match script {
+            Ok(code) => CachedTemplate::Script(code),
+            Err(_) if may_be_module => {
+                let module = super::parser::parse_module(&source).ok()?;
+                let code = Compiler::new(&source).compile_module(&module).ok()?;
+                CachedTemplate::Module(Box::new(code))
+            }
+            Err(_) => return None,
+        };
+        let key = cache_key(&source, matches!(template, CachedTemplate::Module(_)));
+        Some(Ready { key, template })
+    };
+    std::thread::Builder::new()
+        .name("script compile".to_string())
+        .stack_size(crate::host::ENGINE_STACK)
+        .spawn(compile)
+        .ok()?
+        .join()
+        .ok()?
+}
+
+// has the next run of a source another thread compiled find it done
+pub(super) fn keep_ready(ready: Ready) {
+    CODE_CACHE.with(|cache| cache.borrow_mut().insert(ready.key, ready.template));
 }
 
 pub(super) fn compile_script_cached(source: &str) -> Result<Rc<Code>, ScriptError> {
@@ -7458,5 +7504,44 @@ mod tests {
         let shape = super::super::object::Shape::from_keys(&["a", "b"]);
         assert!(c1.object_shapes[0].1.set(shape).is_ok());
         assert!(c2.object_shapes[0].1.get().is_none());
+    }
+
+    #[test]
+    fn a_source_compiled_apart_is_what_the_page_makes_of_it() {
+        let filler: String = (0..200)
+            .map(|i| {
+                format!(
+                    "function f{i}(a, {{ b }} = {{}}, ...rest) {{ let c = a + {i}; \
+                     return () => c + 'text {i}' + `${{b}}`.replace(/x{i}+/g, rest.length); }}\n"
+                )
+            })
+            .collect();
+        let script =
+            format!("{filler}class Kept {{ #x = 1; get x() {{ return this.#x; }} }} f1(1);");
+        let module =
+            format!("{filler}import {{ one }} from './one.js'; export const two = one + f2();");
+        let broken = format!("{filler}function (");
+        let holds = |source: &str, is_module: bool| {
+            let key = cache_key(source, is_module);
+            CODE_CACHE.with(|cache| cache.borrow().get(key, source).is_some())
+        };
+
+        keep_ready(compile_apart(script.clone(), true).expect("a script"));
+        assert!(holds(&script, false) && !holds(&script, true));
+        let parsed = super::super::parser::parse_script(&script).unwrap();
+        let here = Compiler::new(&script).compile_script(&parsed).unwrap();
+        let ready = compile_script_cached(&script).unwrap();
+        assert_eq!(format!("{ready:?}"), format!("{here:?}"));
+
+        keep_ready(compile_apart(module.clone(), true).expect("a module"));
+        assert!(holds(&module, true) && !holds(&module, false));
+        let parsed = super::super::parser::parse_module(&module).unwrap();
+        let here = Compiler::new(&module).compile_module(&parsed).unwrap();
+        let ready = compile_module_cached(&module).unwrap();
+        assert_eq!(format!("{:?}", ready.code), format!("{:?}", here.code));
+
+        assert!(compile_apart(module, false).is_none());
+        assert!(compile_apart(broken, true).is_none());
+        assert!(compile_apart("1".to_string(), false).is_none());
     }
 }

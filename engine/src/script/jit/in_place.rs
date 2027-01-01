@@ -361,6 +361,26 @@ pub(super) unsafe fn step_in_place(ctx: &mut JitCtx, op_pc: usize) -> bool {
                     ctx.sp = sp.sub(3);
                 }
             }
+            Op::ObjectSpread => {
+                match (&*sp.sub(2), &*sp.sub(1)) {
+                    (_, Value::Undefined | Value::Null) => {}
+                    (Value::Object(target), Value::Object(source))
+                        if !ObjectHandle::ptr_eq(target, source) =>
+                    {
+                        let (Some(source), Some(target)) =
+                            (heap.object_ref(source), heap.object_mut(target))
+                        else {
+                            return false;
+                        };
+                        if !target.spread_plain(heap, source) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+                drop_slot_fast(sp.sub(1));
+                ctx.sp = sp.sub(1);
+            }
             Op::Home => {
                 let home = home_object(ctx, heap).unwrap_or(Value::Undefined);
                 push(ctx, home);

@@ -209,10 +209,48 @@ impl ScriptRuntime {
         Ok(self.make_array(vec![Value::Uninitialized; count]))
     }
 
+    // whether a value is an array that Array.prototype alone gives a constructor, which makes
+    // arrays of Array's own as the page found it
+    pub(super) fn keeps_array_species(&self, value: &Value) -> bool {
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        let (prototype, constructor) = (
+            &self.intrinsics.array_prototype,
+            &self.intrinsics.array_constructor,
+        );
+        matches!(value, Value::Array(array)
+            if unsafe { heap.array_ref(array) }.is_some_and(|it| self.is_bare_array(it)))
+            && unsafe { heap.object_ref(prototype) }.is_some_and(|object| {
+                matches!(object.get("constructor"), Some(Value::Object(own))
+                    if ObjectHandle::ptr_eq(own, constructor))
+            })
+            && unsafe { heap.object_ref(constructor) }
+                .and_then(|object| object.property(symbol_key!(species)))
+                .is_some_and(|property| {
+                    let object::Slot::Accessor(accessors) = property.slot else {
+                        return false;
+                    };
+                    matches!(&accessors.get, Some(Value::Object(getter))
+                    if unsafe { heap.object_ref(getter) }.is_some_and(|getter| {
+                        matches!(&getter.class, ObjectClass::Native(native)
+                            if matches!(**native, super::realm::Native::IteratorSelf))
+                    }))
+                })
+    }
+
+    // an array of this realm with no prototype or properties of its own
+    pub(super) fn is_bare_array(&self, array: &ArrayData) -> bool {
+        array.realm == self.active_realm
+            && array.prototype().is_none()
+            && array.properties().is_empty()
+    }
+
     fn resolve_array_species_ctor(
         &mut self,
         original: &Value,
     ) -> Result<Option<Value>, ScriptError> {
+        if self.keeps_array_species(original) {
+            return Ok(None);
+        }
         let mut constructor = self.get_property(original, "constructor")?;
         if Self::is_constructor(&constructor) {
             let ctor_realm = self.get_function_realm(&constructor)?;
@@ -869,9 +907,30 @@ impl ScriptRuntime {
         }
     }
 
+    // whether an array with nothing of its own but elements has no such key, which is no index
+    pub(super) fn bare_arrays_lack(&self, heap: &super::heap::Heap, key: &str) -> bool {
+        let (array_prototype, object_prototype) = (
+            &self.intrinsics.array_prototype,
+            &self.intrinsics.object_prototype,
+        );
+        unsafe { heap.object_ref(array_prototype) }.is_some_and(|prototype| {
+            !prototype.contains_key(key)
+                && (prototype.own_prototype())
+                    .is_some_and(|next| ObjectHandle::ptr_eq(next, object_prototype))
+        }) && unsafe { heap.object_ref(object_prototype) }.is_some_and(|prototype| {
+            !prototype.contains_key(key) && prototype.own_prototype().is_none()
+        })
+    }
+
     fn is_concat_spreadable(&mut self, value: &Value) -> Result<bool, ScriptError> {
         if super::operations::is_primitive(value) {
             return Ok(false);
+        }
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        if matches!(value, Value::Array(array) if self.is_bare_array(&array.borrow()))
+            && self.bare_arrays_lack(heap, symbol_key!(isConcatSpreadable))
+        {
+            return Ok(true);
         }
         let spreadable = self.get_property(value, symbol_key!(isConcatSpreadable))?;
         if !matches!(spreadable, Value::Undefined) {
@@ -2355,11 +2414,19 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
         let object = self.coerce_object(this)?;
-        let fast = self.is_plain_array_fast(&object);
-        let target = if fast {
-            None
+        let species = if !self.is_plain_array_fast(&object) && self.is_array(&object)? {
+            self.resolve_array_species_ctor(&object)?
         } else {
-            Some(self.array_species_create(&object, 0)?)
+            None
+        };
+        let target = match species {
+            Some(constructor) => {
+                Some(self.construct(constructor, vec![Value::Number(0.0)], None)?)
+            }
+            // nothing sees an array of Array's own before it is done, so a frozen or changed
+            // receiver has its elements gathered like a plain one
+            None if matches!(&object, Value::Array(array) if !array.borrow().is_sparse()) => None,
+            None => Some(self.array_create_checked(0)?),
         };
         let mut result = Vec::new();
         let mut n = 0u64;
@@ -2384,9 +2451,14 @@ impl ScriptRuntime {
                     }
                 } else if let Value::Array(array) = &item
                     && array.borrow().properties().is_empty()
+                    && !array.borrow().is_sparse()
                 {
                     let len = array.borrow().len();
                     check_length(result.len().saturating_add(len))?;
+                    if !(array.borrow().iter()).any(|value| matches!(value, Value::Uninitialized)) {
+                        result.extend_from_slice(&array.borrow());
+                        continue;
+                    }
                     for index in 0..len {
                         let value = array.borrow()[index].clone();
                         if matches!(value, Value::Uninitialized)

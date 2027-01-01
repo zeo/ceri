@@ -680,6 +680,18 @@ impl ResourceResponse {
         }
     }
 
+    // the text of a script the answer holds, as a page in utf-8 reads it
+    pub(crate) fn script_text(&self) -> Option<String> {
+        if !is_javascript_type(&self.mime_type) {
+            return None;
+        }
+        let served = self.headers.get("content-type").map(String::as_str);
+        let charset = (served.and_then(Encoding::of_type))
+            .or_else(|| Encoding::of_type(&self.mime_type))
+            .unwrap_or(Encoding::Utf8);
+        Some(charset.decode(&self.body).0)
+    }
+
     // what the answer holds, with what its headers say of how to read it
     fn take_resource(&mut self) -> Resource {
         let header = |name: &str| self.headers.get(name).map(String::as_str);
@@ -11167,7 +11179,11 @@ pub(crate) fn runs_as_classic(resource: &Resource) -> bool {
 }
 
 pub(crate) fn is_javascript(resource: &Resource) -> bool {
-    resource.mime_type.split(';').next().is_some_and(|mime| {
+    is_javascript_type(&resource.mime_type)
+}
+
+fn is_javascript_type(mime_type: &str) -> bool {
+    mime_type.split(';').next().is_some_and(|mime| {
         matches!(
             mime.trim().to_ascii_lowercase().as_str(),
             "text/javascript"
