@@ -220,10 +220,8 @@ impl Browser {
         state.viewport_height = viewport.height;
         state.screen = page.runtime.screen_size();
         state.resolution = self.effective_dpr(self.viewport.device_pixel_ratio);
-        state.color_scheme = self.preferences.color_scheme;
-        state.reduced_motion = self.preferences.reduced_motion;
+        self.preferences.hold_in(&mut state);
         state.overlay_scrollbars = self.overlay_scrollbars.is_some();
-        state.forced_colors = self.preferences.forced_colors;
         // the runtime settles the frames whose documents it knows
         if sealed {
             state.clock = page.runtime.now();

@@ -3489,6 +3489,16 @@ pub struct UserPreferences {
     pub forced_colors: Option<crate::css::SystemColors>,
 }
 
+impl UserPreferences {
+    // every place that works out styles goes by all of these
+    fn hold_in(&self, state: &mut StyleState) {
+        state.color_scheme = self.color_scheme;
+        state.reduced_motion = self.reduced_motion;
+        state.forced_colors = self.forced_colors;
+        state.font_sizes = self.font_sizes;
+    }
+}
+
 fn script_error(error: crate::script::ScriptError) -> NavigationError {
     NavigationError::Script(error.to_string())
 }
@@ -4634,12 +4644,7 @@ impl Browser {
         self.fonts.prefer(&preferences.font_families);
         self.preferences = preferences.clone();
         if let Some(page) = self.page.as_mut() {
-            let mut inputs = page.layout_inputs.borrow_mut();
-            inputs.extras.color_scheme = preferences.color_scheme;
-            inputs.extras.reduced_motion = preferences.reduced_motion;
-            inputs.extras.forced_colors = preferences.forced_colors;
-            inputs.extras.font_sizes = preferences.font_sizes;
-            drop(inputs);
+            preferences.hold_in(&mut page.layout_inputs.borrow_mut().extras);
             page.runtime
                 .set_privacy_signal(preferences.global_privacy_control);
             if let Err(error) = page.runtime.change_languages(&preferences.languages) {
@@ -4716,6 +4721,11 @@ impl Browser {
         sheets: Vec<(SheetSource, SheetText)>,
         document: &Document,
     ) -> Rc<RefCell<LayoutInputs>> {
+        let mut extras = StyleState {
+            overlay_scrollbars: self.overlay_scrollbars.is_some(),
+            ..StyleState::default()
+        };
+        self.preferences.hold_in(&mut extras);
         Rc::new(RefCell::new(LayoutInputs {
             stylesheet: Rc::new(stylesheet),
             sheets,
@@ -4724,14 +4734,7 @@ impl Browser {
             notes: Vec::new(),
             fonts: self.fonts.clone(),
             fonts_stamp: 0,
-            extras: StyleState {
-                color_scheme: self.preferences.color_scheme,
-                reduced_motion: self.preferences.reduced_motion,
-                overlay_scrollbars: self.overlay_scrollbars.is_some(),
-                forced_colors: self.preferences.forced_colors,
-                font_sizes: self.preferences.font_sizes,
-                ..StyleState::default()
-            },
+            extras,
             motion: crate::motion::Motion::default(),
         }))
     }
@@ -6253,11 +6256,8 @@ impl Browser {
         let mut state = page.runtime.style_state(self.hovered_node);
         state.viewport_width = eff_viewport.width;
         state.viewport_height = eff_viewport.height;
-        state.color_scheme = self.preferences.color_scheme;
-        state.reduced_motion = self.preferences.reduced_motion;
+        self.preferences.hold_in(&mut state);
         state.overlay_scrollbars = self.overlay_scrollbars.is_some();
-        state.forced_colors = self.preferences.forced_colors;
-        state.font_sizes = self.preferences.font_sizes;
         let _styles = crate::css::memoize_styles();
         self.stylesheet(page)
             .computed_style(&document, element, &state)
@@ -8040,10 +8040,8 @@ impl Browser {
         style_state.hovered_part = self.hovered_part();
         style_state.viewport_width = viewport.width;
         style_state.viewport_height = viewport.height;
-        style_state.color_scheme = self.preferences.color_scheme;
-        style_state.reduced_motion = self.preferences.reduced_motion;
+        self.preferences.hold_in(&mut style_state);
         style_state.overlay_scrollbars = self.overlay_scrollbars.is_some();
-        style_state.forced_colors = self.preferences.forced_colors;
         style_state.clock = page.runtime.now();
         {
             let extras = &page.layout_inputs.borrow().extras;
@@ -8291,13 +8289,10 @@ impl Browser {
         key.state.container_sizes = style_state.container_sizes.clone();
         key.state.marker_images = style_state.marker_images.clone();
         key.state.image_sizes = style_state.image_sizes.clone();
-        page.layout_inputs.borrow_mut().extras = StyleState {
+        let mut extras = StyleState {
             hovered: self.hovered_node,
             hovered_part: style_state.hovered_part,
-            color_scheme: style_state.color_scheme,
-            reduced_motion: style_state.reduced_motion,
             overlay_scrollbars: style_state.overlay_scrollbars,
-            forced_colors: style_state.forced_colors,
             transitions: style_state.transitions.clone(),
             animation_clocks: style_state.animation_clocks.clone(),
             image_sizes: style_state.image_sizes.clone(),
@@ -8306,6 +8301,8 @@ impl Browser {
             container_sizes: style_state.container_sizes.clone(),
             ..StyleState::default()
         };
+        self.preferences.hold_in(&mut extras);
+        page.layout_inputs.borrow_mut().extras = extras;
         let selections =
             crate::layout::styled_selections(&key.selections, &document, stylesheet, &style_state);
         if layout.prose_selections != selections {
@@ -19424,10 +19421,22 @@ return r.join(' | ');
         };
         browser.set_user_preferences(preferences.clone());
         assert_eq!(read(&mut browser), "20,15,24,10,20,0,12.5 200");
+        // a frame that was drawn leaves scripts the sizes it was drawn with
+        browser.evaluate_script("document.body.append('more')").expect("script");
+        browser.layout(Size { width: 800.0, height: 600.0 }).expect("frame");
+        browser.evaluate_script("document.body.append('again')").expect("script");
+        assert_eq!(read(&mut browser), "20,15,24,10,20,0,12.5 200");
+        // and the frame has them as well
+        let drawn = |browser: &Browser| {
+            let layout = browser.layout(Size { width: 800.0, height: 600.0 }).expect("frame");
+            find_box(&layout.root, "body").expect("a body").rect.height
+        };
+        let tall = drawn(&browser);
         preferences.font_sizes.minimum = 14;
         browser.set_user_preferences(preferences);
         assert_eq!(read(&mut browser), "20,15,24,14,28,0,14 200");
         browser.set_user_preferences(UserPreferences::default());
+        assert!(drawn(&browser) < 0.9 * tall, "{tall}");
         assert_eq!(read(&mut browser), "16,13,18,10,20,0,10 160");
     }
 
