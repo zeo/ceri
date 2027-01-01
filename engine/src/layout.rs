@@ -8110,22 +8110,23 @@ impl LayoutDocument {
         boxes
     }
 
-    // the boxes of a node, or of all that is inside it, without a look at the rest of the page:
-    // a box stands in those of the nodes above its own in the flat tree
+    // the boxes of these nodes, without a look at the rest of the page: a box stands in those of the
+    // nodes above its own in the flat tree
     pub(crate) fn boxes_of(
         &self,
         document: &Document,
-        target: NodeId,
-        inside: &crate::hashing::HashSet<NodeId>,
+        nodes: &crate::hashing::HashSet<NodeId>,
     ) -> HashMap<NodeId, Vec<BoxGeometry>> {
         let mut above = crate::hashing::HashSet::default();
-        add_all_above(document, target, &mut above);
+        for &node in nodes {
+            add_all_above(document, node, &mut above);
+        }
         let mut boxes: HashMap<NodeId, Vec<BoxGeometry>> = HashMap::default();
         walk_boxes(
             &self.root,
             self.place(),
-            &|node| node == target || inside.contains(&node),
-            &|node| above.contains(&node) || inside.contains(&node),
+            &|node| nodes.contains(&node),
+            &|node| above.contains(&node),
             &mut |node, geometry| boxes.entry(node).or_default().push(geometry),
         );
         boxes

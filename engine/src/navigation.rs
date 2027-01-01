@@ -17131,6 +17131,62 @@ r.join('|')"#
     }
 
     #[test]
+    fn an_observer_that_waits_for_its_elements_sees_what_a_new_one_does() {
+        use crate::css::random_pages::{Dice, nested_boxes, page, seeds};
+        let viewport = Size {
+            width: 800.0,
+            height: 600.0,
+        };
+        let (mut seen, mut unseen) = (0, 0);
+        for seed in seeds(60) {
+            let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let (above, below) = (nested_boxes(&mut dice, 2), nested_boxes(&mut dice, 2));
+            let margin = dice.pick(&["0px", "40px 0px", "-30% 10px", "-51%", "12.7px"]);
+            let body = format!(
+                "{above}<div style='height: 700.3px'></div>{below}<div style='height: 2000px'></div>
+                <script>
+                    const all = Array.from(document.querySelectorAll('body *'));
+                    const options = {{ rootMargin: '{margin}', threshold: [0, 0.3, 1] }};
+                    const told = (entries) => entries.map(entry => entry.isIntersecting
+                        + ':' + options.threshold.filter(t => t <= entry.intersectionRatio).length);
+                    const known = new Map();
+                    const waiting = new IntersectionObserver(entries => {{
+                        const all = told(entries);
+                        entries.forEach((entry, at) => known.set(entry.target, all[at]));
+                    }}, options);
+                    all.forEach(node => waiting.observe(node));
+                    let fresh;
+                    const look = () => {{
+                        const observer = new IntersectionObserver(entries => {{
+                            fresh = told(entries);
+                            observer.disconnect();
+                        }}, options);
+                        all.forEach(node => observer.observe(node));
+                    }};
+                </script>"
+            );
+            let mut browser = page(&body);
+            browser.set_viewport(viewport, 1.0);
+            for _ in 0..8 {
+                let (place, offset) = (dice.below(40), dice.below(2600) as f32 / 1.7);
+                browser
+                    .evaluate_script(&format!(
+                        "window.scrollTo(0, {offset}); all[{place} % all.length].scrollTop = {offset} / 9; look()"
+                    ))
+                    .unwrap();
+                browser.advance_time(16).unwrap();
+                let mut read = |what: &str| browser.evaluate_script(what).unwrap();
+                let fresh = read("fresh.join()");
+                let known = read("all.map(node => known.get(node)).join()");
+                assert_eq!(known, fresh, "seed {seed}: {body}");
+                seen += fresh.matches("true").count();
+                unseen += fresh.matches("false").count();
+            }
+        }
+        assert!(seen > 1000 && unseen > 1000, "{seen}, {unseen}");
+    }
+
+    #[test]
     fn scripts_find_what_a_page_skips_for_being_out_of_view() {
         let mut browser = Browser::new(bundle(
             r#"<style>body { margin: 0 } section { content-visibility: auto; contain-intrinsic-size: auto 100px } section div { height: 20px } .none { display: none }</style>

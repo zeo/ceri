@@ -224,6 +224,37 @@ fn intersect(left: Rect, right: Rect) -> Option<Rect> {
     })
 }
 
+// the root of an observer, larger by its margins
+fn with_margin(root: Rect, margin: [(f32, bool); 4]) -> Rect {
+    let side = |(value, percent): (f32, bool), extent: f32| {
+        if percent {
+            value / 100.0 * extent
+        } else {
+            value
+        }
+    };
+    let [top, right, bottom, left] = margin;
+    let (top, bottom) = (side(top, root.height), side(bottom, root.height));
+    let (left, right) = (side(left, root.width), side(right, root.width));
+    Rect {
+        x: root.x - left,
+        y: root.y - top,
+        width: root.width + left + right,
+        height: root.height + top + bottom,
+    }
+}
+
+// whether a rectangle lies so far beyond another that no part left of it by the boxes around it
+// meets that one, where each that cuts it may round its far edges up
+fn passes_by(rect: Rect, other: Rect) -> bool {
+    let beyond = |start: f32, size: f32, other: f32, extent: f32| {
+        let rounding = (start.abs() + size) / 10_000.0;
+        start > other + extent || start + size + rounding < other
+    };
+    beyond(rect.x, rect.width, other.x, other.width)
+        || beyond(rect.y, rect.height, other.y, other.height)
+}
+
 // the part of a rectangle within the padding box of one that cuts what it holds
 fn clipped(rect: Rect, holder: &BoxGeometry) -> Option<Rect> {
     let port = padding_box(holder);
@@ -921,7 +952,12 @@ impl ScriptRuntime {
             return Ok(());
         }
         let pending = self.with_pinned_measure(|runtime| {
-            intersection
+            let looking: Vec<u32> = (intersection.into_iter())
+                .filter(|&id| runtime.looks_again(id))
+                .collect();
+            let observed = (looking.iter()).flat_map(|id| &runtime.observers[id].observations);
+            runtime.look_up_boxes(observed.map(Observation::node).collect());
+            looking
                 .into_iter()
                 .map(|id| (id, runtime.intersection_entries(id)))
                 .collect::<Vec<_>>()
@@ -1175,6 +1211,24 @@ impl ScriptRuntime {
         entries
     }
 
+    // the viewport of the page less its scrollbars
+    fn page_port(&self) -> Option<Rect> {
+        let (port, _) = self.measure()?.layout.page_sizes();
+        Some(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: port.width,
+            height: port.height,
+        })
+    }
+
+    // whether an element is clearly out of the viewport, without a look at what is around it
+    fn far_away(&self, node: NodeId, margin: [(f32, bool); 4]) -> bool {
+        let port = self.page_port();
+        port.zip(self.bounding_box(node))
+            .is_some_and(|(port, rect)| passes_by(rect, with_margin(port, margin)))
+    }
+
     // where the root of an observer and an element are, and the part of the element that shows
     // in the root; none for an element that is not rendered or not in the root
     fn sight(
@@ -1183,7 +1237,7 @@ impl ScriptRuntime {
         root: Option<NodeId>,
         margin: [(f32, bool); 4],
     ) -> Option<(Rect, Rect, Option<Rect>)> {
-        if !self.document.borrow().is_connected(node) || self.displays_contents(node) {
+        if !self.document.borrow().is_connected(node) {
             return None;
         }
         let page = self.document.borrow().root();
@@ -1196,18 +1250,14 @@ impl ScriptRuntime {
                     _ => padding_box(&geometry),
                 }
             }
-            None => {
-                let (port, _) = self.measure_layout()?.page_sizes();
-                Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: port.width,
-                    height: port.height,
-                }
-            }
+            None => self.page_port()?,
         };
         let target = self.bounding_box(node).or_else(|| self.empty_place(node))?;
+        if self.displays_contents(node) {
+            return None;
+        }
         let holders: Vec<NodeId> = self.document.borrow().event_ancestors(node).collect();
+        self.look_up_boxes(holders.clone());
         let mut seen = Some(target);
         let mut position = self
             .node_boxes(node)
@@ -1238,22 +1288,7 @@ impl ScriptRuntime {
         if !within {
             return None;
         }
-        let side = |(value, percent): (f32, bool), extent: f32| {
-            if percent {
-                value / 100.0 * extent
-            } else {
-                value
-            }
-        };
-        let [top, right, bottom, left] = margin;
-        let (top, bottom) = (side(top, root_box.height), side(bottom, root_box.height));
-        let (left, right) = (side(left, root_box.width), side(right, root_box.width));
-        let root = Rect {
-            x: root_box.x - left,
-            y: root_box.y - top,
-            width: root_box.width + left + right,
-            height: root_box.height + top + bottom,
-        };
+        let root = with_margin(root_box, margin);
         let overlap = seen.and_then(|seen| intersect(seen, root));
         Some((root, target, overlap))
     }
@@ -1310,23 +1345,39 @@ impl ScriptRuntime {
     }
 
     fn intersection_entries(&mut self, id: u32) -> Vec<Value> {
-        if !self.looks_again(id) {
-            return Vec::new();
-        }
         let config = self.observers[&id].intersection.clone();
         let nodes = self.observers[&id]
             .observations
             .iter()
-            .map(Observation::node)
+            .map(|observation| {
+                let unseen = matches!(
+                    observation,
+                    Observation::Intersection {
+                        previous_index: 0,
+                        previous_intersecting: false,
+                        ..
+                    }
+                );
+                (observation.node(), unseen && config.root.is_none())
+            })
             .collect::<Vec<_>>();
         let mut entries = Vec::new();
-        for (index, node) in nodes.into_iter().enumerate() {
+        for (index, (node, unseen)) in nodes.into_iter().enumerate() {
             crate::host::between::pause();
-            let sight = match self.in_frame(node, |runtime| {
-                runtime.sight(node, config.root, config.margin)
-            }) {
-                Some(sight) => sight,
-                None => self.sight(node, config.root, config.margin),
+            // most of them stay out of sight, which there is nothing to say about
+            let look = |runtime: &mut Self| {
+                let sight = |runtime: &mut Self| runtime.sight(node, config.root, config.margin);
+                if unseen && runtime.far_away(node, config.margin) {
+                    if cfg!(feature = "recheck") {
+                        let seen = sight(runtime).and_then(|(.., overlap)| overlap);
+                        assert!(seen.is_none(), "{node:?} is in sight and was passed over");
+                    }
+                    return None;
+                }
+                Some(sight(runtime))
+            };
+            let Some(sight) = self.in_frame(node, look).unwrap_or_else(|| look(self)) else {
+                continue;
             };
             let (root, target, overlap) = sight.unwrap_or_default();
             let area = target.width * target.height;

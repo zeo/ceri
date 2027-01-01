@@ -69,11 +69,12 @@ impl LayoutInputs {
 struct BoxCache {
     found: HashMap<NodeId, Vec<BoxGeometry>>,
     whole: bool,
+    // how often the page was walked for some of them
+    walks: usize,
 }
 
 impl BoxCache {
-    const MOST_LOOKUPS: usize = 256;
-    const MOST_INSIDE: usize = 1024;
+    const MOST_WALKS: usize = 256;
 
     fn index(&mut self, layout: &LayoutDocument) {
         if !self.whole {
@@ -127,77 +128,76 @@ impl MeasuredLayout {
         }
     }
     fn lookup_boxes(&self, document: &Document, node: NodeId) -> Vec<BoxGeometry> {
+        self.look_up_all(document, std::iter::once(node));
+        let cache = self.boxes.borrow();
+        cache.found.get(&node).cloned().unwrap_or_default()
+    }
+
+    // has the boxes of all these nodes found, in one walk for those that are not yet
+    fn look_up_all(&self, document: &Document, nodes: impl Iterator<Item = NodeId>) {
         let mut cache = self.boxes.borrow_mut();
-        if let Some(found) = cache.found.get(&node) {
-            return found.clone();
-        }
-        if !cache.whole && cache.found.len() >= BoxCache::MOST_LOOKUPS {
-            cache.index(&self.layout);
-            return cache.found.get(&node).cloned().unwrap_or_default();
-        }
         if cache.whole {
-            return Vec::new();
+            return;
         }
-        let mut found = self.layout.boxes_of(document, node, &HashSet::default());
-        let found = found.remove(&node).unwrap_or_default();
-        if cfg!(feature = "recheck") {
-            assert!(
-                found == self.layout.find_node_boxes(node),
-                "a box of {node:?} stands outside its ancestors"
-            );
+        let wanted: HashSet<NodeId> = nodes
+            .filter(|node| !cache.found.contains_key(node))
+            .collect();
+        if wanted.is_empty() {
+            return;
         }
-        cache.found.insert(node, found.clone());
+        if cache.walks >= BoxCache::MOST_WALKS {
+            cache.index(&self.layout);
+            return;
+        }
+        cache.walks += 1;
+        let mut boxes = self.layout.boxes_of(document, &wanted);
+        for node in wanted {
+            let found = boxes.remove(&node).unwrap_or_default();
+            if cfg!(feature = "recheck") {
+                assert!(
+                    found == self.layout.find_node_boxes(node),
+                    "a box of {node:?} stands outside its ancestors"
+                );
+            }
+            cache.found.insert(node, found);
+        }
+    }
+
+    fn has_boxes(&self, node: NodeId) -> bool {
+        let cache = self.boxes.borrow();
+        cache.found.get(&node).is_some_and(|own| !own.is_empty())
+    }
+
+    // the same for what is inside those of them that have no box, down to the first that have
+    fn look_up_inside(&self, document: &Document, mut nodes: Vec<NodeId>) {
+        loop {
+            self.look_up_all(document, nodes.iter().copied());
+            nodes.retain(|&node| !self.has_boxes(node));
+            if nodes.is_empty() {
+                return;
+            }
+            nodes = (nodes.iter())
+                .flat_map(|&node| document.flat_children(node).into_owned())
+                .collect();
+        }
+    }
+
+    // the outermost boxes inside a node, in the order of the document, shadow trees and what their
+    // slots take included
+    fn boxes_inside(&self, document: &Document, node: NodeId) -> Vec<BoxGeometry> {
+        let mut waiting = document.flat_children(node).into_owned();
+        self.look_up_inside(document, waiting.clone());
+        waiting.reverse();
+        let cache = self.boxes.borrow();
+        let mut found = Vec::new();
+        while let Some(node) = waiting.pop() {
+            match cache.found.get(&node).filter(|own| !own.is_empty()) {
+                Some(own) => found.extend_from_slice(own),
+                None => waiting.extend(document.flat_children(node).iter().rev()),
+            }
+        }
         found
     }
-
-    // the outermost boxes inside a node, in the order of the document
-    fn boxes_inside(&self, document: &Document, node: NodeId) -> Vec<BoxGeometry> {
-        let mut cache = self.boxes.borrow_mut();
-        let inside = shown_inside(document, node);
-        let inside = inside.take(BoxCache::MOST_INSIDE + 1).collect::<Vec<_>>();
-        if inside.len() > BoxCache::MOST_INSIDE {
-            cache.index(&self.layout);
-        }
-        if cache.whole {
-            return outermost_boxes(shown_inside(document, node), &cache.found);
-        }
-        let wanted = inside.iter().map(|&(node, _)| node).collect();
-        let boxes = self.layout.boxes_of(document, node, &wanted);
-        outermost_boxes(inside.into_iter(), &boxes)
-    }
-}
-
-// what is laid out inside a node, shadow trees and what their slots take included, each with how
-// deep it is
-fn shown_inside(document: &Document, node: NodeId) -> impl Iterator<Item = (NodeId, usize)> {
-    let mut waiting = vec![(node, 0)];
-    std::iter::from_fn(move || {
-        let (node, depth) = waiting.pop()?;
-        let children = document.flat_children(node);
-        waiting.extend(children.iter().rev().map(|&child| (child, depth + 1)));
-        Some((node, depth))
-    })
-    .skip(1)
-}
-
-// the boxes of these nodes, in the order they are shown, that are in no other of them
-fn outermost_boxes(
-    nodes: impl Iterator<Item = (NodeId, usize)>,
-    boxes: &HashMap<NodeId, Vec<BoxGeometry>>,
-) -> Vec<BoxGeometry> {
-    let mut outer = None;
-    let mut found = Vec::new();
-    for (node, depth) in nodes {
-        if outer.is_some_and(|outer| depth > outer) {
-            continue;
-        }
-        outer = None;
-        if let Some(own) = boxes.get(&node).filter(|own| !own.is_empty()) {
-            outer = Some(depth);
-            found.extend_from_slice(own);
-        }
-    }
-    found
 }
 
 type TextSpans = HashMap<NodeId, (usize, usize, usize)>;
@@ -2817,6 +2817,13 @@ impl ScriptRuntime {
         })
         .filter(|&skips| skips)
         .map(|_| holder)
+    }
+
+    // finds at once what reading the boxes of each of these nodes would look for
+    pub(super) fn look_up_boxes(&self, nodes: Vec<NodeId>) {
+        if let Some(measured) = self.measure() {
+            measured.look_up_inside(&self.document.borrow(), nodes);
+        }
     }
 
     pub(super) fn node_boxes(&self, node: NodeId) -> Vec<BoxGeometry> {
@@ -6926,6 +6933,68 @@ mod tests {
             }
         }
         assert!(looked > 500);
+    }
+
+    #[test]
+    fn boxes_looked_up_together_are_those_of_the_whole_page() {
+        use crate::css::random_pages::{Dice, nested_boxes, seeds};
+        use crate::layout::BoxGeometry;
+
+        fn outermost(
+            document: &Document,
+            all: &crate::hashing::HashMap<crate::NodeId, Vec<BoxGeometry>>,
+            node: crate::NodeId,
+            found: &mut Vec<BoxGeometry>,
+        ) {
+            for &child in document.flat_children(node).iter() {
+                match all.get(&child) {
+                    Some(own) => found.extend(own),
+                    None => outermost(document, all, child, found),
+                }
+            }
+        }
+        let (mut without, mut shaded) = (0, 0);
+        for seed in seeds(120) {
+            let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let markup = nested_boxes(&mut dice, 3);
+            let document = Rc::new(RefCell::new(Document::parse(&markup).unwrap()));
+            let mut runtime = ScriptRuntime::new(document.clone());
+            runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+                stylesheet: Rc::new(Stylesheet::parse("").unwrap()),
+                sheets: Vec::new(),
+                sheets_version: document.borrow().sheets_version(),
+                unparsed_sheets: None,
+                notes: Vec::new(),
+                fonts: Rc::new(crate::font::FontSet::default()),
+                fonts_stamp: 0,
+                extras: crate::css::StyleState::default(),
+                motion: crate::motion::Motion::default(),
+            })));
+            let measured = runtime.measure().expect("the page should be laid out");
+            let all = measured.layout.box_index();
+            let document = document.borrow();
+            let nodes: Vec<_> = (document.descendants(document.root()))
+                .flat_map(|node| std::iter::once(node).chain(document.shadow_root(node)))
+                .flat_map(|node| std::iter::once(node).chain(document.descendants(node)))
+                .collect();
+            let some: Vec<_> = (nodes.iter().copied())
+                .filter(|_| dice.below(3) == 0)
+                .collect();
+            measured.look_up_inside(&document, some);
+            for &node in &nodes {
+                let own = all.get(&node).cloned().unwrap_or_default();
+                without += usize::from(own.is_empty());
+                shaded += usize::from(document.shadow_root(node).is_some());
+                let mut inside = Vec::new();
+                outermost(&document, &all, node, &mut inside);
+                assert!(
+                    measured.boxes_inside(&document, node) == inside
+                        && measured.lookup_boxes(&document, node) == own,
+                    "seed {seed}: {node:?} of {markup}"
+                );
+            }
+        }
+        assert!(without > 300 && shaded > 50, "{without}, {shaded}");
     }
 
     #[test]

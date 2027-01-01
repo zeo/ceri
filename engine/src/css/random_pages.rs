@@ -76,6 +76,49 @@ pub(crate) const BOXES: &str =
     return [[node.id || node.localName, x, y, width, height].join(' '), ...Array.from(inner).flatMap(look)];
 }).join('\\n')";
 
+// elements in one another that are placed, cut off, moved and left out in many ways
+pub(crate) fn nested_boxes(dice: &mut Dice, depth: usize) -> String {
+    const PLACED: [&str; 10] = [
+        "position: relative; left: 7.3px",
+        "position: absolute; top: 90px; left: 20%",
+        "position: fixed; top: 30px; width: 50px",
+        "position: sticky; top: 10px",
+        "display: contents",
+        "display: none",
+        "display: flex",
+        "float: left; width: 40%",
+        "transform: translate(10px, -300px) rotate(20deg)",
+        "height: 400px",
+    ];
+    const CUT: [&str; 4] = ["overflow: auto", "overflow: hidden", "overflow: clip", ""];
+    let mut markup = String::new();
+    for _ in 0..1 + dice.below(4) {
+        let tag = dice.pick(&["div", "div", "span", "svg"]);
+        let inner = match (tag, depth) {
+            ("svg", _) => "<g><rect width='9' height='9'/></g><g></g>".to_string(),
+            (_, 0) => dice.pick(&["", "text", "one<br>two"]).to_string(),
+            _ => nested_boxes(dice, depth - 1),
+        };
+        let inner = match dice.below(8) {
+            0 if tag == "div" => format!(
+                "<template shadowrootmode='open'><p><slot></slot></p>{}</template>{inner}",
+                dice.pick(&["", "after"])
+            ),
+            _ => inner,
+        };
+        let placed = match dice.below(2) {
+            0 => dice.pick(&PLACED),
+            _ => "",
+        };
+        let (cut, height) = (dice.pick(&CUT), dice.below(1200) as f32 / 7.0);
+        let size = dice.pick(&["min-height", "height", "max-height"]);
+        markup.push_str(&format!(
+            "<{tag} style='{size}: {height}px; {placed}; {cut}'>{inner}</{tag}>"
+        ));
+    }
+    markup
+}
+
 // looks at a new page, on a thread that keeps nothing of the others
 pub(crate) fn on_a_fresh_page<Seen: Send + 'static>(
     html: String,

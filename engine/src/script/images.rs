@@ -624,6 +624,7 @@ impl ScriptRuntime {
         // in the order the elements were made, so their loads report in a stable order
         deferred.sort_unstable();
         let near: Vec<NodeId> = self.with_pinned_measure(|runtime| {
+            runtime.look_up_boxes(deferred.clone());
             deferred
                 .into_iter()
                 .filter(|&node| runtime.near_viewport(node))
