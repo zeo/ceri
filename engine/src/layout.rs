@@ -34567,7 +34567,10 @@ fn apply_sticky_descendants(
 ) {
     for child in children.iter_mut().filter(|child| holds_sticky(child)) {
         let child = Rc::make_mut(child);
+        // what sticks is placed before anything is transformed, itself or a box around it
+        let (moved_x, moved_y) = child.translated();
         let child_rect = visual_rect_for(child, ancestor_offset);
+        let child_rect = translate_rect(child_rect, (-moved_x, -moved_y));
         if let Some(sticky) = child.placement.as_ref().and_then(|held| held.sticky) {
             let Sticky { inset, around, .. } = sticky;
             let containing_block = inner_rect(containing_block, around);
@@ -34615,8 +34618,9 @@ fn apply_sticky_descendants(
         if matches!(child.overflow, Overflow::Auto | Overflow::Hidden) {
             continue;
         }
-        let child_offset = visual_offset_for(child, ancestor_offset);
-        let child_rect = visual_rect_for(child, ancestor_offset);
+        let (x, y) = visual_offset_for(child, ancestor_offset);
+        let child_offset = (x - moved_x, y - moved_y);
+        let child_rect = translate_rect(child.rect, child_offset);
         let child_inner = inner_rect(child_rect, child.border.widths);
         let around = child.inside(child_offset);
         apply_sticky_descendants(
@@ -48230,6 +48234,38 @@ mod tests {
                 "{list_from},{root_from} to {list_to},{root_to}"
             );
         }
+    }
+
+    #[test]
+    fn what_sticks_is_placed_before_it_is_transformed() {
+        // how far down the box is drawn in a scroller that is scrolled by 50px
+        let top = |around: &str, own: &str| {
+            let document = Document::parse_markup(&format!(
+                "<style>body {{ margin: 0 }} section {{ height: 100px; overflow: auto }} \
+                 section > div {{ height: 400px; {around} }} p {{ height: 30px; margin: 0 }} \
+                 nav {{ position: sticky; top: 10px; height: 20px; {own} }}</style>\
+                 <section id=list><div><p></p><nav id=bar></nav></div></section>"
+            ))
+            .expect("document should parse");
+            let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+            let named = |id| document.find_element_by_id(id).expect("element");
+            let mut state = StyleState::default();
+            let offsets = state.scroll_offsets.make_mut();
+            offsets.insert(named("list"), (0.0, 50.0));
+            let size = Size {
+                width: 200.0,
+                height: 200.0,
+            };
+            let result = layout_with_state(&document, &stylesheet, size, &state);
+            result.box_index()[&named("bar")][0].client.y
+        };
+        assert_eq!(top("", ""), 10.0);
+        assert_eq!(top("", "transform: translateY(-15px)"), -5.0);
+        assert_eq!(top("", "translate: 0 15px"), 25.0);
+        assert_eq!(top("", "transform: translateY(-50%)"), 0.0);
+        assert_eq!(top("transform: translateY(-20px)", ""), -10.0);
+        // a relative offset moves the box and what it may stick in
+        assert_eq!(top("position: relative; top: -20px", ""), 10.0);
     }
 
     #[test]
