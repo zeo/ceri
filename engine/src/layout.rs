@@ -51060,6 +51060,24 @@ mod tests {
     }
 
     #[test]
+    fn an_element_without_a_box_draws_no_lines_through_its_text() {
+        let lines = |markup: &str| {
+            let page = laid_out_page(&format!("<style>u {{ display: contents }}</style>{markup}"));
+            collect_text_runs(&page.root)
+                .iter()
+                .filter(|run| !run.text.trim().is_empty())
+                .map(|run| (run.decoration.underline, run.decoration.line_through))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines("<u>a<p>b</p></u>"), [(false, false); 2]);
+        assert_eq!(lines("<u><u>a</u></u>"), [(false, false)]);
+        // those of the boxes around it and in it stay
+        assert_eq!(lines("<ins><u>a<p>b</p></u></ins>"), [(true, false); 2]);
+        assert_eq!(lines("<s><u>a<p>b</p></u></s>"), [(false, true); 2]);
+        assert_eq!(lines("<u><s>a</s></u>"), [(false, true)]);
+    }
+
+    #[test]
     fn captions_stay_outside_the_border_and_widen_the_table() {
         assert_eq!(
             placed(&format!(

@@ -228,6 +228,18 @@ impl TextDecoration {
         self.l4.data()
     }
 
+    // the lines of another, with everything that is inherited apart from them kept
+    fn with_lines_of(self, other: Self) -> Self {
+        let mut l4 = self.l4.data();
+        l4.thickness = other.l4.data().thickness;
+        Self {
+            l4: TextDecorationL4::intern(l4),
+            shadows: self.shadows,
+            stroke: self.stroke,
+            ..other
+        }
+    }
+
     pub(crate) fn mutate_l4(&mut self, f: impl FnOnce(&mut TextDecorationL4Data)) {
         let mut data = self.l4.data();
         f(&mut data);
@@ -15721,6 +15733,11 @@ impl Stylesheet {
                 display => display,
             };
         }
+        // an element without a box draws no lines itself, and those drawn through it go on
+        if style.display == Display::Contents {
+            style.text_decoration =
+                (style.text_decoration).with_lines_of(parent_text_value.decoration);
+        }
         // a table clips what overflows it or shows it, and never scrolls
         if matches!(style.display, Display::Table | Display::InlineTable)
             && style.overflow_axes() != [Overflow::Hidden; 2]
@@ -28639,15 +28656,7 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "text-align-last" => style.text_align_last = from.text_align_last,
         "text-transform" => style.text_transform = from.text_transform,
         "text-decoration" | "text-decoration-line" => {
-            let from_t = from.text_decoration.l4_data().thickness;
-            let mut l4 = style.text_decoration.l4_data();
-            l4.thickness = from_t;
-            style.text_decoration = TextDecoration {
-                l4: TextDecorationL4::intern(l4),
-                shadows: style.text_decoration.shadows,
-                stroke: style.text_decoration.stroke,
-                ..from.text_decoration
-            };
+            style.text_decoration = style.text_decoration.with_lines_of(from.text_decoration);
         }
         "text-decoration-thickness" => {
             let t = from.text_decoration.l4_data().thickness;

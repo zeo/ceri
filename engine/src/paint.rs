@@ -17663,11 +17663,17 @@ fn compute_skip_ink_segments(
             return vec![(left, left + width)];
         }
     }
+    // only what crosses the line itself interrupts it, and not what comes close to it
+    let (band_top, band_height) = match run.decoration.style {
+        crate::css::DecorationStyle::Double => (top, thickness * 3.0),
+        crate::css::DecorationStyle::Wavy => (top - 1.0, (thickness + 2.0).max(2.0)),
+        _ => (top, thickness),
+    };
     let band_rect = Rect {
         x: left,
-        y: top - 1.0,
+        y: band_top,
         width,
-        height: (thickness + 2.0).max(2.0),
+        height: band_height,
     };
     let scale = canvas.scale.max(1.0);
     let mut scratch = Canvas::transparent(band_rect, scale);
@@ -17683,6 +17689,11 @@ fn compute_skip_ink_segments(
         ..run.clone()
     };
     paint_glyphs(&mut scratch, &black_run, None, offset, true);
+    // a row counts when its middle is in the band
+    let from = (band_top - scratch.shift.1) * scale;
+    let first = ((from - 0.5).ceil().max(0.0) as usize).min(bh - 1);
+    let last = ((from + band_height * scale - 0.5).ceil().max(0.0) as usize).min(bh);
+    let rows = first..last.max(first + 1);
     let mut inked = vec![false; bw];
     let stride = bw * 4;
     for (col, slot) in inked.iter_mut().enumerate() {
@@ -17693,7 +17704,7 @@ fn compute_skip_ink_segments(
             }
         }
         let x_off = col * 4 + 3;
-        for row in 0..bh {
+        for row in rows.clone() {
             if scratch.pixels[row * stride + x_off] >= 32 {
                 *slot = true;
                 break;
@@ -17735,7 +17746,7 @@ fn compute_skip_ink_segments(
     if !inked.iter().any(|&v| v) {
         return vec![(left, left + width)];
     }
-    let gap = ((thickness * 0.75).clamp(1.0, 4.0) * scale).round() as usize;
+    let gap = (thickness.min(13.0) * scale).round() as usize;
     let mut skipped = vec![false; bw];
     for (col, &has_ink) in inked.iter().enumerate() {
         if has_ink {
@@ -21105,6 +21116,32 @@ mod tests {
             [vec![(blue, 0, 40)], vec![(blue, 0, 40)]]
         );
     }
+
+    #[test]
+    fn an_underline_is_cut_only_where_a_letter_crosses_it() {
+        let font = crate::font::tests::space_kerning_font();
+        let face = Rc::new(crate::font::FontFace::parse(font).expect("the font should parse"));
+        let fonts = Rc::new(crate::font::FontSet::new(face, None));
+        let _fonts = crate::font::use_fonts(fonts, 1.0);
+        // two squares that stand on the baseline, 5px wide with 1px beside them
+        let widths = |style: &str| {
+            let markup = "<html><body><p>A<u>A</u></p></body></html>";
+            let style = format!(
+                "p {{ font-size: 10px }} u {{ text-decoration: underline #ff0000; {style} }}"
+            );
+            (spans(markup, &style).into_iter())
+                .map(|(_, _, from, to)| to - from)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(widths("text-underline-offset: 0px"), [6]);
+        assert_eq!(widths("text-underline-offset: 1px"), [6]);
+        assert!(widths("text-underline-offset: -1px").is_empty());
+        assert_eq!(
+            widths("text-underline-offset: -1px; text-decoration-skip-ink: none"),
+            [6]
+        );
+    }
+
     #[test]
     fn rem_sized_backgrounds_paint_against_the_root_font_the_layout_used() {
         let document =
