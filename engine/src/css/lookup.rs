@@ -32,6 +32,21 @@ impl Lookup {
         found
     }
 
+    // by what the arguments of the anchors end at
+    pub(super) fn of_ends<'a>(anchors: impl Iterator<Item = &'a HasAnchor>) -> Self {
+        let mut found = Self::default();
+        for (index, anchor) in anchors.enumerate() {
+            match anchor.relative.selector.parts.last() {
+                Some(SelectorPart { compound, .. }) => {
+                    let parts = (&compound.id, &compound.classes, &compound.tag);
+                    found.add(index, parts, &Keys::default());
+                }
+                None => found.plain.push(index),
+            }
+        }
+        found
+    }
+
     fn add(
         &mut self,
         index: usize,
@@ -59,15 +74,25 @@ impl Lookup {
 
     // those that can fit the element, each once
     pub(super) fn each_for(&self, element: &Element, mut visit: impl FnMut(usize)) {
+        self.each_told(element, &mut visit);
+        self.plain.iter().for_each(|&index| visit(index));
+    }
+
+    // those that an id, a class or a tag of the element tells of
+    pub(super) fn each_told(&self, element: &Element, mut visit: impl FnMut(usize)) {
         let of_id = element.id_attr().and_then(|id| self.by_id.get(id));
         let of_tag = self.by_tag.get(&element.name);
         let of_classes = element
             .classes()
             .filter_map(|class| self.by_class.get(class));
-        let of_others = of_id.into_iter().chain(of_tag).chain([&self.plain]);
-        for found in of_classes.chain(of_others) {
+        for found in of_classes.chain(of_id).chain(of_tag) {
             found.iter().for_each(|&index| visit(index));
         }
+    }
+
+    // those that may fit any element
+    pub(super) fn untold(&self) -> &[usize] {
+        &self.plain
     }
 
     // those that read one of the keys, some more than once

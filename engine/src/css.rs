@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 mod around_hosts;
 mod grammar;
+mod has_search;
 mod kept_styles;
 mod lookup;
 mod names_above;
@@ -9765,6 +9766,8 @@ struct StylesheetIndexes {
     // the compounds that ask for siblings and those with a :has(), as the lists of them go
     siblings: std::cell::OnceCell<lookup::Lookup>,
     anchors: std::cell::OnceCell<lookup::Lookup>,
+    // the latter by what their arguments end at
+    ends: std::cell::OnceCell<lookup::Lookup>,
 }
 
 // the document and rules version the sheets were read at, and each shadow root's own sheet
@@ -12407,6 +12410,7 @@ impl Stylesheet {
         Rc::new(StylesheetIndexes {
             siblings: std::cell::OnceCell::new(),
             anchors: std::cell::OnceCell::new(),
+            ends: std::cell::OnceCell::new(),
             index: CascadeIndex::build(rules, parts),
             inherits_paint: std::cell::OnceCell::new(),
             motion_index: RuleIndex::build_subset(rules, &positions(|f| &f.motion)),
@@ -17376,16 +17380,17 @@ impl Stylesheet {
             return;
         }
         with_user_agent_sheet(|ua| {
-            let anchors: Vec<_> = [self, ua]
+            let all: Vec<_> = [self, ua]
                 .iter()
                 .filter_map(|sheet| sheet.has_anchors())
                 .flatten()
-                .enumerate()
-                .filter(|(_, a)| a.seed)
                 .collect();
+            let seeds = all.iter().copied().enumerate();
+            let anchors: Vec<_> = seeds.filter(|(_, anchor)| anchor.seed).collect();
             if anchors.is_empty() {
                 return;
             }
+            let mut search = has_search::Search::new(document, state, &all, self.anchor_ends(ua));
             let least = document.node_count() / MUCH;
             let mut waiting = Vec::from_iter(document.document_element());
             while let Some(node) = waiting.pop() {
@@ -17397,7 +17402,7 @@ impl Stylesheet {
                     if anchor.matches_element(element) && answers.of(node, index, placed).is_none()
                     {
                         crate::host::between::pause();
-                        let answer = anchor.relative.found_from_anchor(document, node, state);
+                        let answer = search.found(index, node);
                         answers.note(node, index, answer, document.change_stamp());
                     }
                 }
@@ -17408,6 +17413,16 @@ impl Stylesheet {
                 }));
             }
         });
+    }
+
+    // what the arguments of this sheet's anchors end at, and those of the browser's own, with the
+    // place where either begins
+    fn anchor_ends<'a>(&'a self, ua: &'a Self) -> [(&'a lookup::Lookup, usize); 2] {
+        let own = self.has_anchors().map_or(0, Iterator::count);
+        [(self, 0), (ua, own)].map(|(sheet, first)| {
+            let of = || lookup::Lookup::of_ends(sheet.has_anchors().into_iter().flatten());
+            (sheet.indexes.ends.get_or_init(of), first)
+        })
     }
 
     // calls back with each element a :has() may answer otherwise, and that :has(); says none
@@ -17483,8 +17498,11 @@ impl Stylesheet {
             let mut asked: HashMap<(NodeId, usize), bool> = HashMap::default();
             let mut placed_above: HashMap<NodeId, u64> = HashMap::default();
             let now = document.change_stamp();
+            let mut search = (answers.as_ref())
+                .map(|(_, state)| (*state, self.anchor_ends(ua)))
+                .map(|(state, ends)| has_search::Search::new(document, state, &anchors, ends));
             let mut reach = |candidate: NodeId, index: usize, anchor: &'a HasAnchor, node| {
-                let Some((kept, state)) = &mut answers else {
+                let Some(((kept, state), search)) = answers.as_mut().zip(search.as_mut()) else {
                     push_effect(candidate, anchor);
                     return;
                 };
@@ -17519,14 +17537,12 @@ impl Stylesheet {
                                 relative.holds_for(node, document, candidate, state)
                             })
                         } else {
-                            std::iter::once(node)
-                                .chain(document.descendants(node))
-                                .find(|&node| relative.holds_for(node, document, candidate, state))
+                            search.found_within(index, candidate, node)
                         }
                     }
                     _ => {
                         crate::profile::count("style: full :has() search");
-                        relative.found_from_anchor(document, candidate, state)
+                        search.found(index, candidate)
                     }
                 };
                 asked.insert(key, found.is_some() || !turnable);
