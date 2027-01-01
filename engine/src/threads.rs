@@ -1,16 +1,18 @@
 // work on the pixels of large pictures, shared among threads
 
+// how many threads run at once, which some systems read files to find out
+pub(crate) fn cores() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |cores| cores.get()))
+}
+
 // how many share this many pixels, `worth_one` of which keep one busy for a good while longer
 // than it takes to start
 pub(crate) fn sharers(pixels: usize, worth_one: usize) -> usize {
     const MOST: usize = 6;
-    let most = || {
-        let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
-        (cores / 2).clamp(1, MOST)
-    };
     match pixels / worth_one {
         0 | 1 => 1,
-        parts => parts.min(most()),
+        parts => parts.min((cores() / 2).clamp(1, MOST)),
     }
 }
 

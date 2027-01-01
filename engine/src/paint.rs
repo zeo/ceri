@@ -14,12 +14,13 @@ use crate::layout::{
     user_scroll_span, visual_offset_for, visual_rect_for,
 };
 use crate::png::encode_png;
-use crate::threads::{share_rows, sharers};
+use crate::threads::{cores, share_rows, sharers};
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender};
 
 mod pixels;
 pub(crate) mod standing;
@@ -124,12 +125,11 @@ impl Moved {
         let area = &mut pixels[top * stride..bottom * stride];
         let count = bottom - top - down;
         let threads = match count * length >= MOVED_TOGETHER {
-            true => std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
+            true => cores().min(4),
             false => 1,
         };
-        let share = count.div_ceil(threads);
         // what goes far is mostly in the way of the other threads
-        if threads == 1 || share < 4 * down {
+        if threads == 1 || count / threads < 2 * down {
             let mut copy = |row: usize| {
                 let (source, target) = if up {
                     (row + down, row)
@@ -146,54 +146,65 @@ impl Moved {
             }
             return;
         }
-        // the rows a thread needs from past its own, which another is about to write
-        let past: Vec<Vec<u8>> = (0..count)
-            .step_by(share)
-            .map(|start| {
-                let first = if up {
-                    (start + share).min(count)
-                } else {
-                    start
-                };
-                let mut rows = Vec::with_capacity(down * length);
-                for row in first..first + down {
-                    rows.extend_from_slice(&area[row * stride + from..][..length]);
+        // the rows that nothing moves to, which the thread beside them reads where they are
+        let (written, still) = match up {
+            true => area.split_at_mut(count * stride),
+            false => {
+                let (still, written) = area.split_at_mut(down * stride);
+                (written, still)
+            }
+        };
+        let still = &*still;
+        let work =
+            |own: &mut [u8], given: Option<Sender<Vec<u8>>>, past: Option<Receiver<Vec<u8>>>| {
+                let inside = own.len() / stride - down;
+                // the next thread needs rows from here, which are about to be written over
+                if let Some(given) = given {
+                    let first = if up { 0 } else { inside };
+                    let mut lines = Vec::with_capacity(down * length);
+                    for row in first..first + down {
+                        lines.extend_from_slice(&own[row * stride + from..][..length]);
+                    }
+                    given.send(lines).expect("the next thread waits for them");
                 }
-                rows
-            })
-            .collect();
-        let written = match up {
-            true => &mut area[..count * stride],
-            false => &mut area[down * stride..],
-        };
-        let work = |own: &mut [u8], past: &[u8]| {
-            let rows = own.len() / stride;
-            let inside = rows.saturating_sub(down);
-            let mut copy = |source: usize, target: usize| {
-                let source = source * stride + from;
-                own.copy_within(source..source + length, target * stride + to);
+                let mut copy = |source: usize, target: usize| {
+                    let source = source * stride + from;
+                    own.copy_within(source..source + length, target * stride + to);
+                };
+                match up {
+                    true => (0..inside).for_each(|row| copy(row + down, row)),
+                    false => (0..inside).rev().for_each(|row| copy(row, row + down)),
+                }
+                let first = if up { inside } else { 0 };
+                let mut fill = |lines: &[u8], stride_past: usize, from: usize| {
+                    for row in 0..down {
+                        let line = &lines[row * stride_past + from..][..length];
+                        own[(first + row) * stride + to..][..length].copy_from_slice(line);
+                    }
+                };
+                match past {
+                    Some(past) => fill(&past.recv().expect("the next thread sent them"), length, 0),
+                    None => fill(still, stride, from),
+                }
             };
-            match up {
-                true => (0..inside).for_each(|row| copy(row + down, row)),
-                false => (0..inside).rev().for_each(|row| copy(row, row + down)),
-            }
-            let (first, skipped) = match up {
-                true => (inside, down.saturating_sub(rows)),
-                false => (0, 0),
-            };
-            let past = past.chunks_exact(length).skip(skipped);
-            for (row, line) in (first..rows).zip(past) {
-                own[row * stride + to..][..length].copy_from_slice(line);
-            }
-        };
         std::thread::scope(|scope| {
-            let mut shares = written.chunks_mut(share * stride).zip(&past);
-            let own = shares.next();
-            for (rows, past) in shares {
-                scope.spawn(|| work(rows, past));
-            }
-            if let Some((rows, past)) = own {
-                work(rows, past);
+            let mut rest = written;
+            let (mut given, mut past) = (None, None);
+            for nth in 0..threads {
+                let rows = (nth + 1) * count / threads - nth * count / threads;
+                let (own, others) = rest.split_at_mut(rows * stride);
+                rest = others;
+                if nth + 1 == threads {
+                    work(own, given.take(), past.take());
+                    break;
+                }
+                let (give, take) = std::sync::mpsc::channel();
+                let (own_given, own_past) = match up {
+                    true => (given.replace(give), Some(take)),
+                    false => (Some(give), past.replace(take)),
+                };
+                let work = &work;
+                scope.spawn(move || work(own, own_given, own_past));
             }
         });
     }
@@ -577,6 +588,7 @@ impl Canvas {
         let (top, bottom) = snap_span(y, height, self.height);
         let (left, right) = (left.max(within[0]), right.min(within[1]));
         let (top, bottom) = (top.max(within[2]), bottom.min(within[3]));
+        let [left, top, right, bottom] = self.within_masks([left, top, right, bottom]);
         if right <= left || bottom <= top {
             return;
         }
@@ -1040,6 +1052,7 @@ impl Canvas {
             .ceil()
             .clamp(0.0, self.height as f32) as u32;
         let [left, top, right, bottom] = narrow([left, top, right, bottom], clip);
+        let [left, top, right, bottom] = self.within_masks([left, top, right, bottom]);
         let (left, right) = (left.min(self.width), right.min(self.width));
         let (top, bottom) = (top.min(self.height), bottom.min(self.height));
         if left >= right || top >= bottom {
@@ -2323,6 +2336,7 @@ impl Canvas {
             .ceil()
             .clamp(0.0, self.height as f32) as u32;
         let [left, top, right, bottom] = narrow([left, top, right, bottom], clip);
+        let [left, top, right, bottom] = self.within_masks([left, top, right, bottom]);
         if left >= right || top >= bottom {
             return;
         }
@@ -2845,11 +2859,16 @@ impl Canvas {
         let Some(unmapping) = transform.unmapping() else {
             return;
         };
+        let [left, top, right, bottom] =
+            self.within_masks([bounds.left, bounds.top, bounds.right, bounds.bottom]);
+        if left >= right || top >= bottom {
+            return;
+        }
         const WORTH_ONE: usize = 12 * 1024;
         let (layer, origin, cut) = (&from.canvas, from.origin, from.cut);
         let (width, height) = (layer.width as f32, layer.height as f32);
         let stride = self.width as usize * 4;
-        let columns = bounds.left..bounds.right;
+        let columns = left..right;
         let mut pixels = std::mem::take(&mut self.pixels);
         let onto = &*self;
         let row = |pixel_y: u32, targets: &mut [u8]| {
@@ -2878,12 +2897,11 @@ impl Canvas {
                 blend(&mut targets[pixel_x as usize], sample, mask);
             }
         };
-        let across = (bounds.right - bounds.left) as usize;
-        let threads = sharers(across * (bounds.bottom - bounds.top) as usize, WORTH_ONE);
-        let rows = bounds.top as usize * stride..bounds.bottom as usize * stride;
+        let threads = sharers(columns.len() * (bottom - top) as usize, WORTH_ONE);
+        let rows = top as usize * stride..bottom as usize * stride;
         share_rows(&mut pixels[rows], stride, threads, |first, part| {
             for (nth, targets) in part.chunks_mut(stride).enumerate() {
-                row(bounds.top + (first + nth) as u32, targets);
+                row(top + (first + nth) as u32, targets);
             }
         });
         self.pixels = pixels;
@@ -3022,6 +3040,7 @@ impl Canvas {
             .ceil()
             .clamp(0.0, self.height as f32) as u32;
         let [left, top, right, bottom] = narrow([left, top, right, bottom], clip);
+        let [left, top, right, bottom] = self.within_masks([left, top, right, bottom]);
         if left >= right || top >= bottom {
             return;
         }
@@ -3719,6 +3738,14 @@ impl Canvas {
 
     fn mask_at(&self, x: u32, y: u32) -> f32 {
         mask_coverage(&self.masks, (x as f32 + 0.5, y as f32 + 0.5))
+    }
+
+    // without the rows and columns on which a mask lets nothing through
+    fn within_masks(&self, bounds: [u32; 4]) -> [u32; 4] {
+        self.masks.iter().fold(bounds, |bounds, mask| match mask {
+            Mask::Rounded(shape) | Mask::Background(shape) => narrow(bounds, Some(*shape)),
+            _ => bounds,
+        })
     }
 
     fn masks_cover_rect(&self, left: u32, top: u32, right: u32, bottom: u32) -> bool {
@@ -9736,6 +9763,23 @@ fn clear_clip_area(canvas: &mut Canvas, clip: Rect) {
     }
 }
 
+// the same but for device pixels that something opaque covers whole before they show
+fn clear_around(canvas: &mut Canvas, clip: Rect, covered: Option<DeviceBounds>) {
+    let base = canvas.background;
+    let Some(covered) = covered.filter(|_| base.alpha > 0) else {
+        return clear_clip_area(canvas, clip);
+    };
+    let (width, height) = (canvas.width, canvas.height);
+    for within in [
+        [0, width, 0, covered.top],
+        [0, width, covered.bottom, height],
+        [0, covered.left, covered.top, covered.bottom],
+        [covered.right, width, covered.top, covered.bottom],
+    ] {
+        canvas.fill_snapped(clip.x, clip.y, clip.width, clip.height, base, within);
+    }
+}
+
 fn restore_region_margin(
     canvas: &mut Canvas,
     kept: DeviceBounds,
@@ -11348,6 +11392,7 @@ fn paint_document_inner(
         standing::paint_sheet(canvas, document, images, clip);
         return;
     }
+    let mut covered = None;
     if can_use_occlusion(canvas, document) {
         let query_clip = clip.unwrap_or(Rect {
             x: 0.0,
@@ -11381,10 +11426,11 @@ fn paint_document_inner(
                 }
                 return;
             }
+            covered = Some(occluder.rect);
         }
     }
     if clear_base && let Some(clip) = clip {
-        clear_clip_area(canvas, clip);
+        clear_around(canvas, clip, covered);
     }
     paint_document_unoccluded(canvas, document, images, clip);
 }
@@ -16189,6 +16235,10 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
     if image.pixels.len() < image.width as usize * image.height as usize {
         return;
     }
+    let [left, top, right, bottom] = canvas.within_masks(device);
+    if left >= right || top >= bottom {
+        return;
+    }
     // whole-pixel placement at the image's own resolution copies pixels directly
     let aligned = (step.0 - 1.0).abs() < 1e-4
         && (step.1 - 1.0).abs() < 1e-4
@@ -16271,11 +16321,12 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
         let Some(row) = taps(pixel_y, origin.1, along, image.height, repeat.1) else {
             return;
         };
+        let center = pixel_y as f32 + 0.5;
+        let inside = shape.map_or(left..right, |shape| shape.whole_run(center, left..right));
+        let inside = onto.masks_whole_run(center, inside);
         let mut whole = left..left;
         if let Some(columns) = &solid {
-            let center = pixel_y as f32 + 0.5;
-            let inside = shape.map_or(left..right, |shape| shape.whole_run(center, left..right));
-            whole = onto.masks_whole_run(center, inside);
+            whole = inside.clone();
             if !whole.is_empty() {
                 if across[1].at == Some(row.near) {
                     across.swap(0, 1);
@@ -16313,11 +16364,12 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
                 (pixel_x, pixel_y),
                 color,
                 (plain, opacity, shape),
+                inside.contains(&pixel_x),
             );
         }
     };
-    let size = right.saturating_sub(left) as usize * bottom.saturating_sub(top) as usize;
-    let rows = top as usize * stride..bottom.max(top) as usize * stride;
+    let size = (right - left) as usize * (bottom - top) as usize;
+    let rows = top as usize * stride..bottom as usize * stride;
     share_rows(
         &mut pixels[rows],
         stride,
@@ -16333,19 +16385,21 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
     canvas.pixels = pixels;
 }
 
-// with nothing to scale a pixel by, an opaque one is stored as it is
+// with nothing to scale a pixel by, an opaque one is stored as it is; `whole` says that the shape
+// and the masks let all of the pixel show
 fn put_image_pixel(
     canvas: &Canvas,
     pixel: &mut [u8; 4],
     (pixel_x, pixel_y): (u32, u32),
     color: Color,
     (plain, opacity, shape): (bool, f32, Option<&Shape>),
+    whole: bool,
 ) {
     if plain && color.alpha == 255 {
         *pixel = [color.red, color.green, color.blue, 255];
         return;
     }
-    let coverage = shape.map_or(1.0, |shape| {
+    let coverage = shape.filter(|_| !whole).map_or(1.0, |shape| {
         shape.coverage((pixel_x as f32 + 0.5, pixel_y as f32 + 0.5))
     });
     if coverage <= 0.0 || color.alpha == 0 {
@@ -16357,7 +16411,11 @@ fn put_image_pixel(
     } else {
         color.scale_alpha(factor)
     };
-    canvas.blend_onto(pixel, (pixel_x, pixel_y), color);
+    if whole {
+        blend_rgba(pixel, color);
+    } else {
+        canvas.blend_onto(pixel, (pixel_x, pixel_y), color);
+    }
 }
 
 fn wrap_or_none(position: f32, size: u32, repeat: bool) -> Option<u32> {
@@ -18791,6 +18849,8 @@ mod tests {
             (0, -7),
             (0, 7),
             (0, -60),
+            (0, -115),
+            (-2, 115),
             (3, 40),
             (-5, -1),
             (9, 0),
@@ -19339,6 +19399,131 @@ mod tests {
                     assert!(by_runs.pixels == by_pixels.pixels, "{shape:?} in {clip:?}");
                 }
             }
+        }
+    }
+
+    // a mask with square corners on whole device pixels hides what the same one as a polygon does,
+    // which is asked at every pixel
+    #[test]
+    fn what_masks_hide_is_left_out_as_it_is_pixel_by_pixel() {
+        let scale = 1.5;
+        let mut state = 0x2545_f491_u32;
+        let mut up_to = |most: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state % (most + 1)
+        };
+        let mut picture = Image::new(19, 13);
+        for (index, pixel) in picture.pixels.iter_mut().enumerate() {
+            let index = index as u8;
+            let alpha = if index.is_multiple_of(5) { 90 } else { 255 };
+            *pixel = Color::rgba(index.wrapping_mul(7), index.wrapping_mul(31), index, alpha);
+        }
+        for case in 0..600 {
+            let (x, y) = (up_to(90) as f32, up_to(66) as f32);
+            let (width, height) = (up_to(60) as f32, up_to(50) as f32);
+            let hides = Shape::square(Rect {
+                x,
+                y,
+                width,
+                height,
+            });
+            let corners = [
+                (x, y),
+                (x + width, y),
+                (x + width, y + height),
+                (x, y + height),
+            ];
+            let mut any = || up_to(700) as f32 / 10.0;
+            let round = Shape::from_rect(
+                Rect {
+                    x: any(),
+                    y: any() - 20.0,
+                    width: any() + 20.0,
+                    height: any() + 20.0,
+                },
+                [(any(), any()); 4],
+            );
+            let rect = Rect {
+                x: any() - 15.0,
+                y: any() - 15.0,
+                width: any() + 1.0,
+                height: any() + 1.0,
+            };
+            let curve = any() / 7.0;
+            let shape = Shape::from_rect(rect, [(curve, curve); 4]);
+            let color = Color::rgba(20, 90, 200, if case % 2 == 0 { 255 } else { 120 });
+            let also_round = up_to(2) == 0;
+            let paint = |by_pixels: bool| {
+                let mut canvas = Canvas::scaled(60.0, 44.0, scale, Color::WHITE);
+                canvas.masks.push(match by_pixels {
+                    true => Mask::Polygon {
+                        even_odd: false,
+                        points: corners.to_vec(),
+                    },
+                    false => Mask::Rounded(hides),
+                });
+                if also_round {
+                    canvas.masks.push(Mask::Background(round));
+                }
+                match case % 6 {
+                    0 => canvas.fill_rect(rect.x, rect.y, rect.width, rect.height, color),
+                    1 => canvas.fill_shape(shape, &Paint::Solid(color), None),
+                    2 => canvas.fill_border(
+                        shape,
+                        shape.inset(ResolvedEdges {
+                            top: 2.0,
+                            right: 2.0,
+                            bottom: 2.0,
+                            left: 2.0,
+                        }),
+                        &BorderSides {
+                            widths: [2.0; 4],
+                            styles: [BorderStyle::Solid; 4],
+                            colors: [color; 4],
+                        },
+                        None,
+                    ),
+                    3 => canvas.fill_shadow(
+                        ShadowFill {
+                            shape,
+                            blur: 6.0,
+                            frame: shape,
+                            inset: false,
+                            color,
+                        },
+                        None,
+                    ),
+                    4 => paint_image(
+                        &mut canvas,
+                        ImageDraw {
+                            image: &picture,
+                            placement: rect,
+                            area: shape,
+                            clip: None,
+                            opacity: 1.0,
+                            repeat: (false, false),
+                            video: None,
+                            nearest: false,
+                        },
+                    ),
+                    _ => {
+                        let turned = crate::transform::Matrix::translate(3.3, 2.6, 0.0);
+                        let layer = canvas.transformed_layer(rect, &turned, None, 0.0);
+                        if let Some(mut layer) = layer {
+                            let whole = layer.canvas.extent();
+                            (layer.canvas).fill_shape(shape, &Paint::Solid(color), Some(whole));
+                            canvas.composite_transformed(layer, &turned, None, 0.8);
+                        }
+                    }
+                }
+                canvas.pixels
+            };
+            assert!(
+                paint(false) == paint(true),
+                "case {case}: {shape:?} in {hides:?} and {round:?}, {also_round}"
+            );
         }
     }
 
@@ -20409,7 +20594,14 @@ mod tests {
                         let shape = (!plain).then_some(&shape);
                         let at = ((y * expected.width + x) * 4) as usize;
                         let mut pixel = *expected.pixels[at..].first_chunk().expect("a pixel");
-                        put_image_pixel(&expected, &mut pixel, (x, y), color, (plain, 1.0, shape));
+                        put_image_pixel(
+                            &expected,
+                            &mut pixel,
+                            (x, y),
+                            color,
+                            (plain, 1.0, shape),
+                            false,
+                        );
                         expected.pixels[at..at + 4].copy_from_slice(&pixel);
                     }
                 }
@@ -22498,6 +22690,59 @@ mod tests {
                 ref_canvas.rgba_pixels(),
                 "clip={clip:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_repaint_shows_nothing_of_what_was_there_around_what_covers_most_of_it() {
+        let document = Document::parse_markup(
+            "<html><body><div id='wide'></div><div id='card'>words on a card</div></body></html>",
+        )
+        .expect("document should parse");
+        let stylesheet = Stylesheet::parse(concat!(
+            "html, body { margin: 0 } div { position: absolute }",
+            "#wide { left: 11px; top: 9px; width: 211px; height: 133px; background: #abc }",
+            "#card { left: 31px; top: 27px; width: 151px; height: 97px; background: #222;",
+            " color: #eee; border-radius: 13px }",
+        ))
+        .expect("stylesheet should parse");
+        let size = Size {
+            width: 240.0,
+            height: 160.0,
+        };
+        let layout = crate::layout::layout(&document, &stylesheet, size);
+        let mut state = 0x9e37_79b9_u32;
+        let mut up_to = |most: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state % (most * 8 + 1)) as f32 / 8.0
+        };
+        for scale in [1.0, 1.25, 1.5] {
+            let whole = paint_with_canvases(&layout, &[], scale, false);
+            for _ in 0..60 {
+                let area = Rect {
+                    x: up_to(120),
+                    y: up_to(80),
+                    width: up_to(200) + 1.0,
+                    height: up_to(120) + 1.0,
+                };
+                let mut canvas = whole.clone();
+                canvas.pixels.fill(99);
+                repaint(&mut canvas, &layout, &[], area);
+                let (_, boxes) = canvas.revision.changed.expect("the area should repaint");
+                let stride = canvas.bytes_per_row();
+                for [left, top, right, bottom] in boxes.iter().map(|all| all.map(|at| at as usize))
+                {
+                    for row in top..bottom {
+                        let run = row * stride + left * 4..row * stride + right * 4;
+                        assert!(
+                            canvas.pixels[run.clone()] == whole.pixels[run],
+                            "row {row} of {area:?} at {scale}x"
+                        );
+                    }
+                }
+            }
         }
     }
 
