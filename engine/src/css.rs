@@ -12692,22 +12692,19 @@ impl Stylesheet {
         }
     }
 
-    // the nearest value declared for an inherited property that computed styles do not hold
-    pub(crate) fn inherited_word(
+    // what is declared on an element for an inherited property that computed styles do not hold,
+    // none where it takes the value from around it
+    pub(crate) fn declared_word(
         &self,
         document: &Document,
         node: NodeId,
         property: &str,
         state: &StyleState,
     ) -> Option<String> {
-        std::iter::once(node)
-            .chain(document.ancestors(node))
-            .find_map(|node| {
-                document.element(node)?;
-                let cascade = self.cascaded_values(document, node, None, state);
-                let (_, _, value) = cascade.get(property)?;
-                (value != "inherit" && value != "unset").then(|| value.clone())
-            })
+        document.element(node)?;
+        let cascade = self.cascaded_values(document, node, None, state);
+        let (_, _, value) = cascade.get(property)?;
+        (value != "inherit" && value != "unset").then(|| value.clone())
     }
 
     // resolves @page box geometry for a 0-based page index and optional named page
@@ -19027,6 +19024,14 @@ fn html_hints<'a>(document: &Document, node: NodeId, element: &'a Element) -> Hi
                 && crate::script::html_dom::leading_integer(border).unwrap_or(0) == 0
             {
                 hint(&mut hints, "border-width", "0".to_string());
+            }
+            if matches!(tag, "embed" | "object") && element.is_frame() {
+                hint(&mut hints, "display", "inline-block".to_string());
+                for (name, usual) in [("width", "300px"), ("height", "150px")] {
+                    if dimension(name, false).is_none() {
+                        hint(&mut hints, name, usual.to_string());
+                    }
+                }
             }
             // the size written on an image or a video gives its ratio until one loads
             if matches!(tag, "img" | "video" | "input")

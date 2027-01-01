@@ -154,19 +154,25 @@ impl PrintJob {
         Ok(layout)
     }
 
-    // the elements that keep their backgrounds, as print-color-adjust: exact asks
+    // the elements that keep their backgrounds, as print-color-adjust: exact asks for them or for
+    // what they are in
     fn exact_colors(&self, document: &Document) -> BTreeSet<NodeId> {
         let _styles = crate::css::memoize_styles();
-        let source = &self.source;
-        (document.connected_elements())
-            .map(|(node, _)| node)
-            .filter(|&node| {
-                source
-                    .stylesheet
-                    .inherited_word(document, node, "print-color-adjust", &source.state)
-                    .is_some_and(|value| value == "exact")
-            })
-            .collect()
+        let PrintSource {
+            stylesheet, state, ..
+        } = &self.source;
+        let mut exact = BTreeSet::new();
+        let mut ahead = vec![(document.root(), false)];
+        while let Some((node, around)) = ahead.pop() {
+            let own = stylesheet.declared_word(document, node, "print-color-adjust", state);
+            let keeps = own.map_or(around, |own| own == "exact");
+            if keeps {
+                exact.insert(node);
+            }
+            let inside = document.flat_children(node);
+            ahead.extend(inside.iter().map(|&child| (child, keeps)));
+        }
+        exact
     }
 
     // rows of a page at so many dots per inch; the height the page has then comes with them
@@ -573,7 +579,8 @@ mod tests {
     fn backgrounds_are_left_out_unless_the_page_insists() {
         let html = "<style>*{margin:0}div{height:30px;font:900 30px/30px sans-serif;color:#fff;background:#00f}
             .exact{-webkit-print-color-adjust:exact;print-color-adjust:exact}</style>
-            <div>MMMM</div><div class=exact>MMMM</div>";
+            <div>MMMM</div><div class=exact>MMMM</div><section class=exact><template
+            shadowrootmode=open><p style='margin:0;height:30px;background:#0f0'></template></section>";
         let mut page = job(html);
         page.lay_out(small(), None).expect("layout");
         assert_eq!(dot(&whole(&page, 0), 250, 50), [0, 0, 255]);
@@ -585,6 +592,7 @@ mod tests {
         let shown = whole(&page, 0);
         assert_eq!(dot(&shown, 250, 50), [255, 255, 255]);
         assert_eq!(dot(&shown, 250, 85), [0, 0, 255]);
+        assert_eq!(dot(&shown, 250, 115), [0, 255, 0], "in a shadow tree");
         // white words without their background are dark
         assert!(ink(&shown, 40..70) > 300);
         let gray = PrintOptions {

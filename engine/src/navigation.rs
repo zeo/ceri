@@ -787,7 +787,7 @@ impl From<Directive> for ResourceDestination {
             Directive::Font => Self::Font,
             Directive::Media => Self::Media,
             Directive::Connect => Self::Fetch,
-            Directive::Frame => Self::Frame,
+            Directive::Frame | Directive::Object => Self::Frame,
             _ => Self::Other,
         }
     }
@@ -11376,6 +11376,7 @@ pub fn mime_type_for(path: &Path) -> &'static str {
         "json" => "application/json",
         "svg" => "image/svg+xml",
         "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -16911,7 +16912,9 @@ r.join('|')"#
             <p id="status">idle</p><script>
                 const box = (id) => { const rect = document.getElementById(id).getBoundingClientRect(); return [rect.top, rect.width, rect.height].join("/"); };
                 globalThis.report = () => {
-                    const log = [box("third"), document.getElementById("third").offsetTop, box("next"), box("gone")];
+                    const seen = (id, options) => document.getElementById(id).checkVisibility(options);
+                    const log = [seen("third"), seen("gone"), seen("third", { contentVisibilityAuto: true })];
+                    log.push(box("third"), document.getElementById("third").offsetTop, box("next"), box("gone"));
                     document.getElementById("third").scrollIntoView();
                     log.push(scrollY, box("third"));
                     document.getElementById("status").textContent = log.join(" ");
@@ -16938,7 +16941,7 @@ r.join('|')"#
         let status = document.find_element_by_id("status").expect("status");
         assert_eq!(
             document.element_text_content(status).as_deref(),
-            Some("5040/785/20 40 5100/785/100 0/0/0 5040 0/785/20")
+            Some("true false false 5040/785/20 40 5100/785/100 0/0/0 5040 0/785/20")
         );
     }
 
@@ -26879,6 +26882,63 @@ b</code></pre>
         assert_eq!(run("", policy, "frame-ancestors 'self'"), shown);
         // the policy a page is served with holds for its own scripts alone
         assert_eq!(run("", policy, "script-src 'none'"), ["load false"]);
+    }
+
+    #[test]
+    fn an_embed_or_object_told_to_show_a_document_is_a_frame() {
+        let run = |policy: &'static str, frame: &'static str, script: &str| {
+            let inner = "<script>parent.console.log('ran', location.pathname, innerWidth, innerHeight)</script>";
+            let pages = vec![
+                ("/", "content-security-policy", policy, frame),
+                ("/a.pdf", "", "", inner),
+                ("/b", "", "", inner),
+            ];
+            framed(
+                pages,
+                &format!("const f = document.getElementById('f'); {script}"),
+            )
+        };
+        let ran = |path: &str, size: &str| vec![format!("ran {path} {size}")];
+        assert_eq!(
+            run("", "<embed id=f src=/a.pdf width=200 height=90>", ""),
+            ran("/a.pdf", "200 90")
+        );
+        assert_eq!(
+            run("", "<embed id=f src=/b type=application/pdf>", ""),
+            ran("/b", "300 150")
+        );
+        assert_eq!(
+            run(
+                "",
+                "<object id=f data='/a.pdf#page=2' width=80 height=70><p>none</p></object>",
+                ""
+            ),
+            ran("/a.pdf", "80 70")
+        );
+        // what an element of the sort does not say it shows is left alone, as is what a policy names
+        assert!(run("", "<embed id=f src=/b>", "").is_empty());
+        assert!(run("", "<embed id=f src=/a.pdf type=application/x-game>", "").is_empty());
+        let refused = run("object-src 'none'", "<embed id=f src=/a.pdf>", "");
+        assert!(
+            matches!(&refused[..], [told] if told.contains("Refused to load plugin data")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            run("frame-src 'none'", "<embed id=f src=/a.pdf>", ""),
+            ran("/a.pdf", "300 150")
+        );
+        // one that a script tells later starts then, and ends when it is told something else
+        let later = "f.data = '/a.pdf'; setTimeout(() => {
+            f.type = 'text/plain';
+            console.log(f.offsetWidth, frames.length);
+        }, 60);";
+        let logs = run("", "<object id=f width=60 height=50>words</object>", later);
+        assert_eq!(logs[0], "ran /a.pdf 60 50");
+        assert!(logs[1].ends_with(" 0"), "{logs:?}");
+        let made =
+            "const e = document.createElement('embed'); e.type = 'application/pdf'; e.src = '/b';
+            e.width = 40; e.height = 30; f.append(e);";
+        assert_eq!(run("", "<div id=f></div>", made), ran("/b", "40 30"));
     }
 
     #[test]

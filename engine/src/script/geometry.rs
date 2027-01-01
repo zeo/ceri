@@ -3040,14 +3040,36 @@ impl ScriptRuntime {
         };
         let opacity = asked(["checkOpacity", "opacityProperty"])?;
         let visibility = asked(["checkVisibilityCSS", "visibilityProperty"])?;
+        if asked(["contentVisibilityAuto"; 2])? && self.skipping_ancestor(node).is_some() {
+            return Ok(false);
+        }
         Ok(self.renders(node, opacity, visibility))
+    }
+
+    // whether an element has no box only because content-visibility: auto skips it for now
+    fn waits_to_be_laid_out(&mut self, node: NodeId) -> bool {
+        let Some(holder) = self.skipping_ancestor(node) else {
+            return false;
+        };
+        let within: Vec<NodeId> = {
+            let document = self.document.borrow();
+            std::iter::successors(Some(node), |&node| document.event_parent(node))
+                .take_while(|&node| node != holder)
+                .filter(|&node| document.element(node).is_some())
+                .collect()
+        };
+        within.into_iter().all(|node| {
+            self.computed_single_property(node, "display").as_deref() != Some("none")
+        })
     }
 
     pub(super) fn renders(&mut self, node: NodeId, opacity: bool, visibility: bool) -> bool {
         if let Some(found) = self.in_frame(node, |rt| rt.renders(node, opacity, visibility)) {
             return found;
         }
-        if self.node_boxes(node).is_empty() || self.displays_contents(node) {
+        if self.displays_contents(node)
+            || self.node_boxes(node).is_empty() && !self.waits_to_be_laid_out(node)
+        {
             return false;
         }
         if visibility

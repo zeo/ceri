@@ -2387,7 +2387,10 @@ impl<'a> Subject<'a> {
     fn name(self) -> &'a str {
         match self.generated {
             Some((pseudo, _)) => pseudo.tag(),
-            None => self.element().map_or("", |element| element.name.as_str()),
+            None => self.element().map_or("", |element| match element.name.as_str() {
+                "embed" | "object" if element.is_frame() => "iframe",
+                name => name,
+            }),
         }
     }
 

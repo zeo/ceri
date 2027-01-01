@@ -1511,7 +1511,7 @@ impl Document {
                 self.has_images_or_media = self.has_images_or_media || element.is_image_or_media();
                 listed = self.runtime_candidates.is_some() && element.runtime_list().is_some();
                 match element.name.as_str() {
-                    "frame" | "iframe"
+                    "frame" | "iframe" | "embed" | "object"
                         if !self.has_iframes && element.namespace == Namespace::Html =>
                     {
                         self.has_iframes = true;
@@ -5701,7 +5701,7 @@ impl Element {
             "video" => Some(3),
             "img" => Some(4),
             "image" | "use" if self.namespace == Namespace::Svg => Some(4),
-            "frame" | "iframe" if self.namespace == Namespace::Html => Some(5),
+            _ if self.is_frame() => Some(5),
             _ => None,
         }
     }
@@ -5709,6 +5709,44 @@ impl Element {
     pub(crate) fn is_auto_directed(&self) -> bool {
         (self.attrs.attr_bloom & DIR_ATTR_BLOOM) == DIR_ATTR_BLOOM
             && (self.attr("dir")).is_some_and(|dir| dir.eq_ignore_ascii_case("auto"))
+    }
+
+    // an embed or object that is told to show a document is a frame in all but its name
+    pub(crate) fn is_frame(&self) -> bool {
+        const DOCUMENTS: [&str; 3] = ["application/pdf", "text/html", "application/xhtml+xml"];
+        const ENDINGS: [&str; 3] = [".pdf", ".html", ".htm"];
+        if self.namespace != Namespace::Html {
+            return false;
+        }
+        match self.name.as_str() {
+            "frame" | "iframe" => true,
+            "embed" | "object" => {
+                let address = self.attr(self.frame_attribute()).unwrap_or_default().trim();
+                let kind = self.attr("type").unwrap_or_default();
+                let kind = kind.split(';').next().unwrap_or_default().trim();
+                let path = address.split(['?', '#']).next().unwrap_or_default();
+                let ends = |ending: &&str| {
+                    path.len()
+                        .checked_sub(ending.len())
+                        .and_then(|at| path.get(at..))
+                        .is_some_and(|end| end.eq_ignore_ascii_case(ending))
+                };
+                !address.is_empty()
+                    && if kind.is_empty() {
+                        ENDINGS.iter().any(ends)
+                    } else {
+                        DOCUMENTS
+                            .iter()
+                            .any(|known| kind.eq_ignore_ascii_case(known))
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    // where a frame keeps the address of what it shows
+    pub(crate) fn frame_attribute(&self) -> &'static str {
+        if self.name == "object" { "data" } else { "src" }
     }
 
     fn is_image_or_media(&self) -> bool {

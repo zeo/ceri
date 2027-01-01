@@ -11243,7 +11243,7 @@ impl ScriptRuntime {
         if let Some((mode, value)) = retyped {
             self.input_type_changed(handle, mode, value);
         }
-        if changed && (name.eq_ignore_ascii_case("src") || name.eq_ignore_ascii_case("srcdoc")) {
+        if changed && self.names_a_frame_source(name) {
             self.frame_source_changed(node, name);
         }
         if opened {
@@ -11651,7 +11651,7 @@ impl ScriptRuntime {
         if let Some((mode, value)) = retyped {
             self.input_type_changed(handle, mode, value);
         }
-        if changed && (name.eq_ignore_ascii_case("src") || name.eq_ignore_ascii_case("srcdoc")) {
+        if changed && self.names_a_frame_source(name) {
             self.frame_source_changed(node, name);
         }
         if changed && name.eq_ignore_ascii_case("open") && self.is_details(node) {

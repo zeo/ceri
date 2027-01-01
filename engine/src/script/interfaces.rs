@@ -3780,7 +3780,7 @@ impl ScriptRuntime {
                         || self.is_content_script
                         || self.frame_of_node(parent.id).is_some();
                     let acts = |el: &Element| {
-                        live && matches!(el.name.as_str(), "script" | "link" | "iframe" | "frame")
+                        live && (matches!(el.name.as_str(), "script" | "link") || el.is_frame())
                     };
                     let (mut found_select, mut found_acting) = (false, false);
                     // the shadow trees in it are inserted along with it

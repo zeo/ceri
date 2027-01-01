@@ -306,8 +306,22 @@ fn inflate_block(
 
 // raw deflate data; returns the output and how many input bytes the stream used
 pub(crate) fn inflate(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize), InflateError> {
-    let mut bits = Bits::new(data);
     let mut output = Vec::new();
+    inflate_into(data, limit, &mut output).map(|used| (output, used))
+}
+
+// zlib or raw deflate data as far as it makes sense, up to a limit, for files whose readers put
+// up with streams that are cut short or have a wrong checksum
+pub fn inflate_what_is_there(data: &[u8], limit: usize) -> Vec<u8> {
+    let zlib = matches!(data, [method, flags, ..] if method & 0x0f == 8
+        && (u16::from(*method) << 8 | u16::from(*flags)) % 31 == 0);
+    let mut output = Vec::new();
+    let _ = inflate_into(&data[if zlib { 2 } else { 0 }..], limit, &mut output);
+    output
+}
+
+fn inflate_into(data: &[u8], limit: usize, output: &mut Vec<u8>) -> Result<usize, InflateError> {
+    let mut bits = Bits::new(data);
     let mut fixed = None;
     loop {
         let last = bits.take(1)? == 1;
@@ -322,24 +336,24 @@ pub(crate) fn inflate(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize), Inf
                 if output.len() + length as usize > limit {
                     return Err(InflateError::TooLarge);
                 }
-                bits.copy_bytes(length as usize, &mut output)?;
+                bits.copy_bytes(length as usize, output)?;
             }
             1 => {
                 if fixed.is_none() {
                     fixed = Some(fixed_tables()?);
                 }
                 let (literals, distances) = fixed.as_ref().expect("fixed tables were built");
-                inflate_block(&mut bits, literals, distances, &mut output, limit)?;
+                inflate_block(&mut bits, literals, distances, output, limit)?;
             }
             2 => {
                 let (literals, distances) = dynamic_tables(&mut bits)?;
-                inflate_block(&mut bits, &literals, &distances, &mut output, limit)?;
+                inflate_block(&mut bits, &literals, &distances, output, limit)?;
             }
             _ => return Err(InflateError::Invalid("reserved block type")),
         }
         if last {
             bits.align_to_byte();
-            return Ok((output, bits.consumed()));
+            return Ok(bits.consumed());
         }
     }
 }
@@ -391,6 +405,21 @@ mod tests {
     const HELLO_FIXED: &[u8] = &[
         0x78, 0x01, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x40, 0x22, 0x01, 0x3a, 0x2e, 0x06, 0x7d,
     ];
+
+    #[test]
+    fn streams_that_are_cut_short_give_what_came_before() {
+        let text = b"cut short, and so it ends early. ".repeat(30);
+        let packed = crate::deflate::zlib_compress(&text);
+        assert_eq!(inflate_what_is_there(&packed, usize::MAX), text);
+        assert_eq!(inflate_what_is_there(&packed[2..], usize::MAX), text);
+        let kept = inflate_what_is_there(&packed[..packed.len() - 8], usize::MAX);
+        assert!(!kept.is_empty() && text.starts_with(&kept));
+        let mut wrong = packed.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        assert_eq!(inflate_what_is_there(&wrong, usize::MAX), text);
+        assert!(inflate_what_is_there(&packed, 40).len() <= 40);
+        assert!(inflate_what_is_there(b"", 40).is_empty());
+    }
 
     #[test]
     fn inflates_stored_blocks() {

@@ -472,7 +472,7 @@ pub fn png_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     png::encode_png(width, height, 4, rgba)
 }
 pub use disk::{FileOpening, FileStatus, LentStorage, Removal, lend_storage};
-pub use inflate::{InflateError, zlib_decompress};
+pub use inflate::{InflateError, inflate_what_is_there, zlib_decompress};
 pub use layout::{LayoutDocument, Rect, Size, ThumbDrag, layout};
 #[cfg(feature = "native-http")]
 pub use native_http::{NativeHttpProvider, request_external};

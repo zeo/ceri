@@ -21,6 +21,7 @@ pub(crate) enum Directive {
     Connect,
     Worker,
     Frame,
+    Object,
     // who may frame the document that carries the policy
     FrameAncestors,
     // where a base element may move the page's references, and where its forms may be sent
@@ -40,6 +41,7 @@ impl Directive {
             Self::StyleAttr => &["style-src-attr", "style-src", "default-src"],
             Self::Worker => &["worker-src", "child-src", "script-src", "default-src"],
             Self::Frame => &["frame-src", "child-src", "default-src"],
+            Self::Object => &["object-src", "default-src"],
             Self::FrameAncestors => &["frame-ancestors"],
             Self::BaseUri => &["base-uri"],
             Self::FormAction => &["form-action"],
@@ -72,6 +74,7 @@ impl Directive {
             Self::Frame | Self::FrameAncestors => "frame",
             Self::BaseUri => "set the document's base URI to",
             Self::FormAction => "send form data to",
+            Self::Object => "load plugin data from",
         }
     }
 }

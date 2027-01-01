@@ -514,7 +514,7 @@ impl ScriptRuntime {
             let document = self.document.borrow();
             if let Some(element) = document
                 .element(node)
-                .filter(|element| matches!(&*element.name, "a" | "area" | "frame" | "iframe"))
+                .filter(|element| matches!(&*element.name, "a" | "area") || element.is_frame())
             {
                 if matches!(element.name.as_str(), "a" | "area")
                     && element

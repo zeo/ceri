@@ -255,10 +255,8 @@ impl ScriptRuntime {
             let document = self.document.borrow();
             for &root in roots {
                 document.walk_subtree(root, |node| {
-                    if document.element(node).is_some_and(|el| {
-                        matches!(el.name.as_str(), "frame" | "iframe")
-                            && el.namespace == crate::dom::Namespace::Html
-                    }) && !document.frame_hosts.contains(&node)
+                    if document.element(node).is_some_and(|el| el.is_frame())
+                        && !document.frame_hosts.contains(&node)
                         && (self.is_content_script || self.frame_can_open(node))
                     {
                         frames.push(node);
@@ -303,13 +301,37 @@ impl ScriptRuntime {
             .is_some_and(|parent| self.frame_windows[&parent].link.accepts_child())
     }
 
+    pub(super) fn names_a_frame_source(&self, name: &str) -> bool {
+        ["src", "srcdoc", "data", "type"]
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+    }
+
     pub(super) fn frame_source_changed(&mut self, owner: NodeId, name: &str) {
         {
             let doc = self.document.borrow();
-            if !doc.frame_hosts.contains(&owner) {
+            let Some(element) = doc.element(owner) else {
                 return;
-            }
-            if doc.element(owner).is_some_and(|el| el.name == "frame") {
+            };
+            let is = |known: &str| name.eq_ignore_ascii_case(known);
+            if matches!(element.name.as_str(), "embed" | "object") {
+                if !is("type") && !is(element.frame_attribute()) {
+                    return;
+                }
+                let (shows, shown) = (element.is_frame(), doc.frame_hosts.contains(&owner));
+                drop(doc);
+                if !shows && shown {
+                    self.document.borrow_mut().frame_hosts.remove(&owner);
+                    self.discard_detached_frames();
+                } else if shows && !shown && self.document.borrow().is_connected(owner) {
+                    self.prepare_frame_trees(&[owner]);
+                }
+                if !shows || !shown {
+                    return;
+                }
+            } else if !doc.frame_hosts.contains(&owner) || !is("src") && !is("srcdoc") {
+                return;
+            } else if element.name == "frame" {
                 if name.eq_ignore_ascii_case("srcdoc") {
                     return;
                 }
@@ -495,7 +517,8 @@ impl ScriptRuntime {
             String::new()
         } else {
             document
-                .attribute(owner, "src")
+                .element(owner)
+                .and_then(|element| element.attr(element.frame_attribute()))
                 .unwrap_or_default()
                 .trim()
                 .to_owned()
@@ -600,7 +623,8 @@ impl ScriptRuntime {
             let document = self.document.borrow();
             (
                 document
-                    .attribute(owner, "src")
+                    .element(owner)
+                    .and_then(|element| element.attr(element.frame_attribute()))
                     .is_some_and(|src| src.contains('#')),
                 !document.frame_hosts.contains(&owner),
             )
@@ -731,8 +755,14 @@ impl ScriptRuntime {
         let upgraded =
             (policies.cleartext().upgraded_url(request.url())).map(|url| request.clone().at(url));
         let request = upgraded.as_ref().unwrap_or(request);
+        let named =
+            |name: &str| (self.document.borrow().element(owner)).is_some_and(|el| el.name == name);
+        let directive = match named("embed") || named("object") {
+            true => Directive::Object,
+            false => Directive::Frame,
+        };
         let allowed =
-            |url: &AppUrl| policies.url(Directive::Frame, &url.to_string(), Initiator::default());
+            |url: &AppUrl| policies.url(directive, &url.to_string(), Initiator::default());
         let web = |url: &AppUrl| self.web_mode && url.is_web();
         let package = request.url().scheme() == "chrome-extension";
         let within = package || request.url().origin() == parent.origin() || web(request.url());
