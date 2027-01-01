@@ -189,6 +189,9 @@ pub struct ResolvedShadow {
     pub spread: f32,
     pub color: Color,
     pub inset: bool,
+    // the left and right sides an inline box goes on past in another line, where an inset
+    // shadow does not reach in from
+    pub(crate) open: [bool; 2],
 }
 
 #[inline(always)]
@@ -390,7 +393,17 @@ pub(crate) struct Placement {
     legend: Option<(f32, f32, f32)>,
     // the heights of a table's captions above and below its border
     captions: (f32, f32),
+    sliced: Option<Slice>,
     pub(crate) border_image: Option<crate::border::BorderImageId>,
+}
+
+// how wide the other parts of an inline box that is broken into lines are, as its background
+// images lie across all of them set side by side
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Slice {
+    rtl: bool,
+    before: f32,
+    after: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -501,6 +514,15 @@ impl LayoutBox {
         self.placement
             .as_ref()
             .map_or((0.0, 0.0), |place| place.captions)
+    }
+
+    // how far the area of its background images goes past it to the left and right
+    pub(crate) fn sliced(&self) -> (f32, f32) {
+        match self.placement.as_ref().and_then(|place| place.sliced) {
+            Some(slice) if slice.rtl => (slice.after, slice.before),
+            Some(slice) => (slice.before, slice.after),
+            None => (0.0, 0.0),
+        }
     }
 
     // the box that the border and background go around, which leaves out a table's captions
@@ -3106,6 +3128,7 @@ fn resolve_shadows(
             spread: resolve(shadow.spread),
             color: shadow.color,
             inset: shadow.inset,
+            open: [false; 2],
         })
         .collect()
 }
@@ -15882,6 +15905,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
             *thumb = 16.0;
         }
     }
+    join_slices(&mut children);
     let flags = child_flags(&children);
     let has_child_shift = flags.has_child_shift;
     let has_sticky = style.position == Position::Sticky || flags.has_sticky;
@@ -23893,6 +23917,7 @@ fn layout_multicol_element(
         height: final_content_height + vertical_inner,
         ..rect
     };
+    join_slices(&mut children);
     let flags = child_flags(&children);
     let has_child_shift = flags.has_child_shift;
     let has_sticky = style.position == Position::Sticky || flags.has_sticky;
@@ -38823,10 +38848,52 @@ fn inline_fragment_box(
         if first { radii[3] } else { (0.0, 0.0) },
     ];
     fragment.outline = box_outline(style);
+    fragment.shadows = resolve_shadows(style.shadows, rect.width, *font_size);
+    if !style.clones_edges {
+        for shadow in &mut fragment.shadows {
+            shadow.open = [!first, !last];
+        }
+        if !fragment.backgrounds.is_empty() && !(first && last) {
+            fragment.placement.get_or_insert_default().sliced = Some(Slice {
+                rtl: style.rtl,
+                before: 0.0,
+                after: 0.0,
+            });
+        }
+    }
     if matches!(style.position, Position::Relative | Position::Sticky) {
         fragment.anchoring = Anchoring::positioned_inline();
     }
     fragment
+}
+
+fn join_slices(children: &mut [Rc<LayoutBox>]) {
+    let slice = |child: &LayoutBox| child.placement.as_ref().and_then(|place| place.sliced);
+    let mut wholes: Vec<(NodeId, String, f32)> = Vec::new();
+    for child in children.iter_mut().filter(|child| slice(child).is_some()) {
+        let at = wholes
+            .iter()
+            .position(|(node, tag, _)| *node == child.node && *tag == child.tag)
+            .unwrap_or_else(|| {
+                wholes.push((child.node, child.tag.clone(), 0.0));
+                wholes.len() - 1
+            });
+        let child = Rc::make_mut(child);
+        if let Some(slice) = child.placement.as_mut().and_then(|it| it.sliced.as_mut()) {
+            slice.before = wholes[at].2;
+        }
+        wholes[at].2 += child.rect.width;
+    }
+    for child in children.iter_mut().filter(|child| slice(child).is_some()) {
+        let whole = (wholes.iter()).find(|(node, tag, _)| *node == child.node && *tag == child.tag);
+        let child = Rc::make_mut(child);
+        let width = child.rect.width;
+        if let Some((_, _, whole)) = whole
+            && let Some(slice) = child.placement.as_mut().and_then(|it| it.sliced.as_mut())
+        {
+            slice.after = whole - slice.before - width;
+        }
+    }
 }
 
 // a marker outside the content box, level with the first line: a drawn bullet, or the item's

@@ -7596,6 +7596,21 @@ fn paint_shadow(
     };
     base.x += shadow.offset_x;
     base.y += shadow.offset_y;
+    if shadow.inset {
+        let [left, right] = shadow.open;
+        let past_left = if left {
+            shadow.blur + shadow.offset_x.max(0.0)
+        } else {
+            0.0
+        };
+        let past_right = if right {
+            shadow.blur - shadow.offset_x.min(0.0)
+        } else {
+            0.0
+        };
+        base.x -= past_left;
+        base.width += past_left + past_right;
+    }
     canvas.fill_shadow(
         ShadowFill {
             shape: base,
@@ -14201,6 +14216,7 @@ fn paint_cached_backdrop_multi(
         || canvas.shift != (0.0, 0.0)
         || canvas.nudge != (0.0, 0.0)
         || !outer.is_square()
+        || layout_box.sliced() != (0.0, 0.0)
         || ![device.x, device.y, device.width, device.height]
             .into_iter()
             .all(whole)
@@ -14367,7 +14383,8 @@ fn paint_layers_multi(
     let font_size = layout_box.font_size;
     for layer in layers.iter().rev() {
         let (origin, painted) = layer_areas(layer, outer, surface, &layout_box.border);
-        let origin = attached_origin(canvas, layout_box, layer).unwrap_or(origin);
+        let origin = attached_origin(canvas, layout_box, layer)
+            .unwrap_or_else(|| unsliced(layout_box, origin));
         let area = shape_rect(origin);
         let repeat = (layer.repeat.x, layer.repeat.y);
         match &layer.image {
@@ -14453,6 +14470,16 @@ fn attached_origin(
             }))
         }
         _ => None,
+    }
+}
+
+// an inline box broken into lines has its images placed as if it were on one
+fn unsliced(layout_box: &LayoutBox, origin: Shape) -> Shape {
+    let (left, right) = layout_box.sliced();
+    Shape {
+        x: origin.x - left,
+        width: origin.width + left + right,
+        ..origin
     }
 }
 
@@ -14556,7 +14583,8 @@ fn paint_layers(
     let font_size = layout_box.font_size;
     for layer in layers.iter().rev() {
         let (origin, painted) = layer_areas(layer, outer, surface, &layout_box.border);
-        let origin = attached_origin(canvas, layout_box, layer).unwrap_or(origin);
+        let origin = attached_origin(canvas, layout_box, layer)
+            .unwrap_or_else(|| unsliced(layout_box, origin));
         let area = shape_rect(origin);
         let repeat = (layer.repeat.x, layer.repeat.y);
         match &layer.image {
@@ -21000,6 +21028,83 @@ mod tests {
         );
     }
 
+    // where a style paints something red or blue, by row, in a canvas of 200 by 100
+    fn spans(markup: &str, style: &str) -> Vec<(u32, [u8; 3], u32, u32)> {
+        let document = Document::parse_markup(markup).expect("document should parse");
+        let base = "html, body, p { margin: 0; background: #ffffff; color: #ffffff }";
+        let stylesheet = Stylesheet::parse(&format!("{base} {style}")).expect("css should parse");
+        let canvas = paint(&crate::layout::layout(
+            &document,
+            &stylesheet,
+            Size {
+                width: 200.0,
+                height: 100.0,
+            },
+        ));
+        let mut spans: Vec<(u32, [u8; 3], u32, u32)> = Vec::new();
+        for y in 0..100 {
+            for x in 0..200 {
+                let index = (y * canvas.width() + x) as usize * 4;
+                let color = <[u8; 3]>::try_from(&canvas.rgba_pixels()[index..index + 3]).unwrap();
+                if color == [255; 3] {
+                    continue;
+                }
+                match spans.last_mut() {
+                    Some(last) if (last.0, last.1, last.3) == (y, color, x) => last.3 += 1,
+                    _ => spans.push((y, color, x, x + 1)),
+                }
+            }
+        }
+        spans
+    }
+
+    #[test]
+    fn an_inline_box_on_two_lines_shows_its_background_image_and_sides_once() {
+        let (red, blue) = ([255, 0, 0], [0, 0, 255]);
+        let drawn = |style: &str| {
+            let markup = "<html><body><p dir='ltr'><a><b></b> <b></b></a></p></body></html>";
+            let style = format!(
+                "p {{ width: 50px; font-size: 10px; line-height: 20px }} \
+                 b {{ display: inline-block; width: 40px; height: 2px }} a {{ {style} }}"
+            );
+            let mut lines: Vec<Vec<([u8; 3], u32, u32)>> = vec![Vec::new(); 2];
+            for (y, color, from, to) in spans(markup, &style) {
+                let line = &mut lines[(y / 20) as usize];
+                if !line.contains(&(color, from, to)) {
+                    line.push((color, from, to));
+                }
+            }
+            lines
+        };
+        let bar = "linear-gradient(#ff0000, #ff0000) no-repeat";
+        assert_eq!(
+            drawn(&format!("background: {bar} right / 6px 100%")),
+            [vec![], vec![(red, 34, 40)]]
+        );
+        assert_eq!(
+            drawn(&format!("background: {bar} left / 6px 100%")),
+            [vec![(red, 0, 6)], vec![]]
+        );
+        // the middle of both lines set side by side
+        assert_eq!(
+            drawn(&format!("background: {bar} center / 6px 100%")),
+            [vec![(red, 37, 40)], vec![(red, 0, 3)]]
+        );
+        assert_eq!(
+            drawn(&format!(
+                "background: {bar} right / 6px 100%; box-decoration-break: clone"
+            )),
+            [vec![(red, 34, 40)], vec![(red, 34, 40)]]
+        );
+        assert_eq!(
+            drawn("box-shadow: inset 3px 0 #0000ff"),
+            [vec![(blue, 0, 3)], vec![]]
+        );
+        assert_eq!(
+            drawn("box-shadow: inset 0 -1px #0000ff"),
+            [vec![(blue, 0, 40)], vec![(blue, 0, 40)]]
+        );
+    }
     #[test]
     fn rem_sized_backgrounds_paint_against_the_root_font_the_layout_used() {
         let document =
