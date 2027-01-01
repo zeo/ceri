@@ -658,7 +658,7 @@ impl Anchoring {
         self.0 & Self::CONTAINS_FIXED != 0
     }
 
-    fn contains_absolute(self) -> bool {
+    pub(crate) fn contains_absolute(self) -> bool {
         self.0 & Self::CONTAINS_ABSOLUTE != 0
     }
 

@@ -5,7 +5,7 @@ use crate::navigation::{
     Browser, Departure, Entrance, HistoryPlace, LastFrame, NavigationError, NavigationFailure,
     NavigationStatus, UserPreferences,
 };
-use crate::paint::{Canvas, Moved};
+use crate::paint::Canvas;
 pub use crate::script::KeyModifiers;
 use crate::script::{Incoming, PauseSource};
 use std::cell::{Cell, RefCell};
@@ -412,15 +412,7 @@ pub struct Frame {
 
 impl Frame {
     pub fn canvas_revision(&self) -> u64 {
-        self.canvas.revision().id
-    }
-
-    // the revision this frame was painted over, where its pixels went, and the device boxes
-    // [left, top, right, bottom] painted after that
-    pub fn change(&self) -> Option<(u64, Option<Moved>, Vec<[u32; 4]>)> {
-        let revision = self.canvas.revision();
-        let (base, boxes) = revision.changed?;
-        Some((base, revision.moved, boxes.iter().collect()))
+        self.canvas.number()
     }
 
     // base revision and device-pixel damage rects [left, top, right, bottom] when incremental
@@ -747,6 +739,7 @@ pub(crate) enum EngineWorkerCommand {
     FillLogin(Box<LoginFill>),
     TrimMemory,
     Redraw,
+    Sheets(bool),
     DropKeptPages,
     QueryMetrics {
         request_id: u64,
@@ -1229,6 +1222,12 @@ impl EngineWorker {
     // has a frame come even if nothing changed, for a window that lost the last one
     pub fn redraw(&mut self) -> Result<(), String> {
         self.queue(EngineWorkerCommand::Redraw)
+    }
+
+    // whether frames may come with a sheet to be laid over their picture, which is there for who
+    // can do that without going over every pixel
+    pub fn allow_sheets(&mut self, allowed: bool) -> Result<(), String> {
+        self.queue(EngineWorkerCommand::Sheets(allowed))
     }
 
     #[cfg(feature = "windowed")]
@@ -2468,6 +2467,10 @@ fn answer(
             host.dirty = true;
             return None;
         }
+        EngineWorkerCommand::Sheets(allowed) => {
+            host.allow_sheets(allowed);
+            return None;
+        }
         EngineWorkerCommand::DropKeptPages => {
             host.browser.drop_kept_pages();
             return None;
@@ -3498,6 +3501,11 @@ impl EngineHost {
         self.browser.follow_caret(self.viewport)?;
         self.browser.settle_scroll(self.viewport)?;
         self.browser.layout(self.viewport).map(|_| ())
+    }
+
+    pub fn allow_sheets(&mut self, allowed: bool) {
+        self.browser.allow_sheets(allowed);
+        self.dirty |= !allowed;
     }
 
     pub fn render(&mut self) -> Result<Option<Frame>, NavigationError> {

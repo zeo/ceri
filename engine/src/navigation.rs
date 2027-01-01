@@ -3158,6 +3158,8 @@ pub struct Browser {
     see_through: bool,
     web_mode: bool,
     ready_frames: bool,
+    // whether whoever shows the page lays a sheet of what stands still over its picture
+    sheets: bool,
     local_files: bool,
     zoom: f32,
     muted: bool,
@@ -3266,6 +3268,7 @@ pub(crate) struct LastFrame {
     document: Rc<RefCell<Document>>,
     // what may call off a wheel over it and has to be asked first, none when all of the page may
     refusers: Option<Vec<NodeId>>,
+    sheets: bool,
 }
 
 pub(crate) enum Scrolled {
@@ -3337,9 +3340,9 @@ impl LastFrame {
         offsets.make_mut().insert(node, to);
         let moved = Some(crate::layout::rescroll_for_now(&last.layout, &offsets))
             .filter(|layout| (layout.scroll_box(node)).is_some_and(|(now, _)| now.offset == to));
-        let plan = moved
-            .as_ref()
-            .and_then(|moved| crate::paint::scroll_repaint(&last.canvas, &last.layout, moved));
+        let plan = moved.as_ref().and_then(|moved| {
+            crate::paint::scroll_repaint(&last.canvas, &last.layout, moved, self.sheets)
+        });
         let (Some(moved), Some(plan)) = (moved, plan) else {
             return Scrolled::NotAlone;
         };
@@ -3801,6 +3804,7 @@ impl Browser {
             see_through: false,
             web_mode: false,
             ready_frames: false,
+            sheets: false,
             site: |host| host,
             local_files: false,
             zoom: 1.0,
@@ -3977,6 +3981,14 @@ impl Browser {
     pub fn with_ready_frames(mut self, enabled: bool) -> Self {
         self.ready_frames = enabled;
         self
+    }
+
+    pub(crate) fn allow_sheets(&mut self, allowed: bool) {
+        self.sheets = allowed;
+        if !allowed {
+            let mut painted = self.painted.borrow_mut();
+            *painted = painted.take().filter(|last| last.canvas.sheet().is_none());
+        }
     }
 
     pub(crate) fn may_rest(&self) -> bool {
@@ -4547,6 +4559,7 @@ impl Browser {
             refusers: (!self.pointer_locked())
                 .then(|| page.runtime.wheel_refusers())
                 .flatten(),
+            sheets: self.sheets,
         })
     }
 
@@ -8522,7 +8535,13 @@ impl Browser {
         device_pixel_ratio: f32,
         planes: bool,
     ) -> Result<(Arc<Canvas>, Vec<crate::paint::PlaneFrame>), NavigationError> {
-        self.paint_layout(self.layout(viewport)?, device_pixel_ratio, planes)
+        let (canvas, planes) =
+            self.paint_layout(self.layout(viewport)?, device_pixel_ratio, planes)?;
+        let canvas = match canvas.sheet() {
+            Some(_) => Arc::new(canvas.flattened()),
+            None => canvas,
+        };
+        Ok((canvas, planes))
     }
 
     pub(crate) fn render_planes(
@@ -8619,7 +8638,12 @@ impl Browser {
                             && Arc::ptr_eq(&before.image, &after.image)
                     });
                 if last.generation == generation && same_layers {
-                    let plan = crate::paint::scroll_repaint(&last.canvas, &last.layout, &layout)?;
+                    let plan = crate::paint::scroll_repaint(
+                        &last.canvas,
+                        &last.layout,
+                        &layout,
+                        self.sheets,
+                    )?;
                     return Some((plan, Vec::new()));
                 }
                 let offsets = {
@@ -8637,7 +8661,9 @@ impl Browser {
                     return None;
                 }
                 let moved = crate::layout::rescroll(&last.layout, &offsets)?;
-                let plan = crate::paint::scroll_repaint(&last.canvas, &last.layout, &moved)?;
+                let mut plan =
+                    crate::paint::scroll_repaint(&last.canvas, &last.layout, &moved, self.sheets)?;
+                plan.follow(last.scale, (&moved, &layout));
                 match crate::paint::damage(
                     (&moved, &last.canvases),
                     (&layout, &canvases),
@@ -8657,6 +8683,9 @@ impl Browser {
             ),
             _ => crate::paint::Damage::Everything,
         };
+        let raised = (painted.as_ref())
+            .map(|last| last.canvas.raised().to_vec())
+            .unwrap_or_default();
         let (mut canvas, mut spare, behind) = match (damage, painted.take()) {
             (crate::paint::Damage::Nothing, Some(mut last)) => match scrolled {
                 Some((plan, areas)) => {
@@ -8666,12 +8695,23 @@ impl Browser {
                 }
                 None => (last.canvas, last.spare, last.behind),
             },
+            (crate::paint::Damage::Areas(mut areas), Some(mut last)) if !raised.is_empty() => {
+                let canvas = Arc::make_mut(&mut last.canvas);
+                let layouts = (&*last.layout, &*layout);
+                let stay = crate::paint::standing::stay_raised(&raised, last.scale, layouts);
+                if let Some((raised, more)) = stay {
+                    canvas.raise(raised);
+                    areas.extend(more);
+                }
+                crate::paint::repaint_areas(canvas, &layout, &canvases, &areas);
+                (last.canvas, None, Vec::new())
+            }
             (crate::paint::Damage::Areas(areas), Some(mut last)) => {
                 let shown = last.canvas.revision().id;
                 let spare = last
                     .spare
                     .take()
-                    .filter(|spare| Arc::strong_count(spare) == 1);
+                    .filter(|spare| Arc::strong_count(spare) == 1 && spare.sheet().is_none());
                 if let Some(canvas) = Arc::get_mut(&mut last.canvas) {
                     crate::paint::repaint_areas(canvas, &layout, &canvases, &areas);
                     (last.canvas, None, Vec::new())
@@ -8694,12 +8734,12 @@ impl Browser {
                 }
             }
             _ => (
-                Arc::new(crate::paint::paint_frame(
+                Arc::new(crate::paint::paint_frame_with_sheet(
                     &layout,
                     &canvases,
                     device_pixel_ratio,
-                    planes,
-                    base,
+                    (planes, base),
+                    crate::paint::standing::names_of(&raised),
                 )),
                 None,
                 Vec::new(),
@@ -30248,9 +30288,10 @@ rustup</i></span></p>
             };
             format!("<div style='{style}'>{text}{inner}</div>")
         }
-        let mut moved = 0;
-        for seed in seeds(60) {
+        let (mut moved, mut with_sheet) = (0, 0);
+        for seed in seeds(120) {
             let mut dice = Dice(0x9e37_79b9_7f4a_7c15_u64.rotate_left(seed as u32) ^ seed);
+            let sheets = seed % 2 == 1;
             // between two whole scales an offset rounds single rows of a letter either way
             let scale = [1.0, 2.0][dice.below(2)];
             let body: String = (0..5).map(|_| markup(&mut dice, 3)).collect();
@@ -30258,8 +30299,26 @@ rustup</i></span></p>
             let bare = "<style>* { scrollbar-width: none }</style>";
             let mut browser = page(&format!("{bare}{body}<div style='height: 500px'>end</div>"));
             browser.set_viewport(size, scale);
-            browser.paint_scaled(size, scale).unwrap();
+            browser.allow_sheets(sheets);
+            browser.render_planes(size, scale, false).unwrap();
             for step in 0..8 {
+                if sheets && dice.below(4) == 0 {
+                    let change = dice.pick(&[
+                        "zIndex = 3",
+                        "zIndex = 'auto'",
+                        "position = 'relative'",
+                        "position = 'fixed'",
+                        "height = '33px'",
+                        "background = 'teal'",
+                        "display = 'none'",
+                    ]);
+                    let at = dice.below(40);
+                    browser
+                        .evaluate_script(&format!(
+                            "{{ const all = document.querySelectorAll('div'); all[{at} % all.length].style.{change} }}"
+                        ))
+                        .unwrap();
+                }
                 let scrollers = "[document.documentElement, ...document.querySelectorAll('div')]
                     .filter(it => it.scrollHeight > it.clientHeight + 1)";
                 let way = [3.0, 17.0, -5.0, 48.0, -31.0][dice.below(5)] / scale;
@@ -30269,17 +30328,26 @@ rustup</i></span></p>
                         "{{ const all = {scrollers}; if (all.length) all[{at} % all.length].scrollTop += {way} }}"
                     ))
                     .unwrap();
-                let shown = browser.paint_scaled(size, scale).unwrap();
+                let (shown, _) = browser.render_planes(size, scale, false).unwrap();
                 moved += usize::from(shown.revision().moved.is_some());
+                with_sheet += usize::from(shown.sheet().is_some());
                 let layout = browser.layout(size).unwrap();
                 let _fonts = crate::font::use_fonts(browser.fonts.clone(), scale);
                 let fresh = crate::paint::paint_frame(&layout, &[], scale, false, Color::WHITE);
                 let width = shown.width() as usize;
-                let pixels = shown.rgba_pixels().as_chunks::<4>().0;
+                let together = shown.flattened();
+                let pixels = together.rgba_pixels().as_chunks::<4>().0;
+                let clear = vec![0; pixels.len() * 4];
+                let over = (shown.sheet()).map_or(&*clear, |sheet| sheet.rgba_pixels());
+                // what two colors make that are laid over a third one after the other is rounded
+                // twice
+                let alike = |(shown, fresh): (&[u8; 4], &[u8; 4]), over: &[u8; 4]| {
+                    let most = if matches!(over[3], 0 | 255) { 0 } else { 3 };
+                    (shown.iter().zip(fresh)).all(|(one, other)| one.abs_diff(*other) <= most)
+                };
                 let differs = pixels.iter().zip(fresh.rgba_pixels().as_chunks::<4>().0);
-                let first = differs
-                    .enumerate()
-                    .find(|(_, (shown, fresh))| shown != fresh);
+                let first = (differs.zip(over.as_chunks::<4>().0).enumerate())
+                    .find(|(_, (pair, over))| !alike(*pair, over));
                 let first = first.map(|(at, pair)| (at % width, at / width, pair));
                 assert_eq!(
                     first, None,
@@ -30287,7 +30355,8 @@ rustup</i></span></p>
                 );
             }
         }
-        assert!(moved > 50, "pixels were moved only {moved} times");
+        assert!(moved > 100, "pixels were moved only {moved} times");
+        assert!(with_sheet > 30, "only {with_sheet} frames had a sheet");
     }
 
     #[test]
@@ -30381,7 +30450,7 @@ rustup</i></span></p>
                 "scrolling {delta} at {x},{y} laid the page out again"
             );
             assert!(
-                crate::paint::scroll_repaint(&shown, &layout, &scrolled.layout).is_some(),
+                crate::paint::scroll_repaint(&shown, &layout, &scrolled.layout, false).is_some(),
                 "scrolling {delta} at {x},{y} painted again instead of moving pixels"
             );
             browser.painted.replace(Some(scrolled));
@@ -36789,7 +36858,7 @@ c</pre>
             browser.set_document_scroll_offset(0.0, 40.0);
             let scrolled_layout = browser.layout(viewport).expect("layout 2");
             assert!(
-                crate::paint::scroll_repaint(&first_canvas, &first_layout, &scrolled_layout)
+                crate::paint::scroll_repaint(&first_canvas, &first_layout, &scrolled_layout, false)
                     .is_some(),
                 "expected scroll_repaint fast path for see_through body_bg={body_bg}"
             );

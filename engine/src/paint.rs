@@ -20,6 +20,9 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
 
+pub(crate) mod standing;
+use standing::{Name, Raised, Shows};
+
 #[derive(Clone, Debug)]
 pub struct Canvas {
     width: u32,
@@ -43,6 +46,8 @@ pub struct Canvas {
     // video frames a presenter shows under this surface, which leaves their boxes transparent;
     // none where every frame is painted in
     planes: Option<Vec<Plane>>,
+    shows: Shows,
+    sheet: Option<Box<Canvas>>,
 }
 
 // a video frame shown under the canvas: the node whose frame it is, the frame size it was
@@ -359,11 +364,25 @@ impl Canvas {
                 ..Default::default()
             },
             planes: None,
+            shows: Shows::All,
+            sheet: None,
         }
     }
 
     pub(crate) fn revision(&self) -> Revision {
         self.revision
+    }
+
+    // what it shows, by the number of this painting
+    pub fn number(&self) -> u64 {
+        self.revision.id
+    }
+
+    // the number of what it was painted over, zero for a clear surface, where the pixels of that
+    // went, and the device boxes [left, top, right, bottom] painted after that
+    pub fn change(&self) -> Option<(u64, Option<Moved>, Vec<[u32; 4]>)> {
+        let (base, boxes) = self.revision.changed?;
+        Some((base, self.revision.moved, boxes.iter().collect()))
     }
 
     pub(crate) fn planes(&self) -> &[Plane] {
@@ -506,20 +525,16 @@ impl Canvas {
 
     // a copy with each viewport rectangle filled over it, numbered anew so it uploads whole
     pub(crate) fn overlaid(&self, fills: &[([f32; 4], Color)]) -> Self {
-        let mut canvas = self.clone();
+        let mut canvas = self.flattened();
         for ([left, top, right, bottom], color) in fills {
             canvas.fill_rect(*left, *top, right - left, bottom - top, *color);
         }
-        canvas.revision = Revision {
-            id: next_revision(),
-            ..Default::default()
-        };
         canvas
     }
 
     // a copy with an opaque canvas of the same scale laid over it, its corner at a layout point
     pub(crate) fn stamped(&self, over: &Self, x: f32, y: f32) -> Self {
-        let mut canvas = self.clone();
+        let mut canvas = self.flattened();
         let at = |point: f32, limit: u32| ((point * self.scale).round().max(0.0) as u32).min(limit);
         let (left, top) = (at(x, self.width), at(y, self.height));
         let columns = over.width.min(self.width - left) as usize * 4;
@@ -528,10 +543,6 @@ impl Canvas {
             let to = ((top + row) * self.width + left) as usize * 4;
             canvas.pixels[to..to + columns].copy_from_slice(&over.pixels[from..from + columns]);
         }
-        canvas.revision = Revision {
-            id: next_revision(),
-            ..Default::default()
-        };
         canvas
     }
 
@@ -2618,6 +2629,8 @@ impl Canvas {
             masks: Vec::new(),
             revision: Revision::default(),
             planes: None,
+            shows: Shows::All,
+            sheet: None,
         }
     }
 
@@ -3772,6 +3785,8 @@ impl Canvas {
             masks: Vec::new(),
             revision: Revision::default(),
             planes: None,
+            shows: Shows::All,
+            sheet: None,
         }
     }
 
@@ -3801,6 +3816,8 @@ impl Canvas {
             masks: Vec::new(),
             revision: Revision::default(),
             planes: None,
+            shows: Shows::All,
+            sheet: None,
         }
     }
 
@@ -8559,6 +8576,17 @@ pub(crate) fn paint_frame(
     planes: bool,
     base: Color,
 ) -> Canvas {
+    paint_frame_with_sheet(document, canvases, scale, (planes, base), Vec::new())
+}
+
+// the same with these boxes on a sheet over the rest, as far as they can be there
+pub(crate) fn paint_frame_with_sheet(
+    document: &LayoutDocument,
+    canvases: &[ImageLayer],
+    scale: f32,
+    (planes, base): (bool, Color),
+    raised: Vec<Name>,
+) -> Canvas {
     let _profile = crate::profile::scope("paint: whole frame");
     let images = &placed_layers(document, canvases);
     let mut canvas = Canvas::scaled(
@@ -8570,7 +8598,13 @@ pub(crate) fn paint_frame(
     if planes && !document.root.has_backdrop_filter && !document.root.has_blend_subtree {
         canvas.planes = Some(Vec::new());
     }
+    canvas.raise(standing::raisable(document, &raised, scale));
     paint_document(&mut canvas, document, images, None);
+    if let Some(sheet) = &mut canvas.sheet {
+        let mut areas = standing::areas_of(document, &raised);
+        areas.extend(standing::tracks_of(&document.root, Around::NOTHING));
+        repaint_areas_beneath(sheet, document, canvases, &merge_rects(areas));
+    }
     canvas
 }
 
@@ -9761,6 +9795,72 @@ pub(crate) fn repaint_areas(
     canvases: &[ImageLayer],
     areas: &[Rect],
 ) {
+    repaint_both(canvas, document, canvases, [(None, areas), (None, areas)]);
+}
+
+// moves pixels of a canvas and of the sheet over it and paints areas of each again. the canvas
+// then counts as another picture than the one that was shown, even if only its sheet is
+fn repaint_both(
+    canvas: &mut Canvas,
+    document: &LayoutDocument,
+    canvases: &[ImageLayer],
+    [(moved, areas), (sheet_moved, sheet_areas)]: [(Option<Moved>, &[Rect]); 2],
+) {
+    let shown = canvas.revision.id;
+    let sheet = canvas.sheet.take();
+    repaint_moved(canvas, moved, document, canvases, areas);
+    canvas.sheet = sheet;
+    let Some(sheet) = &mut canvas.sheet else {
+        return;
+    };
+    let last = sheet.revision.id;
+    repaint_moved(sheet, sheet_moved, document, canvases, sheet_areas);
+    if sheet.revision.id != last && canvas.revision.id == shown {
+        canvas.revision = Revision {
+            id: next_revision(),
+            changed: Some((shown, Boxes::default())),
+            moved: None,
+        };
+    }
+}
+
+fn repaint_moved(
+    canvas: &mut Canvas,
+    moved: Option<Moved>,
+    document: &LayoutDocument,
+    canvases: &[ImageLayer],
+    areas: &[Rect],
+) {
+    let shown = canvas.revision.id;
+    if let Some(moved) = moved {
+        let stride = canvas.bytes_per_row();
+        moved.apply(&mut canvas.pixels, stride);
+    }
+    repaint_areas_beneath(canvas, document, canvases, areas);
+    let repainted = match canvas.revision {
+        Revision { id, .. } if id == shown => Boxes::default(),
+        // the repaint fell back to painting everything
+        Revision { changed: None, .. } => return,
+        Revision {
+            changed: Some((_, repainted)),
+            ..
+        } => repainted,
+    };
+    if moved.is_some() {
+        canvas.revision = Revision {
+            id: next_revision(),
+            changed: Some((shown, repainted)),
+            moved,
+        };
+    }
+}
+
+fn repaint_areas_beneath(
+    canvas: &mut Canvas,
+    document: &LayoutDocument,
+    canvases: &[ImageLayer],
+    areas: &[Rect],
+) {
     let shown = canvas.revision.id;
     let mut boxes = Boxes::default();
     let _extents = memoize_extents();
@@ -9838,16 +9938,46 @@ pub(crate) fn repaint_areas(
 pub(crate) struct ScrollRepaint {
     moved: DeviceBounds,
     shift: (i32, i32),
+    // whether what scrolls is in a box on the sheet over the page
+    moves_sheet: bool,
     repairs: Vec<Rect>,
+    raised: Vec<Raised>,
+    sheet: Vec<Rect>,
+}
+
+impl ScrollRepaint {
+    // has the boxes on the sheet follow from another layout than the one the plan is for
+    pub(crate) fn follow(
+        &mut self,
+        scale: f32,
+        (before, after): (&LayoutDocument, &LayoutDocument),
+    ) {
+        if let Some((raised, areas)) = standing::stay_raised(&self.raised, scale, (before, after)) {
+            self.raised = raised;
+            self.repairs.extend(&areas);
+            self.sheet.extend(areas);
+        }
+    }
+}
+
+// a box that does not go along with what scrolls, or is on the sheet: where it was drawn and is
+struct Stood {
+    name: Name,
+    stays: bool,
+    still: bool,
+    was: Vec<Rect>,
+    now: Vec<Rect>,
 }
 
 // none when moving pixels could show anything a full paint would not: a backdrop that is not
 // one flat colour, or transforms, filters, masks and planes on the way. the layouts must be
 // one and the same but for where a scroller is
+// with sheets, what stands still is taken off the picture that moves
 pub(crate) fn scroll_repaint(
     canvas: &Canvas,
     before: &LayoutDocument,
     after: &LayoutDocument,
+    sheets: bool,
 ) -> Option<ScrollRepaint> {
     fn scrolled(
         before: &LayoutBox,
@@ -9867,19 +9997,19 @@ pub(crate) fn scroll_repaint(
             path.pop();
         }
     }
-    // a positioned box may stay put or go another way. what it draws paints again where it was,
-    // where it is, and where the moving pixels carried its old copy, and so does a box that shows
-    // something else once it moves
+    // a positioned box may stay put or go another way, and a box may show something else once it
+    // moves
     fn settle(
         (old, new): (&LayoutBox, &LayoutBox),
         offsets: (Around, Around),
-        (clip, viewport, delta): (Rect, Rect, (f32, f32)),
-        repairs: &mut Vec<Rect>,
+        (canvas, viewport, delta): (&Canvas, Rect, (f32, f32)),
+        stood: &mut Vec<Stood>,
     ) -> bool {
         if std::ptr::eq(old, new)
             && !new.stands_in_viewport()
             && !new.holds_standing()
             && !new.shows_another_moved()
+            && !(new.has_sticky && canvas.sheet.is_some())
         {
             return true;
         }
@@ -9894,20 +10024,18 @@ pub(crate) fn scroll_repaint(
         let near = |a: f32, b: f32| (a - b).abs() < 1.0e-2;
         let goes_along = near(now.x, was.x - delta.0) && near(now.y, was.y - delta.1);
         let stays = new.shows_another() || positioned && !goes_along;
-        if stays {
-            let (mut was, mut now) = (Vec::new(), Vec::new());
-            if !draws_in(old, offsets.0, viewport, &mut was)
-                || !draws_in(new, offsets.1, viewport, &mut now)
-            {
-                return false;
-            }
-            let carried = |rect: &Rect| translate_rect(*rect, (-delta.0, -delta.1));
-            repairs.extend(
-                was.iter()
-                    .filter_map(|rect| intersect_clip(Some(clip), carried(rect))),
-            );
-            repairs.extend(was.into_iter().chain(now));
-            return true;
+        if stays || positioned && canvas.leaves_out(new) {
+            let mut box_stood = Stood {
+                name: Name::of(new),
+                stays,
+                still: near(now.x, was.x) && near(now.y, was.y),
+                was: Vec::new(),
+                now: Vec::new(),
+            };
+            let drawn = draws_in(old, offsets.0, viewport, &mut box_stood.was)
+                && draws_in(new, offsets.1, viewport, &mut box_stood.now);
+            stood.push(box_stood);
+            return drawn;
         }
         let inner = (
             old.inside(visual_offset_for(old, offsets.0)),
@@ -9916,7 +10044,7 @@ pub(crate) fn scroll_repaint(
         old.children
             .iter()
             .zip(&new.children)
-            .all(|(old, new)| settle((old, new), inner, (clip, viewport, delta), repairs))
+            .all(|(old, new)| settle((old, new), inner, (canvas, viewport, delta), stood))
     }
     if !canvas.planes().is_empty() {
         return None;
@@ -9937,6 +10065,11 @@ pub(crate) fn scroll_repaint(
         old = &old.children[index];
     }
     let (scroller, scroller_offset) = *chain.last()?;
+    // a box on the sheet moves there, where nothing but clear pixels is behind it
+    let on_sheet = chain
+        .iter()
+        .position(|(layout_box, _)| canvas.leaves_out(layout_box));
+    let same_canvas = &chain[on_sheet.unwrap_or(0)..];
     let delta = (
         scroller.scroll_offset.0 - old.scroll_offset.0,
         scroller.scroll_offset.1 - old.scroll_offset.1,
@@ -9954,7 +10087,9 @@ pub(crate) fn scroll_repaint(
         width: after.viewport.width,
         height: after.viewport.height,
     };
-    let mut clip = viewport;
+    // what cuts the boxes in flow, the absolute and the fixed ones as the chain goes down, which
+    // is the same as they are painted in
+    let (mut flow, mut absolute, mut fixed) = (Some(viewport), Some(viewport), Some(viewport));
     let _extents = memoize_extents();
     for &(layout_box, ancestor_offset) in &chain {
         // what is beneath a see-through scroller stays where it is
@@ -9967,17 +10102,27 @@ pub(crate) fn scroll_repaint(
         {
             return None;
         }
+        flow = match layout_box.position {
+            Position::Fixed => fixed,
+            Position::Absolute => absolute,
+            _ => flow,
+        };
         if layout_box.overflow.clips() || layout_box.is_document() {
             let offset = visual_offset_for(layout_box, ancestor_offset);
-            clip = intersect_clip(
-                Some(clip),
-                translate_rect(overflow_clip_rect(layout_box), offset),
-            )?;
+            let own = translate_rect(overflow_clip_rect(layout_box), offset);
+            flow = flow.and_then(|clip| intersect_clip(Some(clip), own));
+        }
+        if layout_box.anchoring.contains_absolute() || layout_box.is_document() {
+            absolute = flow;
+        }
+        if layout_box.creates_stacking_context || layout_box.is_document() {
+            fixed = flow;
         }
     }
+    let clip = flow?;
     // the backdrop the content scrolls over must be one colour wherever the clip reaches
     let mut flat = false;
-    for &(layout_box, ancestor_offset) in chain.iter().rev() {
+    for &(layout_box, ancestor_offset) in same_canvas.iter().rev() {
         if !layout_box.backgrounds.is_empty()
             || layout_box.shadows.iter().any(|shadow| shadow.inset)
             || (!layout_box.text.is_empty() && !std::ptr::eq(layout_box, scroller))
@@ -10015,6 +10160,7 @@ pub(crate) fn scroll_repaint(
     }
     // the page's own backdrop moves with the page
     if !flat
+        && on_sheet.is_none()
         && canvas_background(&after.root).is_some_and(|root| {
             !root.backgrounds.is_empty() && (!scroller.is_document() || root.shows_another())
         })
@@ -10024,6 +10170,7 @@ pub(crate) fn scroll_repaint(
     // a transparent frame only lacks a solid base when ancestors or root paint partial alpha
     if canvas.background.alpha == 0
         && !flat
+        && on_sheet.is_none()
         && (chain.iter().any(|&(b, _)| b.background.alpha > 0)
             || canvas_background(&after.root)
                 .is_some_and(|root| !matches!(root.background.alpha, 0 | 255)))
@@ -10055,7 +10202,7 @@ pub(crate) fn scroll_repaint(
     let mut repairs = Vec::new();
     // what stays put over or around the content: the pixels moving carry its old copy along
     let mut stationary = Vec::new();
-    for pair in chain.windows(2) {
+    for pair in same_canvas.windows(2) {
         let &[(parent, ancestor_offset), (next, _)] = pair else {
             continue;
         };
@@ -10075,24 +10222,86 @@ pub(crate) fn scroll_repaint(
         old.inside(visual_offset_for(old, scroller_offset)),
         scroller.inside(own),
     );
+    let mut stood = Vec::new();
     if !old
         .children
         .iter()
         .zip(&scroller.children)
-        .all(|(old, new)| settle((old, new), inner, (clip, viewport, delta), &mut repairs))
+        .all(|(old, new)| settle((old, new), inner, (canvas, viewport, delta), &mut stood))
     {
         return None;
     }
-    let metrics = scrollbar_metrics(scroller);
-    for track in [metrics.vertical_track, metrics.horizontal_track]
-        .into_iter()
-        .flatten()
+    let raised = if sheets {
+        standing::raised_from(canvas, after, &stood)
+    } else {
+        Vec::new()
+    };
+    let (had_sheet, has_sheet) = (!canvas.raised().is_empty(), !raised.is_empty());
+    // what else has to be painted on the canvas of the page and on the sheet
+    let (mut beneath, mut sheet) = (Vec::new(), Vec::new());
+    for Stood {
+        name,
+        still,
+        was,
+        now,
+        ..
+    } in &stood
     {
-        let track = translate_rect(track, own);
-        repairs.push(track);
-        stationary.push(track);
+        // the pixels that moved carried its old copy along
+        let carried = (was.iter())
+            .map(|rect| translate_rect(*rect, (-delta.0, -delta.1)))
+            .filter_map(|rect| intersect_clip(Some(clip), rect));
+        let before = standing::find(canvas.raised(), name);
+        let after = standing::find(&raised, name);
+        match (before, after) {
+            (Some(before), Some(after)) if *still && before == after => {}
+            (Some(_), Some(_)) => sheet.extend(was.iter().chain(now)),
+            (Some(_), None) => {
+                repairs.extend(now);
+                sheet.extend(was);
+            }
+            (None, Some(_)) => {
+                repairs.extend(carried);
+                repairs.extend(was);
+                sheet.extend(now);
+            }
+            (None, None) => {
+                repairs.extend(carried);
+                repairs.extend(was.iter().chain(now));
+            }
+        }
     }
-    for &(layout_box, ancestor_offset) in &chain {
+    let mut elsewhere = standing::names_of(canvas.raised());
+    if on_sheet.is_some() {
+        let others: Vec<Name> = (elsewhere.iter())
+            .filter(|name| !chain.iter().any(|(layout_box, _)| name.is_of(layout_box)))
+            .cloned()
+            .collect();
+        stationary.extend(standing::areas_of(after, &others));
+        stationary.extend(standing::tracks_of(&after.root, Around::NOTHING));
+    }
+    elsewhere.retain(|name| {
+        standing::find(canvas.raised(), name) != standing::find(&raised, name)
+            && !stood.iter().any(|stood| stood.name == *name)
+    });
+    beneath.extend(standing::areas_of(after, &elsewhere));
+    sheet.extend(standing::areas_of(before, &elsewhere));
+    sheet.extend(standing::areas_of(after, &elsewhere));
+    // the bars of the page are on the sheet as long as there is one
+    if scroller.is_document() && has_sheet {
+        sheet.extend(standing::tracks_of(scroller, scroller_offset));
+    }
+    if !scroller.is_document() && had_sheet != has_sheet {
+        beneath.extend(standing::tracks_of(&after.root, Around::NOTHING));
+        sheet.extend(standing::tracks_of(&after.root, Around::NOTHING));
+    }
+    if !scroller.is_document() || !had_sheet || !has_sheet {
+        for track in standing::tracks_of(scroller, scroller_offset) {
+            repairs.push(track);
+            stationary.push(track);
+        }
+    }
+    for &(layout_box, ancestor_offset) in same_canvas {
         let rect = visual_rect_for(layout_box, ancestor_offset);
         for (corner, (horizontal, vertical)) in layout_box.radii.into_iter().enumerate() {
             if horizontal <= 0.0 && vertical <= 0.0 {
@@ -10174,10 +10383,19 @@ pub(crate) fn scroll_repaint(
     } else if shift.0 < 0 {
         repairs.push(device(moved.left, moved.top, moved.left + dx, moved.bottom));
     }
+    let moves_sheet = on_sheet.is_some();
+    if moves_sheet {
+        (repairs, sheet) = (beneath, [repairs, sheet].concat());
+    } else {
+        repairs.extend(beneath);
+    }
     Some(ScrollRepaint {
         moved,
         shift,
-        repairs: merge_rects(repairs),
+        moves_sheet,
+        repairs,
+        raised,
+        sheet,
     })
 }
 
@@ -10192,32 +10410,31 @@ pub(crate) fn scroll(
     let ScrollRepaint {
         moved,
         shift,
+        moves_sheet,
         repairs,
+        raised,
+        sheet,
     } = plan;
-    let shown = canvas.revision.id;
-    let stride = canvas.bytes_per_row();
-    let moved = Moved {
+    let moved = Some(Moved {
         area: [moved.left, moved.top, moved.right, moved.bottom],
         by: (-shift.0, -shift.1),
+    });
+    let (of_page, of_sheet) = match moves_sheet {
+        true => (None, moved),
+        false => (moved, None),
     };
-    moved.apply(&mut canvas.pixels, stride);
+    if *canvas.raised() != *raised {
+        canvas.raise(raised);
+    }
+    let on_sheet = merge_rects(sheet.into_iter().chain(changed.iter().copied()).collect());
     let areas = merge_rects(repairs.into_iter().chain(changed).collect());
     let areas = with_readers(areas, document);
-    let last = canvas.revision.id;
-    repaint_areas(canvas, document, canvases, &areas);
-    let mut boxes = Boxes::default();
-    if canvas.revision.id != last {
-        match canvas.revision.changed {
-            Some((_, repainted)) => boxes = repainted,
-            // the repaint fell back to painting everything
-            None => return,
-        }
-    }
-    canvas.revision = Revision {
-        id: next_revision(),
-        changed: Some((shown, boxes)),
-        moved: Some(moved),
-    };
+    repaint_both(
+        canvas,
+        document,
+        canvases,
+        [(of_page, &areas), (of_sheet, &on_sheet)],
+    );
 }
 
 // the areas, and whole every box near them that reads the pixels beneath it, once those are
@@ -10506,6 +10723,7 @@ fn find_occluder_walk(
         || !layout_box.filters.backdrop().is_empty()
         || !layout_box.masks.is_empty()
         || layout_box.clip_path.is_some()
+        || canvas.leaves_out(layout_box)
     {
         return;
     }
@@ -10698,6 +10916,7 @@ fn find_occluders_multi_walk(
         || !layout_box.filters.backdrop().is_empty()
         || !layout_box.masks.is_empty()
         || layout_box.clip_path.is_some()
+        || canvas.leaves_out(layout_box)
     {
         return;
     }
@@ -11044,6 +11263,11 @@ fn paint_document_inner(
     let _extents = memoize_extents();
     let _environment = crate::css::use_layout_environment(document.environment);
     canvas.page_scrollbars = page_scrollbars(document);
+    if canvas.is_sheet() {
+        let clip = clip.unwrap_or_else(|| standing::whole_view(document));
+        standing::paint_sheet(canvas, document, images, clip);
+        return;
+    }
     if can_use_occlusion(canvas, document) {
         let query_clip = clip.unwrap_or(Rect {
             x: 0.0,
@@ -11096,6 +11320,12 @@ fn paint_document_multi(
     let _extents = memoize_extents();
     let _environment = crate::css::use_layout_environment(document.environment);
     canvas.page_scrollbars = page_scrollbars(document);
+    if canvas.is_sheet() {
+        for &clip in clips {
+            standing::paint_sheet(canvas, document, images, clip);
+        }
+        return;
+    }
     if can_use_occlusion(canvas, document) {
         let mut normal_clips = ClipList::default();
         let mut occluded: Vec<(ClipList, Occluder)> = Vec::new();
@@ -11306,8 +11536,8 @@ fn paint_context_multi(
         canvas.push_mask(mask);
     }
     let opaque = canvas.opaque;
-    canvas.opaque &=
-        !scrolls_in_own_layer(canvas, layout_box) && !floats_in_own_layer(canvas, layout_box);
+    canvas.opaque &= !scrolls_in_own_layer(canvas.scale, layout_box)
+        && !floats_in_own_layer(canvas.scale, layout_box);
     let mut contexts = stacking_context_entries(layout_box, None, ancestor_offset);
     order_for_paint(layout_box, &mut contexts);
     for entry in contexts.iter().filter(|entry| entry.z_index < 0) {
@@ -11368,6 +11598,9 @@ fn paint_context_entry_multi(
     clips: &[Rect],
     skip: &mut Option<OcclusionSkip<'_>>,
 ) {
+    if canvas.leaves_out(entry.layout) {
+        return;
+    }
     if let Some(guard) = *skip {
         let ptr = entry.layout as *const LayoutBox;
         if ptr != guard.target && !guard.path.contains(&ptr) {
@@ -11401,7 +11634,7 @@ fn paint_context_entry_multi(
         && !entry
             .clippers
             .iter()
-            .any(|&(clipper, _)| scrolls_in_own_layer(canvas, clipper));
+            .any(|&(clipper, _)| scrolls_in_own_layer(canvas.scale, clipper));
     if active.len() == 1 {
         let clip = Some(active[0]);
         if entry.layout.creates_stacking_context {
@@ -11550,8 +11783,8 @@ fn paint_non_context_subtree_multi(
         canvas.push_mask(mask);
     }
     let opaque = canvas.opaque;
-    canvas.opaque &=
-        !scrolls_in_own_layer(canvas, layout_box) && !floats_in_own_layer(canvas, layout_box);
+    canvas.opaque &= !scrolls_in_own_layer(canvas.scale, layout_box)
+        && !floats_in_own_layer(canvas.scale, layout_box);
     if !content_clips.as_slice().is_empty() {
         if skip.is_none() {
             let box_selections = prose_selections_for_box(layout_box, prose_selections);
@@ -12360,8 +12593,8 @@ fn paint_context_contents(
         canvas.push_mask(mask);
     }
     let opaque = canvas.opaque;
-    canvas.opaque &=
-        !scrolls_in_own_layer(canvas, layout_box) && !floats_in_own_layer(canvas, layout_box);
+    canvas.opaque &= !scrolls_in_own_layer(canvas.scale, layout_box)
+        && !floats_in_own_layer(canvas.scale, layout_box);
     let mut contexts = stacking_context_entries(layout_box, clip, ancestor_offset);
     order_for_paint(layout_box, &mut contexts);
     for entry in contexts.iter().filter(|entry| entry.z_index < 0) {
@@ -12478,12 +12711,12 @@ fn order_for_paint(parent: &LayoutBox, entries: &mut [StackingContextEntry<'_>])
     }
 }
 
-fn scrolls_in_own_layer(canvas: &Canvas, layout_box: &LayoutBox) -> bool {
-    canvas.scale >= 1.5
+fn scrolls_in_own_layer(scale: f32, layout_box: &LayoutBox) -> bool {
+    scale >= 1.5
         && !layout_box.is_document()
         && layout_box.background.alpha < 255
         && user_scroll_span(layout_box) != ScrollSpan::default()
-        && !text_has_backing(layout_box, None, Around::NOTHING, canvas.scale)
+        && !text_has_backing(layout_box, None, Around::NOTHING, (scale, false))
 }
 
 fn separate_surface(layout_box: &LayoutBox) -> bool {
@@ -12497,12 +12730,13 @@ fn has_rounded_corners(layout_box: &LayoutBox) -> bool {
     layout_box.radii.iter().any(|(x, y)| *x > 0.0 && *y > 0.0)
 }
 
-// subpixel blending needs a known background behind all text on the same surface
+// subpixel blending needs a known background behind all text on the same surface. behind the
+// inside of a box with round corners there is one too
 fn text_has_backing(
     layout_box: &LayoutBox,
     backing: Option<Rect>,
     parent: Around,
-    scale: f32,
+    (scale, round): (f32, bool),
 ) -> bool {
     if crate::stack::is_low() {
         return false;
@@ -12510,10 +12744,14 @@ fn text_has_backing(
     let offset = visual_offset_for(layout_box, parent);
     let backing = if layout_box.background.alpha == 255
         && !layout_box.background_clip_text
-        && !has_rounded_corners(layout_box)
+        && (round || !has_rounded_corners(layout_box))
         && layout_box.opacity == 1.0
     {
-        Some(translate_rect(layout_box.rect, offset))
+        let widest = (layout_box.radii.iter()).fold(0.0_f32, |all, (x, y)| all.max(x.min(*y)));
+        // how far the corner of a square in the curve is from the one around it
+        let corner = widest * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+        let rect = translate_rect(layout_box.rect, offset);
+        Some(outset_rect(rect, -corner))
     } else {
         backing
     };
@@ -12536,13 +12774,12 @@ fn text_has_backing(
     {
         return false;
     }
-    layout_box
-        .children
-        .iter()
-        .all(|child| separate_surface(child) || text_has_backing(child, backing, inside, scale))
+    layout_box.children.iter().all(|child| {
+        separate_surface(child) || text_has_backing(child, backing, inside, (scale, round))
+    })
 }
 
-fn floats_in_own_layer(canvas: &Canvas, layout_box: &LayoutBox) -> bool {
+fn floats_in_own_layer(scale: f32, layout_box: &LayoutBox) -> bool {
     if !separate_surface(layout_box) {
         return false;
     }
@@ -12559,9 +12796,9 @@ fn floats_in_own_layer(canvas: &Canvas, layout_box: &LayoutBox) -> bool {
         return true;
     }
     if layout_box.background.alpha == 255 && has_rounded_corners(layout_box) {
-        return canvas.scale >= 1.5 || layout_box.top_layer;
+        return scale >= 1.5 || layout_box.top_layer;
     }
-    !text_has_backing(layout_box, None, Around::NOTHING, canvas.scale)
+    !text_has_backing(layout_box, None, Around::NOTHING, (scale, false))
 }
 
 fn paint_context_entry(
@@ -12571,6 +12808,9 @@ fn paint_context_entry(
     prose_selections: &[ProseSpan],
     skip: &mut Option<OcclusionSkip<'_>>,
 ) {
+    if canvas.leaves_out(entry.layout) {
+        return;
+    }
     if let Some(guard) = *skip {
         let ptr = entry.layout as *const LayoutBox;
         if ptr != guard.target && !guard.path.contains(&ptr) {
@@ -12589,7 +12829,7 @@ fn paint_context_entry(
         && !entry
             .clippers
             .iter()
-            .any(|&(clipper, _)| scrolls_in_own_layer(canvas, clipper));
+            .any(|&(clipper, _)| scrolls_in_own_layer(canvas.scale, clipper));
     if entry.layout.creates_stacking_context {
         paint_context(
             canvas,
@@ -12702,8 +12942,8 @@ fn paint_non_context_subtree(
         canvas.push_mask(mask);
     }
     let opaque = canvas.opaque;
-    canvas.opaque &=
-        !scrolls_in_own_layer(canvas, layout_box) && !floats_in_own_layer(canvas, layout_box);
+    canvas.opaque &= !scrolls_in_own_layer(canvas.scale, layout_box)
+        && !floats_in_own_layer(canvas.scale, layout_box);
     if skip.is_none() {
         paint_inline_fragments(canvas, layout_box, images, content_clip, inside);
         paint_box_text(
@@ -15131,7 +15371,7 @@ fn paint_scrollbars(
     (offset, opacity): ((f32, f32), f32),
     clip: Option<Rect>,
 ) {
-    if !layout_box.visible {
+    if !layout_box.visible || canvas.leaves_out_bars_of(layout_box) {
         return;
     }
     paint_bars(canvas, layout_box, images, (offset, opacity), clip);
@@ -16791,6 +17031,8 @@ fn paint_text_shadow(
         masks: Vec::new(),
         revision: Revision::default(),
         planes: None,
+        shows: Shows::All,
+        sheet: None,
     };
     let fonts = crate::font::active_fonts();
     let cacheable = !run.decoration.has_lines()
@@ -19221,7 +19463,7 @@ mod tests {
                 let old = scroll_layout(list, root);
                 let new = scroll_layout(next_list, next_root);
                 let mut canvas = paint_with_canvases(&old, &[], scale, false);
-                let plan = scroll_repaint(&canvas, &old, &new).unwrap_or_else(|| {
+                let plan = scroll_repaint(&canvas, &old, &new, false).unwrap_or_else(|| {
                     panic!("{list},{root} to {next_list},{next_root} should move pixels")
                 });
                 scroll(&mut canvas, plan, &new, &[], Vec::new());
@@ -19281,7 +19523,7 @@ mod tests {
                 let settled = crate::layout::layout_with_state(&document, &sheet, viewport, &state);
                 for scale in [1.0, 1.25, 1.5, 2.0] {
                     let mut canvas = paint_with_canvases(&previous, &[], scale, false);
-                    let plan = scroll_repaint(&canvas, &previous, &moved).unwrap();
+                    let plan = scroll_repaint(&canvas, &previous, &moved, false).unwrap();
                     scroll(&mut canvas, plan, &moved, &[], Vec::new());
                     let fresh = paint_with_canvases(&settled, &[], scale, false);
                     assert!(
@@ -19306,8 +19548,8 @@ mod tests {
         let old = scroll_layout(0.0, 0.0);
         let canvas = paint_with_canvases(&old, &[], 1.5, false);
         // a css pixel is a pixel and a half at 1.5x
-        assert!(scroll_repaint(&canvas, &old, &scroll_layout(1.0, 0.0)).is_none());
-        assert!(scroll_repaint(&canvas, &old, &scroll_layout(6.0, 12.0)).is_none());
+        assert!(scroll_repaint(&canvas, &old, &scroll_layout(1.0, 0.0), false).is_none());
+        assert!(scroll_repaint(&canvas, &old, &scroll_layout(6.0, 12.0), false).is_none());
     }
 
     #[test]
@@ -20656,7 +20898,7 @@ mod tests {
             let canvas = Canvas::scaled(1.0, 1.0, scale, Color::WHITE);
             fixed
                 .iter()
-                .map(|layout_box| floats_in_own_layer(&canvas, layout_box))
+                .map(|layout_box| floats_in_own_layer(canvas.scale, layout_box))
                 .collect::<Vec<_>>()
         };
         assert_eq!(layered(1.0), [false, true, false, true]);
@@ -20683,7 +20925,11 @@ mod tests {
                 node = &node.children[0];
             }
             let canvas = Canvas::scaled(1.0, 1.0, 1.0, Color::WHITE);
-            assert_eq!(floats_in_own_layer(&canvas, node), gray, "{style} {body}");
+            assert_eq!(
+                floats_in_own_layer(canvas.scale, node),
+                gray,
+                "{style} {body}"
+            );
         };
         for style in [
             "transform:translateZ(0)",

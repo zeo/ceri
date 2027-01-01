@@ -477,7 +477,7 @@ pub fn png_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     png::encode_png(width, height, 4, rgba)
 }
 #[cfg(all(feature = "windowed", target_os = "windows"))]
-pub use card::{Card, CardPicture, CardWindow, Part, PictureShown};
+pub use card::{Card, CardPicture, CardWindow, Change, Part, PictureShown, SheetChange};
 pub use disk::{FileOpening, FileStatus, LentStorage, Removal, lend_storage};
 pub use inflate::{InflateError, inflate_what_is_there, zlib_decompress};
 pub use layout::{LayoutDocument, Rect, Size, ThumbDrag, layout};

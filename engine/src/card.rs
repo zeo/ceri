@@ -98,12 +98,11 @@ enum Command {
     Keep(Picture, u64),
     Change {
         picture: u64,
-        moved: Option<Moved>,
-        boxes: Vec<Box4>,
-        pixels: Vec<u8>,
+        change: Change,
+        sheet: SheetChange,
     },
     Forget(u64),
-    Read(u64, SyncSender<Option<Vec<u8>>>),
+    Read(u64, SyncSender<Option<[Vec<u8>; 2]>>),
     Open {
         window: u64,
         place: Place,
@@ -146,6 +145,49 @@ impl Line {
     }
 }
 
+// pixels of a picture that go elsewhere in it, and after that the boxes that are replaced, whose
+// rows come one after the other
+#[derive(Clone, Debug, Default)]
+pub struct Change {
+    pub moved: Option<Moved>,
+    pub boxes: Vec<[u32; 4]>,
+    pub pixels: Vec<u8>,
+}
+
+// what becomes of the sheet that lies over a picture, which is as large and clear where nothing
+// was put on it
+#[derive(Clone, Debug, Default)]
+pub enum SheetChange {
+    #[default]
+    Same,
+    // there is none any longer
+    Gone,
+    // another one takes its place, or is the first
+    New(Change),
+    Changed(Change),
+}
+
+impl Change {
+    fn fits(&self, (width, height): (u32, u32)) -> bool {
+        let inside = |[left, top, right, bottom]: Box4| {
+            left < right && top < bottom && right <= width && bottom <= height
+        };
+        self.boxes.iter().all(|boxed| inside(*boxed))
+            && self
+                .boxes
+                .iter()
+                .map(|boxed| area(*boxed) * 4)
+                .sum::<usize>()
+                == self.pixels.len()
+            && self.moved.is_none_or(|moved| inside(moved.area))
+    }
+
+    // the boxes that look different after it
+    fn touched(&self) -> impl Iterator<Item = Box4> {
+        (self.boxes.iter().copied()).chain(self.moved.map(|moved| moved.area))
+    }
+}
+
 // a picture the card keeps, until the last handle to it goes
 #[derive(Clone)]
 pub struct CardPicture(Arc<Handle>);
@@ -180,37 +222,35 @@ impl CardPicture {
         self.0.size
     }
 
-    // moves pixels and then replaces those of the boxes, whose rows come one after the other,
-    // and says whether the picture could be changed like that
-    pub fn change(&self, moved: Option<Moved>, boxes: Vec<[u32; 4]>, pixels: Vec<u8>) -> bool {
-        let (width, height) = self.0.size;
-        let inside = |[left, top, right, bottom]: Box4| {
-            left < right && top < bottom && right <= width && bottom <= height
-        };
-        let length = boxes
-            .iter()
-            .filter(|boxed| inside(**boxed))
-            .map(|boxed| area(*boxed) * 4)
-            .sum::<usize>();
-        let fits = boxes.iter().all(|boxed| inside(*boxed))
-            && length == pixels.len()
-            && moved.is_none_or(|moved| inside(moved.area));
+    // changes the picture and the sheet over it, which a window shows in the same frame, and says
+    // whether they could be changed like that
+    pub fn change(&self, change: Change, sheet: SheetChange) -> bool {
+        let fits = change.fits(self.0.size)
+            && match &sheet {
+                SheetChange::Same | SheetChange::Gone => true,
+                SheetChange::New(change) | SheetChange::Changed(change) => change.fits(self.0.size),
+            };
         if fits {
             self.0.line.send(Command::Change {
                 picture: self.0.name,
-                moved,
-                boxes,
-                pixels,
+                change,
+                sheet,
             });
         }
         fits
     }
 
-    // its pixels as they are after every change so far, which takes the card a while
+    // its pixels with the sheet over them, as they are after every change so far, which takes the
+    // card a while
     pub fn read(&self) -> Option<Vec<u8>> {
         let (reply, answer) = sync_channel(1);
         self.0.line.send(Command::Read(self.0.name, reply));
-        answer.recv().ok()?
+        let [mut pixels, sheet] = answer.recv().ok()??;
+        let over = sheet.as_chunks::<4>().0;
+        if !over.is_empty() {
+            crate::blend::lay_over(pixels.as_chunks_mut::<4>().0, over, 256);
+        }
+        Some(pixels)
     }
 }
 
@@ -497,14 +537,18 @@ struct Tiles {
 
 impl Tiles {
     fn of(size: (u32, u32), rgba: &[u8]) -> Self {
+        let mut tiles = Self::clear(size);
+        tiles.note([0, 0, size.0, size.1], rgba);
+        tiles
+    }
+
+    fn clear(size: (u32, u32)) -> Self {
         let columns = size.0.div_ceil(TILE);
-        let mut tiles = Self {
+        Self {
             size,
             columns,
             filled: vec![false; (columns * size.1.div_ceil(TILE)) as usize],
-        };
-        tiles.note([0, 0, size.0, size.1], rgba);
-        tiles
+        }
     }
 
     fn touched(boxed: Box4) -> impl Iterator<Item = (u32, u32)> {
@@ -595,6 +639,7 @@ struct Picture {
     rolled: Option<Rolled>,
     // none if nothing shows through it anywhere
     tiles: Option<Tiles>,
+    sheet: Option<Box<Picture>>,
     shown: Option<PictureShown>,
 }
 
@@ -667,7 +712,31 @@ impl Picture {
             view,
             rolled: None,
             tiles: (!opaque).then(|| Tiles::of(size, rgba)),
+            sheet: None,
             shown,
+        })
+    }
+
+    // one with nothing on it
+    fn clear(pen: &Pen, size: (u32, u32)) -> Result<Self, String> {
+        let (texture, view) = Self::texture(&pen.device, size, None)?;
+        let mut target = None;
+        // safety: the texture can be drawn to, and the out pointer lives through the call
+        unsafe {
+            (pen.device)
+                .CreateRenderTargetView(&texture, None, Some(&mut target))
+                .map_err(failed("no view of a texture"))?;
+            let target = target.ok_or("no view of a texture")?;
+            pen.context.ClearRenderTargetView(&target, &[0.0; 4]);
+        }
+        Ok(Self {
+            size,
+            texture,
+            view,
+            rolled: None,
+            tiles: Some(Tiles::clear(size)),
+            sheet: None,
+            shown: None,
         })
     }
 
@@ -677,13 +746,22 @@ impl Picture {
         rgba: Option<&[u8]>,
     ) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView), String> {
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        let texture = texture_of(device, size, format, D3D11_BIND_SHADER_RESOURCE, rgba)?;
+        let binds = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        let texture = texture_of(device, size, format, binds, rgba)?;
         let mut view = None;
         // safety: the texture can be read by shaders, and the out pointer lives through the call
         unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view)) }
             .map_err(failed("no view of a texture"))?;
         let view = view.ok_or("no view of a texture")?;
         Ok((texture, view))
+    }
+
+    // the parts of a box with anything in them
+    fn filled(&self, boxed: Box4) -> Vec<Box4> {
+        match &self.tiles {
+            Some(tiles) => tiles.within(boxed),
+            None => vec![boxed],
+        }
     }
 
     // the parts of a box that lie together in the texture: where each shows and where it is kept
@@ -743,18 +821,12 @@ impl Picture {
         }
     }
 
-    fn change(
-        &mut self,
-        pen: &Pen,
-        moved: Option<Moved>,
-        boxes: &[Box4],
-        pixels: &[u8],
-    ) -> Result<(), String> {
-        if let Some(moved) = moved {
+    fn change(&mut self, pen: &Pen, change: &Change) -> Result<(), String> {
+        if let Some(moved) = change.moved {
             self.roll(pen, moved)?;
         }
-        let mut rest = pixels;
-        for &boxed in boxes {
+        let mut rest = &*change.pixels;
+        for &boxed in &change.boxes {
             let (own, next) = rest.split_at(area(boxed) * 4);
             rest = next;
             if let Some(tiles) = &mut self.tiles {
@@ -970,8 +1042,15 @@ impl Pen {
                             context.PSSetShader(&self.of_color, None);
                             context.OMSetBlendState(None, None, u32::MAX);
                         }
-                        Ink::Picture { name, opaque } => {
-                            let Some(picture) = pictures.get(name) else {
+                        Ink::Picture { name, opaque } | Ink::Sheet { name, opaque } => {
+                            let picture = pictures.get(name);
+                            let picture = match ink {
+                                Ink::Sheet { .. } => {
+                                    picture.and_then(|under| under.sheet.as_deref())
+                                }
+                                _ => picture,
+                            };
+                            let Some(picture) = picture else {
                                 continue;
                             };
                             context.PSSetShader(&self.of_picture, None);
@@ -1040,6 +1119,8 @@ impl Pen {
 enum Ink {
     Color,
     Picture { name: u64, opaque: bool },
+    // what lies over the picture of this name
+    Sheet { name: u64, opaque: bool },
 }
 
 #[derive(Default)]
@@ -1115,22 +1196,29 @@ impl Drawing {
             return;
         };
         let own = [left - x, top - y, right - x, bottom - y];
-        let filled = match &kept.tiles {
-            Some(tiles) => tiles.within(own),
-            None => vec![own],
-        };
-        let ink = Ink::Picture {
-            name: picture.0.name,
-            opaque: picture.0.opaque,
-        };
-        for (shown, from) in filled.into_iter().flat_map(|part| kept.pieces(part)) {
-            let place = [shown[0] + x, shown[1] + y, shown[2] + x, shown[3] + y];
-            let quad = Quad {
-                place: place.map(|edge| edge as f32),
-                from: [from.0 as f32, from.1 as f32],
-                rgb: [0.0; 3],
-            };
-            self.push(ink, quad);
+        let (name, opaque) = (picture.0.name, picture.0.opaque);
+        let over = (kept.sheet.as_deref()).map(|sheet| {
+            (
+                sheet,
+                Ink::Sheet {
+                    name,
+                    opaque: false,
+                },
+            )
+        });
+        for (kept, ink) in [(kept, Ink::Picture { name, opaque })]
+            .into_iter()
+            .chain(over)
+        {
+            for (shown, from) in (kept.filled(own).into_iter()).flat_map(|part| kept.pieces(part)) {
+                let place = [shown[0] + x, shown[1] + y, shown[2] + x, shown[3] + y];
+                let quad = Quad {
+                    place: place.map(|edge| edge as f32),
+                    from: [from.0 as f32, from.1 as f32],
+                    rgb: [0.0; 3],
+                };
+                self.push(ink, quad);
+            }
         }
     }
 }
@@ -1461,15 +1549,35 @@ impl Thread {
             }
             Command::Change {
                 picture: name,
-                moved,
-                mut boxes,
-                pixels,
+                change,
+                sheet,
             } => {
                 let Some(picture) = self.pictures.get_mut(&name) else {
                     return Ok(());
                 };
-                picture.change(&self.pen, moved, &boxes, &pixels)?;
-                boxes.extend(moved.map(|moved| moved.area));
+                let whole = [0, 0, picture.size.0, picture.size.1];
+                let mut boxes: Vec<Box4> = change.touched().collect();
+                picture.change(&self.pen, &change)?;
+                match sheet {
+                    SheetChange::Same => {}
+                    SheetChange::Gone => {
+                        let sheet = picture.sheet.take();
+                        boxes.extend(sheet.iter().flat_map(|sheet| sheet.filled(whole)));
+                    }
+                    SheetChange::New(change) => {
+                        let mut sheet = Box::new(Picture::clear(&self.pen, picture.size)?);
+                        sheet.change(&self.pen, &change)?;
+                        boxes.extend(change.touched());
+                        let last = picture.sheet.replace(sheet);
+                        boxes.extend(last.iter().flat_map(|last| last.filled(whole)));
+                    }
+                    SheetChange::Changed(change) => {
+                        if let Some(sheet) = &mut picture.sheet {
+                            sheet.change(&self.pen, &change)?;
+                            boxes.extend(change.touched());
+                        }
+                    }
+                }
                 for window in &mut self.windows {
                     window.changed(name, &boxes);
                 }
@@ -1480,9 +1588,13 @@ impl Thread {
             Command::Read(name, reply) => {
                 let pixels = (self.pictures.get(&name)).map(|picture| {
                     let whole = [0, 0, picture.size.0, picture.size.1];
-                    (self.pen).read(picture.size, |staging| {
-                        picture.copy_to(&self.pen, staging, whole);
-                    })
+                    let read = |picture: &Picture| {
+                        (self.pen).read(picture.size, |staging| {
+                            picture.copy_to(&self.pen, staging, whole);
+                        })
+                    };
+                    let sheet = picture.sheet.as_deref().map_or(Ok(Vec::new()), read)?;
+                    Ok::<_, String>([read(picture)?, sheet])
                 });
                 let _ = reply.send(pixels.transpose()?);
             }
@@ -1763,7 +1875,14 @@ mod tests {
             let (moved, boxes) = change(&mut dice, size, &areas);
             let pixels = pixels_for(&mut dice, &boxes, false);
             model.change(moved, &boxes, &pixels);
-            assert!(picture.change(moved, boxes, pixels));
+            assert!(picture.change(
+                Change {
+                    moved,
+                    boxes,
+                    pixels
+                },
+                SheetChange::Same
+            ));
             if step % 5 == 0 {
                 assert!(
                     picture.read().unwrap() == model.pixels.as_flattened(),
@@ -1788,14 +1907,40 @@ mod tests {
                 (card.picture(size, pixels, opaque, None).unwrap(), model)
             })
             .into();
+        let mut sheets: [Option<Model>; 3] = Default::default();
         let mut places = [[20, 15, 300, 220], [0, 0, 300, 220], [200, 100, 260, 170]];
         for step in 0..150 {
             for at in 0..pictures.len() {
                 let (picture, model) = &mut pictures[at];
-                let (moved, boxes) = change(&mut dice, model.size, &areas);
-                let pixels = pixels_for(&mut dice, &boxes, picture.0.opaque);
-                model.change(moved, &boxes, &pixels);
-                assert!(picture.change(moved, boxes, pixels));
+                let size = model.size;
+                let mut change = |model: &mut Model, opaque| {
+                    let (moved, boxes) = change(&mut dice, size, &areas);
+                    let pixels = pixels_for(&mut dice, &boxes, opaque);
+                    model.change(moved, &boxes, &pixels);
+                    Change {
+                        moved,
+                        boxes,
+                        pixels,
+                    }
+                };
+                let own = change(model, picture.0.opaque);
+                let sheet = match (step + at) % 9 {
+                    0 => {
+                        sheets[at] = None;
+                        SheetChange::Gone
+                    }
+                    4 => {
+                        let mut clear = Model::new(size, [0; 4]);
+                        let change = change(&mut clear, false);
+                        sheets[at] = Some(clear);
+                        SheetChange::New(change)
+                    }
+                    5..8 if let Some(sheet) = &mut sheets[at] => {
+                        SheetChange::Changed(change(sheet, false))
+                    }
+                    _ => SheetChange::Same,
+                };
+                assert!(picture.change(own, sheet));
             }
             if dice.below(4) == 0 {
                 let moved = dice.box_in(size);
@@ -1819,12 +1964,16 @@ mod tests {
                 continue;
             }
             let mut model = Model::new(size, [base[0], base[1], base[2], 255]);
-            for ((_, picture), place) in pictures.iter_mut().zip(places).take(shown) {
+            let layers = pictures.iter_mut().zip(&mut sheets).zip(places).take(shown);
+            for (((_, picture), sheet), place) in layers {
                 model.lay(picture, place);
+                if let Some(sheet) = sheet {
+                    model.lay(sheet, place);
+                }
             }
             let read = window.read().unwrap();
             let far = (read.iter().zip(model.pixels.as_flattened()))
-                .position(|(a, b)| a.abs_diff(*b) > 1);
+                .position(|(a, b)| a.abs_diff(*b) > 2);
             let at = far.map(|at| (at as u32 / 4 % size.0, at as u32 / 4 / size.0));
             assert_eq!(at, None, "after {step}");
         }
@@ -1840,11 +1989,27 @@ mod tests {
                 by: (i32::MIN, i32::MAX),
             })
         };
-        assert!(!picture.change(None, vec![[0, 0, 5, 1]], vec![0; 20]));
-        assert!(!picture.change(None, vec![[2, 0, 2, 4]], vec![]));
-        assert!(!picture.change(None, vec![[0, 0, 1, 1]], vec![0; 8]));
-        assert!(!picture.change(moved([0, 0, 4, 5]), vec![], vec![]));
-        assert!(picture.change(moved([0, 0, 4, 4]), vec![], vec![]));
+        let change = |moved, boxes, pixels| Change {
+            moved,
+            boxes,
+            pixels,
+        };
+        let changes = |change| {
+            let sheet = picture.change(Change::default(), SheetChange::New(Change::clone(&change)));
+            (picture.change(change, SheetChange::Same), sheet)
+        };
+        for wrong in [
+            change(None, vec![[0, 0, 5, 1]], vec![0; 20]),
+            change(None, vec![[2, 0, 2, 4]], vec![]),
+            change(None, vec![[0, 0, 1, 1]], vec![0; 8]),
+            change(moved([0, 0, 4, 5]), vec![], vec![]),
+        ] {
+            assert_eq!(changes(wrong), (false, false));
+        }
+        assert_eq!(
+            changes(change(moved([0, 0, 4, 4]), vec![], vec![])),
+            (true, true)
+        );
         assert_eq!(picture.read().unwrap(), [7; 64]);
         assert!(card.picture((4, 4), &[7; 60], true, None).is_err());
     }
@@ -1882,8 +2047,14 @@ mod tests {
         window.show((8, 8), vec![part]);
         assert!(window.settle(Duration::from_secs(20)));
         for _ in 0..30 {
-            assert!(first.change(None, vec![[0, 0, 1, 1]], vec![9; 4]));
-            assert!(second.change(None, vec![[0, 0, 1, 1]], vec![9; 4]));
+            for picture in [&first, &second] {
+                let change = Change {
+                    moved: None,
+                    boxes: vec![[0, 0, 1, 1]],
+                    pixels: vec![9; 4],
+                };
+                assert!(picture.change(change, SheetChange::Same));
+            }
             std::thread::sleep(Duration::from_millis(4));
         }
         assert!(window.settle(Duration::from_secs(20)));
