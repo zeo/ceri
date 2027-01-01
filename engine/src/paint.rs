@@ -14,6 +14,7 @@ use crate::layout::{
     user_scroll_span, visual_offset_for, visual_rect_for,
 };
 use crate::png::encode_png;
+use crate::threads::{share_rows, sharers};
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Write};
@@ -2837,19 +2838,24 @@ impl Canvas {
         from: &TransformedLayer,
         transform: &crate::transform::Matrix,
         bounds: DeviceBounds,
-        blend: impl Fn(&mut [u8; 4], [f32; 4], f32),
+        blend: impl Fn(&mut [u8; 4], [f32; 4], f32) + Sync,
     ) {
         let Some(unmapping) = transform.unmapping() else {
             return;
         };
+        const WORTH_ONE: usize = 12 * 1024;
         let (layer, origin, cut) = (&from.canvas, from.origin, from.cut);
         let (width, height) = (layer.width as f32, layer.height as f32);
         let stride = self.width as usize * 4;
-        for pixel_y in bounds.top..bounds.bottom {
-            let y = (pixel_y as f32 + 0.5) / self.scale + self.shift.1;
-            let unmasked = self.masks_whole_run(pixel_y as f32 + 0.5, bounds.left..bounds.right);
-            for pixel_x in bounds.left..bounds.right {
-                let x = (pixel_x as f32 + 0.5) / self.scale + self.shift.0;
+        let columns = bounds.left..bounds.right;
+        let mut pixels = std::mem::take(&mut self.pixels);
+        let onto = &*self;
+        let row = |pixel_y: u32, targets: &mut [u8]| {
+            let targets = targets.as_chunks_mut::<4>().0;
+            let y = (pixel_y as f32 + 0.5) / onto.scale + onto.shift.1;
+            let unmasked = onto.masks_whole_run(pixel_y as f32 + 0.5, columns.clone());
+            for pixel_x in columns.clone() {
+                let x = (pixel_x as f32 + 0.5) / onto.scale + onto.shift.0;
                 let Some((local_x, local_y)) = unmapping.point(x, y) else {
                     continue;
                 };
@@ -2865,15 +2871,20 @@ impl Canvas {
                 let mask = if unmasked.contains(&pixel_x) {
                     1.0
                 } else {
-                    self.mask_at(pixel_x, pixel_y)
+                    onto.mask_at(pixel_x, pixel_y)
                 };
-                let index = pixel_y as usize * stride + pixel_x as usize * 4;
-                let target: &mut [u8; 4] = (&mut self.pixels[index..index + 4])
-                    .try_into()
-                    .expect("pixel chunk is 4 bytes");
-                blend(target, sample, mask);
+                blend(&mut targets[pixel_x as usize], sample, mask);
             }
-        }
+        };
+        let across = (bounds.right - bounds.left) as usize;
+        let threads = sharers(across * (bounds.bottom - bounds.top) as usize, WORTH_ONE);
+        let rows = bounds.top as usize * stride..bounds.bottom as usize * stride;
+        share_rows(&mut pixels[rows], stride, threads, |first, part| {
+            for (nth, targets) in part.chunks_mut(stride).enumerate() {
+                row(bounds.top + (first + nth) as u32, targets);
+            }
+        });
+        self.pixels = pixels;
     }
 
     #[cold]
@@ -3737,6 +3748,17 @@ impl Canvas {
     }
 
     fn blend_pixel(&mut self, x: u32, y: u32, color: Color) {
+        let index = ((y * self.width + x) * 4) as usize;
+        let pixel: &mut [u8; 4] = (&mut self.pixels[index..index + 4])
+            .try_into()
+            .expect("four bytes per pixel");
+        let mut blended = *pixel;
+        self.blend_onto(&mut blended, (x, y), color);
+        self.pixels[index..index + 4].copy_from_slice(&blended);
+    }
+
+    // the same for a pixel of this surface that is held elsewhere for now
+    fn blend_onto(&self, pixel: &mut [u8; 4], (x, y): (u32, u32), color: Color) {
         let color = if self.masks.is_empty() {
             color
         } else {
@@ -3746,10 +3768,6 @@ impl Canvas {
             }
             color.scale_alpha(coverage)
         };
-        let index = ((y * self.width + x) * 4) as usize;
-        let pixel: &mut [u8; 4] = (&mut self.pixels[index..index + 4])
-            .try_into()
-            .expect("four bytes per pixel");
         blend_rgba(pixel, color);
     }
 
@@ -16182,17 +16200,20 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
                 .collect::<Option<Vec<_>>>()
         })
         .flatten();
-    let mut across = [TexelRow::default(), TexelRow::default()];
-    for pixel_y in top..bottom {
+    const WORTH_ONE: usize = 48 * 1024;
+    let stride = canvas.bytes_per_row();
+    let mut pixels = std::mem::take(&mut canvas.pixels);
+    let onto = &*canvas;
+    let row = |pixel_y: u32, targets: &mut [[u8; 4]], across: &mut [TexelRow; 2]| {
         let along = (step.1, ratio.1);
         let Some(row) = taps(pixel_y, origin.1, along, image.height, repeat.1) else {
-            continue;
+            return;
         };
         let mut whole = left..left;
         if let Some(columns) = &solid {
             let center = pixel_y as f32 + 0.5;
             let inside = shape.map_or(left..right, |shape| shape.whole_run(center, left..right));
-            whole = canvas.masks_whole_run(center, inside);
+            whole = onto.masks_whole_run(center, inside);
             if !whole.is_empty() {
                 if across[1].at == Some(row.near) {
                     across.swap(0, 1);
@@ -16200,11 +16221,9 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
                 across[0].blend(image, row.near, columns);
                 across[1].blend(image, row.far, columns);
                 if across.iter().all(|row| row.opaque) {
-                    let start = pixel_y as usize * canvas.bytes_per_row();
-                    let bytes = start + whole.start as usize * 4..start + whole.end as usize * 4;
                     let run = (whole.start - left) as usize..(whole.end - left) as usize;
                     blend_texel_rows(
-                        &mut canvas.pixels[bytes],
+                        targets[whole.start as usize..whole.end as usize].as_flattened_mut(),
                         [&across[0].texels[run.clone()], &across[1].texels[run]],
                         row.weight(),
                     );
@@ -16225,23 +16244,43 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
             } else {
                 blend_taps(image, column, row)
             };
-            put_image_pixel(canvas, (pixel_x, pixel_y), color, plain, opacity, shape);
+            let pixel = &mut targets[pixel_x as usize];
+            put_image_pixel(
+                onto,
+                pixel,
+                (pixel_x, pixel_y),
+                color,
+                (plain, opacity, shape),
+            );
         }
-    }
+    };
+    let size = right.saturating_sub(left) as usize * bottom.saturating_sub(top) as usize;
+    let rows = top as usize * stride..bottom.max(top) as usize * stride;
+    share_rows(
+        &mut pixels[rows],
+        stride,
+        sharers(size, WORTH_ONE),
+        |first, part| {
+            let mut across = [TexelRow::default(), TexelRow::default()];
+            for (nth, targets) in part.chunks_mut(stride).enumerate() {
+                let targets = targets.as_chunks_mut::<4>().0;
+                row(top + (first + nth) as u32, targets, &mut across);
+            }
+        },
+    );
+    canvas.pixels = pixels;
 }
 
 // with nothing to scale a pixel by, an opaque one is stored as it is
 fn put_image_pixel(
-    canvas: &mut Canvas,
+    canvas: &Canvas,
+    pixel: &mut [u8; 4],
     (pixel_x, pixel_y): (u32, u32),
     color: Color,
-    plain: bool,
-    opacity: f32,
-    shape: Option<&Shape>,
+    (plain, opacity, shape): (bool, f32, Option<&Shape>),
 ) {
     if plain && color.alpha == 255 {
-        let at = pixel_y as usize * canvas.bytes_per_row() + pixel_x as usize * 4;
-        canvas.pixels[at..at + 4].copy_from_slice(&[color.red, color.green, color.blue, 255]);
+        *pixel = [color.red, color.green, color.blue, 255];
         return;
     }
     let coverage = shape.map_or(1.0, |shape| {
@@ -16256,7 +16295,7 @@ fn put_image_pixel(
     } else {
         color.scale_alpha(factor)
     };
-    canvas.blend_pixel(pixel_x, pixel_y, color);
+    canvas.blend_onto(pixel, (pixel_x, pixel_y), color);
 }
 
 fn wrap_or_none(position: f32, size: u32, repeat: bool) -> Option<u32> {
@@ -20306,7 +20345,10 @@ mod tests {
                         let column = Tap::at((x as f32 + 0.5 - 3.25) * step.0 - 0.5, 37, false);
                         let color = blend_taps(&image, column, row);
                         let shape = (!plain).then_some(&shape);
-                        put_image_pixel(&mut expected, (x, y), color, plain, 1.0, shape);
+                        let at = ((y * expected.width + x) * 4) as usize;
+                        let mut pixel = *expected.pixels[at..].first_chunk().expect("a pixel");
+                        put_image_pixel(&expected, &mut pixel, (x, y), color, (plain, 1.0, shape));
+                        expected.pixels[at..at + 4].copy_from_slice(&pixel);
                     }
                 }
                 assert!(

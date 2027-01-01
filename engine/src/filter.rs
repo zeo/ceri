@@ -3,6 +3,7 @@
 // shadows land on the same pixels
 
 use crate::css::{Color, FilterList, Length, Style, parse_color, parse_length, split_words};
+use crate::threads::{share_rows, sharers};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Filter<L = f32> {
@@ -838,6 +839,28 @@ struct ThreeBox {
     half: u32,
 }
 
+// the pixels of a pass that are worth a thread of their own
+const WORTH_ONE: usize = 64 * 1024;
+
+// puts columns of a picture that is `width` wide, from the one numbered `first` on, into another
+// as its rows, which are `length` long
+fn turn(from: &[u8], (width, first): (usize, usize), to: &mut [u8], length: usize) {
+    // a few at a time, so that what is read stays near
+    const BLOCK: usize = 16;
+    let (from, to) = (from.as_chunks::<4>().0, to.as_chunks_mut::<4>().0);
+    let rows = to.len() / length;
+    for top in (0..rows).step_by(BLOCK) {
+        for left in (0..length).step_by(BLOCK) {
+            for row in top..(top + BLOCK).min(rows) {
+                let target = &mut to[row * length..(row + 1) * length];
+                for column in left..(left + BLOCK).min(length) {
+                    target[column] = from[column * width + first + row];
+                }
+            }
+        }
+    }
+}
+
 // how many lines a pass takes side by side, and their channels
 const LINES: usize = 8;
 const LANES: usize = LINES * 4;
@@ -870,11 +893,31 @@ impl ThreeBox {
     }
 
     fn rows(&self, pixels: &mut [u8], (width, height): (usize, usize)) {
-        self.lines(pixels, (width, 1), (height, width));
+        let threads = sharers(width * height, WORTH_ONE);
+        if threads < 2 {
+            return self.lines(pixels, (width, 1), (height, width));
+        }
+        share_rows(pixels, width * 4, threads, |_, part| {
+            self.lines(part, (width, 1), (part.len() / (width * 4), width));
+        });
     }
 
     fn columns(&self, pixels: &mut [u8], (width, height): (usize, usize)) {
-        self.lines(pixels, (height, width), (width, 1));
+        let threads = sharers(width * height, WORTH_ONE);
+        if threads < 2 {
+            return self.lines(pixels, (height, width), (width, 1));
+        }
+        // each thread turns columns into rows of its own, and then puts some rows back
+        let mut turned = vec![0; pixels.len()];
+        let upright = &*pixels;
+        share_rows(&mut turned, height * 4, threads, |first, part| {
+            let columns = part.len() / (height * 4);
+            turn(upright, (width, first), part, height);
+            self.lines(part, (height, 1), (columns, height));
+        });
+        share_rows(pixels, width * 4, threads, |first, part| {
+            turn(&turned, (height, first), part, width);
+        });
     }
 
     // blurs a number of lines, given the length of each and the step between its pixels, and
@@ -1007,6 +1050,23 @@ mod tests {
             }
         }
         forget_filtered();
+    }
+
+    #[test]
+    fn a_blur_is_the_same_however_many_threads_share_it() {
+        let size = (701_usize, 403_usize);
+        assert!(size.0 * size.1 > 2 * WORTH_ONE);
+        let pixels = (0..size.0 * size.1 * 4)
+            .map(|index| (index * 7919 % 251) as u8)
+            .collect::<Vec<_>>();
+        for sigma in [1.4, 9.0, 60.0] {
+            let pass = ThreeBox::new(sigma).expect("the blur should not be an identity");
+            let (mut shared, mut alone) = (pixels.clone(), pixels.clone());
+            pass.blur(&mut shared, size);
+            pass.lines(&mut alone, (size.0, 1), (size.1, size.0));
+            pass.lines(&mut alone, (size.1, size.0), (size.0, 1));
+            assert!(shared == alone, "{sigma}");
+        }
     }
 
     #[test]

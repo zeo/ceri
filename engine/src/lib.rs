@@ -406,6 +406,7 @@ mod stack;
 mod svg;
 mod text;
 mod text_tables;
+mod threads;
 mod transform;
 mod unicode;
 mod webp;
