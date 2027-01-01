@@ -171,10 +171,7 @@ impl ExtensionWorker {
         );
         let _heap = heap::enter(runtime.heap_id);
         let (sender, events) = channel();
-        runtime.worker_sender = Some(ParentLink {
-            sender,
-            waker: None,
-        });
+        runtime.worker_sender = Some(ParentLink::new(sender));
         runtime.extension_scripts = Some(scripts.clone());
         runtime.worker_script_type = Some(if module {
             WorkerScriptType::Module
@@ -308,6 +305,13 @@ pub(super) struct ParentLink {
 }
 
 impl ParentLink {
+    pub(super) fn new(sender: Sender<WorkerEvent>) -> Self {
+        Self {
+            sender,
+            waker: None,
+        }
+    }
+
     pub(super) fn send(&self, event: WorkerEvent) {
         // a parent that is gone hears nothing more
         if self.sender.send(event).is_ok()
@@ -452,7 +456,7 @@ pub(super) fn create(
 }
 
 // the event handlers a worker's global object has
-pub(super) fn is_worker_handler(name: &str) -> bool {
+pub(super) fn is_dedicated_handler(name: &str) -> bool {
     matches!(
         name,
         "onmessage"
@@ -647,6 +651,8 @@ struct WorkerStart {
     // those of the page for a script it held, and else what the answer brings
     policies: Policies,
     guard: Option<crate::csp::Guard>,
+    // the service worker of the page hears of the worker's requests too
+    client: Option<Arc<str>>,
     resources: ResourceBundle,
     provider: Option<WorkerResourceProvider>,
     files: filesystem::FileAccess,
@@ -755,6 +761,7 @@ impl WorkerStart {
         );
         runtime.worker_sender = Some(self.parent);
         runtime.worker_script_type = Some(self.script_type);
+        *runtime.service_worker.client.borrow_mut() = self.client;
         runtime.user_agent = self.user_agent;
         if let Some(zone) = self.time_zone {
             let zone: Box<dyn dates::TimeZone> = zone;
@@ -809,7 +816,7 @@ impl WorkerStart {
     }
 }
 
-fn worker_source(body: Vec<u8>, address: &str) -> Result<String, ScriptError> {
+pub(super) fn worker_source(body: Vec<u8>, address: &str) -> Result<String, ScriptError> {
     if body.len() > MAX_WORKER_SOURCE_BYTES {
         return Err(runtime_error(format!(
             "worker script {address} exceeds {WORKER_SOURCE_LIMIT}"
@@ -928,6 +935,7 @@ impl ScriptRuntime {
                     policy: self.worker_policy(),
                     guard: policies.guard(Directive::Worker, Initiator::default()),
                     policies: Rc::unwrap_or_clone(policies),
+                    client: self.service_worker.client.borrow().clone(),
                     resources: self
                         .resources
                         .clone()
@@ -1181,7 +1189,15 @@ impl ScriptRuntime {
         }
     }
 
-    fn enter_worker_globals(&mut self, name: String) {
+    // whether a worker's global has this as an event handler
+    pub(super) fn is_worker_handler(&self, name: &str) -> bool {
+        match &self.service_worker.scope {
+            Some(_) => is_dedicated_handler(name) || super::service_worker_scope::is_handler(name),
+            None => self.worker_sender.is_some() && is_dedicated_handler(name),
+        }
+    }
+
+    pub(super) fn enter_worker_globals(&mut self, name: String) {
         let interfaces = self.create_worker_scope();
         let fonts = self.font_set();
         let mut global = self.global.borrow_mut();
@@ -1245,7 +1261,7 @@ impl ScriptRuntime {
             event_target,
             Native::IllegalConstructor,
         );
-        let scope = if self.extension_scripts.is_some() {
+        let scope = if self.extension_scripts.is_some() || self.service_worker.scope.is_some() {
             "ServiceWorkerGlobalScope"
         } else {
             "DedicatedWorkerGlobalScope"
@@ -1277,7 +1293,7 @@ impl ScriptRuntime {
     }
 
     // how long the worker may sleep, none when only a command can bring it work
-    fn worker_wait(&self) -> Option<Duration> {
+    pub(super) fn worker_wait(&self) -> Option<Duration> {
         let polled = (!self.async_waits.is_empty()).then_some(ASYNC_WAIT_POLL);
         [
             self.next_task_delay(),

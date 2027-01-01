@@ -4,8 +4,8 @@
 
 use super::{
     AppUrl, BodySink, Browser, DocumentResponse, ExternalReport, ExternalRequest, FramePage,
-    HistoryCommit, LoadedResource, NavigationError, PageText, Resource, ResourceProvider,
-    ResourceRequest, ResourceResponse, SocketConnector,
+    HistoryCommit, LoadedResource, NavigationError, PacketSink, PageText, Resource,
+    ResourceProvider, ResourceRequest, ResourceResponse, ServiceWorkerLine, SocketConnector,
 };
 use crate::dom::NodeId;
 use crate::host::{EngineHost, InputEvent, InputResult, PointerButton};
@@ -162,6 +162,10 @@ impl SharedFramed {
 }
 
 impl ResourceProvider for SharedFramed {
+    fn asks_worker(&self) -> bool {
+        self.inner.asks_worker()
+    }
+
     fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
         self.provide_request(&ResourceRequest::get(url.clone()))
     }
@@ -214,6 +218,14 @@ impl ResourceProvider for SharedFramed {
 }
 
 impl ResourceProvider for Framed {
+    fn asks_worker(&self) -> bool {
+        self.inner.asks_worker()
+    }
+
+    fn service_worker_line(&self, client: &str, news: PacketSink) -> Option<ServiceWorkerLine> {
+        self.inner.service_worker_line(client, news)
+    }
+
     fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
         Some(Arc::new(SharedFramed {
             inner: self.inner.shared()?,
@@ -374,6 +386,7 @@ impl Browser {
             return Ok(false);
         };
         let mut page = FramePage {
+            client: response.client.clone(),
             frame_context: response.frame_context,
             origin_policy: response.origin_policy.clone(),
             user_agent: response.user_agent.clone(),
@@ -506,6 +519,7 @@ impl Browser {
         let url = page.url.clone();
         let html = page.text.html.clone();
         let answer = DocumentResponse {
+            client: page.client,
             frame_context: page.frame_context,
             origin_policy: page.origin_policy,
             user_agent: page.user_agent,

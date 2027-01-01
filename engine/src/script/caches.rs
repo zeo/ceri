@@ -2,11 +2,13 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, new_object};
 use super::operations::is_primitive;
 use super::realm::{Builder, Native};
 use super::*;
+use crate::disk::FileOpening;
 use std::sync::{Mutex, MutexGuard, PoisonError, Weak as ArcWeak};
 use std::time::Duration;
 
 const MAGIC: &[u8] = b"CERICACHE1";
 const INDEX: &str = "index.bin";
+const LOCK: &str = "lock";
 const MAX_CACHES: usize = 100_000;
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_TEXT: usize = MAX_STORAGE_VALUE_BYTES;
@@ -169,6 +171,15 @@ struct State {
     // files to remove once the index no longer names them and no cache still held reads them
     trash: Vec<(String, ArcWeak<Body>)>,
     dirty: bool,
+    // the index as this process last read or wrote it, which another one may have changed since
+    stamp: Option<Stamp>,
+}
+
+type Stamp = (std::time::SystemTime, u64);
+
+fn stamp_of(index: &Path) -> Option<Stamp> {
+    let metadata = disk::metadata(index).ok()?;
+    Some((metadata.modified()?, metadata.len()))
 }
 
 impl State {
@@ -213,20 +224,26 @@ impl CacheStore {
         if let Some(store) = open.get(&directory).and_then(ArcWeak::upgrade) {
             return Ok(store);
         }
-        let state = match disk::read(&directory.join(INDEX)) {
+        let store = Arc::new(Self::read_from(directory.clone())?);
+        open.retain(|_, store| store.strong_count() > 0);
+        open.insert(directory, Arc::downgrade(&store));
+        Ok(store)
+    }
+
+    fn read_from(directory: PathBuf) -> io::Result<Self> {
+        let stamp = stamp_of(&directory.join(INDEX));
+        let mut state = match disk::read(&directory.join(INDEX)) {
             // what cannot be read is as good as cleared
             Ok(bytes) => decode_index(&bytes).unwrap_or_default(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => State::default(),
             Err(error) => return Err(error),
         };
+        state.stamp = stamp;
         sweep(&directory, &state);
-        let store = Arc::new(Self {
-            directory: Some(directory.clone()),
+        Ok(Self {
+            directory: Some(directory),
             state: Mutex::new(state),
-        });
-        open.retain(|_, store| store.strong_count() > 0);
-        open.insert(directory, Arc::downgrade(&store));
-        Ok(store)
+        })
     }
 
     // takes over what another store holds, keeping entries this one already has
@@ -251,8 +268,67 @@ impl CacheStore {
         Ok(())
     }
 
+    // the pages and the service worker of an origin run in processes of their own, so what the
+    // index says is looked at again once another one has written it
+    fn fresh(&self) -> MutexGuard<'_, State> {
+        let mut state = locked(&self.state);
+        self.refresh(&mut state);
+        state
+    }
+
+    fn refresh(&self, state: &mut State) {
+        let Some(directory) = self.directory.as_ref().filter(|_| !state.dirty) else {
+            return;
+        };
+        let index = directory.join(INDEX);
+        let stamp = stamp_of(&index);
+        if stamp == state.stamp {
+            return;
+        }
+        let read = disk::read(&index)
+            .ok()
+            .and_then(|bytes| decode_index(&bytes).ok())
+            .unwrap_or_default();
+        let known = std::mem::take(&mut state.caches);
+        for (name, cache) in read.caches {
+            let held = known.iter().find(|(known, _)| *known == name);
+            let cache = match held {
+                // script may hold it, and goes on with what it is now
+                Some((_, held)) => {
+                    *locked(held) = std::mem::take(&mut *locked(&cache));
+                    held.clone()
+                }
+                None => cache,
+            };
+            state.caches.push((name, cache));
+        }
+        state.stamp = stamp;
+    }
+
+    // changes what the index says while no other process does, and writes it at once
+    fn change<T>(&self, apply: impl FnOnce(&mut State) -> T) -> T {
+        let mut state = locked(&self.state);
+        let _held = self.directory.as_deref().and_then(hold);
+        self.refresh(&mut state);
+        let outcome = apply(&mut state);
+        // what cannot be written now stays for persist, which can say so
+        let _ = self.write_changes(&mut state);
+        outcome
+    }
+
+    fn write_changes(&self, state: &mut State) -> io::Result<()> {
+        if state.dirty
+            && let Some(directory) = &self.directory
+        {
+            self.write_index(directory, state)?;
+            state.dirty = false;
+            state.stamp = stamp_of(&directory.join(INDEX));
+        }
+        Ok(())
+    }
+
     pub(super) fn used(&self) -> u64 {
-        locked(&self.state).used()
+        self.fresh().used()
     }
 
     pub(super) fn quota(&self) -> u64 {
@@ -263,27 +339,32 @@ impl CacheStore {
     }
 
     fn open(&self, name: &str) -> CacheRef {
-        let mut state = locked(&self.state);
-        if let Some(cache) = state.find(name) {
+        if let Some(cache) = self.fresh().find(name) {
             return cache.clone();
         }
-        let cache = CacheRef::default();
-        state.caches.push((name.to_string(), cache.clone()));
-        state.dirty = true;
-        cache
+        self.change(|state| {
+            if let Some(cache) = state.find(name) {
+                return cache.clone();
+            }
+            let cache = CacheRef::default();
+            state.caches.push((name.to_string(), cache.clone()));
+            state.dirty = true;
+            cache
+        })
     }
 
     fn delete(&self, name: &str) -> bool {
-        let mut state = locked(&self.state);
-        let Some(index) = state.caches.iter().position(|(known, _)| known == name) else {
-            return false;
-        };
-        let (_, cache) = state.caches.remove(index);
-        state.dirty = true;
-        for entry in &*locked(&cache) {
-            state.discard(entry);
-        }
-        true
+        self.change(|state| {
+            let Some(index) = state.caches.iter().position(|(known, _)| known == name) else {
+                return false;
+            };
+            let (_, cache) = state.caches.remove(index);
+            state.dirty = true;
+            for entry in &*locked(&cache) {
+                state.discard(entry);
+            }
+            true
+        })
     }
 
     fn body(&self, bytes: Vec<u8>) -> io::Result<Arc<Body>> {
@@ -317,36 +398,38 @@ impl CacheStore {
 
     // an address has one entry, and storing it again moves it to the end
     fn put(&self, cache: &CacheRef, entries: Vec<Entry>) {
-        let mut state = locked(&self.state);
-        let listed = state
-            .caches
-            .iter()
-            .any(|(_, known)| Arc::ptr_eq(known, cache));
-        let mut stored = locked(cache);
-        for entry in entries {
-            if let Some(index) = stored.iter().position(|known| known.url == entry.url) {
-                state.discard(&stored.remove(index));
+        self.change(|state| {
+            let listed = state
+                .caches
+                .iter()
+                .any(|(_, known)| Arc::ptr_eq(known, cache));
+            let mut stored = locked(cache);
+            for entry in entries {
+                if let Some(index) = stored.iter().position(|known| known.url == entry.url) {
+                    state.discard(&stored.remove(index));
+                }
+                if !listed {
+                    state.discard(&entry);
+                }
+                stored.push(entry);
             }
-            if !listed {
-                state.discard(&entry);
-            }
-            stored.push(entry);
-        }
-        state.dirty = true;
+            state.dirty = true;
+        });
     }
 
     fn remove(&self, cache: &CacheRef, query: &Query) -> bool {
-        let mut state = locked(&self.state);
-        let mut stored = locked(cache);
-        let before = stored.len();
-        stored.retain(|entry| {
-            let matched = query.matches(entry);
-            if matched {
-                state.discard(entry);
-            }
-            !matched
-        });
-        stored.len() < before
+        self.change(|state| {
+            let mut stored = locked(cache);
+            let before = stored.len();
+            stored.retain(|entry| {
+                let matched = query.matches(entry);
+                if matched {
+                    state.discard(entry);
+                }
+                !matched
+            });
+            stored.len() < before
+        })
     }
 
     // writes the index when it changed, and only then drops the files it no longer names
@@ -355,10 +438,8 @@ impl CacheStore {
         let Some(directory) = &self.directory else {
             return Ok(());
         };
-        if state.dirty {
-            self.write_index(directory, &state)?;
-            state.dirty = false;
-        }
+        let _held = state.dirty.then(|| hold(directory)).flatten();
+        self.write_changes(&mut state)?;
         state.trash.retain(|(name, body)| {
             body.strong_count() > 0
                 || disk::remove(&directory.join(name), Removal::File)
@@ -388,6 +469,19 @@ impl CacheStore {
     }
 }
 
+// keeps other processes from changing the index until the file is dropped
+fn hold(directory: &Path) -> Option<fs::File> {
+    disk::create_dir_all(directory).ok()?;
+    let opening = FileOpening {
+        write: true,
+        create: true,
+        ..FileOpening::default()
+    };
+    let file = disk::open(&directory.join(LOCK), opening).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 fn decode_index(bytes: &[u8]) -> io::Result<State> {
     let mut reader = StorageReader::new(bytes);
     if reader.take(MAGIC.len())? != MAGIC {
@@ -405,7 +499,7 @@ fn decode_index(bytes: &[u8]) -> io::Result<State> {
 }
 
 fn sweep(directory: &Path, state: &State) {
-    let mut named = std::collections::HashSet::from([INDEX.to_string()]);
+    let mut named = std::collections::HashSet::from([INDEX.to_string(), LOCK.to_string()]);
     for (_, cache) in &state.caches {
         for entry in &*locked(cache) {
             if let Body::File { name, .. } = &*entry.body {
@@ -601,6 +695,17 @@ fn answer_of(response: &ResponseHandle) -> Result<Answer, &'static str> {
     if ScriptRuntime::unusable_response(response) {
         return Err("Response body is already used");
     }
+    if let Some(hidden) = &response.hidden {
+        return Ok(Answer {
+            url: hidden.url.clone(),
+            status: hidden.status,
+            status_text: String::new(),
+            mime_type: hidden.mime_type.clone(),
+            headers: hidden.headers.clone(),
+            redirected: false,
+            response_type: response.response_type.clone(),
+        });
+    }
     Ok(Answer {
         url: response.url.clone(),
         status: response.status,
@@ -698,7 +803,8 @@ impl ScriptRuntime {
         failed: &str,
     ) -> Result<Value, ScriptError> {
         if name == "keys" {
-            let names = locked(&store.state)
+            let names = store
+                .fresh()
                 .caches
                 .iter()
                 .map(|(name, _)| Value::String(name.as_str().into()))
@@ -707,7 +813,8 @@ impl ScriptRuntime {
         }
         if name == "match" {
             let query = self.cache_query(name, arguments, failed)?;
-            let caches: Vec<CacheRef> = locked(&store.state)
+            let caches: Vec<CacheRef> = store
+                .fresh()
                 .caches
                 .iter()
                 .filter(|(name, _)| query.ignore.cache.as_ref().is_none_or(|only| only == name))
@@ -727,7 +834,7 @@ impl ScriptRuntime {
                 let cache = store.open(&cache);
                 self.cache_object("Cache", Item::Cache(store.clone(), cache))
             }
-            "has" => Value::Bool(locked(&store.state).find(&cache).is_some()),
+            "has" => Value::Bool(store.fresh().find(&cache).is_some()),
             _ => Value::Bool(store.delete(&cache)),
         })
     }
@@ -761,6 +868,7 @@ impl ScriptRuntime {
             _ => {}
         }
         let query = self.cache_query(name, arguments, failed)?;
+        drop(store.fresh());
         Ok(match name {
             "match" => first_hit(&store, &cache, &query).unwrap_or(Value::Undefined),
             "matchAll" => Self::new_array(
@@ -1018,6 +1126,11 @@ impl ScriptRuntime {
                 return Ok(());
             }
         }
+        if let Some(hidden) = &response.hidden {
+            batch.wanted.borrow_mut()[index].body = hidden.body.clone();
+            self.finish_part(batch);
+            return Ok(());
+        }
         let Some(stream) = Self::script_body(&response.stream) else {
             batch.wanted.borrow_mut()[index].body = self.consume_response_body(response)?;
             self.finish_part(batch);
@@ -1107,6 +1220,18 @@ fn first_hit(store: &CacheStore, cache: &CacheRef, query: &Query) -> Option<Valu
 // nothing when the body's file went missing or was cut short
 fn response_of(store: &CacheStore, entry: &Entry) -> Option<Value> {
     let answer = entry.answer.clone();
+    if matches!(&*answer.response_type, "opaque" | "opaqueredirect") {
+        return Some(cors::Filtered::opaque(
+            answer.response_type,
+            HiddenResponse {
+                url: answer.url,
+                status: answer.status,
+                mime_type: answer.mime_type,
+                headers: answer.headers,
+                body: store.read(entry)?,
+            },
+        ));
+    }
     Some(Value::Response(Rc::new(response_data(
         answer.url,
         answer.status,
@@ -1343,6 +1468,82 @@ mod tests {
             ),
             ["from the first"]
         );
+    }
+
+    // two processes have a store each over the same files
+    #[test]
+    fn stores_of_two_processes_see_what_the_other_one_keeps() {
+        let folder = Folder::new("processes");
+        let open = || Arc::new(CacheStore::read_from(folder.0.join("caches")).unwrap());
+        let page = |store: &Arc<CacheStore>| {
+            let mut runtime = page(None, ResourceBundle::default());
+            runtime.expose_caches(store.clone());
+            runtime
+        };
+        let (one, two) = (open(), open());
+        let (mut first, mut second) = (page(&one), page(&two));
+        run_in(
+            &mut first,
+            r#"globalThis.held = await caches.open("a"); await held.put("/x", new Response("one"));"#,
+        );
+        assert_eq!(
+            run_in(
+                &mut second,
+                r#"
+                console.log(await text(caches.match("/x")));
+                await (await caches.open("a")).put("/y", new Response("two"));
+                await (await caches.open("a")).delete("/x");
+                "#
+            ),
+            ["one"]
+        );
+        assert_eq!(
+            run_in(
+                &mut first,
+                r#"console.log(paths(await held.keys()), await text(held.match("/y")), await text(held.match("/x")));"#
+            ),
+            ["/y two none"]
+        );
+        run_in(&mut second, r#"await caches.delete("a");"#);
+        assert_eq!(
+            run_in(&mut first, r#"console.log((await caches.keys()).length);"#),
+            ["/y two none", "0"]
+        );
+    }
+
+    #[test]
+    fn a_response_no_page_may_read_is_kept_whole_behind_its_mask() {
+        let mut runtime = page(None, ResourceBundle::default());
+        let hidden = HiddenResponse {
+            url: "https://cdn.test/a.png".to_string(),
+            status: 200,
+            mime_type: "image/png".to_string(),
+            headers: BTreeMap::from([("x-secret".to_string(), "1".to_string())]),
+            body: b"pixels".to_vec(),
+        };
+        let opaque = cors::Filtered::opaque("opaque".to_string(), hidden);
+        runtime
+            .global
+            .borrow_mut()
+            .values
+            .insert("opaque".to_string(), opaque);
+        assert_eq!(
+            run_in(
+                &mut runtime,
+                r#"
+                const cache = await caches.open("a");
+                await cache.put("/pic", opaque.clone());
+                globalThis.back = await cache.match("/pic");
+                console.log(back.type, back.status, back.url === "", [...back.headers].length, (await back.text()).length);
+                "#
+            ),
+            ["opaque 0 true 0 0"]
+        );
+        let back = runtime.lookup_global("back");
+        let Some(Value::Response(back)) = back.map(|back| back.resolve()) else {
+            panic!("no response came back");
+        };
+        assert_eq!(back.hidden.as_ref().unwrap().body, b"pixels");
     }
 
     #[test]

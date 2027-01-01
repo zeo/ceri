@@ -3273,7 +3273,7 @@ unsafe fn helper_set_global_leaf(
             || !lexical
                 && (key == "location"
                     || if rt.worker_sender.is_some() {
-                        super::workers::is_worker_handler(key)
+                        rt.is_worker_handler(key)
                     } else {
                         super::interfaces::is_window_handler(key)
                             || super::realm::is_read_only_window_member(key)

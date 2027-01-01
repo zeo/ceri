@@ -2156,6 +2156,12 @@ impl ScriptRuntime {
                     return Ok(moved);
                 }
                 let database = storage.borrow().databases.open.get(&name).cloned();
+                let unused = (database.as_ref())
+                    .is_none_or(|database| live_connections(database).is_empty());
+                let database = match unused {
+                    true => storage.borrow_mut().reread_database(&name),
+                    false => database,
+                };
                 if deletes && database.is_none() {
                     self.idb_finish_open(index, Ok(Value::Undefined));
                     self.idb_version_event("success", request.target, 0, None)?;
@@ -2323,6 +2329,15 @@ impl ScriptRuntime {
             .push(Rc::downgrade(&connection));
         self.indexed_db.connections.push(Rc::downgrade(&connection));
         connection
+    }
+}
+
+impl StorageData {
+    fn reread_database(&mut self, name: &str) -> Option<DatabaseRef> {
+        if let Some(directory) = self.persistence_path.as_deref().and_then(Path::parent) {
+            self.databases.refresh(directory, name);
+        }
+        self.databases.open.get(name).cloned()
     }
 }
 

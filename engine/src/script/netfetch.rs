@@ -181,15 +181,15 @@ impl BodySink for Hop<'_> {
             self.relay.logged.replace(Some(reply));
         }
         let mut route = self.route.clone();
-        route.answered(head.headers());
+        route.answered(&head);
         self.relay.handed_over.set(true);
         self.relay.parts.leave_line();
         self.relay.parts.send(Part::Head(Box::new(Answered {
-            resolved: Ok(Some(ResolvedRuntimeResponse {
-                url: url.clone(),
-                response: head,
-                redirected: self.redirected,
-            })),
+            resolved: Ok(Some(ResolvedRuntimeResponse::new(
+                self.request,
+                head,
+                self.redirected,
+            ))),
             web: self.web.cloned(),
             route,
             started: self.relay.started,

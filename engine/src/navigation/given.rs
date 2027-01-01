@@ -2,8 +2,9 @@
 // with the page. the host knows the page by that and not by what the engine says of it
 
 use super::{
-    AppUrl, BodySink, ExternalReport, ExternalRequest, NavigationError, PageCookie, Resource,
-    ResourceProvider, ResourceRequest, ResourceResponse, SocketConnector,
+    AppUrl, BodySink, ExternalReport, ExternalRequest, NavigationError, PacketSink, PageCookie,
+    Resource, ResourceProvider, ResourceRequest, ResourceResponse, ServiceWorkerLine,
+    SocketConnector,
 };
 use std::rc::Rc;
 use std::sync::Arc;
@@ -40,6 +41,10 @@ impl<P> Given<P> {
 }
 
 impl ResourceProvider for Given<Arc<dyn ResourceProvider + Send + Sync>> {
+    fn asks_worker(&self) -> bool {
+        self.inner.asks_worker()
+    }
+
     fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
         self.provide_request(&ResourceRequest::get(url.clone()))
     }
@@ -83,6 +88,14 @@ impl ResourceProvider for Given<Arc<dyn ResourceProvider + Send + Sync>> {
 }
 
 impl ResourceProvider for Given<Rc<dyn ResourceProvider>> {
+    fn asks_worker(&self) -> bool {
+        self.inner.asks_worker()
+    }
+
+    fn service_worker_line(&self, client: &str, news: PacketSink) -> Option<ServiceWorkerLine> {
+        self.inner.service_worker_line(client, news)
+    }
+
     fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
         self.provide_request(&ResourceRequest::get(url.clone()))
     }

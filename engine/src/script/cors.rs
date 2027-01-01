@@ -2,7 +2,7 @@
 // XMLHttpRequest, as the fetch standard has it
 
 use super::*;
-use crate::navigation::Referral;
+use crate::navigation::{FetchTerms, Referral};
 use std::time::{Duration, Instant};
 
 const PREFLIGHT_SECONDS: u64 = 5;
@@ -34,6 +34,9 @@ pub(super) struct RequestPolicy {
     pub(super) keepalive: bool,
     pub(super) cache: ResourceCacheMode,
     pub(super) redirect: FetchRedirectMode,
+    // what a service worker's fetch event tells of the request it shows
+    pub(super) destination: &'static str,
+    pub(super) reload: bool,
 }
 
 impl Default for RequestPolicy {
@@ -48,6 +51,8 @@ impl Default for RequestPolicy {
             keepalive: false,
             cache: ResourceCacheMode::Default,
             redirect: FetchRedirectMode::Follow,
+            destination: "",
+            reload: false,
         }
     }
 }
@@ -118,6 +123,11 @@ impl RequestPolicy {
         )? {
             self.credentials = credentials;
         }
+        // only a navigation the browser made navigates, and a copy that was changed is none
+        if self.mode == "navigate" {
+            self.mode = "same-origin";
+        }
+        self.reload = false;
         // an init object replaces what a copied request said about its referrer
         self.referrer = "about:client".to_string();
         self.referrer_policy = "";
@@ -191,6 +201,20 @@ impl RequestPolicy {
             self.keepalive = keepalive.truthy();
         }
         Ok(self)
+    }
+
+    pub(super) fn terms(&self) -> FetchTerms {
+        FetchTerms {
+            mode: self.mode,
+            credentials: self.credentials,
+            redirect: match self.redirect {
+                FetchRedirectMode::Follow => "follow",
+                FetchRedirectMode::Error => "error",
+                FetchRedirectMode::Manual => "manual",
+            },
+            integrity: self.integrity.clone(),
+            keepalive: self.keepalive,
+        }
     }
 
     // the rules that hold between the members once all are known; a no-cors request keeps
@@ -590,10 +614,16 @@ impl Route {
             (self.page.as_deref()).is_some_and(|page| page != url.origin() || url.is_local());
     }
 
-    pub(crate) fn answered(&mut self, headers: &BTreeMap<String, String>) {
+    pub(crate) fn answered(&mut self, response: &ResourceResponse) {
+        // the worker of the page is of its origin, whatever the address
+        if let Some(answer) = response.worker_answer() {
+            self.crossed = answer.kind == "opaque";
+            self.untimed = self.crossed;
+            return;
+        }
         self.untimed |= self.crossed
             && !super::perf_entries::timing_allowed(
-                header(headers, "timing-allow-origin"),
+                header(response.headers(), "timing-allow-origin"),
                 self.page.as_deref(),
             );
     }
@@ -683,6 +713,13 @@ impl WebFetch {
         if self.crossed && self.mode == "cors" {
             self.preflight(&request, &headers, provider)?;
         }
+        let terms = request.terms().cloned().unwrap_or(FetchTerms {
+            mode: self.mode,
+            credentials: self.credentials,
+            redirect: "follow",
+            integrity: String::new(),
+            keepalive: false,
+        });
         if (self.crossed && self.mode == "cors") || !matches!(request.method(), "GET" | "HEAD") {
             headers.insert("origin".to_string(), self.origin.clone());
         }
@@ -707,7 +744,12 @@ impl WebFetch {
                     )
                     .along_the_way_of(&request)
                     .referred_by(request.referral().clone())
-                    .guarded(request.guards.iter().cloned());
+                    .guarded(request.guards.iter().cloned())
+                    .with_terms(terms);
+                let sent = match request.is_past_worker() {
+                    true => sent.past_worker(),
+                    false => sent,
+                };
                 if self.crossed && self.page.starts_with("chrome-extension://") {
                     sent.framed_by(vec![self.page.clone()])
                 } else {
@@ -715,6 +757,13 @@ impl WebFetch {
                 }
             })
             .map_err(|error| runtime_error(error.to_string()))
+    }
+
+    // whether prepare would ask the server for leave first
+    pub(super) fn asks_leave(&self, request: &ResourceRequest) -> bool {
+        self.mode == "cors"
+            && request.url().origin() != self.page
+            && !(is_simple_method(request.method()) && unsafe_headers(request.headers()).is_empty())
     }
 
     fn preflight(
@@ -767,7 +816,8 @@ impl WebFetch {
             .with_credentials(false)
             .for_mode(RequestMode::Cors, true)
             .along_the_way_of(request)
-            .referred_by(request.referral().clone());
+            .referred_by(request.referral().clone())
+            .past_worker();
         let sent = crate::netlog::send();
         let answer = provider
             .map(|provider| provider.provide_response(&asked))
@@ -845,7 +895,8 @@ impl WebFetch {
         url: &AppUrl,
         response: Option<&ResourceResponse>,
     ) -> Result<(), ScriptError> {
-        if !self.crossed {
+        // the worker of the page answers for what it hands over
+        if !self.crossed || response.is_some_and(|it| it.worker_answer().is_some()) {
             return Ok(());
         }
         let Some(response) = response else {
@@ -860,17 +911,23 @@ impl WebFetch {
     }
 
     // what the page is told of how an answer came to it
-    pub(super) fn tainting(&self) -> &'static str {
-        match self.mode {
+    pub(super) fn tainting<'a>(&self, response: &'a ResourceResponse) -> &'a str {
+        match (response.worker_answer(), self.mode) {
+            (Some(answer), _) => &answer.kind,
             _ if !self.crossed => "basic",
-            "no-cors" => "opaque",
+            (None, "no-cors") => "opaque",
             _ => "cors",
         }
     }
 
+    fn sends_on(&self, response: &ResourceResponse, manual: bool) -> bool {
+        self.tainting(response) == "opaqueredirect"
+            || manual && crate::navigation::is_http_redirect(response.status())
+    }
+
     // whether the page learns nothing of an answer but that it came
-    pub(super) fn hides(&self, status: u16, manual: bool) -> bool {
-        self.tainting() == "opaque" || manual && crate::navigation::is_http_redirect(status)
+    pub(super) fn hides(&self, response: &ResourceResponse, manual: bool) -> bool {
+        self.tainting(response) == "opaque" || self.sends_on(response, manual)
     }
 
     pub(super) fn accepts_extension_redirect(&self) -> bool {
@@ -885,20 +942,38 @@ impl WebFetch {
 
     pub(super) fn filter(&self, resolved: ResolvedRuntimeResponse, manual: bool) -> Filtered {
         let response = resolved.response;
-        let redirect = manual && crate::navigation::is_http_redirect(response.status());
-        if self.hides(response.status(), manual) {
+        let redirect = self.sends_on(&response, manual);
+        if self.hides(&response, manual) {
+            let url = resolved.url.to_string();
             return Filtered {
-                url: if redirect {
-                    resolved.url.to_string()
-                } else {
-                    String::new()
-                },
+                url: if redirect { url.clone() } else { String::new() },
+                hidden: Some(HiddenResponse {
+                    url,
+                    status: response.status(),
+                    mime_type: response.mime_type().to_string(),
+                    headers: response.headers().clone(),
+                    body: response.into_body(),
+                }),
                 status: 0,
                 mime: String::new(),
                 headers: BTreeMap::new(),
                 body: Vec::new(),
                 redirected: false,
+                status_text: String::new(),
                 kind: if redirect { "opaqueredirect" } else { "opaque" }.into(),
+            };
+        }
+        if let Some(answer) = response.worker_answer().cloned() {
+            return Filtered {
+                url: resolved.url.to_string(),
+                hidden: None,
+                status: response.status(),
+                mime: response.mime_type().to_string(),
+                headers: response.headers().clone(),
+                body: response.into_body(),
+                redirected: answer.redirected,
+                status_text: answer.status_text,
+                kind: answer.kind,
             };
         }
         let exposed = header(response.headers(), "access-control-expose-headers");
@@ -924,12 +999,14 @@ impl WebFetch {
         });
         Filtered {
             url: resolved.url.to_string(),
+            hidden: None,
             status: response.status(),
             mime: response.mime_type().to_string(),
             headers,
-            body: response.into_body(),
             redirected: resolved.redirected,
-            kind: self.tainting().into(),
+            status_text: String::new(),
+            kind: self.tainting(&response).into(),
+            body: response.into_body(),
         }
     }
 }
@@ -937,21 +1014,47 @@ impl WebFetch {
 // only the fields readable by script may cross a process boundary
 pub(super) struct Filtered {
     pub(super) url: String,
+    // what the page may hand on but not look into
+    pub(super) hidden: Option<HiddenResponse>,
     pub(super) status: u16,
     pub(super) mime: String,
     pub(super) headers: BTreeMap<String, String>,
     pub(super) body: Vec<u8>,
     pub(super) redirected: bool,
+    pub(super) status_text: String,
     pub(super) kind: String,
 }
 
 impl Filtered {
+    // what script gets of a response it may not look into
+    pub(super) fn opaque(kind: String, hidden: HiddenResponse) -> Value {
+        let filtered = Self {
+            url: match kind.as_str() {
+                "opaqueredirect" => hidden.url.clone(),
+                _ => String::new(),
+            },
+            hidden: Some(hidden),
+            status: 0,
+            mime: String::new(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            redirected: false,
+            status_text: String::new(),
+            kind,
+        };
+        filtered.value(false)
+    }
+
     pub(super) fn value(self, head: bool) -> Value {
         let package = self.url.starts_with("chrome-extension://");
-        Value::Response(Rc::new(response_data(
+        let mut response = response_data(
             self.url,
             self.status,
-            if package { "OK".into() } else { String::new() },
+            if package {
+                "OK".into()
+            } else {
+                self.status_text
+            },
             self.mime,
             headers_handle(self.headers, false),
             (!head || package).then_some(self.body),
@@ -959,7 +1062,9 @@ impl Filtered {
                 redirected: self.redirected,
                 response_type: self.kind,
             },
-        )))
+        );
+        response.hidden = self.hidden.map(Rc::new);
+        Value::Response(Rc::new(response))
     }
 }
 

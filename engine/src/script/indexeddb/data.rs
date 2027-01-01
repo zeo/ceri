@@ -1100,6 +1100,33 @@ impl Databases {
         Ok(())
     }
 
+    // another process of the origin, as its service worker has, may have written a database that
+    // nobody has open here
+    pub(super) fn refresh(&mut self, directory: &Path, name: &str) {
+        let path = directory.join(file_name(name));
+        let known = self.open.get(name).map(|database| {
+            let data = database.borrow();
+            (
+                data.dirty,
+                data.saved.as_ref().map(|saved| saved.size as u64),
+            )
+        });
+        let size = disk::metadata(&path).ok().map(|metadata| metadata.len());
+        match (known, size) {
+            (Some((false, saved)), Some(size)) if saved == Some(size) => {}
+            (None | Some((false, _)), Some(size)) if size <= MAX_FILE_BYTES as u64 => {
+                let read = disk::read(&path).ok();
+                if let Some(Ok(database)) = read.map(|bytes| decode_database(&bytes)) {
+                    self.open.insert(name.to_string(), database);
+                }
+            }
+            (Some((false, Some(_))), None) => {
+                self.open.remove(name);
+            }
+            _ => {}
+        }
+    }
+
     pub(in crate::script) fn persist(&self, directory: &Path) -> io::Result<()> {
         let mut deleted = self.deleted.borrow_mut();
         while let Some(name) = deleted.last() {

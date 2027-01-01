@@ -595,6 +595,7 @@ impl ScriptRuntime {
     pub(crate) fn show_address(&self) {
         self.link.policy.replace(self.policy.clone());
         self.link.show(&self.location.borrow());
+        self.tell_address();
     }
 
     // keeps the scripts of a page in a frame off the clipboard the page around it did not share

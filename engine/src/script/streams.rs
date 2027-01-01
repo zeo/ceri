@@ -1040,15 +1040,8 @@ impl ScriptRuntime {
                 self.rejected_promise("body stream already read"),
             ));
         }
-        let reader = match self.acquire_reader(stream)? {
-            Value::Object(object) => match &object.borrow().class {
-                ObjectClass::Stream(StreamHandle::Reader(reader)) => reader.clone(),
-                _ => unreachable!("acquire_reader makes a reader"),
-            },
-            _ => unreachable!("acquire_reader makes a reader"),
-        };
         let collect = Rc::new(Collect {
-            reader,
+            reader: self.take_reader(stream)?,
             bytes: RefCell::new(Vec::new()),
             kind,
             mime_type,
@@ -1056,6 +1049,19 @@ impl ScriptRuntime {
         });
         self.collect_next(&collect)?;
         Ok(Value::Promise(collect.result.clone()))
+    }
+
+    pub(super) fn take_reader(
+        &mut self,
+        stream: &Rc<RefCell<Readable>>,
+    ) -> Result<Rc<RefCell<Reader>>, ScriptError> {
+        match self.acquire_reader(stream)? {
+            Value::Object(object) => match &object.borrow().class {
+                ObjectClass::Stream(StreamHandle::Reader(reader)) => Ok(reader.clone()),
+                _ => unreachable!("acquire_reader makes a reader"),
+            },
+            _ => unreachable!("acquire_reader makes a reader"),
+        }
     }
 
     fn collect_next(&mut self, collect: &Rc<Collect>) -> Result<(), ScriptError> {
@@ -1579,7 +1585,7 @@ impl ScriptRuntime {
         }
     }
 
-    fn cancel_readable(
+    pub(super) fn cancel_readable(
         &mut self,
         stream: &Rc<RefCell<Readable>>,
         reason: Value,
@@ -1662,7 +1668,10 @@ impl ScriptRuntime {
         }
     }
 
-    fn read_from(&mut self, reader: &Rc<RefCell<Reader>>) -> Result<PromiseHandle, ScriptError> {
+    pub(super) fn read_from(
+        &mut self,
+        reader: &Rc<RefCell<Reader>>,
+    ) -> Result<PromiseHandle, ScriptError> {
         let Some(stream) = reader.borrow().stream.clone() else {
             return Ok(self.rejected_promise("This readable stream reader has been released and cannot be used to read from its previous owner stream"));
         };
@@ -1698,7 +1707,7 @@ impl ScriptRuntime {
         Ok(request)
     }
 
-    fn release_reader(&mut self, reader: &Rc<RefCell<Reader>>) {
+    pub(super) fn release_reader(&mut self, reader: &Rc<RefCell<Reader>>) {
         let Some(stream) = reader.borrow_mut().stream.take() else {
             return;
         };

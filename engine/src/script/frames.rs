@@ -791,6 +791,7 @@ impl ScriptRuntime {
                 return None;
             }
             let page = FramePage {
+                client: None,
                 frame_context: 0,
                 origin_policy: Default::default(),
                 user_agent: None,

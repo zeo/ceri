@@ -912,6 +912,19 @@ pub(super) struct EventRecord {
 }
 
 impl EventRecord {
+    pub(super) fn set_course(&self, bubbles: bool, cancelable: bool) {
+        let mut meta = self.meta.borrow_mut();
+        meta.bubbles = bubbles;
+        meta.cancelable = cancelable;
+    }
+
+    // no listener after this one hears it
+    pub(super) fn stop_at_once(&self) {
+        let mut state = self.state.borrow_mut();
+        state.stop = true;
+        state.stop_immediate = true;
+    }
+
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         tracer.mark_object(self.object.clone());
         for value in self.fields.borrow().values() {
@@ -1884,6 +1897,7 @@ impl ScriptRuntime {
         self.drain_microtasks()?;
         self.load_times.content_end = self.load_times.content_start.max(self.clock as f64);
         self.note_load_times();
+        self.start_worker_messages()?;
         Ok(())
     }
 
@@ -2127,6 +2141,15 @@ impl ScriptRuntime {
     }
 
     // whether script added a listener to the target, its on* handlers aside
+    pub(super) fn window_listens(&self, event: &str) -> bool {
+        self.event_listeners
+            .get(&ListenerTarget::Window)
+            .is_some_and(|listeners| {
+                (listeners.iter())
+                    .any(|listener| listener.event == event && listener.callback.is_some())
+            })
+    }
+
     pub(super) fn has_listeners(&self, target: ListenerTarget) -> bool {
         self.event_listeners
             .get(&target)
@@ -2136,6 +2159,12 @@ impl ScriptRuntime {
     pub(super) fn set_event_handler(&mut self, target: ListenerTarget, event: &str, value: Value) {
         if let (ListenerTarget::Object(id), "message") = (target, event) {
             self.start_port(id);
+            if (self.service_workers.as_ref())
+                .is_some_and(|container| object_target(container) == Some(id))
+                && let Err(error) = self.start_worker_messages()
+            {
+                self.report_exception(error);
+            }
         }
         let cleared = is_primitive(&value);
         let value = if cleared { Value::Null } else { value };

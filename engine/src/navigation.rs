@@ -39,6 +39,7 @@ mod logins;
 mod names;
 pub(crate) use logins::{FormPress, LoginStamp};
 pub(crate) use names::KnownNames;
+mod controlled;
 mod menu;
 mod metadata;
 pub use metadata::Distance;
@@ -48,7 +49,9 @@ use shown::is_shown;
 pub use shown::source_text;
 pub(crate) use shown::{PageText, page_encoding, page_text};
 mod opened;
-mod origin_folders;
+pub(crate) mod origin_folders;
+pub(crate) use controlled::FetchTerms;
+pub use controlled::{PacketSink, ServiceWorkerLine, WorkerAnswer, WorkerAsk, WorkerPacket};
 pub use origin_folders::{storage_folder_names, stored_origin};
 #[cfg(test)]
 mod walls;
@@ -606,6 +609,9 @@ pub struct ResourceResponse {
     frame_context: u64,
     landed: Option<Box<Landed>>,
     user_agent: Option<Arc<str>>,
+    // how a service worker answered, none when the network did
+    worker: Option<Box<WorkerAnswer>>,
+    client: Option<Box<str>>,
     mime_type: String,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
@@ -640,6 +646,8 @@ impl ResourceResponse {
             frame_context: 0,
             landed: None,
             user_agent: None,
+            worker: None,
+            client: None,
             mime_type,
             headers: normalize_headers(headers)?,
             body: body.into(),
@@ -664,6 +672,8 @@ impl ResourceResponse {
             frame_context: 0,
             landed: None,
             user_agent: None,
+            worker: None,
+            client: None,
             mime_type: resource.mime_type,
             headers,
             body: resource.body,
@@ -828,6 +838,10 @@ pub struct ResourceRequest {
     // did something for it
     led_by: Option<String>,
     by_user: bool,
+    terms: Option<Box<FetchTerms>>,
+    worker: Option<Arc<WorkerAsk>>,
+    past_worker: bool,
+    worker_only: bool,
 }
 
 // the address a request is made from and the referrer policy it asks for, none and empty for
@@ -870,6 +884,10 @@ impl ResourceRequest {
             passed: Vec::new(),
             led_by: None,
             by_user: false,
+            terms: None,
+            worker: None,
+            past_worker: false,
+            worker_only: false,
         })
     }
 
@@ -894,6 +912,10 @@ impl ResourceRequest {
             passed: Vec::new(),
             led_by: None,
             by_user: false,
+            terms: None,
+            worker: None,
+            past_worker: false,
+            worker_only: false,
         }
     }
 
@@ -1004,6 +1026,7 @@ impl ResourceRequest {
             }
         }
         self.url = target;
+        self.worker = None;
         self
     }
 
@@ -1425,6 +1448,17 @@ pub trait ResourceProvider {
         None
     }
 
+    // the line of a page to the host that keeps service workers, by the name the host gave the
+    // page with its document; news for the page go to the sink
+    fn service_worker_line(&self, _client: &str, _news: PacketSink) -> Option<ServiceWorkerLine> {
+        None
+    }
+
+    // whether a service worker hears of requests before the network does
+    fn asks_worker(&self) -> bool {
+        false
+    }
+
     // the same for a page in a frame, inside of pages with these origins; see
     // ResourceRequest::framing
     fn connect_framed_socket(&self, url: &str, _framing: &[String]) -> Option<SocketConnector> {
@@ -1500,6 +1534,12 @@ impl ResourceProvider for LocalFiles {
 
     fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
         self.inner.as_ref().and_then(|inner| inner.shared())
+    }
+
+    fn service_worker_line(&self, client: &str, news: PacketSink) -> Option<ServiceWorkerLine> {
+        self.inner
+            .as_ref()
+            .and_then(|inner| inner.service_worker_line(client, news))
     }
 
     fn provide_request(
@@ -2295,6 +2335,7 @@ fn load_provider_request_at(
 }
 
 struct DocumentResponse {
+    client: Option<Box<str>>,
     frame_context: u64,
     origin_policy: ResponsePolicy,
     head: Option<Referring>,
@@ -2316,6 +2357,7 @@ struct DocumentResponse {
 impl Default for DocumentResponse {
     fn default() -> Self {
         Self {
+            client: None,
             frame_context: 0,
             head: None,
             text: None,
@@ -2391,6 +2433,7 @@ fn load_document(
 }
 
 pub(crate) struct FramePage {
+    pub(crate) client: Option<Box<str>>,
     pub(crate) frame_context: u64,
     pub(crate) origin_policy: ResponsePolicy,
     pub(crate) user_agent: Option<Arc<str>>,
@@ -2460,6 +2503,7 @@ pub(crate) fn load_frame_page(
         NavigationError::ResourceProvider(format!("unsupported frame resource: {mime_type}"))
     })?;
     Ok(FramePage {
+        client: served.client,
         frame_context: served.frame_context,
         origin_policy: served.origin_policy,
         user_agent: served.user_agent,
@@ -2533,7 +2577,11 @@ fn load_provider_document_at(
         }
         None => request,
     };
-    route.answered(response.headers());
+    if served.is_some() {
+        // the worker that answers for a document is its own, not that of the page around it
+        response.worker = None;
+    }
+    route.answered(&response);
     if let Some(target) = response.extension_target.take() {
         if served.is_some() || !request.accepts_extension_target() || response.status() != 200 {
             return Err(NavigationError::WrongOrigin);
@@ -2557,10 +2605,16 @@ fn load_provider_document_at(
             served.redirects += 1;
             served.crossed_origins |= target.origin() != request.url().origin();
         }
-        let request = request.clone().redirected(target, response.status());
+        let mut request = request.clone().redirected(target, response.status());
+        // what the network sends on is none of the worker's, but every address a navigation comes
+        // to has a worker of its own
+        if served.is_none() && response.worker.is_none() {
+            request = request.past_worker();
+        }
         let depth = redirect_depth + 1;
         return load_provider_document_at(provider, &request, depth, served, browser, route);
     }
+    let answer = response.worker.take();
     let resource = response.take_resource();
     let own_page = served.is_some()
         && request.url().is_web()
@@ -2576,6 +2630,7 @@ fn load_provider_document_at(
         served.status = response.status();
         served.origin_policy = ResponsePolicy::from_headers(response.headers());
         served.frame_context = response.frame_context;
+        served.client = response.client.take();
         served.user_agent = response.user_agent.take();
         served.policy = response.headers().get("content-security-policy").cloned();
         served.frame_options = response.headers().get("x-frame-options").cloned();
@@ -2589,7 +2644,9 @@ fn load_provider_document_at(
         served.no_store = (response.headers().get("cache-control"))
             .is_some_and(|value| value.to_ascii_lowercase().contains("no-store"));
     }
-    Ok(Some(LoadedResource::new(request.url().clone(), resource)))
+    let url = answer.and_then(|answer| AppUrl::parse_web(&answer.url).ok());
+    let url = url.unwrap_or_else(|| request.url().clone());
+    Ok(Some(LoadedResource::new(url, resource)))
 }
 
 pub(crate) fn is_http_redirect(status: u16) -> bool {
@@ -3526,9 +3583,7 @@ impl Browser {
                 .entry(origin.to_string())
                 .or_insert_with(|| {
                     let data = match &self.storage_directory {
-                        Some(root) => origin_folders::open(&root.join("origins"), origin)
-                            .and_then(StorageData::load_from_directory)
-                            .unwrap_or_else(|_| StorageData::new()),
+                        Some(root) => origin_folders::storage(root, origin),
                         None => StorageData::new(),
                     };
                     Rc::new(RefCell::new(data))
@@ -5168,6 +5223,7 @@ impl Browser {
         runtime.content_revision = revision;
         let inspecting = crate::devtools_serving() || self.inspection.attached();
         self.configure_page_runtime(&mut runtime, url.origin(), true, true, inspecting);
+        runtime.name_client(response.client.take());
         if let Some(page) = &self.extension_page {
             runtime.enter_extension_page();
             match &page.source {
@@ -35320,6 +35376,8 @@ c</pre>
                     frame_context: 0,
                     landed: None,
                     user_agent: None,
+                    worker: None,
+                    client: None,
                     mime_type: mime,
                     headers,
                     body,

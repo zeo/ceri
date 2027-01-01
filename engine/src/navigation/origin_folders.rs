@@ -2,6 +2,7 @@
 // origin, as a site can choose a host name that a shorter or a weaker one would mix up
 
 use crate::disk;
+use crate::script::StorageData;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -41,8 +42,15 @@ pub fn storage_folder_names(origin: &str) -> [String; 2] {
     [name(origin), former_name(origin)]
 }
 
+// what the pages and workers of an origin keep
+pub(crate) fn storage(root: &Path, origin: &str) -> StorageData {
+    open(&root.join("origins"), origin)
+        .and_then(StorageData::load_from_directory)
+        .unwrap_or_else(|_| StorageData::new())
+}
+
 // makes the folder or finds it, and refuses one that says it is another origin's
-pub(super) fn open(all: &Path, origin: &str) -> io::Result<PathBuf> {
+fn open(all: &Path, origin: &str) -> io::Result<PathBuf> {
     let folder = all.join(name(origin));
     let former = all.join(former_name(origin));
     if disk::is_dir(&former) && !disk::is_dir(&folder) {

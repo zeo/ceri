@@ -97,6 +97,72 @@ impl Message {
     }
 }
 
+impl Message {
+    // the message as bytes for another process, and the ports it hands over
+    pub(super) fn pack(self) -> io::Result<(Vec<u8>, Vec<PortEnd>)> {
+        if !self.canvases.is_empty() {
+            return Err(storage_invalid("a canvas cannot leave its process"));
+        }
+        let mut writer = StorageWriter::new();
+        writer.hands = true;
+        write_clone_value(&mut writer, &self.value, 0)?;
+        Ok((writer.bytes, self.ports))
+    }
+
+    pub(super) fn unpack(bytes: &[u8], ports: Vec<PortEnd>) -> io::Result<Self> {
+        let mut context = CloneReadContext::new(MAX_CLONE_BYTES);
+        context.hands = ports.len();
+        let value = read_clone_value(&mut StorageReader::new(bytes), &mut context, 0)?;
+        Ok(Self {
+            ports,
+            ..Self::plain(value)
+        })
+    }
+}
+
+// a port whose other end is in another process: what is posted to it goes there
+pub(super) struct BridgedPort(PortEnd);
+
+impl BridgedPort {
+    pub(super) fn new(end: PortEnd, waker: Option<crate::bridge::Waker>) -> Self {
+        end.own().home = Some(Home {
+            runtime: ELSEWHERE,
+            id: 0,
+            waker,
+        });
+        Self(end)
+    }
+
+    // a stand-in for the end that stayed there, and the end that came here
+    pub(super) fn open(waker: Option<crate::bridge::Waker>) -> (Self, PortEnd) {
+        let [near, far] = PortEnd::pair();
+        (Self::new(near, waker), far)
+    }
+
+    pub(super) fn take(&self) -> Vec<Message> {
+        self.0.own().queue.drain(..).collect()
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.0.peer().closed
+    }
+
+    pub(super) fn give(&self, message: Message) {
+        let home = {
+            let mut peer = self.0.peer();
+            if peer.closed {
+                return;
+            }
+            peer.queue.push_back(message);
+            peer.home.clone()
+        };
+        Home::wake(home);
+    }
+}
+
+// the runtime of ports that live in no runtime of this process
+const ELSEWHERE: u64 = u64::MAX;
+
 // the runtime and object a port lives in, and how to wake that runtime
 #[derive(Clone)]
 struct Home {

@@ -1,5 +1,8 @@
 use super::*;
-use crate::navigation::{BodySink, ExternalReport, ExternalRequest, Referral, SocketConnector};
+use crate::navigation::{
+    BodySink, ExternalReport, ExternalRequest, PacketSink, Referral, ServiceWorkerLine,
+    SocketConnector,
+};
 
 const LONGEST: usize = 4096;
 
@@ -127,7 +130,11 @@ pub(crate) struct Referring {
     page: LocationHandle,
     document: Rc<RefCell<Document>>,
     policy: Rc<Cell<&'static str>>,
+    client: ClientName,
 }
+
+// the name a page that a service worker controls sends its requests under
+pub(super) type ClientName = Rc<RefCell<Option<Arc<str>>>>;
 
 impl Referring {
     pub(crate) fn for_head(
@@ -148,17 +155,19 @@ impl Referring {
             page: Rc::new(RefCell::new(page)),
             document,
             policy: Referrer::new(String::new(), policy).policy,
+            client: ClientName::default(),
         }
     }
 
     fn signed(&self, request: &ResourceRequest) -> Option<ResourceRequest> {
-        sign(
+        let signed = sign(
             request,
             &self.page.borrow(),
             || self.page_policy(),
             &self.origin_policy,
             &self.cleartext(),
-        )
+        );
+        told_worker(request, signed, self.client.borrow().as_deref())
     }
 
     fn cleartext(&self) -> crate::csp::Cleartext {
@@ -174,6 +183,18 @@ impl Referring {
             .ok()
             .and_then(|document| by_meta(&document, document.root()))
             .unwrap_or(self.policy.get())
+    }
+}
+
+// has the service worker of the page hear of a request
+fn told_worker(
+    request: &ResourceRequest,
+    signed: Option<ResourceRequest>,
+    client: Option<&str>,
+) -> Option<ResourceRequest> {
+    match client {
+        Some(client) => Some(signed.unwrap_or_else(|| request.clone()).asked_by(client)),
+        None => signed,
     }
 }
 
@@ -218,6 +239,7 @@ struct SharedReferring {
     page: AppUrl,
     policy: &'static str,
     cleartext: crate::csp::Cleartext,
+    client: Option<Arc<str>>,
 }
 
 // holds an answer that comes in pieces to what the page may get from there
@@ -254,7 +276,24 @@ impl BodySink for Judged<'_> {
     }
 }
 
+impl SharedReferring {
+    fn signed(&self, request: &ResourceRequest) -> Option<ResourceRequest> {
+        let signed = sign(
+            request,
+            &self.page,
+            || self.policy,
+            &self.origin_policy,
+            &self.cleartext,
+        );
+        told_worker(request, signed, self.client.as_deref())
+    }
+}
+
 impl ResourceProvider for SharedReferring {
+    fn asks_worker(&self) -> bool {
+        self.client.is_some()
+    }
+
     fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
         self.provide_request(&ResourceRequest::get(url.clone()))
     }
@@ -281,13 +320,7 @@ impl ResourceProvider for SharedReferring {
         &self,
         request: &ResourceRequest,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
-        let signed = sign(
-            request,
-            &self.page,
-            || self.policy,
-            &self.origin_policy,
-            &self.cleartext,
-        );
+        let signed = self.signed(request);
         let request = signed.as_ref().unwrap_or(request);
         let reply = self.inner.provide_response(request)?;
         self.origin_policy.check(&self.page, request, reply)
@@ -298,13 +331,7 @@ impl ResourceProvider for SharedReferring {
         request: &ResourceRequest,
         sink: &dyn BodySink,
     ) -> Result<Option<ResourceResponse>, NavigationError> {
-        let signed = sign(
-            request,
-            &self.page,
-            || self.policy,
-            &self.origin_policy,
-            &self.cleartext,
-        );
+        let signed = self.signed(request);
         let request = signed.as_ref().unwrap_or(request);
         let judged = Judged {
             from: self,
@@ -326,6 +353,14 @@ impl ResourceProvider for SharedReferring {
 }
 
 impl ResourceProvider for Referring {
+    fn asks_worker(&self) -> bool {
+        self.client.borrow().is_some()
+    }
+
+    fn service_worker_line(&self, client: &str, news: PacketSink) -> Option<ServiceWorkerLine> {
+        self.inner.service_worker_line(client, news)
+    }
+
     fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
         self.provide_request(&ResourceRequest::get(url.clone()))
     }
@@ -363,6 +398,7 @@ impl ResourceProvider for Referring {
             page: self.page.borrow().clone(),
             policy: self.page_policy(),
             cleartext: self.cleartext(),
+            client: self.client.borrow().clone(),
         }))
     }
 
@@ -445,6 +481,7 @@ impl ScriptRuntime {
                 page: self.location.clone(),
                 document: self.document.clone(),
                 policy: self.referrer.policy.clone(),
+                client: self.service_worker.client.clone(),
             }) as Rc<dyn ResourceProvider>
         });
     }

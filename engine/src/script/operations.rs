@@ -2138,8 +2138,7 @@ impl ScriptRuntime {
         if key.starts_with(GLOBAL_LEXICAL_PREFIX) {
             return Ok(());
         }
-        let host_property = key == "location"
-            || (self.worker_sender.is_some() && super::workers::is_worker_handler(key));
+        let host_property = key == "location" || self.is_worker_handler(key);
         if host_property {
             return self.assign_member(Value::Window, key, value);
         }
@@ -4377,7 +4376,7 @@ impl ScriptRuntime {
         if name == "location" {
             return self.request_location_navigation(value.string_value(), false);
         }
-        if self.worker_sender.is_some() && super::workers::is_worker_handler(name) {
+        if self.is_worker_handler(name) {
             return self.assign_member(Value::Window, name, value);
         }
         // an event handler holds a callable object or nothing

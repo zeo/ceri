@@ -58,10 +58,6 @@ pub(super) enum NavFunction {
     // ceri captures no screen, as the permissions answer
     GetDisplayMedia,
     SupportedConstraints,
-    // nor does it run service workers
-    RegisterWorker,
-    GetRegistration,
-    GetRegistrations,
     // a granted lock's callback runs
     GrantLock(Rc<LockRequest>),
     // the promise a lock's callback handed back settled, and the lock goes
@@ -122,7 +118,6 @@ pub(super) struct NavigatorInterfaces {
     input_device_info: ObjectHandle,
     pub(super) overconstrained_error: ObjectHandle,
     pub(super) cookie_store: ObjectHandle,
-    pub(super) service_workers: ObjectHandle,
     pub(super) media_capabilities: ObjectHandle,
     pub(super) media_session: ObjectHandle,
     pub(super) media_metadata: ObjectHandle,
@@ -273,20 +268,6 @@ pub(super) fn create(
     ] {
         method(&cookie_store, name, NavFunction::Cookies(member), length);
     }
-    let service_workers = plain(event_target, "ServiceWorkerContainer");
-    method(&service_workers, "register", NavFunction::RegisterWorker, 1);
-    method(
-        &service_workers,
-        "getRegistration",
-        NavFunction::GetRegistration,
-        0,
-    );
-    method(
-        &service_workers,
-        "getRegistrations",
-        NavFunction::GetRegistrations,
-        0,
-    );
     let media_capabilities = plain(object_prototype, "MediaCapabilities");
     for (name, encoding) in [("decodingInfo", false), ("encodingInfo", true)] {
         method(
@@ -489,7 +470,6 @@ pub(super) fn create(
         (&media_devices, "MediaDevices"),
         (&connection, "NetworkInformation"),
         (&cookie_store, "CookieStore"),
-        (&service_workers, "ServiceWorkerContainer"),
         (&permission_status, "PermissionStatus"),
         (&plugins, "PluginArray"),
         (&mime_types, "MimeTypeArray"),
@@ -529,7 +509,6 @@ pub(super) fn create(
         input_device_info,
         overconstrained_error,
         cookie_store,
-        service_workers,
         media_capabilities: super::wake_lock::instance(&media_capabilities),
         media_session: super::wake_lock::instance(&media_session),
         media_metadata,
@@ -1052,24 +1031,12 @@ impl ScriptRuntime {
                     .into_iter()
                     .map(|name| (name.to_string(), Value::Bool(true))),
             )),
-            NavFunction::RegisterWorker => {
-                Ok(Value::Promise(self.rejected_promise_value(dom_exception(
-                    "NotSupportedError",
-                    "Service workers are not supported in ceri",
-                ))))
-            }
             NavFunction::JavaEnabled => Ok(Value::Bool(false)),
             NavFunction::NoPlugins { member, .. } => Ok(match member {
                 "length" => Value::Number(0.0),
                 "refresh" => Value::Undefined,
                 _ => Value::Null,
             }),
-            NavFunction::GetRegistration => {
-                Ok(Value::Promise(self.fulfilled_promise(Value::Undefined)))
-            }
-            NavFunction::GetRegistrations => Ok(Value::Promise(
-                self.fulfilled_promise(Self::new_array(Vec::new())),
-            )),
             NavFunction::LocksQuery => {
                 let queue = self.lock_queue.borrow().clone();
                 let (held, pending): (Vec<_>, Vec<_>) =
@@ -1263,7 +1230,8 @@ mod tests {
 
     #[cfg(feature = "webgpu")]
     #[test]
-    fn capture_service_workers_and_webgpu_answer_that_ceri_has_none() {
+    fn capture_and_webgpu_answer_that_ceri_has_none_and_a_page_without_a_host_has_no_service_worker()
+     {
         let document =
             crate::dom::Document::parse(r#"<p id="out"></p>"#).expect("document should parse");
         let document = Rc::new(RefCell::new(document));

@@ -121,9 +121,6 @@ impl Native {
                 | Nav::SupportedConstraints => {
                     Inherits(|realm| Some(&realm.navigator_apis.media_devices))
                 }
-                Nav::RegisterWorker | Nav::GetRegistration | Nav::GetRegistrations => {
-                    Inherits(|realm| Some(&realm.navigator_apis.service_workers))
-                }
                 Nav::PostTask | Nav::Yield => {
                     Inherits(|realm| Some(&realm.navigator_apis.scheduler))
                 }

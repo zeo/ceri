@@ -46,6 +46,8 @@ pub(super) fn packaged_response(
         ("cache-control".into(), "no-cache".into()),
     ]);
     Some(cors::Filtered {
+        hidden: None,
+        status_text: String::new(),
         url: address,
         status: 200,
         mime,

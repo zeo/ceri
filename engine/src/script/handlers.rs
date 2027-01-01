@@ -85,10 +85,12 @@ const HANDLERS: &[(&str, &[&str])] = &[
     ("WakeLockSentinel", &["onrelease"]),
     ("Screen", &["onchange"]),
     ("ScreenOrientation", &["onchange"]),
+    ("ServiceWorker", &["onerror", "onstatechange"]),
     (
         "ServiceWorkerContainer",
         &["oncontrollerchange", "onmessage", "onmessageerror"],
     ),
+    ("ServiceWorkerRegistration", &["onupdatefound"]),
     (
         "SourceBuffer",
         &[

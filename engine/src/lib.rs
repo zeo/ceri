@@ -484,11 +484,12 @@ pub use navigation::{
     ExtensionFrame, ExternalEvent, ExternalReport, ExternalRequest, FILES_ORIGIN, FilePicker,
     FilePickerRequest, FileSelection, GamepadReading, Gamepads, HistoryEntry, HistoryPlace,
     HistoryStep, Landed, LinkOpener, MediaCommand, MediaControls, MediaPanel, MediaReport,
-    MediaStatus, NavigationError, NavigationFailure, NavigationStatus, OpenIn, PageHead,
-    PathPickerKind, PathPickerRequest, PickerFileType, Resource, ResourceBundle, ResourceCacheMode,
-    ResourceDestination, ResourceProvider, ResourceRequest, ResourceResponse, SaveRequest,
-    ScreenWake, ScriptDialogs, ScriptFrame, ScriptInjection, ScriptTiming, SocketConnector,
-    SocketOpening, SocketStream, SocketTransport, UserPreferences, WindowLine, WindowRequest,
+    MediaStatus, NavigationError, NavigationFailure, NavigationStatus, OpenIn, PacketSink,
+    PageHead, PathPickerKind, PathPickerRequest, PickerFileType, Resource, ResourceBundle,
+    ResourceCacheMode, ResourceDestination, ResourceProvider, ResourceRequest, ResourceResponse,
+    SaveRequest, ScreenWake, ScriptDialogs, ScriptFrame, ScriptInjection, ScriptTiming,
+    ServiceWorkerLine, SocketConnector, SocketOpening, SocketStream, SocketTransport,
+    UserPreferences, WindowLine, WindowRequest, WorkerAnswer, WorkerAsk, WorkerPacket,
     external_url, mime_type_for, source_text, storage_folder_names, stored_origin,
 };
 pub use paint::Canvas;
@@ -498,6 +499,7 @@ pub use presenter::{
     VideoOverlayBlend, VideoOverlayFallback, VideoOverlayRect, VideoOverlayResult,
     WindowD3d11Presenter, convert_nv12_to_bgra_cpu, convert_p010_to_bgra_cpu,
 };
+pub use script::service_worker_scope::{ServiceWorkerStart, run_service_worker};
 pub use script::{ArrivingPacket, WindowSide, arriving_packet, leaving_packet, opener_policy};
 pub use script::{
     ExtensionWorker, HostBridge, HostRuntimeInfo, LEAVE_QUESTION, LoginFieldKind, NetworkRegex,

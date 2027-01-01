@@ -178,6 +178,8 @@ mod scheduler;
 mod script_elements;
 mod segmenter;
 mod select;
+mod service_worker;
+pub(crate) mod service_worker_scope;
 mod slots;
 mod smil;
 mod sockets;
@@ -2275,6 +2277,7 @@ pub struct ScriptRuntime {
     xml_nodes: xml::XmlNodes,
     // the addresses of held pictures whose pixels the page may read
     readable_images: RefCell<HashSet<String>>,
+    service_worker: service_worker::ServiceWorkerState,
     // what has been written to each document a script made and opened, until it is closed
     document_writes: HashMap<NodeId, String>,
     frame_script: Option<frames::FrameScript>,
@@ -2638,13 +2641,38 @@ fn resolve_runtime_response_with_redirects(
     };
     let mut request = request.clone();
     let mut redirected = false;
+    // a worker hears of a request before the server is asked for leave to send it
+    let mut early = None;
+    if let Some(provider) = provider
+        && !request.is_past_worker()
+        && web.as_ref().is_some_and(|web| web.asks_leave(&request))
+        && provider.asks_worker()
+    {
+        let asked = request.clone().worker_only();
+        early = match manner {
+            Manner::InPieces(relay) => {
+                let answer = relay.ask(provider, &asked, redirected, web.as_deref(), route)?;
+                if relay.handed_over() {
+                    return Ok(None);
+                }
+                answer
+            }
+            _ => provider
+                .provide_response(&asked)
+                .map_err(|error| runtime_error(error.to_string()))?,
+        };
+        if early.is_none() {
+            request = request.past_worker();
+        }
+    }
     for _ in 0..=MAX_FETCH_REDIRECTS {
+        let answered = early.take();
         let permitted = match access {
             Some(check) => check(request.url()).map_err(runtime_error)?,
             None => false,
         };
         route.go_to(request.url());
-        if let Some(web) = web.as_deref_mut() {
+        if let Some(web) = web.as_deref_mut().filter(|_| answered.is_none()) {
             request = web.prepare(request, provider, permitted)?;
         }
         // a preflight can outlive its caller
@@ -2653,7 +2681,9 @@ fn resolve_runtime_response_with_redirects(
         {
             check(request.url()).map_err(runtime_error)?;
         }
-        let response = if request.method() == "GET"
+        let response = if answered.is_some() {
+            answered
+        } else if request.method() == "GET"
             && let Some(resource) = resources.resource_at(request.url()).cloned()
         {
             Some(ResourceResponse::from_resource(resource))
@@ -2685,7 +2715,13 @@ fn resolve_runtime_response_with_redirects(
         if let Some(target) = response.extension_target() {
             route.go_to(target);
         }
-        route.answered(response.headers());
+        route.answered(&response);
+        let by_worker = response.worker_answer().is_some();
+        if by_worker && !is_http_redirect(response.status()) {
+            return Ok(Some(ResolvedRuntimeResponse::new(
+                &request, response, redirected,
+            )));
+        }
         if let Some(target) = response.extension_target() {
             if !request.accepts_extension_target() {
                 return Err(runtime_error("Invalid extension redirect"));
@@ -2756,6 +2792,10 @@ fn resolve_runtime_response_with_redirects(
         }
         request = request.redirected(target, response.status());
         redirected = true;
+        // what the network sends on is none of the worker's
+        if !by_worker {
+            request = request.past_worker();
+        }
     }
     Err(runtime_error("fetch redirect limit exceeded"))
 }
@@ -2764,6 +2804,21 @@ struct ResolvedRuntimeResponse {
     url: AppUrl,
     response: ResourceResponse,
     redirected: bool,
+}
+
+impl ResolvedRuntimeResponse {
+    // a worker may have got its answer at another address
+    fn new(request: &ResourceRequest, response: ResourceResponse, redirected: bool) -> Self {
+        let (url, redirected) = match response.worker_answer() {
+            Some(answer) => (AppUrl::parse_web(&answer.url).ok(), answer.redirected),
+            None => (None, redirected),
+        };
+        Self {
+            url: url.unwrap_or_else(|| request.url().clone()),
+            response,
+            redirected,
+        }
+    }
 }
 
 const MAX_FETCH_REDIRECTS: usize = 16;
@@ -3255,6 +3310,16 @@ struct ResponseData {
     stream: ReadableStreamHandle,
     redirected: bool,
     response_type: String,
+    hidden: Option<Rc<HiddenResponse>>,
+}
+
+// what is behind an opaque response, which script may hand to a cache or to the page that asked
+struct HiddenResponse {
+    url: String,
+    status: u16,
+    mime_type: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
 }
 
 struct ResponseMetadata {
@@ -3998,6 +4063,7 @@ impl ScriptRuntime {
             xml_documents: HashMap::default(),
             xml_nodes: HashMap::default(),
             readable_images: RefCell::default(),
+            service_worker: Default::default(),
             document_writes: HashMap::default(),
             frame_script: None,
             written_scripts: Vec::new(),
@@ -4191,18 +4257,8 @@ impl ScriptRuntime {
         self.connection = Some(self.new_event_target(prototype));
         let prototype = self.intrinsics.navigator_apis.cookie_store.clone();
         self.cookie_store = Some(self.new_event_target(prototype));
-        let prototype = self.intrinsics.navigator_apis.service_workers.clone();
-        let service_workers = self.new_event_target(prototype);
-        service_workers.borrow_mut().define(
-            "controller".to_string(),
-            object::Property::data(Value::Null),
-        );
-        // no registration ever becomes active, so ready never settles
-        service_workers.borrow_mut().define(
-            "ready".to_string(),
-            object::Property::data(Value::Promise(Self::pending_promise())),
-        );
-        self.service_workers = Some(service_workers);
+        let prototype = self.intrinsics.service_workers["ServiceWorkerContainer"].clone();
+        self.service_workers = Some(self.new_event_target(prototype));
         self.custom_registry = Value::Object(wake_lock::instance(
             &self.intrinsics.navigator_apis.custom_elements,
         ));
@@ -5385,6 +5441,8 @@ impl ScriptRuntime {
                         | "LockManager"
                         | "MediaDeviceInfo"
                         | "MediaDevices"
+                        | "NavigationPreloadManager"
+                        | "PushManager"
                         | "ServiceWorker"
                         | "ServiceWorkerContainer"
                         | "ServiceWorkerRegistration"
@@ -5880,6 +5938,7 @@ impl ScriptRuntime {
             return Ok(false);
         }
         self.window_focused = focused;
+        self.tell_visibility();
         if focused {
             let element = self.focused_element;
             self.fire_window_focus(self.focused_frame, "focus")?;
@@ -7379,6 +7438,7 @@ impl ScriptRuntime {
             self.stop_gamepad_effects();
         }
         self.announce_visibility();
+        self.tell_visibility();
         self.drain_microtasks()
     }
 
@@ -8205,10 +8265,12 @@ impl ScriptRuntime {
             {
                 Ok(Value::builtin(Builtin::WorkerGlobalImportScripts))
             }
-            "postMessage" if self.worker_sender.is_some() => {
+            "postMessage"
+                if self.worker_sender.is_some() && self.service_worker.scope.is_none() =>
+            {
                 Ok(Value::builtin(Builtin::WorkerGlobalPostMessage))
             }
-            _ if self.worker_sender.is_some() && workers::is_worker_handler(property) => {
+            _ if self.is_worker_handler(property) => {
                 Ok(self.global.borrow().get(property).unwrap_or(Value::Null))
             }
             "ceri" => Ok(self.ceri_object()),
@@ -8825,8 +8887,9 @@ impl ScriptRuntime {
                 "referrerPolicy" => Ok(Value::String(request.policy.referrer_policy.into())),
                 "integrity" => Ok(Value::String(request.policy.integrity.clone().into())),
                 "keepalive" => Ok(Value::Bool(request.policy.keepalive)),
-                "destination" => Ok(Value::String("".into())),
-                "isHistoryNavigation" | "isReloadNavigation" => Ok(Value::Bool(false)),
+                "destination" => Ok(Value::String(request.policy.destination.into())),
+                "isHistoryNavigation" => Ok(Value::Bool(false)),
+                "isReloadNavigation" => Ok(Value::Bool(request.policy.reload)),
                 "duplex" => Ok(Value::String("half".into())),
                 "bodyUsed" => Ok(Value::Bool(Self::body_used(&request.stream))),
                 "signal" => Ok(request
@@ -9289,9 +9352,7 @@ impl ScriptRuntime {
                 self.request_location_navigation(value_string, false)?;
                 true
             }
-            Value::Window
-                if self.worker_sender.is_some() && workers::is_worker_handler(property) =>
-            {
+            Value::Window if self.is_worker_handler(property) => {
                 self.assign_worker_global_callback(property, value)?;
                 true
             }
@@ -9387,6 +9448,7 @@ impl ScriptRuntime {
             + usize::from(self.settle_web_faces(false))
             + self.pump_event_sources()?
             + self.pump_notices()?
+            + self.pump_service_worker()?
             + self.pump_media()
             + self.settle_async_waits();
         for index in 0..self.content_worlds.len() {
@@ -14317,7 +14379,7 @@ impl ScriptRuntime {
                         headers.mutable,
                     )
                 };
-                let cloned = response_data(
+                let mut cloned = response_data(
                     response.url.clone(),
                     response.status,
                     response.status_text.clone(),
@@ -14337,6 +14399,7 @@ impl ScriptRuntime {
                     },
                 );
                 self.clone_response_stream(&response.stream, &cloned.stream)?;
+                cloned.hidden.clone_from(&response.hidden);
                 Ok(Value::Response(Rc::new(cloned)))
             }
             Builtin::ResponseText(response) if Self::script_body(&response.stream).is_some() => {
@@ -15558,7 +15621,8 @@ impl ScriptRuntime {
                 .accepting(match destination {
                     Directive::Img => crate::image::ACCEPTED,
                     _ => "*/*",
-                }),
+                })
+                .with_terms(options.policy.terms()),
             Err(error) => return self.rejected_promise(error.to_string()),
         };
         if let Some(target) = external {
@@ -15695,8 +15759,7 @@ impl ScriptRuntime {
         };
         let manual = matches!(policy.redirect, FetchRedirectMode::Manual);
         // whether the digest fits would tell the page what is in an answer it can't read
-        let hidden =
-            (web.as_ref()).is_some_and(|web| web.hides(response.response.status(), manual));
+        let hidden = (web.as_ref()).is_some_and(|web| web.hides(&response.response, manual));
         if !policy.integrity.is_empty()
             && (hidden || !cors::integrity_holds(&policy.integrity, response.response.body()))
         {
@@ -15711,9 +15774,10 @@ impl ScriptRuntime {
         // an element shows what it got, and the page learns only through it what is inside
         let tainting = match &web {
             Some(_) if policy.mode == "no-cors" && response.url.is_local() => "opaque",
-            Some(web) => web.tainting(),
+            Some(web) => web.tainting(&response.response),
             None => "basic",
-        };
+        }
+        .to_string();
         let answer = Value::Response(Rc::new(response_data(
             response.url.to_string(),
             response.response.status(),
@@ -15723,7 +15787,7 @@ impl ScriptRuntime {
             (!head).then(|| response.response.into_body()),
             ResponseMetadata {
                 redirected: response.redirected,
-                response_type: tainting.to_string(),
+                response_type: tainting,
             },
         )));
         (load, Ok(answer))
@@ -17915,11 +17979,16 @@ fn storage_invalid(message: impl Into<String>) -> io::Error {
 
 struct StorageWriter {
     bytes: Vec<u8>,
+    // whether what is written goes along with ports it may refer to
+    hands: bool,
 }
 
 impl StorageWriter {
     fn new() -> Self {
-        Self { bytes: Vec::new() }
+        Self {
+            bytes: Vec::new(),
+            hands: false,
+        }
     }
 
     fn write_u8(&mut self, value: u8) {
@@ -18088,6 +18157,10 @@ fn write_clone_value(
     }
     match value {
         CloneValue::Undefined => writer.write_u8(0),
+        CloneValue::Handed(index) if writer.hands => {
+            writer.write_u8(32);
+            writer.write_u32(*index as u32);
+        }
         CloneValue::Handed(_) => {
             return Err(storage_invalid("a port or canvas cannot be stored"));
         }
@@ -18323,6 +18396,8 @@ struct CloneReadContext {
     max_bytes: usize,
     bytes: usize,
     nodes: usize,
+    // how many ports came along
+    hands: usize,
 }
 
 impl CloneReadContext {
@@ -18331,6 +18406,7 @@ impl CloneReadContext {
             max_bytes,
             bytes: 0,
             nodes: 0,
+            hands: 0,
         }
     }
 
@@ -18530,6 +18606,13 @@ fn read_clone_value(
             })
         }
         21 => Ok(CloneValue::BoxedBool(reader.read_bool()?)),
+        32 => {
+            let index = reader.read_u32()? as usize;
+            match index < context.hands {
+                true => Ok(CloneValue::Handed(index)),
+                false => Err(storage_invalid("a port that did not come along")),
+            }
+        }
         22 => Ok(CloneValue::BoxedNumber(f64::from_bits(reader.read_u64()?))),
         29 => Ok(CloneValue::FileHandle(filesystem::Entry::read_clone(
             reader,
@@ -18897,6 +18980,7 @@ fn response_data(
         stream,
         redirected: metadata.redirected,
         response_type: metadata.response_type,
+        hidden: None,
     }
 }
 
@@ -20881,7 +20965,7 @@ fn parse_signal(
     }
 }
 
-fn fetch_cache_mode_name(mode: &ResourceCacheMode) -> String {
+pub(crate) fn fetch_cache_mode_name(mode: &ResourceCacheMode) -> String {
     match mode {
         ResourceCacheMode::Default => "default",
         ResourceCacheMode::NoStore => "no-store",
@@ -20921,7 +21005,7 @@ enum ValueMode {
     Filename,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum FetchRedirectMode {
     Follow,
     Error,
@@ -21246,6 +21330,7 @@ impl ScriptRuntime {
             xml_documents: _,
             xml_nodes: _,
             readable_images: _,
+            service_worker: _,
             document_writes: _,
             frame_script: _,
             written_scripts: _,
@@ -21567,6 +21652,7 @@ impl ScriptRuntime {
         }
         self.closers.trace(tracer);
         self.navigation.trace(tracer);
+        self.service_worker.trace(tracer);
         self.indexed_db.trace(tracer);
         for record in self.observers.values() {
             record.trace(tracer);

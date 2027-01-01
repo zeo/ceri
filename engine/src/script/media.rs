@@ -2028,12 +2028,12 @@ impl ScriptRuntime {
                 kind: "Media",
             };
             let answered = sending.send(Some(&*pieces.provider), None);
+            let response = answered.resolved.ok()??.response;
             // one that came by another way may be another site's, for the page to read as its own
-            let way = (answered.web.as_ref()).map_or("basic", cors::WebFetch::tainting);
+            let way = (answered.web.as_ref()).map_or("basic", |web| web.tainting(&response));
             if way != came {
                 return None;
             }
-            let response = answered.resolved.ok()??.response;
             let sent = response.headers().get("content-range")?;
             let Ok(Satisfied {
                 start,

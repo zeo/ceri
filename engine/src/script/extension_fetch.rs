@@ -173,6 +173,8 @@ fn encode_response(response: cors::Filtered) -> Result<String, String> {
 pub(super) fn decode(text: &str) -> Option<cors::Filtered> {
     let mut value: Json = serde_json::from_str(text).ok()?;
     Some(cors::Filtered {
+        hidden: None,
+        status_text: String::new(),
         url: value["url"].as_str()?.into(),
         status: value["status"].as_u64()?.try_into().ok()?,
         mime: value["mime"].as_str()?.into(),

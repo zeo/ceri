@@ -337,6 +337,11 @@ pub(super) enum Native {
     IndexedDb(&'static str, &'static str),
     Caches(&'static str, &'static str),
     CacheStep(Rc<super::caches::Step>),
+    ServiceWorker(&'static str, &'static str),
+    ServiceWorkerSettled(super::service_worker_scope::Settled),
+    // the next piece of a body, and whether it could be read
+    ServiceWorkerBody(Rc<super::service_worker_scope::Reading>, bool),
+    ServiceEventConstructor(&'static str),
     MediaRecorder(super::mediarecorder::MediaRecorderMember),
     ImageBitmapWidth,
     ImageBitmapHeight,
@@ -406,6 +411,7 @@ impl Native {
                 | Native::WorkerConstructor
                 | Native::NoticeConstructor
                 | Native::ChannelConstructor
+                | Native::ServiceEventConstructor(_)
                 | Native::WatcherConstructor
                 | Native::ReaderConstructor
                 | Native::SyncReaderConstructor
@@ -1188,6 +1194,7 @@ pub(super) struct Intrinsics {
     pub(super) webcodecs: super::webcodecs::WebCodecsInterfaces,
     pub(super) indexed_db: super::indexeddb::Prototypes,
     pub(super) caches: super::caches::Prototypes,
+    pub(super) service_workers: super::service_worker::Prototypes,
     pub(super) media_recorder: super::mediarecorder::MediaRecorderInterfaces,
 }
 
@@ -1361,6 +1368,13 @@ impl Intrinsics {
                     .iter()
                     .find(|(_, candidate)| ObjectHandle::ptr_eq(candidate, proto))?;
                 other.caches.get(name).cloned()
+            })
+            .or_else(|| {
+                let (name, _) = self
+                    .service_workers
+                    .iter()
+                    .find(|(_, candidate)| ObjectHandle::ptr_eq(candidate, proto))?;
+                other.service_workers.get(name).cloned()
             })
             .or_else(|| {
                 self.media_recorder
@@ -1637,6 +1651,7 @@ struct PlatformWebApiIntrinsics {
     offscreen: super::offscreen::OffscreenInterfaces,
     indexed_db: super::indexeddb::Prototypes,
     caches: super::caches::Prototypes,
+    service_workers: super::service_worker::Prototypes,
     media_recorder: super::mediarecorder::MediaRecorderInterfaces,
 }
 
@@ -3638,6 +3653,8 @@ fn init_platform_web_apis(
     let webcodecs =
         super::webcodecs::create(build, object_prototype, event_target_prototype, globals);
     let caches = super::caches::create(build, object_prototype, globals);
+    let service_workers =
+        super::service_worker::create(build, object_prototype, event_target_prototype, globals);
     let indexed_db = super::indexeddb::create(
         build,
         object_prototype,
@@ -3666,6 +3683,7 @@ fn init_platform_web_apis(
         webcodecs,
         indexed_db,
         caches,
+        service_workers,
         media_recorder,
     })
 }
@@ -3959,6 +3977,7 @@ fn create_intrinsics_inner(
         webcodecs: platform.webcodecs,
         indexed_db: platform.indexed_db,
         caches: platform.caches,
+        service_workers: platform.service_workers,
         media_recorder: platform.media_recorder,
     };
     let tracked = build
@@ -5798,6 +5817,15 @@ impl ScriptRuntime {
             Native::WebCodecs(member) => self.call_webcodecs(member, this, arguments),
             Native::Caches(interface, name) => self.call_caches(interface, name, &this, &arguments),
             Native::CacheStep(step) => self.step_cache(step, &arguments),
+            Native::ServiceWorker(interface, name) => {
+                self.call_service_worker(interface, name, &this, &arguments)
+            }
+            Native::ServiceWorkerSettled(settled) => {
+                self.service_worker_settled(*settled, &arguments)
+            }
+            Native::ServiceWorkerBody(reading, came) => {
+                self.service_worker_body(reading, *came, &arguments)
+            }
             Native::IndexedDb(interface, name) => {
                 self.call_indexed_db(interface, name, &this, &arguments)
             }
@@ -7444,6 +7472,7 @@ impl ScriptRuntime {
             | Native::SocketConstructor
             | Native::NoticeConstructor
             | Native::ChannelConstructor
+            | Native::ServiceEventConstructor(_)
             | Native::WatcherConstructor
             | Native::ReaderConstructor
             | Native::SyncReaderConstructor
@@ -7705,6 +7734,9 @@ impl ScriptRuntime {
             Native::WatcherConstructor => Err(self.type_error(
                 "Failed to construct 'CloseWatcher': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
             )),
+            Native::ServiceEventConstructor(name) => Err(self.type_error(format!(
+                "Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+            ))),
             Native::ChannelConstructor => Err(self.type_error(
                 "Failed to construct 'BroadcastChannel': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
             )),
@@ -8258,6 +8290,7 @@ impl ScriptRuntime {
             Native::WorkerConstructor => self.construct_worker(arguments, new_target),
             Native::NoticeConstructor => self.construct_notice(arguments, new_target),
             Native::ChannelConstructor => self.construct_channel(arguments, new_target),
+            Native::ServiceEventConstructor(name) => self.construct_service_event(name, &arguments),
             Native::WatcherConstructor => self.construct_watcher(arguments, new_target),
             Native::ReaderConstructor => self.construct_reader(new_target),
             Native::SyncReaderConstructor => self.construct_sync_reader(new_target),
