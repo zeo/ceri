@@ -76,6 +76,10 @@ impl Namespace {
     }
 }
 
+fn is_sheet_element(name: &str) -> bool {
+    matches!(name, "style" | "link")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Element {
     pub name: String,
@@ -1574,7 +1578,8 @@ impl Document {
             plain: std::cell::Cell::default(),
             auto_rtl: None,
         };
-        self.version += 1;
+        // it is in no tree yet
+        self.write_beside_sheets(true);
         let id = if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.node = Some(node);
@@ -2080,7 +2085,8 @@ impl Document {
             hosts.retain(|&host| self.shadow_including_root(host) != id);
             self.frame_hosts = hosts;
         }
-        self.version += 1;
+        let beside = !self.is_in_sheet(parent) && !self.may_hold_sheets(id);
+        self.write_beside_sheets(beside);
         if !self.is_character_data(id) {
             self.selector_version = next_stamp();
             self.structural_stamp = self.stamp;
@@ -2111,6 +2117,36 @@ impl Document {
     pub(crate) fn sheets_version(&self) -> u64 {
         // let every write invalidate the sheet list unless it is known to leave sources untouched
         self.version - self.sheet_independent_writes
+    }
+
+    // counts a write, and whether the sheets of the page are the same after it
+    fn write_beside_sheets(&mut self, beside: bool) {
+        self.version += 1;
+        self.sheet_independent_writes += u64::from(beside);
+    }
+
+    // whether a node is or holds something that can be a sheet, as far as a short look tells
+    fn may_hold_sheets(&self, node: NodeId) -> bool {
+        const LOOKED_AT: usize = 256;
+        if self.sheet_candidates.is_empty() || self.is_character_data(node) {
+            return false;
+        }
+        let (mut left, mut found) = (LOOKED_AT, false);
+        self.walk_subtree(node, |node| {
+            found |= left == 0
+                || (self.element(node)).is_some_and(|element| is_sheet_element(&element.name));
+            left = left.saturating_sub(1);
+            !found
+        });
+        found
+    }
+
+    // whether the text in a node is the text of a sheet
+    fn is_in_sheet(&self, node: NodeId) -> bool {
+        !self.sheet_candidates.is_empty()
+            && (std::iter::successors(Some(node), |&node| self.parent(node)))
+                .filter_map(|node| self.element(node))
+                .any(|element| is_sheet_element(&element.name))
     }
 
     fn bump_view_transition_versions(&mut self) {
@@ -2768,7 +2804,7 @@ impl Document {
                 NodeKind::Comment(text) => *text = data,
                 _ => unreachable!("only character data has text"),
             }
-            self.version += 1;
+            self.write_beside_sheets(!self.is_in_sheet(id));
             self.follow_direction(id);
             return true;
         }
@@ -2800,7 +2836,7 @@ impl Document {
             NodeKind::Comment(text) => text.push_str(data),
             _ => unreachable!("only character data has text"),
         }
-        self.version += 1;
+        self.write_beside_sheets(!self.is_in_sheet(id));
         self.follow_direction(id);
         true
     }
@@ -2833,7 +2869,7 @@ impl Document {
                 NodeKind::Comment(text) => *text = replaced,
                 _ => unreachable!("only character data has text"),
             }
-            self.version += 1;
+            self.write_beside_sheets(!self.is_in_sheet(id));
             self.follow_direction(id);
         }
         if !self.live_ranges.0.is_empty() {
@@ -4473,7 +4509,9 @@ impl Document {
                 boundary.offset += count;
             }
         });
-        self.version += 1;
+        let beside =
+            !self.is_in_sheet(parent) && !inserted.iter().any(|&node| self.may_hold_sheets(node));
+        self.write_beside_sheets(beside);
         if inserted.iter().any(|&node| !self.is_character_data(node)) {
             self.selector_version = next_stamp();
             self.structural_stamp = self.stamp;
@@ -4639,7 +4677,7 @@ impl Document {
             slot.generation = slot.generation.wrapping_add(1);
             self.free.push(node.index() as u32);
         }
-        self.version += 1;
+        self.write_beside_sheets(true);
         freed
     }
 
@@ -5688,9 +5726,9 @@ impl Element {
 
     // options, controls, canvases, videos, images and frames
     fn leaves_sheets_alone(&self, attribute: &str) -> bool {
-        self.namespace == Namespace::Html
-            && (matches!(attribute, "class" | "style") || attribute.starts_with("data-"))
-            && !matches!(self.name.as_str(), "style" | "link")
+        let of_any = matches!(attribute, "class" | "style") || attribute.starts_with("data-");
+        // a base has urls of sheets mean others, and a meta may allow fewer of them
+        !is_sheet_element(&self.name) && (of_any || !matches!(self.name.as_str(), "base" | "meta"))
     }
 
     fn runtime_list(&self) -> Option<usize> {
@@ -6172,6 +6210,46 @@ mod tests {
         assert!(doc.set_character_data(text, "p { color: blue }".into()));
         doc.set_attribute(node, "class", "c".into());
         assert_ne!(doc.sheets_version(), before);
+    }
+
+    #[test]
+    fn stylesheet_sources_outlive_what_comes_and_goes_beside_them() {
+        let mut doc = Document::parse("<style>p { color: red }</style><p>Hello</p>").unwrap();
+        let (body, node) = (element_named(&doc, "body"), element_named(&doc, "p"));
+        let style = element_named(&doc, "style");
+        let before = doc.sheets_version();
+        let other = doc.create_element("section");
+        let text = doc.create_text("more");
+        doc.append_child(other, text).unwrap();
+        doc.append_child(body, other).unwrap();
+        assert!(doc.set_character_data(text, "less".into()));
+        doc.remove(node).unwrap();
+        doc.free_tree(node);
+        let sheet = doc.create_element("style");
+        assert_eq!(doc.sheets_version(), before);
+
+        let rule = doc.create_text("section { color: lime }");
+        doc.append_child(sheet, rule).unwrap();
+        let mut last = doc.sheets_version();
+        let mut changed = |doc: &Document, what: &str| {
+            assert_ne!(doc.sheets_version(), last, "{what}");
+            last = doc.sheets_version();
+        };
+        // in a tree of its own, a shadow root, and one that is moved
+        doc.append_child(other, sheet).unwrap();
+        changed(&doc, "a sheet came");
+        doc.remove(other).unwrap();
+        changed(&doc, "a tree with a sheet went");
+        let host = doc.create_element("div");
+        let root = doc.attach_shadow(host, true).unwrap();
+        doc.append_child(root, other).unwrap();
+        doc.append_child(body, host).unwrap();
+        changed(&doc, "one came in a shadow tree");
+        assert!(doc.set_character_data(doc.children(style)[0], "p { color: blue }".into()));
+        changed(&doc, "its text is another");
+        let part = doc.create_element("b");
+        doc.append_child(style, part).unwrap();
+        changed(&doc, "something came into it");
     }
 
     #[test]
