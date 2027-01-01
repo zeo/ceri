@@ -37,9 +37,9 @@ impl From<Pixels> for Vec<u8> {
 impl Clone for Pixels {
     // with as much room, as the copy of a picture that scrolls is what scrolls on
     fn clone(&self) -> Self {
-        let mut held = vec![0; self.held.len()];
-        held[self.shown()].copy_from_slice(self);
-        Self { held, ..*self }
+        let mut held = Vec::with_capacity(self.held.capacity());
+        held.extend_from_slice(self);
+        held.into()
     }
 }
 
@@ -65,13 +65,11 @@ impl DerefMut for Pixels {
 }
 
 impl Pixels {
-    // all of them clear. the room to scroll costs next to nothing until it is used
-    pub(super) fn clear(length: usize) -> Self {
-        Self {
-            held: vec![0; with_room(length)],
-            start: 0,
-            length,
-        }
+    // all in one color, with the room to scroll
+    pub(super) fn filled(pixel: [u8; 4], count: usize) -> Self {
+        let mut held = Vec::with_capacity(count + count / 2);
+        held.resize(count, pixel);
+        held.into_flattened().into()
     }
 
     fn shown(&self) -> Range<usize> {
@@ -99,15 +97,15 @@ impl Pixels {
         let up = moved.by.1 < 0;
         let way = far * stride;
         let room = match up {
-            true => self.held.len() - self.shown().end,
+            true => self.held.capacity() - self.shown().end,
             false => self.start,
         };
         if room < way {
             self.make_room(up);
         }
         let from = self.start;
-        self.start = if up { from + way } else { from - way };
-        let to = self.start;
+        let to = if up { from + way } else { from - way };
+        self.hold(to);
         let mut keep = |row: usize| {
             let comes = if up { row + far >= rows } else { row < far };
             let stays = match comes {
@@ -125,21 +123,30 @@ impl Pixels {
             true => (0..rows).rev().for_each(&mut keep),
             false => (0..rows).for_each(&mut keep),
         }
+        self.start = to;
+    }
+
+    fn hold(&mut self, start: usize) {
+        if self.held.len() < start + self.length {
+            self.held.resize(start + self.length, 0);
+        }
     }
 
     // puts the picture at the end of its memory that it goes away from
     fn make_room(&mut self, up: bool) {
-        let whole = self.held.len().max(with_room(self.length));
-        let at = if up { 0 } else { whole - self.length };
-        if whole == self.held.len() {
+        let whole = self.held.capacity().max(with_room(self.length));
+        let start = if up { 0 } else { (whole - self.length) / 4 * 4 };
+        if whole == self.held.capacity() {
+            self.hold(start);
             let shown = self.shown();
-            self.held.copy_within(shown, at);
+            self.held.copy_within(shown, start);
         } else {
-            let mut held = vec![0; whole];
-            held[at..at + self.length].copy_from_slice(self);
+            let mut held = Vec::with_capacity(whole);
+            held.resize(start, 0);
+            held.extend_from_slice(self);
             self.held = held;
         }
-        self.start = at;
+        self.start = start;
     }
 }
 
@@ -160,7 +167,7 @@ mod tests {
                 .collect();
             let mut pixels = match dice.below(2) {
                 0 => Pixels::from(plain.clone()),
-                _ => Pixels::clear(plain.len()),
+                _ => Pixels::filled([0; 4], width * height),
             };
             pixels.copy_from_slice(&plain);
             for step in 0..60 {

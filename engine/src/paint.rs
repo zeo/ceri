@@ -356,11 +356,15 @@ impl Canvas {
     fn device(width: u32, height: u32, scale: f32, background: Color) -> Self {
         // a clear background leaves the surface see-through, as a transparent window shows it
         let opaque = background.alpha > 0;
-        let mut pixels = Pixels::clear(width as usize * height as usize * 4);
-        if opaque {
-            let color = [background.red, background.green, background.blue, 255];
-            pixels.as_chunks_mut::<4>().0.fill(color);
-        }
+        let count = width as usize * height as usize;
+        let pixels = if opaque {
+            Pixels::filled(
+                [background.red, background.green, background.blue, 255],
+                count,
+            )
+        } else {
+            vec![0; count * 4].into()
+        };
         Self {
             width,
             height,

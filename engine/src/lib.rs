@@ -32,6 +32,11 @@ mod allocator {
     // 0 unconfigured, 1 configuring, 2 ready
     static STATE: AtomicU8 = AtomicU8::new(0);
 
+    // the system hands out memory that is clear, and only what is used of it costs time. for
+    // pictures, which are mostly empty at times, mimalloc would clear what it had before
+    #[cfg(feature = "windowed")]
+    pub(super) const CLEAR_BY_SYSTEM: usize = 4 << 20;
+
     #[cfg(feature = "windowed")]
     thread_local! {
         // only engine worker threads allocate from mimalloc in windowed apps so host and tray
@@ -163,7 +168,7 @@ unsafe impl std::alloc::GlobalAlloc for Allocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        if allocator::engine_thread() {
+        if allocator::engine_thread() && layout.size() < allocator::CLEAR_BY_SYSTEM {
             allocator::configure();
             // safety: caller upholds global alloc layout preconditions
             unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
