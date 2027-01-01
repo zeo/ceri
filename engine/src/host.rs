@@ -1786,6 +1786,7 @@ fn run_live_engine_worker(
                 announced: &mut announced,
                 last_frame: &mut last_frame,
                 taken: &mut taken,
+                off_beat: false,
             };
             if let Err(error) = turns.during(host, |host| host.finish_page(time)) {
                 send(EngineWorkerEvent::Failed(error));
@@ -1843,6 +1844,7 @@ fn run_live_engine_worker(
                 announced: &mut announced,
                 last_frame: &mut last_frame,
                 taken: &mut taken,
+                off_beat: false,
             };
             // the clock starts with the first page
             if host.browser.current_url().is_some()
@@ -1885,7 +1887,7 @@ fn run_live_engine_worker(
         };
         // laying a page out can take several frames, which scrolling goes on in
         let command = match command {
-            Some(EngineWorkerCommand::Render { request_id }) if host.is_dirty() => {
+            Some(EngineWorkerCommand::Render { request_id }) => {
                 deferred.push_front(request_id);
                 let turns = Turns {
                     between: &breaks,
@@ -1896,9 +1898,17 @@ fn run_live_engine_worker(
                     announced: &mut announced,
                     last_frame: &mut last_frame,
                     taken: &mut taken,
+                    off_beat: false,
                 };
                 // one that is ready within this is shown itself
-                if let Err(error) = turns.during_after(frame / 2, host, EngineHost::lay_out) {
+                let ready = |host: &mut EngineHost| {
+                    host.take_news()?;
+                    match host.is_dirty() {
+                        true => host.lay_out(),
+                        false => Ok(()),
+                    }
+                };
+                if let Err(error) = turns.during_after(frame / 2, host, ready) {
                     send(EngineWorkerEvent::Frame {
                         request_id,
                         result: Err(error),
@@ -1931,7 +1941,7 @@ fn run_live_engine_worker(
                 event,
                 queued_at,
             }) => {
-                host.wheel_taken = taken.remove(&request_id);
+                host.wheel_taken = taken.remove(&request_id) || host.goes_ahead(&event, queued_at);
                 // others may start, stop or turn a scroll themselves
                 let apart = host.wheel_taken || matches!(event, InputEvent::PointerMove { .. });
                 let turns = Turns {
@@ -1943,6 +1953,7 @@ fn run_live_engine_worker(
                     announced: &mut announced,
                     last_frame: &mut last_frame,
                     taken: &mut taken,
+                    off_beat: true,
                 };
                 let previous = INPUT_TIME.replace(Some(queued_at));
                 let result = if apart {
@@ -2081,6 +2092,8 @@ struct Turns<'a> {
     announced: &'a mut bool,
     last_frame: &'a mut Option<Instant>,
     taken: &'a mut HashSet<u64>,
+    // whether the work can come at any time, where a tick comes with the beat of the display
+    off_beat: bool,
 }
 
 impl Turns<'_> {
@@ -2103,9 +2116,10 @@ impl Turns<'_> {
         let last = self
             .shown
             .and_then(|frame| Some((host.last_frame()?, frame.clone())));
+        let off_beat = self.off_beat;
         if last.is_none() {
             let result = work(host)?;
-            host.scroll_in_time(BTreeMap::new())?;
+            host.scroll_in_time(BTreeMap::new(), off_beat)?;
             return Ok(result);
         }
         let page = host.browser.document_id();
@@ -2136,7 +2150,7 @@ impl Turns<'_> {
         if host.browser.document_id() == page {
             host.smooth_scroll = held.scroll;
             host.wheel_run = held.wheel_run;
-            host.scroll_in_time(held.moved)?;
+            host.scroll_in_time(held.moved, off_beat)?;
         }
         result
     }
@@ -3616,14 +3630,20 @@ impl EngineHost {
         self.browser.layout(self.viewport).map(|_| ())
     }
 
+    // takes up what came from other threads, such as a picture, which a frame then shows
+    fn take_news(&mut self) -> Result<(), NavigationError> {
+        self.pump_workers()?;
+        self.dirty |= self.browser.settle_menu()?;
+        Ok(())
+    }
+
     pub fn allow_sheets(&mut self, allowed: bool) {
         self.browser.allow_sheets(allowed);
         self.dirty |= !allowed;
     }
 
     pub fn render(&mut self) -> Result<Option<Frame>, NavigationError> {
-        self.pump_workers()?;
-        self.dirty |= self.browser.settle_menu()?;
+        self.take_news()?;
         if !self.is_dirty() {
             return Ok(None);
         }
@@ -3697,12 +3717,52 @@ impl EngineHost {
         self.scroll_on(milliseconds as f32)
     }
 
+    // has a turn of a wheel move the page before the page hears of it, unless that may call it off
+    fn goes_ahead(&mut self, event: &InputEvent, at: Instant) -> bool {
+        let &InputEvent::SmoothScroll {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } = event
+        else {
+            return false;
+        };
+        let place = (x, y);
+        let known = delta_x.is_finite() && delta_y.is_finite();
+        let Some(last) = self.last_frame().filter(|_| known) else {
+            return false;
+        };
+        let run = WheelRun::that_goes_on(self.wheel_run, at, place);
+        if run.is_none() && last.wheel_waits(place) {
+            return false;
+        }
+        if let Some(scroll) = &mut self.smooth_scroll {
+            scroll.add(delta_x, delta_y);
+        } else {
+            let held = run
+                .and_then(|run| run.node)
+                .map(|node| (node, delta_x, delta_y));
+            let Some((node, x, y)) = held.or_else(|| last.scroller_at(place, (delta_x, delta_y)))
+            else {
+                return false;
+            };
+            let mut scroll = SmoothScroll::new(node, x, y);
+            // the first step is due at once
+            let frame = Duration::from_millis(self.browser.frame_interval());
+            scroll.at = scroll.at.checked_sub(frame).unwrap_or(scroll.at);
+            self.smooth_scroll = Some(scroll);
+        }
+        self.wheel_run = Some(WheelRun::after(run, at, place, self.smooth_scroll));
+        true
+    }
+
     pub(crate) fn tick_in_time(
         &mut self,
         milliseconds: u64,
     ) -> Result<InputResult, NavigationError> {
         let ticked = self.tick(milliseconds)?;
-        self.scroll_in_time(BTreeMap::new())?;
+        self.scroll_in_time(BTreeMap::new(), false)?;
         Ok(InputResult {
             frame_requested: self.dirty,
             ..ticked
@@ -3715,6 +3775,7 @@ impl EngineHost {
     fn scroll_in_time(
         &mut self,
         mut moved: BTreeMap<crate::dom::NodeId, (f32, f32)>,
+        off_beat: bool,
     ) -> Result<(), NavigationError> {
         let mut going = None;
         if let Some(mut state) = self.smooth_scroll {
@@ -3723,6 +3784,7 @@ impl EngineHost {
             // ahead of the beat it would be a step of another length than the rest
             let least = match self.beat.slot(frame) {
                 slot if slot > frame && !self.beat.now => slot,
+                _ if off_beat => frame,
                 _ => frame / 2,
             };
             if gone >= least.as_secs_f32() * 1000.0 {

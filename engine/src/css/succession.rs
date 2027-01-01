@@ -346,6 +346,7 @@ impl Stylesheet {
             })
         };
         let named = |&(node, key): &(NodeId, u32)| {
+            crate::host::between::pause();
             let Some(element) = document.element(node) else {
                 return true;
             };
@@ -368,6 +369,7 @@ impl Stylesheet {
         // the boxes and parts that no rule gave anything before were not asked for
         if !changed.pseudos.is_empty() {
             for (node, element) in document.connected_elements() {
+                crate::host::between::pause();
                 let own = (kept.entries.get(&(node, pseudo_cache_key(None))))
                     .map(|(_, cascade)| &**cascade);
                 let mut new = changed.pseudos.iter().filter(|pseudo| {
