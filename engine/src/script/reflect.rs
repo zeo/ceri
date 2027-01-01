@@ -14,6 +14,8 @@ pub(super) struct ProxyData {
     pub(super) constructor: bool,
     // whether it only stands for its target in a prototype chain, which holds plain objects
     pub(super) stand_in: bool,
+    // the element whose computed styles it reads out
+    pub(super) styles_of: Option<NodeId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -347,6 +349,12 @@ impl ScriptRuntime {
         key: &str,
         receiver: &Value,
     ) -> Result<super::operations::GetOutcome, ScriptError> {
+        if let Some(node) = proxy.styles_of
+            && let Some(name) = super::geometry::known_css_property_key(key)
+        {
+            let value = self.computed_text(node, name);
+            return Ok(super::operations::GetOutcome::Value(value));
+        }
         let (target, trap) = self.proxy_trap(proxy, "get")?;
         match trap {
             Some(trap) => {
@@ -865,6 +873,7 @@ impl ScriptRuntime {
                     target: RefCell::new(Some(target)),
                     handler: RefCell::new(Some(handler)),
                     stand_in: false,
+                    styles_of: None,
                 });
                 self.has_proxies = true;
                 let object = Value::Object(new_object(JsObject::with_prototype(

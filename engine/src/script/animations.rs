@@ -167,6 +167,10 @@ pub(super) struct Animations {
 }
 
 impl Animations {
+    pub(super) fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
         for state in self.states.values() {
             tracer.trace_promise(&state.finished);
@@ -875,6 +879,7 @@ impl ScriptRuntime {
             PromiseOutcome::Fulfilled(Value::Object(object.clone())),
         );
         self.animations.next_order += 1;
+        let order = self.animations.next_order;
         self.animations.states.insert(
             id,
             AnimState {
@@ -889,7 +894,7 @@ impl ScriptRuntime {
                 finished: Self::pending_promise(),
                 ready,
                 id: String::new(),
-                order: self.animations.next_order,
+                order,
                 replace: "active",
                 name: None,
                 styled: None,
@@ -903,7 +908,7 @@ impl ScriptRuntime {
     fn attach_effect(&mut self, animation: u32, effect: Option<(u32, ObjectHandle)>) {
         let Animations {
             states, effects, ..
-        } = &mut self.animations;
+        } = &mut *self.animations;
         let earlier = states
             .get_mut(&animation)
             .and_then(|state| state.effect.take());
@@ -1049,9 +1054,12 @@ impl ScriptRuntime {
             }
             self.update_finished(handle, false, false);
         }
-        let effect = self.animations.states[&handle].effect.as_ref();
+        let Animations {
+            states, effects, ..
+        } = &mut *self.animations;
+        let effect = states[&handle].effect.as_ref();
         if !moving.retimed
-            && let Some(effect) = effect.and_then(|(id, _)| self.animations.effects.get_mut(id))
+            && let Some(effect) = effect.and_then(|(id, _)| effects.get_mut(id))
             && effect.timing != moving.timing
         {
             effect.timing = moving.timing;

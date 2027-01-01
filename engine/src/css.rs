@@ -5671,6 +5671,16 @@ impl<T> Shared<T> {
         self.id
     }
 
+    // the same again where nothing in it changed, so that the two are known to be equal
+    fn settle(&mut self, last: &Self)
+    where
+        T: PartialEq,
+    {
+        if self == last {
+            *self = last.clone();
+        }
+    }
+
     pub(crate) fn make_mut(&mut self) -> &mut T
     where
         T: Clone,
@@ -6006,6 +6016,40 @@ impl StyleState {
     }
 
     // matches everything a layout reads besides clock, custom properties and root
+    // whether nothing but scrolling happened since, with nothing in motion that time alone moves
+    pub(crate) fn stands_but_for_scroll(&self, now: &Self) -> bool {
+        let still = |state: &Self| {
+            state.transitions.is_empty()
+                && state.animation_clocks.is_empty()
+                && state.script_animations.is_empty()
+        };
+        let now = Self {
+            clock: self.clock,
+            custom_properties: self.custom_properties.clone(),
+            root: self.root,
+            ..now.clone()
+        };
+        still(self) && still(&now) && self.eq_ignoring_scroll(&now)
+    }
+
+    // takes what is alike from an earlier state, as states are compared all the time
+    pub(crate) fn settle(&mut self, last: &Self) {
+        self.checked.settle(&last.checked);
+        self.unchecked.settle(&last.unchecked);
+        self.indeterminate.settle(&last.indeterminate);
+        self.custom_states.settle(&last.custom_states);
+        self.custom_elements.settle(&last.custom_elements);
+        self.custom_validity.settle(&last.custom_validity);
+        self.popovers.settle(&last.popovers);
+        self.disabled.settle(&last.disabled);
+        self.scroll_offsets.settle(&last.scroll_offsets);
+        self.control_values.settle(&last.control_values);
+        self.text_selections.settle(&last.text_selections);
+        self.script_animations.settle(&last.script_animations);
+        self.top_layer.settle(&last.top_layer);
+        self.forced.settle(&last.forced);
+    }
+
     pub(crate) fn eq_for_measured(&self, other: &Self) -> bool {
         self.hovered == other.hovered
             && self.hovered_part == other.hovered_part

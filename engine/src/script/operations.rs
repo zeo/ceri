@@ -1070,6 +1070,7 @@ impl ScriptRuntime {
                     callable: false,
                     constructor: false,
                     stand_in: true,
+                    styles_of: None,
                 });
                 new_object(JsObject::with_prototype(None, ObjectClass::Proxy(proxy)))
             }

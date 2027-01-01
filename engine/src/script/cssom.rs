@@ -663,6 +663,7 @@ impl ScriptRuntime {
             callable: false,
             constructor: false,
             stand_in: false,
+            styles_of: None,
         });
         let proxy = new_object(JsObject::with_prototype(None, ObjectClass::Proxy(proxy)));
         self.adopted_sheets.get_mut(&root).unwrap().proxy = Some(proxy.downgrade());

@@ -207,6 +207,7 @@ mod viewtransitions;
 mod vm;
 mod wake_lock;
 mod wasm_api;
+mod watched;
 #[cfg(feature = "webcodecs")]
 mod webcodecs;
 #[cfg(not(feature = "webcodecs"))]
@@ -233,6 +234,7 @@ use events::{HostEventFields, ListenerTarget};
 use object::{JsObject, ObjectClass, ObjectHandle, new_object};
 use operations::{VmIterator, is_callable, number_to_string, plain_object, symbol_description};
 use realm::{Intrinsics, Native, create_intrinsics};
+use watched::Watched;
 
 pub use bridge::HostBridge;
 pub(crate) use canvas::{base64, canvas_size};
@@ -1964,14 +1966,14 @@ pub struct ScriptRuntime {
     // the element the url fragment last scrolled to, which :target matches
     target_element: Option<NodeId>,
     // pseudo-classes devtools holds on, by element
-    pub(crate) forced_pseudo_classes: BTreeMap<NodeId, BTreeSet<&'static str>>,
+    pub(crate) forced_pseudo_classes: Watched<BTreeMap<NodeId, BTreeSet<&'static str>>>,
     // the last user input was a pointer press, so only text controls show focus
     pointer_modality: bool,
-    control_values: HashMap<NodeId, String>,
+    control_values: Watched<HashMap<NodeId, String>>,
     inline_styles: RefCell<style::InlineStyles>,
     control_checked: HashMap<NodeId, bool>,
     dirty_checked_controls: BTreeSet<NodeId>,
-    indeterminate: BTreeSet<NodeId>,
+    indeterminate: Watched<BTreeSet<NodeId>>,
     option_selected: HashMap<NodeId, bool>,
     indexed_options: RefCell<Option<select::OptionList>>,
     dirty_options: BTreeSet<NodeId>,
@@ -1992,7 +1994,7 @@ pub struct ScriptRuntime {
     select_input: select::SelectInput,
     resetting_forms: BTreeSet<NodeId>,
     custom_validity: BTreeMap<NodeId, String>,
-    text_selections: HashMap<NodeId, TextSelection>,
+    text_selections: Watched<HashMap<NodeId, TextSelection>>,
     composition: Option<TextComposition>,
     click_detail: u32,
     motion_detail: Option<Rc<(String, f64)>>,
@@ -2142,7 +2144,9 @@ pub struct ScriptRuntime {
     foreign_opening: Option<(NodeId, u32)>,
     // the load event waits for them
     load_held: bool,
-    animations: animations::Animations,
+    animations: Watched<animations::Animations>,
+    // the state styles were last asked for with, and what it was made from
+    kept_state: RefCell<Option<(StateSources, StyleState)>>,
     audio: audio::AudioState,
     // decoded images by URL, shared with layout so a picture is decoded once per document
     images: images::ImageCache,
@@ -2178,9 +2182,9 @@ pub struct ScriptRuntime {
     media: media::MediaState,
     dialogs: HashMap<NodeId, dialogs::DialogState>,
     // modal dialogs in the order they were shown, closed or removed ones included
-    top_layer: Vec<NodeId>,
+    top_layer: Watched<Vec<NodeId>>,
     // popovers on show, oldest first; they are in the top layer as well
-    popovers: Vec<NodeId>,
+    popovers: Watched<Vec<NodeId>>,
     // toggle events queued for popovers: whether each was open before its first change, and
     // how many of its tasks are still to run, the last of which fires
     toggles: HashMap<NodeId, (bool, usize, Option<NodeId>)>,
@@ -2209,7 +2213,7 @@ pub struct ScriptRuntime {
     custom_version: u64,
     custom_elements: RefCell<Option<(u64, Shared<BTreeSet<NodeId>>)>>,
     // what attachInternals gave each custom element
-    internals: HashMap<NodeId, internals::Internals>,
+    internals: Watched<HashMap<NodeId, internals::Internals>>,
     // the form owner and disabled state last told to each form-associated custom element
     form_reported: HashMap<NodeId, (Option<NodeId>, bool)>,
     when_defined: HashMap<(NodeId, String), PromiseHandle>,
@@ -3652,9 +3656,26 @@ impl HostRuntimeInfo {
 // how far a scroller goes, and how far it is
 type ScrollRange = (crate::layout::ScrollSpan, (f32, f32));
 
+// what the state that styles are asked for with is made from
+#[derive(PartialEq)]
+struct StateSources {
+    // which document stands, and its elements
+    tree: (NodeId, u64, u64),
+    writes: (u64, u64),
+    nodes: [Option<NodeId>; 6],
+    flags: [bool; 4],
+    watched: [u64; 9],
+    versions: [u64; 2],
+    definitions: usize,
+    screen: (f32, f32),
+    resolution: f32,
+    // only what plays depends on the time
+    clock: Option<u64>,
+}
+
 #[derive(Default)]
 struct ScrollState {
-    offsets: BTreeMap<NodeId, (f32, f32)>,
+    offsets: Watched<BTreeMap<NodeId, (f32, f32)>>,
     anchors: BTreeMap<NodeId, NodeId>,
     adjusted: Vec<NodeId>,
 }
@@ -3843,13 +3864,13 @@ impl ScriptRuntime {
             focused_frame: None,
             edited_frame: None,
             target_element: None,
-            forced_pseudo_classes: BTreeMap::new(),
+            forced_pseudo_classes: Watched::default(),
             pointer_modality: false,
-            control_values: HashMap::default(),
+            control_values: Watched::default(),
             inline_styles: RefCell::default(),
             control_checked: HashMap::default(),
             dirty_checked_controls: BTreeSet::new(),
-            indeterminate: BTreeSet::new(),
+            indeterminate: Watched::default(),
             option_selected: HashMap::default(),
             indexed_options: RefCell::default(),
             dirty_options: BTreeSet::new(),
@@ -3867,7 +3888,7 @@ impl ScriptRuntime {
             select_input: Default::default(),
             resetting_forms: BTreeSet::new(),
             custom_validity: BTreeMap::new(),
-            text_selections: HashMap::default(),
+            text_selections: Watched::default(),
             composition: None,
             click_detail: 1,
             motion_detail: None,
@@ -3964,7 +3985,8 @@ impl ScriptRuntime {
             foreign_loads: VecDeque::new(),
             foreign_opening: None,
             load_held: false,
-            animations: animations::Animations::default(),
+            animations: Watched::default(),
+            kept_state: RefCell::default(),
             audio: audio::AudioState::default(),
             images: RefCell::default(),
             object_urls: Arc::default(),
@@ -3993,8 +4015,8 @@ impl ScriptRuntime {
             unparsed: Vec::new(),
             media: media::MediaState::default(),
             dialogs: HashMap::default(),
-            top_layer: Vec::new(),
-            popovers: Vec::new(),
+            top_layer: Watched::default(),
+            popovers: Watched::default(),
             toggles: HashMap::default(),
             closers: close_watchers::Closers::default(),
             navigation: navigation_api::Navigation::default(),
@@ -4012,7 +4034,7 @@ impl ScriptRuntime {
             custom_reactions: HashMap::default(),
             custom_version: 0,
             custom_elements: RefCell::new(None),
-            internals: HashMap::default(),
+            internals: Watched::default(),
             form_reported: HashMap::default(),
             when_defined: HashMap::default(),
             custom_registry: Value::Undefined,
@@ -6367,7 +6389,66 @@ impl ScriptRuntime {
         }
     }
 
-    pub(crate) fn style_state(&self, hovered_path: Option<NodeId>) -> StyleState {
+    // every read of a box or a style asks for this, mostly with nothing changed since the last
+    pub(crate) fn style_state(&self, hovered: Option<NodeId>) -> StyleState {
+        let sources = self.state_sources(hovered);
+        if let Some((last, state)) = &*self.kept_state.borrow()
+            && *last == sources
+        {
+            if cfg!(feature = "recheck") {
+                let fresh = self.style_state_afresh(hovered);
+                assert_eq!(*state, fresh, "a kept style state went stale");
+            }
+            return state.clone();
+        }
+        let mut state = self.style_state_afresh(hovered);
+        let mut kept = self.kept_state.borrow_mut();
+        if let Some((_, last)) = &*kept {
+            state.settle(last);
+        }
+        *kept = Some((sources, state.clone()));
+        state
+    }
+
+    fn state_sources(&self, hovered: Option<NodeId>) -> StateSources {
+        let document = self.document.borrow();
+        StateSources {
+            tree: document.runtime_list_key(),
+            writes: (document.version(), document.selector_version()),
+            nodes: [
+                hovered,
+                self.focused_element,
+                self.focused_frame,
+                self.fullscreen_element,
+                self.target_element,
+                self.active_node,
+            ],
+            flags: [
+                self.window_focused,
+                self.pointer_modality,
+                self.web_mode,
+                self.frame_windows.is_empty(),
+            ],
+            watched: [
+                Watched::number(&self.scrolls.borrow().offsets),
+                Watched::number(&self.text_selections),
+                Watched::number(&self.control_values),
+                Watched::number(&self.indeterminate),
+                Watched::number(&self.popovers),
+                Watched::number(&self.top_layer),
+                Watched::number(&self.forced_pseudo_classes),
+                Watched::number(&self.internals),
+                Watched::number(&self.animations),
+            ],
+            versions: [self.checked_version, self.custom_version],
+            definitions: self.custom_definitions.len(),
+            screen: self.current_display().size,
+            resolution: self.viewport.device_pixel_ratio,
+            clock: (!self.animations.is_empty()).then_some(self.clock),
+        }
+    }
+
+    fn style_state_afresh(&self, hovered_path: Option<NodeId>) -> StyleState {
         let scroll_offsets = Shared::from_value(self.scrolls.borrow().offsets.clone());
         let text_selections = if self.text_selections.is_empty() {
             Shared::default()
@@ -21262,6 +21343,7 @@ impl ScriptRuntime {
             foreign_opening: _,
             load_held: _,
             animations: _,
+            kept_state: _,
             audio: _,
             images: _,
             pictures: _,

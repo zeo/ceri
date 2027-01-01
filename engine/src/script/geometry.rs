@@ -2144,6 +2144,9 @@ impl ScriptRuntime {
         let Some(inputs) = &self.layout_inputs else {
             return;
         };
+        if inputs.borrow().sheets_version == self.document.borrow().sheets_version() {
+            return;
+        }
         let base = self
             .document_base()
             .unwrap_or_else(|| self.location.borrow().clone());
@@ -2181,11 +2184,16 @@ impl ScriptRuntime {
         let Ok(mut measured) = self.measured.try_borrow_mut() else {
             return false;
         };
+        let Some(last) = measured
+            .as_mut()
+            .filter(|last| last.version != version || last.stylesheet != stylesheet)
+        else {
+            return false;
+        };
         let head = document.plain_head();
-        let Some(last) = measured.as_mut().filter(|last| {
+        let Some(last) = Some(last).filter(|last| {
             let before = last.stylesheet.sheet();
-            (last.version != version || last.stylesheet != stylesheet)
-                && before.lineage() == sheet.lineage()
+            before.lineage() == sheet.lineage()
                 // the sizes of query containers are written down only where the sheet asks
                 && (before.reads_container_sizes() || !sheet.reads_container_sizes())
                 && last.faces == inputs.fonts.web_face_changes()
@@ -2747,9 +2755,9 @@ impl ScriptRuntime {
     // reads boxes through one measurement taken at the start, for a pass that runs no script
     pub(super) fn with_pinned_measure<T>(&mut self, pass: impl FnOnce(&mut Self) -> T) -> T {
         drop(self.measure());
-        self.measure_pinned.set(true);
+        let outer = self.measure_pinned.replace(true);
         let result = pass(self);
-        self.measure_pinned.set(false);
+        self.measure_pinned.set(outer);
         result
     }
 
@@ -2773,6 +2781,9 @@ impl ScriptRuntime {
             if !self.revealed.borrow_mut().make_mut().insert(skipping) {
                 return;
             }
+            let pinned = self.measure_pinned.replace(false);
+            drop(self.measure());
+            self.measure_pinned.set(pinned);
         }
     }
 
@@ -3718,6 +3729,10 @@ impl ScriptRuntime {
         if let Some(found) = self.in_frame(node, |rt| rt.element_geometry(node, name)) {
             return found;
         }
+        self.with_pinned_measure(|runtime| runtime.own_geometry(node, name))
+    }
+
+    fn own_geometry(&mut self, node: NodeId, name: &str) -> Result<Option<Value>, ScriptError> {
         if matches!(
             name,
             "getBoundingClientRect"
@@ -4041,11 +4056,19 @@ impl ScriptRuntime {
                 if follows {
                     last.styles.recheck(stylesheet, &document, &state);
                 }
+                // a scroll moves no value that is read from the styles alone
+                let alike = last.sheet == sheet && last.state.stands_but_for_scroll(&state);
+                let values = match alike {
+                    true => last.values,
+                    false => Default::default(),
+                };
                 *last.state = state.clone();
-                follows.then_some((last.state, last.styles))
+                follows.then_some((last.state, last.styles, values))
             });
-            let (state, styles) =
-                followed.unwrap_or_else(|| (Box::new(state), crate::css::KeptStyles::default()));
+            let (state, styles, values) = followed.unwrap_or_else(|| {
+                let styles = crate::css::KeptStyles::default();
+                (Box::new(state), styles, Default::default())
+            });
             kept = Some(KeptComputed {
                 version,
                 checked,
@@ -4056,6 +4079,7 @@ impl ScriptRuntime {
                 styles,
                 pseudo_values: HashMap::default(),
                 root: None,
+                values,
             });
         }
         let mut kept = kept?;
@@ -4981,6 +5005,39 @@ impl ScriptRuntime {
 
     // a pseudo-element's object reads afresh like its element's, from a whole snapshot as the
     // single-property path knows no pseudo-elements
+    // the value script gets, worked out once while the styles and the document stand where no
+    // box has a part in it
+    pub(super) fn computed_text(&mut self, node: NodeId, name: &'static str) -> Value {
+        let text = |found: Option<JsStr>| found.map_or(Value::Undefined, Value::String);
+        self.with_computed_styles(Some(node), |_, _, _| Some(()));
+        let version = self.document.borrow().version();
+        if let Some(kept) = &self.computed_styles
+            && kept.values.0 == version
+            && let Some(known) = kept.values.1.get(&(node, name)).cloned()
+        {
+            if cfg!(feature = "recheck") {
+                let fresh = self.live_computed_property(node, None, name);
+                assert_eq!(
+                    known.as_ref().map(|known| known.as_str()),
+                    fresh.as_deref(),
+                    "a kept {name} went stale"
+                );
+            }
+            return text(known);
+        }
+        let value = (self.live_computed_property(node, None, name)).map(JsStr::from);
+        if of_style_alone(name)
+            && self.frame_of_node(node).is_none()
+            && let Some(kept) = &mut self.computed_styles
+        {
+            if kept.values.0 != version {
+                kept.values = (version, HashMap::default());
+            }
+            kept.values.1.insert((node, name), value.clone());
+        }
+        text(value)
+    }
+
     fn live_computed_property(
         &mut self,
         node: NodeId,
@@ -5016,6 +5073,7 @@ impl ScriptRuntime {
             Some(shared) => shared.handler.clone(),
             None => self.cache_computed_style_handler(node, pseudo),
         };
+        let node_alone = pseudo.is_none().then_some(node);
         let mut target = JsObject::default();
         target.set_prototype(Some(self.intrinsics.hosts["CSSStyleDeclaration"].clone()));
         let proxy = Rc::new(ProxyData {
@@ -5024,6 +5082,7 @@ impl ScriptRuntime {
             callable: false,
             constructor: false,
             stand_in: false,
+            styles_of: node_alone,
         });
         self.has_proxies = true;
         Value::Object(new_object(JsObject::with_prototype(
@@ -5471,6 +5530,14 @@ impl ScriptRuntime {
                     lookup.make_ascii_lowercase();
                     lookup = crate::properties::standard(&lookup).to_string();
                 }
+                if let Some((node, None)) = lazy_node
+                    && let Some(name) = known_css_property_key(&lookup)
+                {
+                    return Ok(match self.computed_text(node, name) {
+                        Value::Undefined => Value::String("".into()),
+                        value => value,
+                    });
+                }
                 if let Some((node, pseudo)) = lazy_node {
                     let value = self
                         .live_computed_property(node, pseudo, &lookup)
@@ -5640,6 +5707,9 @@ impl ScriptRuntime {
                         });
                     }
                     if let Some(css_name) = known_css_property_key(key_str) {
+                        if pseudo.is_none() {
+                            return Ok(self.computed_text(node, css_name));
+                        }
                         return Ok(match self.live_computed_property(node, pseudo, css_name) {
                             Some(value) => Value::String(value.into()),
                             None => Value::Undefined,
@@ -6405,7 +6475,38 @@ fn computed_style_version(stylesheet: &Stylesheet, document: &Document) -> (u64,
     }
 }
 
-fn known_css_property_key(key: &str) -> Option<&'static str> {
+// whether the value is one of the element's box as it was laid out
+fn of_the_box(property: &str) -> bool {
+    matches!(
+        property,
+        "width"
+            | "height"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "transform"
+            | "grid-template-columns"
+            | "grid-template-rows"
+    ) || property.starts_with("margin-")
+        || property.starts_with("padding-")
+        || ["-radius", "-width", "-origin"]
+            .iter()
+            .any(|end| property.ends_with(end))
+}
+
+fn of_style_alone(property: &str) -> bool {
+    let longhands = DERIVED_SHORTHANDS
+        .iter()
+        .find(|&&(shorthand, _)| shorthand == property);
+    match longhands {
+        Some((_, longhands)) => longhands.iter().all(|longhand| of_style_alone(longhand)),
+        // the text of content names attributes of the element
+        None => property != "content" && !LOGICAL.contains(&property) && !of_the_box(property),
+    }
+}
+
+pub(super) fn known_css_property_key(key: &str) -> Option<&'static str> {
     let css = crate::properties::standard(crate::properties::scripted(key)?);
     computes_property(css).then_some(css)
 }
@@ -6452,6 +6553,8 @@ pub(super) struct KeptComputed {
     pseudo_values: HashMap<(NodeId, crate::css::PseudoElement), (u64, Declaration)>,
     // the root element's font size and line height, which rem and rlh measure
     root: Option<(f32, f32)>,
+    // what script was told of elements' styles, by the document version it was read at
+    values: (u64, HashMap<(NodeId, &'static str), Option<JsStr>>),
 }
 
 const INITIAL_ROOT: (f32, f32) = (16.0, crate::css::INITIAL_LINE_HEIGHT);
