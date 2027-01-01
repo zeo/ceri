@@ -1,0 +1,198 @@
+// the memory of a picture, which can be larger than the picture. one that goes up or down as a
+// whole is not copied: it begins at another row of its memory instead
+
+use super::Moved;
+use std::ops::{Deref, DerefMut, Range};
+
+#[derive(Debug, Default)]
+pub(super) struct Pixels {
+    held: Vec<u8>,
+    start: usize,
+    length: usize,
+}
+
+// for half of the picture again, in whole pixels
+fn with_room(length: usize) -> usize {
+    length + length / 8 * 4
+}
+
+impl From<Vec<u8>> for Pixels {
+    fn from(held: Vec<u8>) -> Self {
+        Self {
+            start: 0,
+            length: held.len(),
+            held,
+        }
+    }
+}
+
+impl From<Pixels> for Vec<u8> {
+    fn from(mut pixels: Pixels) -> Self {
+        pixels.held.truncate(pixels.start + pixels.length);
+        pixels.held.drain(..pixels.start);
+        pixels.held
+    }
+}
+
+impl Clone for Pixels {
+    // with as much room, as the copy of a picture that scrolls is what scrolls on
+    fn clone(&self) -> Self {
+        let mut held = vec![0; self.held.len()];
+        held[self.shown()].copy_from_slice(self);
+        Self { held, ..*self }
+    }
+}
+
+impl PartialEq for Pixels {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Deref for Pixels {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.held[self.shown()]
+    }
+}
+
+impl DerefMut for Pixels {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        let shown = self.shown();
+        &mut self.held[shown]
+    }
+}
+
+impl Pixels {
+    // all of them clear. the room to scroll costs next to nothing until it is used
+    pub(super) fn clear(length: usize) -> Self {
+        Self {
+            held: vec![0; with_room(length)],
+            start: 0,
+            length,
+        }
+    }
+
+    fn shown(&self) -> Range<usize> {
+        self.start..self.start + self.length
+    }
+
+    // does what `Moved::apply` does, which copies all that moves
+    pub(super) fn apply(&mut self, moved: Moved, stride: usize) {
+        let Some(rows) = self.length.checked_div(stride) else {
+            return;
+        };
+        let [left, top, right, bottom] = moved.area.map(|edge| edge as usize);
+        let far = moved.by.1.unsigned_abs() as usize;
+        let wide = right.saturating_sub(left) * 4;
+        // what stays beside the area is copied instead, and what comes into view with it
+        let copied = rows * (stride - wide.min(stride)) + far * stride;
+        if moved.by.0 != 0
+            || (top, bottom) != (0, rows)
+            || far == 0
+            || far > rows / 2
+            || copied * 2 > self.length
+        {
+            return moved.apply(self, stride);
+        }
+        let up = moved.by.1 < 0;
+        let way = far * stride;
+        let room = match up {
+            true => self.held.len() - self.shown().end,
+            false => self.start,
+        };
+        if room < way {
+            self.make_room(up);
+        }
+        let from = self.start;
+        self.start = if up { from + way } else { from - way };
+        let to = self.start;
+        let mut keep = |row: usize| {
+            let comes = if up { row + far >= rows } else { row < far };
+            let stays = match comes {
+                true => [0..stride, 0..0],
+                false => [0..left * 4, right * 4..stride],
+            };
+            for part in stays {
+                let source = from + row * stride + part.start;
+                let target = to + row * stride + part.start;
+                self.held.copy_within(source..source + part.len(), target);
+            }
+        };
+        // no row is read once it was written
+        match up {
+            true => (0..rows).rev().for_each(&mut keep),
+            false => (0..rows).for_each(&mut keep),
+        }
+    }
+
+    // puts the picture at the end of its memory that it goes away from
+    fn make_room(&mut self, up: bool) {
+        let whole = self.held.len().max(with_room(self.length));
+        let at = if up { 0 } else { whole - self.length };
+        if whole == self.held.len() {
+            let shown = self.shown();
+            self.held.copy_within(shown, at);
+        } else {
+            let mut held = vec![0; whole];
+            held[at..at + self.length].copy_from_slice(self);
+            self.held = held;
+        }
+        self.start = at;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::css::random_pages::{Dice, seeds};
+
+    #[test]
+    fn a_picture_that_begins_elsewhere_shows_what_a_moved_one_does() {
+        let (mut begun_elsewhere, mut moves) = (0, 0);
+        for seed in seeds(200) {
+            let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let (width, height) = (8 + dice.below(40), 1 + dice.below(50));
+            let stride = width * 4;
+            let mut plain: Vec<u8> = (0..stride * height)
+                .map(|at| (at * 7 % 251) as u8)
+                .collect();
+            let mut pixels = match dice.below(2) {
+                0 => Pixels::from(plain.clone()),
+                _ => Pixels::clear(plain.len()),
+            };
+            pixels.copy_from_slice(&plain);
+            for step in 0..60 {
+                let left = [0, 0, 1, 3][dice.below(4)];
+                let right = width - [0, 1, 2, 5][dice.below(4)];
+                let (top, bottom) = match dice.below(6) {
+                    0 => (height / 4, height - height / 4),
+                    _ => (0, height),
+                };
+                let moved = Moved {
+                    area: [left, top, right, bottom].map(|edge| edge as u32),
+                    by: (
+                        [0, 0, 0, 0, 0, 2, -3][dice.below(7)],
+                        dice.below(2 * height + 3) as i32 - height as i32 - 1,
+                    ),
+                };
+                let began = pixels.start;
+                pixels.apply(moved, stride);
+                moved.apply(&mut plain, stride);
+                moves += 1;
+                begun_elsewhere += usize::from(pixels.start != began);
+                assert!(*pixels == *plain, "seed {seed}, step {step}: {moved:?}");
+                // what is painted in between lands in both
+                let at = dice.below(plain.len());
+                (pixels[at], plain[at]) = (step as u8, step as u8);
+                if dice.below(9) == 0 {
+                    pixels = pixels.clone();
+                }
+            }
+            assert!(pixels.held.len() <= plain.len() * 3 / 2);
+            assert!(Vec::from(pixels) == plain, "seed {seed}");
+        }
+        assert!(begun_elsewhere * 10 > moves, "{begun_elsewhere} of {moves}");
+    }
+}

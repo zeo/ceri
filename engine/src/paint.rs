@@ -21,7 +21,9 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
 
+mod pixels;
 pub(crate) mod standing;
+use pixels::Pixels;
 use standing::{Name, Raised, Shows};
 
 #[derive(Clone, Debug)]
@@ -32,7 +34,7 @@ pub struct Canvas {
     pub(crate) background: Color,
     // every pixel is opaque, so text can blend per subpixel; skia drops to grayscale in layers
     opaque: bool,
-    pixels: Vec<u8>,
+    pixels: Pixels,
     // the layout point drawn at the surface's top-left corner, nonzero for transform layers
     shift: (f32, f32),
     // the width and height the page's own scrollbars take from the viewport, in layout pixels
@@ -343,11 +345,10 @@ impl Canvas {
     fn device(width: u32, height: u32, scale: f32, background: Color) -> Self {
         // a clear background leaves the surface see-through, as a transparent window shows it
         let opaque = background.alpha > 0;
-        let mut pixels = vec![0; width as usize * height as usize * 4];
+        let mut pixels = Pixels::clear(width as usize * height as usize * 4);
         if opaque {
-            for pixel in pixels.as_chunks_mut::<4>().0.iter_mut() {
-                pixel.copy_from_slice(&[background.red, background.green, background.blue, 255]);
-            }
+            let color = [background.red, background.green, background.blue, 255];
+            pixels.as_chunks_mut::<4>().0.fill(color);
         }
         Self {
             width,
@@ -407,7 +408,7 @@ impl Canvas {
     }
 
     pub(crate) fn into_pixels(self) -> Vec<u8> {
-        self.pixels
+        self.pixels.into()
     }
 
     pub fn bytes_per_row(&self) -> usize {
@@ -2624,7 +2625,7 @@ impl Canvas {
             scale,
             background: Color::transparent(),
             opaque: false,
-            pixels,
+            pixels: pixels.into(),
             shift: (bounds.x, bounds.y),
             page_scrollbars: (0.0, 0.0),
             nudge: (0.0, 0.0),
@@ -3794,7 +3795,7 @@ impl Canvas {
             scale: self.scale,
             background: Color::transparent(),
             opaque: false,
-            pixels,
+            pixels: pixels.into(),
             shift: (
                 self.shift.0 + bounds.left as f32 / self.scale,
                 self.shift.1 + bounds.top as f32 / self.scale,
@@ -3825,7 +3826,7 @@ impl Canvas {
             scale: self.scale,
             background: Color::transparent(),
             opaque: false,
-            pixels,
+            pixels: pixels.into(),
             shift: (
                 self.shift.0 + left / self.scale,
                 self.shift.1 + top / self.scale,
@@ -4246,7 +4247,8 @@ fn take_layer_buffer(len: usize, clear: std::ops::Range<usize>) -> Vec<u8> {
     pixels
 }
 
-fn recycle_layer(pixels: Vec<u8>) {
+fn recycle_layer(pixels: impl Into<Vec<u8>>) {
+    let pixels = pixels.into();
     let capacity = pixels.capacity();
     if capacity == 0 || capacity > MAX_POOLED_LAYER_BYTES {
         return;
@@ -9894,7 +9896,7 @@ fn repaint_moved(
     let shown = canvas.revision.id;
     if let Some(moved) = moved {
         let stride = canvas.bytes_per_row();
-        moved.apply(&mut canvas.pixels, stride);
+        canvas.pixels.apply(moved, stride);
     }
     repaint_areas_beneath(canvas, document, canvases, areas);
     let repainted = match canvas.revision {
@@ -13375,7 +13377,7 @@ pub(crate) fn paint_isolated_box(
         width: canvas.width,
         height: canvas.height,
         scale,
-        pixels: Rc::new(canvas.pixels),
+        pixels: Rc::new(canvas.pixels.into()),
     }
 }
 
@@ -14240,7 +14242,7 @@ fn paint_cached_backdrop_multi(
                     }));
             let pixels = opaque.then(|| {
                 if whole.width as usize == width && whole.height as usize == height {
-                    std::mem::take(&mut whole.pixels)
+                    std::mem::take(&mut whole.pixels).into()
                 } else {
                     let row_stride = whole.bytes_per_row();
                     let mut copied = Vec::with_capacity(height * width * 4);
@@ -17123,7 +17125,7 @@ fn paint_text_shadow(
         scale: canvas.scale,
         background: Color::transparent(),
         opaque: false,
-        pixels: clear_layer_buffer(width as usize * height as usize * 4),
+        pixels: clear_layer_buffer(width as usize * height as usize * 4).into(),
         shift: layer_shift,
         page_scrollbars: canvas.page_scrollbars,
         nudge: canvas.nudge,
@@ -17177,7 +17179,7 @@ fn paint_text_shadow(
         let mut layer = make_layer();
         paint_outline_text_colored(&mut layer, run, color, None, at, &fonts, true, 0.0);
         box_blur_passes(&mut layer, radius, 3);
-        let cached: Rc<[u8]> = Rc::from(layer.pixels.as_slice());
+        let cached: Rc<[u8]> = Rc::from(&*layer.pixels);
         TEXT_SHADOWS.with(|cache| {
             cache.borrow_mut().insert(
                 TextShadowKey {
