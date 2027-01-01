@@ -32899,30 +32899,71 @@ fn grow_tracks(sizes: &mut [f32], targets: &[usize], extra: f32) {
     }
 }
 
-// shares what an item across several tracks still needs among them: first up to each one's
-// growth limit, and past the limits only when all of them are full
-fn grow_tracks_to_limits(
-    sizes: &mut [f32],
-    targets: &[usize],
-    growable: &mut Vec<usize>,
-    mut extra: f32,
-    limit: impl Fn(usize) -> f32,
-) {
-    growable.clear();
-    growable.extend_from_slice(targets);
-    while extra > 0.01 {
-        growable.retain(|&track| sizes[track] + 0.01 < limit(track));
-        if growable.is_empty() {
-            break;
+// the steps that make tracks fit the items across them: the first three grow their sizes and the
+// last two their growth limits
+#[derive(Clone, Copy, PartialEq)]
+enum GrowthStep {
+    Minimum,
+    MinContent,
+    MaxContent,
+    MinContentLimit,
+    MaxContentLimit,
+}
+
+// how much the tracks an item crosses grow to hold it, as the largest of what each item asks for
+#[derive(Default)]
+struct TrackGrowth {
+    planned: Vec<f32>,
+    targets: Vec<usize>,
+    open: Vec<usize>,
+    grown: Vec<f32>,
+}
+
+impl TrackGrowth {
+    // shares what an item still needs among its targets: first up to each one's limit, and past
+    // the limits, among those it may, only when all of them are full
+    fn share(
+        &mut self,
+        mut extra: f32,
+        size: impl Fn(usize) -> f32,
+        limits: [&dyn Fn(usize) -> f32; 2],
+    ) {
+        self.grown.clear();
+        self.grown.resize(self.targets.len(), 0.0);
+        for limit in limits {
+            self.open.clear();
+            self.open.extend(0..self.targets.len());
+            while extra > 0.01 {
+                let (targets, grown) = (&self.targets, &self.grown);
+                let room = |at: usize| limit(targets[at]) - size(targets[at]) - grown[at];
+                self.open.retain(|&at| room(at) > 0.01);
+                if self.open.is_empty() {
+                    break;
+                }
+                let share = extra / self.open.len() as f32;
+                for &at in &self.open {
+                    let added = share
+                        .min(limit(self.targets[at]) - size(self.targets[at]) - self.grown[at]);
+                    self.grown[at] += added;
+                    extra -= added;
+                }
+            }
         }
-        let share = extra / growable.len() as f32;
-        for &track in growable.iter() {
-            let added = share.min(limit(track) - sizes[track]);
-            sizes[track] += added;
-            extra -= added;
+        for (&track, &grown) in self.targets.iter().zip(&self.grown) {
+            self.planned[track] = self.planned[track].max(grown);
         }
     }
-    grow_tracks(sizes, targets, extra);
+
+    fn share_by(&mut self, extra: f32, factor: impl Fn(usize) -> f32) {
+        let total = self.targets.iter().map(|&track| factor(track)).sum::<f32>();
+        for &track in &self.targets {
+            let share = match total > 0.0 {
+                true => factor(track) / total,
+                false => 1.0 / self.targets.len() as f32,
+            };
+            self.planned[track] = self.planned[track].max(extra.max(0.0) * share);
+        }
+    }
 }
 
 // the grid track sizing algorithm (css grid 1, section 11), given each item's span and a way
@@ -32985,11 +33026,17 @@ fn size_grid_tracks(
             _ => 0.0,
         })
         .collect::<Vec<_>>();
-    // what content asks of each intrinsic maximum
-    let mut grown = vec![0.0_f32; tracks.len()];
-    let fixed_limit = |track: usize| match maxs[track] {
-        Sizing::Fixed(size) => Some(size),
-        _ => None,
+    // how far each track may grow, without end until content sets an intrinsic maximum
+    let mut limit = (0..tracks.len())
+        .map(|track| match maxs[track] {
+            _ if collapsed[track] => 0.0,
+            Sizing::Fixed(size) => size.max(base[track]),
+            _ => f32::INFINITY,
+        })
+        .collect::<Vec<_>>();
+    let cap = |track: usize| match maxs[track] {
+        Sizing::FitContent(cap) => cap,
+        _ => f32::INFINITY,
     };
     // a lone auto track in a definite stretched axis always stretches to fill the remaining
     // space past its base size, so max-content never affects its final size
@@ -33018,140 +33065,148 @@ fn size_grid_tracks(
     } else {
         false
     };
-    let mut flex_items = Vec::new();
-    let mut targets = Vec::new();
-    let mut growable = Vec::new();
+    let takes = |step: GrowthStep, track: usize| match step {
+        GrowthStep::Minimum => intrinsic_min(track),
+        GrowthStep::MinContent => intrinsic_min(track) && mins[track] != Sizing::Auto,
+        GrowthStep::MaxContent => intrinsic_min(track) && mins[track] == Sizing::MaxContent,
+        GrowthStep::MinContentLimit => intrinsic_max(track),
+        GrowthStep::MaxContentLimit => intrinsic_max(track) && maxs[track] != Sizing::MinContent,
+    };
+    // items across fewer tracks come first, and all that cross a flexible one come last
+    let crosses_flex = |(start, span): (usize, usize)| (start..start + span).any(flexible);
+    let turn = |index: usize| {
+        let flexes = crosses_flex(items[index]);
+        (flexes, if flexes { 0 } else { items[index].1 })
+    };
     let mut order = (0..items.len()).collect::<Vec<_>>();
-    order.sort_by_key(|index| items[*index].1);
-    for index in order {
-        let (start, span) = items[index];
-        let range = start..start + span;
-        let crosses_flex = range.clone().any(flexible);
-        let needs_min = range.clone().any(intrinsic_min);
-        let (need_floor, need_min, need_max) = if crosses_flex {
-            let any_flex_min = range
-                .clone()
-                .any(|track| flexible(track) && intrinsic_min(track));
-            let all_auto = range
-                .clone()
-                .filter(|track| flexible(*track) && intrinsic_min(*track))
-                .all(|track| mins[track] == Sizing::Auto);
-            let any_max = range
-                .clone()
-                .any(|track| flexible(track) && mins[track] == Sizing::MaxContent);
-            (
-                any_flex_min && all_auto,
-                any_flex_min && !all_auto,
-                available.is_none() || any_max,
-            )
-        } else {
-            let min_uses_max = range
-                .clone()
-                .any(|track| intrinsic_min(track) && mins[track] == Sizing::MaxContent);
-            let min_all_auto = needs_min
-                && !min_uses_max
-                && range
+    order.sort_by_key(|&index| turn(index));
+    let mut flex_items = Vec::new();
+    let mut growth = TrackGrowth::default();
+    let mut endless = vec![false; tracks.len()];
+    let mut asked = Vec::new();
+    for group in order.chunk_by(|&a, &b| turn(a) == turn(b)) {
+        let (flexes, _) = turn(group[0]);
+        let takes =
+            |step: GrowthStep, track: usize| takes(step, track) && (!flexes || flexible(track));
+        asked.clear();
+        for &index in group {
+            let (start, span) = items[index];
+            let range = start..start + span;
+            let any = |step: GrowthStep| range.clone().any(|track| takes(step, track));
+            let limited = !flexes && !lone_stretched_auto;
+            let need = Contributions {
+                floor: range
                     .clone()
-                    .filter(|track| intrinsic_min(*track))
-                    .all(|track| mins[track] == Sizing::Auto);
-            let has_max_target = range.clone().any(intrinsic_max);
-            let max_all_min = has_max_target
-                && range
-                    .clone()
-                    .filter(|track| intrinsic_max(*track))
-                    .all(|track| maxs[track] == Sizing::MinContent);
-            (
-                needs_min && !min_uses_max && min_all_auto,
-                (needs_min && !min_uses_max && !min_all_auto) || max_all_min,
-                !lone_stretched_auto && (min_uses_max || (has_max_target && !max_all_min)),
-            )
-        };
-        if !need_floor && !need_min && !need_max {
-            continue;
-        }
-        let need = Contributions {
-            floor: need_floor,
-            content_floor: !crosses_flex || span == 1,
-            min: need_min,
-            max: need_max,
-        };
-        let [minimum, min_content, max_content] = contribution(index, need);
-        let floor = |targets: &[usize]| {
-            if targets.iter().all(|track| mins[*track] == Sizing::Auto) {
-                minimum
-            } else {
-                min_content
+                    .any(|track| takes(GrowthStep::Minimum, track) && mins[track] == Sizing::Auto),
+                content_floor: !flexes || span == 1,
+                min: any(GrowthStep::MinContent)
+                    || limited
+                        && range.clone().any(|track| {
+                            takes(GrowthStep::MinContentLimit, track)
+                                && (span > 1 || maxs[track] == Sizing::MinContent)
+                        }),
+                max: any(GrowthStep::MaxContent)
+                    || limited && any(GrowthStep::MaxContentLimit)
+                    || flexes && available.is_none(),
+            };
+            if !need.floor && !need.min && !need.max {
+                continue;
             }
-        };
-        let gaps = gap * (span - 1) as f32;
-        let spanned_base = range.clone().map(|track| base[track]).sum::<f32>();
-        if crosses_flex {
-            targets.clear();
-            targets.extend(
-                range
-                    .clone()
-                    .filter(|track| flexible(*track) && intrinsic_min(*track)),
+            let sizes = contribution(index, need);
+            if flexes && available.is_none() {
+                flex_items.push((range.clone(), sizes[2]));
+            }
+            asked.push((range, need, sizes));
+        }
+        endless.fill(false);
+        for step in [
+            GrowthStep::Minimum,
+            GrowthStep::MinContent,
+            GrowthStep::MaxContent,
+            GrowthStep::MinContentLimit,
+            GrowthStep::MaxContentLimit,
+        ] {
+            let limits = matches!(
+                step,
+                GrowthStep::MinContentLimit | GrowthStep::MaxContentLimit
             );
-            grow_tracks(&mut base, &targets, floor(&targets) - gaps - spanned_base);
-            targets.retain(|track| mins[*track] == Sizing::MaxContent);
-            let spanned_base = range.clone().map(|track| base[track]).sum::<f32>();
-            grow_tracks(&mut base, &targets, max_content - gaps - spanned_base);
-            if available.is_none() {
-                flex_items.push((range, max_content));
+            if limits && (flexes || lone_stretched_auto) {
+                break;
             }
-            continue;
-        }
-        targets.clear();
-        targets.extend(range.clone().filter(|track| intrinsic_min(*track)));
-        let needed = if targets
-            .iter()
-            .any(|track| mins[*track] == Sizing::MaxContent)
-        {
-            max_content
-        } else {
-            floor(&targets)
-        };
-        grow_tracks_to_limits(
-            &mut base,
-            &targets,
-            &mut growable,
-            needed - gaps - spanned_base,
-            |track| match maxs[track] {
-                Sizing::Fixed(size) => size,
-                Sizing::FitContent(cap) => grown[track].min(cap),
-                _ => grown[track],
-            },
-        );
-        targets.clear();
-        targets.extend(range.clone().filter(|track| intrinsic_max(*track)));
-        let needed = if targets
-            .iter()
-            .all(|track| maxs[*track] == Sizing::MinContent)
-        {
-            min_content
-        } else {
-            max_content
-        };
-        let spanned_limit = range
-            .map(|track| fixed_limit(track).unwrap_or(grown[track].max(base[track])))
-            .sum::<f32>();
-        let extra = needed - gaps - spanned_limit;
-        if extra > 0.0 && !targets.is_empty() {
-            let share = extra / targets.len() as f32;
-            for &track in &targets {
-                grown[track] = grown[track].max(base[track]) + share;
+            growth.planned.clear();
+            growth.planned.resize(tracks.len(), f32::NEG_INFINITY);
+            let size = |track: usize| match limits && limit[track].is_finite() {
+                true => limit[track],
+                false => base[track],
+            };
+            for (range, need, [minimum, min_content, max_content]) in &asked {
+                let (known, needed) = match step {
+                    GrowthStep::Minimum => (need.floor, minimum),
+                    GrowthStep::MinContent | GrowthStep::MinContentLimit => (need.min, min_content),
+                    GrowthStep::MaxContent | GrowthStep::MaxContentLimit => (need.max, max_content),
+                };
+                growth.targets.clear();
+                growth
+                    .targets
+                    .extend(range.clone().filter(|&track| known && takes(step, track)));
+                if growth.targets.is_empty() {
+                    continue;
+                }
+                let gaps = gap * (range.len() - 1) as f32;
+                let extra = needed - gaps - range.clone().map(size).sum::<f32>();
+                if flexes {
+                    growth.share_by(extra, factor);
+                } else if limits {
+                    let first = |track: usize| match endless[track] || limit[track].is_infinite() {
+                        true => cap(track),
+                        false => limit[track],
+                    };
+                    growth.share(extra, size, [&first, &cap]);
+                } else {
+                    let past = |track: usize| match step {
+                        GrowthStep::MaxContent => takes(GrowthStep::MaxContentLimit, track),
+                        _ => intrinsic_max(track),
+                    };
+                    let any = growth.targets.iter().any(|&track| past(track));
+                    growth.share(
+                        extra,
+                        size,
+                        [&|track| limit[track], &|track| match !any || past(track) {
+                            true => f32::INFINITY,
+                            false => 0.0,
+                        }],
+                    );
+                }
+            }
+            for (track, &planned) in growth.planned.iter().enumerate() {
+                if planned < 0.0 {
+                    continue;
+                }
+                if limits {
+                    endless[track] |=
+                        step == GrowthStep::MinContentLimit && limit[track].is_infinite();
+                    limit[track] = planned
+                        + match limit[track].is_finite() {
+                            true => limit[track],
+                            false => base[track],
+                        };
+                } else {
+                    base[track] += planned;
+                    limit[track] = limit[track].max(base[track]);
+                }
             }
         }
     }
-    let limit = (0..tracks.len())
-        .map(|track| match maxs[track] {
-            _ if collapsed[track] => 0.0,
-            Sizing::Fixed(size) => size.max(base[track]),
-            Sizing::Fr(_) => f32::INFINITY,
-            Sizing::FitContent(cap) => grown[track].min(cap).max(base[track]),
-            _ => grown[track].max(base[track]),
-        })
-        .collect::<Vec<_>>();
+    for (track, limit) in limit.iter_mut().enumerate() {
+        if intrinsic_max(track) {
+            let most = if limit.is_finite() {
+                limit.min(cap(track))
+            } else {
+                0.0
+            };
+            *limit = most.max(base[track]);
+        }
+    }
 
     // give free space to tracks below their limits
     if let Some(available) = available {
@@ -50972,6 +51027,50 @@ mod tests {
         assert_eq!(table.without_captions(table.rect).height, 36.0);
     }
 
+    #[test]
+    fn tracks_an_item_spans_grow_up_to_their_own_items_first() {
+        for (markup, expected) in [
+            (
+                "<section style='grid-template:auto auto auto / 100px 200px'><div style='grid-area:1/1/3;height:36px'></div><div id=first style='grid-area:1/2;height:8px'></div><div id=second style='grid-area:2/2/4;height:50px'></div><div id=third style='grid-area:3/1;height:8px'></div></section>",
+                &[
+                    "first 100,0,200,8",
+                    "second 100,8,200,50",
+                    "third 0,50,100,8",
+                ][..],
+            ),
+            (
+                "<section style='grid-template:auto auto / 100px 200px;row-gap:4px'><div style='grid-area:1/1/3;height:40px'></div><div id=first style='grid-area:1/2;height:8px'></div><div id=second style='grid-area:2/2;height:6px'></div></section>",
+                &["first 100,0,200,8", "second 100,23,200,6"][..],
+            ),
+            (
+                "<section style='grid-template:20px auto 10px / 100px 200px'><div style='grid-area:1/1/4;height:60px'></div><div id=second style='grid-area:2/2;height:8px'></div><div id=third style='grid-area:3/2;height:6px'></div></section>",
+                &["second 100,20,200,8", "third 100,50,200,6"][..],
+            ),
+            (
+                "<section style='grid-template:minmax(5px,15px) auto / 100px 200px'><div style='grid-area:1/1/3;height:60px'></div><div id=first style='grid-area:1/2;height:100%'></div><div id=second style='grid-area:2/2;height:6px'></div></section>",
+                &["first 100,0,200,15", "second 100,15,200,6"][..],
+            ),
+            (
+                "<section style='width:60px;grid-template-columns:1fr 3fr'><div style='grid-area:1/1/2/3;width:200px;height:5px'></div><div id=first style='grid-area:2/1;height:5px'></div><div id=second style='grid-area:2/2;height:5px'></div></section>",
+                &["first 0,5,50,5", "second 50,5,150,5"][..],
+            ),
+            (
+                "<section style='justify-content:start;grid-template-columns:auto auto auto'><div style='grid-area:1/1/2/3;width:120px;height:5px'></div><div id=first style='grid-area:2/1;width:20px;height:5px'></div><div id=second style='grid-area:2/2;height:5px'></div><div id=third style='grid-area:2/3;width:5px;height:5px'></div></section>",
+                &["first 0,5,20,5", "second 70,5,50,5", "third 120,5,5,5"][..],
+            ),
+            (
+                "<section style='grid-template:auto auto auto / 50px 50px 50px'><div style='grid-area:1/1/3;height:60px'></div><div style='grid-area:2/2/4;height:80px'></div><div id=first style='grid-area:1/3;height:100%'></div><div id=second style='grid-area:2/3;height:100%'></div><div id=third style='grid-area:3/3;height:100%'></div></section>",
+                &[
+                    "first 100,0,50,30",
+                    "second 100,30,50,40",
+                    "third 100,70,50,40",
+                ][..],
+            ),
+        ] {
+            let page = format!("{PLAIN}<style>section {{ display: grid; }}</style>{markup}");
+            assert_eq!(placed(&page), expected, "{markup}");
+        }
+    }
     const PLAIN: &str = "<style>* { margin: 0; padding: 0; } table { border-spacing: 0; } i { display: block; width: 30px; height: 20px; } .t { display: table; } .r { display: table-row; } .c { display: table-cell; }</style>";
 
     #[test]
