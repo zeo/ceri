@@ -2406,7 +2406,8 @@ fn is_pointer_move(command: &EngineWorkerCommand) -> bool {
 }
 
 // whether a hand does something there that the page has to answer. where the pointer is can wait
-// for it, and a wheel that is turned on and on moves the page without it
+// for it, and a wheel that is turned on and on moves the page without it. a window of another
+// size shows the wrong part of a page until that has laid itself out for it
 fn needs_the_page(command: &EngineWorkerCommand, run: Option<WheelRun>) -> bool {
     use InputEvent as E;
     let EngineWorkerCommand::Input {
@@ -2417,7 +2418,9 @@ fn needs_the_page(command: &EngineWorkerCommand, run: Option<WheelRun>) -> bool 
     };
     match *event {
         E::SmoothScroll { x, y, .. } => WheelRun::that_goes_on(run, *queued_at, (x, y)).is_none(),
-        E::PointerDown { .. }
+        E::Resize(_)
+        | E::ScaleChanged(_)
+        | E::PointerDown { .. }
         | E::PointerUp { .. }
         | E::Click { .. }
         | E::Scroll { .. }
