@@ -2387,10 +2387,12 @@ impl<'a> Subject<'a> {
     fn name(self) -> &'a str {
         match self.generated {
             Some((pseudo, _)) => pseudo.tag(),
-            None => self.element().map_or("", |element| match element.name.as_str() {
-                "embed" | "object" if element.is_frame() => "iframe",
-                name => name,
-            }),
+            None => self
+                .element()
+                .map_or("", |element| match element.name.as_str() {
+                    "embed" | "object" if element.is_frame() => "iframe",
+                    name => name,
+                }),
         }
     }
 
@@ -38395,10 +38397,12 @@ fn flush_line_inner(
     // a line that a clamp cuts keeps the place it had without the ellipsis, as in chromium
     let used = line.used;
     let end = (available - used).max(0.0);
+    // how far the spaces at the end of a line that was spread out hang past its edge
+    let mut hanging = None;
     if truncated || clamp.as_ref().is_some_and(|clamp| clamp.cuts_this_line()) {
         truncate_with_ellipsis(line, available);
     } else if align == TextAlign::Justify {
-        justify_spaces(line, end);
+        hanging = justify_spaces(line, end);
     }
     // overflowing lines start-align even after text-overflow: ellipsis shortens them
     let start = if truncated {
@@ -38407,6 +38411,7 @@ fn flush_line_inner(
         line.aligned_offset(align, end)
     };
     let offset = match (line.rtl, truncated) {
+        (true, _) if hanging.is_some() => -hanging.unwrap_or_default(),
         (true, true) => (available - line.used).max(0.0),
         // a line too long for its block runs out of it at the left
         (true, false) if used > available => available - used,
@@ -39132,20 +39137,14 @@ fn reversed_for_display(text: &str) -> String {
     lead.to_string() + &clusters.into_iter().rev().collect::<String>()
 }
 
-// shares the room a line leaves among the spaces between its words, where its text runs left to
-// right
-fn justify_spaces(line: &mut InlineLine, room: f32) {
+// shares the room a line leaves among the spaces between its words, and answers how wide the spaces
+// after the last one are, none where there is nothing to spread
+fn justify_spaces(line: &mut InlineLine, room: f32) -> Option<f32> {
     let blank = |fragment: &InlineFragment| {
         fragment.atomic.is_none() && fragment.text.trim_matches(' ').is_empty()
     };
-    if line.rtl || line.fragments.iter().any(|fragment| fragment.level > 0) {
-        return;
-    }
-    let first = line.fragments.iter().position(|it| !blank(it));
-    let last = line.fragments.iter().rposition(|it| !blank(it));
-    let (Some(first), Some(last)) = (first, last) else {
-        return;
-    };
+    let first = line.fragments.iter().position(|it| !blank(it))?;
+    let last = line.fragments.iter().rposition(|it| !blank(it))?;
     // kept spaces that end the line hang past its edge
     let hanging = line.fragments[last + 1..]
         .iter()
@@ -39183,7 +39182,7 @@ fn justify_spaces(line: &mut InlineLine, room: f32) {
         .collect::<Vec<_>>();
     let count = places.iter().flatten().sum::<usize>();
     if count == 0 || room <= 0.0 {
-        return;
+        return None;
     }
     let extra = room / count as f32;
     let mut fragments = Vec::with_capacity(line.fragments.len() + count);
@@ -39217,6 +39216,7 @@ fn justify_spaces(line: &mut InlineLine, room: f32) {
     }
     line.fragments = fragments;
     line.used += room;
+    Some(hanging)
 }
 
 // chinese and japanese text, whose lines widen between any two characters
@@ -44530,6 +44530,45 @@ mod tests {
             &state,
         );
         assert_eq!(live.root.children[0].text[0].text, "live");
+    }
+
+    #[test]
+    fn justified_lines_fill_their_block_whichever_way_their_text_runs() {
+        let sentence = "one two three four five six seven eight nine ten eleven twelve ";
+        let hebrew = "\u{5d0}\u{5d1}\u{5d2} \u{5d3}\u{5d4}\u{5d5}\u{5d6} \u{5d7}\u{5d8} ";
+        for (html, rtl) in [
+            (format!("<p>{sentence}"), false),
+            (
+                format!("<p>{sentence}<i style='unicode-bidi: isolate'>apart</i> {sentence}"),
+                false,
+            ),
+            (format!("<p>{sentence}{hebrew}{sentence}"), false),
+            (format!("<p dir=rtl>{}", hebrew.repeat(9)), true),
+            (format!("<p dir=rtl>{}one two {}", hebrew.repeat(5), hebrew.repeat(4)), true),
+        ] {
+            let document = Document::parse(&format!("<!doctype html>{html}")).expect("document");
+            let sheet = Stylesheet::parse(
+                "* { margin: 0 } p { width: 210px; text-align: justify; font: 16px/20px sans-serif }",
+            )
+            .expect("stylesheet");
+            let layout = layout(&document, &sheet, Size { width: 400.0, height: 300.0 });
+            let mut lines: BTreeMap<i32, (f32, f32)> = BTreeMap::new();
+            let mut ahead = vec![&layout.root];
+            while let Some(part) = ahead.pop() {
+                for run in part.text.iter().filter(|run| !run.text.trim().is_empty()) {
+                    let line = lines.entry(run.line_y() as i32 / 20).or_insert((f32::MAX, 0.0));
+                    *line = (line.0.min(run.x), line.1.max(run.x + run.width));
+                }
+                ahead.extend(part.children.iter().map(|child| &**child));
+            }
+            assert!(lines.len() > 2, "{html}");
+            let last = *lines.keys().next_back().expect("lines");
+            for (line, (left, right)) in &lines {
+                let (near, far) = if rtl { (210.0 - right, *left) } else { (*left, 210.0 - right) };
+                assert!(near.abs() < 6.0, "{html} {line}: {left} to {right}");
+                assert_eq!(far.abs() < 6.0, *line != last, "{html} {line}: {left} to {right}");
+            }
+        }
     }
 
     #[test]

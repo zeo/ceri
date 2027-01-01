@@ -3058,9 +3058,9 @@ impl ScriptRuntime {
                 .filter(|&node| document.element(node).is_some())
                 .collect()
         };
-        within.into_iter().all(|node| {
-            self.computed_single_property(node, "display").as_deref() != Some("none")
-        })
+        within
+            .into_iter()
+            .all(|node| self.computed_single_property(node, "display").as_deref() != Some("none"))
     }
 
     pub(super) fn renders(&mut self, node: NodeId, opacity: bool, visibility: bool) -> bool {
@@ -3270,7 +3270,7 @@ impl ScriptRuntime {
         // text measures with the page's fonts, which only layout and paint have active
         let _active = self.viewport_fonts();
         let fonts = crate::font::active_fonts();
-        let mut texts: Vec<(NodeId, Rect)> = Vec::new();
+        let mut texts: Vec<(NodeId, Rect, bool)> = Vec::new();
         for prose in &runs {
             let (_, from, to) = spans[&prose.node];
             let run = &prose.run;
@@ -3296,11 +3296,17 @@ impl ScriptRuntime {
                     crate::paint::utf16_char_offset(&run.text, index),
                 )
             };
-            let left = run.x + x_at(first);
+            let (left, right) = if !run.rtl {
+                (x_at(first), x_at(last))
+            } else if first < last {
+                crate::layout::run_selection_span(run, first, last, &fonts)
+            } else {
+                [crate::layout::run_caret_x(run, first, &fonts); 2].into()
+            };
             let rect = Rect {
-                x: left,
+                x: run.x + left,
                 y: run.y,
-                width: run.x + x_at(last) - left,
+                width: right - left,
                 height: fonts
                     .metrics(run.font_stack, run.font_size, run.font)
                     .content_height(),
@@ -3326,15 +3332,21 @@ impl ScriptRuntime {
             });
             // layout keeps a run per word; chrome reports a text node's line as one box
             match texts.last_mut() {
-                Some((node, line))
-                    if *node == prose.node && (line.y - rect.y).abs() < 0.5 && rect.x >= line.x =>
+                Some((node, line, rtl))
+                    if *node == prose.node
+                        && (line.y - rect.y).abs() < 0.5
+                        && *rtl == run.rtl
+                        && (rect.x >= line.x) != run.rtl =>
                 {
-                    line.width = rect.x + rect.width - line.x;
+                    let right = (line.x + line.width).max(rect.x + rect.width);
+                    line.x = line.x.min(rect.x);
+                    line.width = right - line.x;
                 }
-                _ => texts.push((prose.node, rect)),
+                _ => texts.push((prose.node, rect, run.rtl)),
             }
         }
-        rects.extend(texts.into_iter().map(|(node, rect)| (spans[&node].0, rect)));
+        let texts = texts.into_iter().map(|(node, rect, _)| (node, rect));
+        rects.extend(texts.map(|(node, rect)| (spans[&node].0, rect)));
         // tree order, an element before the text inside it
         rects.sort_by_key(|(place, _)| *place);
         rects.into_iter().map(|(_, rect)| rect).collect()
