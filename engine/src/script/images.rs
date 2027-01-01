@@ -29,6 +29,8 @@ pub(super) struct ImageLoad {
     // the reference srcset or src chose and the density its pixels are drawn at
     chosen: Option<(String, f32)>,
     natural: Option<(u32, u32)>,
+    // the width a lazy image that goes by it was laid out with when it came near
+    laid_width: Option<f32>,
     pending: bool,
     // a lazy image not yet near enough the viewport to start loading, which layout leaves
     // unfetched
@@ -314,6 +316,7 @@ impl ScriptRuntime {
                 return;
             }
         }
+        self.note_picture_source(node, false);
         let chosen = self.select_image_source(node);
         let source = chosen.as_ref().map(|(reference, _)| reference.clone());
         let density = chosen.as_ref().map_or(1.0, |&(_, density)| density);
@@ -691,7 +694,7 @@ impl ScriptRuntime {
         if let Some(load) = self.image_loads.get_mut(&node) {
             load.deferred = waits;
         }
-        if waits {
+        if waits || !answered && self.choose_by_width(node) {
             return Ok(Value::Undefined);
         }
         let cors = self.asks_with_cors(node);
@@ -990,6 +993,7 @@ impl ScriptRuntime {
     // the reference a picture's sources or the img's own srcset and src pick for this viewport,
     // and the density it is drawn at
     pub(crate) fn select_image_source(&self, node: NodeId) -> Option<(String, f32)> {
+        let source = self.picture_source(node);
         let document = self.document.borrow();
         if let Some((file, _)) = document.element(node).and_then(crate::svg::reused_file) {
             // only a file of the page's own origin is drawn from
@@ -1000,28 +1004,11 @@ impl ScriptRuntime {
         if is_svg_picture(&document, node) {
             return image_reference(&document, node).map(|(href, _)| (href.to_string(), 1.0));
         }
-        let parent = document
-            .parent(node)
-            .filter(|&parent| is_html(&document, parent, "picture"));
-        let from_source = parent.and_then(|picture| {
-            document
-                .element_children(picture)
-                .take_while(|&child| child != node)
-                .filter(|&child| is_html(&document, child, "source"))
-                .find_map(|source| {
-                    let candidates = parse_srcset(document.attribute(source, "srcset")?);
-                    let skipped = candidates.is_empty()
-                        || document.attribute(source, "media").is_some_and(|media| {
-                            !self.media_matches(media, self.frame_of_node(node))
-                        })
-                        || document
-                            .attribute(source, "type")
-                            .is_some_and(|mime| !decodable_type(mime));
-                    (!skipped).then(|| (candidates, document.attribute(source, "sizes")))
-                })
-        });
-        let (candidates, sizes) = match from_source {
-            Some(chosen) => chosen,
+        let (candidates, sizes) = match source {
+            Some(source) => (
+                parse_srcset(document.attribute(source, "srcset")?),
+                document.attribute(source, "sizes"),
+            ),
             None => {
                 let mut candidates = document
                     .attribute(node, "srcset")
@@ -1048,7 +1035,10 @@ impl ScriptRuntime {
                 (candidates, document.attribute(node, "sizes"))
             }
         };
-        let size = self.source_size(sizes, self.frame_of_node(node));
+        let laid_width = (self.image_loads.get(&node))
+            .and_then(|load| load.laid_width)
+            .filter(|_| goes_by_width(&document, node));
+        let size = self.source_size(sizes, laid_width, self.frame_of_node(node));
         let densities = candidates.into_iter().map(|(url, descriptor)| {
             let density = match descriptor {
                 None => 1.0,
@@ -1073,8 +1063,63 @@ impl ScriptRuntime {
         Some((url.to_string(), density))
     }
 
-    // the width the first matching entry of sizes names, the viewport's when none does
-    fn source_size(&self, sizes: Option<&str>, frame: Option<NodeId>) -> f32 {
+    fn picture_source(&self, node: NodeId) -> Option<NodeId> {
+        let document = self.document.borrow();
+        let picture =
+            (document.parent(node)).filter(|&parent| is_html(&document, parent, "picture"))?;
+        document
+            .element_children(picture)
+            .take_while(|&child| child != node)
+            .filter(|&child| is_html(&document, child, "source"))
+            .find(|&source| {
+                let attribute = |name| document.attribute(source, name);
+                attribute("srcset").is_some_and(|srcset| !parse_srcset(srcset).is_empty())
+                    && attribute("media")
+                        .is_none_or(|media| self.media_matches(media, self.frame_of_node(node)))
+                    && attribute("type").is_none_or(decodable_type)
+            })
+    }
+
+    fn note_picture_source(&self, node: NodeId, resized: bool) {
+        let source = self.picture_source(node);
+        if resized && source.is_some() || self.document.borrow().picture_source(node) != source {
+            (self.document.borrow_mut()).set_picture_source(node, source);
+        }
+    }
+
+    // chooses again for a lazy image that goes by the width it is laid out with, which is known
+    // once it is near, and says whether another picture loads for it now
+    fn choose_by_width(&mut self, node: NodeId) -> bool {
+        if !goes_by_width(&self.document.borrow(), node) {
+            return false;
+        }
+        let sizes = self.in_frame(node, |rt| rt.box_sizes(node));
+        let width = (sizes.unwrap_or_else(|| self.box_sizes(node)))
+            .map(|(_, content)| content.width)
+            .filter(|width| *width > 0.0);
+        let Some(load) = self.image_loads.get_mut(&node) else {
+            return false;
+        };
+        if load.laid_width == width {
+            return false;
+        }
+        load.laid_width = width;
+        let chosen = self.select_image_source(node);
+        let changed = (self.image_loads.get(&node)).is_some_and(|load| load.chosen != chosen);
+        if changed {
+            self.update_image(node);
+        }
+        changed
+    }
+
+    // the width the first matching entry of sizes names, the viewport's when none does. an auto
+    // stands for the width the image is laid out with, and for nothing where that is not known
+    fn source_size(
+        &self,
+        sizes: Option<&str>,
+        laid_width: Option<f32>,
+        frame: Option<NodeId>,
+    ) -> f32 {
         let size = self.viewport_of(frame);
         let viewport = crate::layout::Size {
             width: size.width,
@@ -1096,6 +1141,9 @@ impl ScriptRuntime {
             .flat_map(crate::css::split_top_level)
             .find_map(|entry| {
                 let entry = entry.trim();
+                if entry.eq_ignore_ascii_case("auto") {
+                    return laid_width;
+                }
                 if let Some(width) = length(entry) {
                     return Some(width);
                 }
@@ -1135,6 +1183,7 @@ impl ScriptRuntime {
     pub(super) fn reselect_images(&mut self) {
         let nodes: Vec<_> = self.image_loads.keys().copied().collect();
         for node in nodes {
+            self.note_picture_source(node, false);
             let chosen = self.select_image_source(node);
             if self
                 .image_loads
@@ -1177,19 +1226,27 @@ impl ScriptRuntime {
             };
             match element.name.as_str() {
                 "img" if named(&["srcset", "sizes"]) => Some(node),
-                "source" if named(&["srcset", "sizes", "media", "type"]) => document
-                    .parent(node)
-                    .filter(|&parent| is_html(&document, parent, "picture"))
-                    .and_then(|picture| {
-                        document
-                            .element_children(picture)
-                            .find(|&child| is_image(&document, child))
-                    }),
+                "source" if named(&["srcset", "sizes", "media", "type", "width", "height"]) => {
+                    document
+                        .parent(node)
+                        .filter(|&parent| is_html(&document, parent, "picture"))
+                        .and_then(|picture| {
+                            document
+                                .element_children(picture)
+                                .find(|&child| is_image(&document, child))
+                        })
+                }
                 _ => None,
             }
         };
-        if let Some(target) = target {
-            self.update_image(target);
+        match target {
+            Some(target) if named(&["width", "height"]) => {
+                if self.document.borrow().picture_source(target) == Some(node) {
+                    self.note_picture_source(target, true);
+                }
+            }
+            Some(target) => self.update_image(target),
+            None => {}
         }
     }
 }
@@ -1225,6 +1282,13 @@ fn is_lazy(document: &Document, node: NodeId) -> bool {
         && document
             .attribute(node, "loading")
             .is_some_and(|loading| loading.eq_ignore_ascii_case("lazy"))
+}
+
+fn goes_by_width(document: &Document, node: NodeId) -> bool {
+    is_lazy(document, node)
+        && document.attribute(node, "sizes").is_some_and(|sizes| {
+            (sizes.split(',').next()).is_some_and(|first| first.trim().eq_ignore_ascii_case("auto"))
+        })
 }
 
 fn is_html(document: &Document, node: NodeId, name: &str) -> bool {

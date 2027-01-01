@@ -261,7 +261,7 @@ impl ScriptRuntime {
             image_sizes.insert(node, crate::image::Natural::of(size));
         }
         for &node in &lists[3] {
-            image_sizes.insert(node, crate::image::Natural::of(self.video_size(node)));
+            image_sizes.insert(node, self.natural_video(node));
         }
         StyleState {
             image_sizes: Shared::from_value(image_sizes),

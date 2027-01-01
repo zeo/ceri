@@ -2119,20 +2119,20 @@ impl ScriptRuntime {
         // a canvas and a video know their own sizes before the page has first laid out
         let lists = self.element_lists();
         if !lists[2].is_empty() || !lists[3].is_empty() {
-            let mut update = |node, size| {
-                let natural = crate::image::Natural::of(size);
+            let mut update = |node, natural| {
                 if state.image_sizes.get(&node) != Some(&natural) {
                     state.image_sizes.make_mut().insert(node, natural);
                 }
             };
             let document = self.document.borrow();
             for &node in &lists[2] {
-                update(node, super::canvas_size(&document, node));
+                let size = super::canvas_size(&document, node);
+                update(node, crate::image::Natural::of(size));
             }
             drop(document);
             if !self.in_frame_view {
                 for &node in &lists[3] {
-                    update(node, self.video_size(node));
+                    update(node, self.natural_video(node));
                 }
             }
         }

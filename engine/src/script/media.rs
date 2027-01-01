@@ -1505,6 +1505,17 @@ impl ScriptRuntime {
             .map_or((300, 150), |info| (info.width, info.height))
     }
 
+    // a video without a picture takes the size of one and has no ratio to keep
+    pub(crate) fn natural_video(&self, node: NodeId) -> crate::image::Natural {
+        let info = (self.media.elements.get(&node)).and_then(|element| element.info);
+        let known = info.is_some_and(|info| info.width > 0 && info.height > 0);
+        let natural = crate::image::Natural::of(self.video_size(node));
+        crate::image::Natural {
+            ratio: natural.ratio.filter(|_| known),
+            ..natural
+        }
+    }
+
     // the frame drawImage reads, None before one arrives
     pub(crate) fn video_content(&self, node: NodeId) -> Option<Arc<Image>> {
         Some(self.media.elements.get(&node)?.frame.as_ref()?.pixels())

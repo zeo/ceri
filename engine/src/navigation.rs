@@ -8263,7 +8263,7 @@ impl Browser {
                 image_sizes.insert(node, Natural::of(size));
             }
             for &node in &lists[3] {
-                image_sizes.insert(node, Natural::of(page.runtime.video_size(node)));
+                image_sizes.insert(node, page.runtime.natural_video(node));
             }
             style_state.image_sizes = Shared::from_value(image_sizes);
             style_state.pictures = Shared::from_value(pictures);
@@ -21671,6 +21671,78 @@ bb</pre>
     }
 
     #[test]
+    fn the_source_chosen_in_a_picture_sizes_its_image() {
+        let source = |attributes: &str| {
+            format!(
+                "<source {attributes} srcset=\"data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='40'%20height='20'/%3E\">"
+            )
+        };
+        let picture = |sources: &str| {
+            format!("<picture>{sources}<img width=25 height=25 src=missing.png></picture>")
+        };
+        let pictures = [
+            source("width=84 height=29"),
+            source("width=84"),
+            source("height=30"),
+            source(""),
+            source("width=84 height=29 media='(max-width:10px)'") + &source("width=50 height=40"),
+            source("width=84 height=29 media='(max-width:10px)'"),
+            source("width=84 height=29"),
+        ]
+        .map(|sources| picture(&sources));
+        let mut browser = Browser::new(bundle(&pictures.concat()));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        for _ in 0..10 {
+            browser.advance_time(16).expect("timers should run");
+        }
+        let mut sizes = |script: &str| {
+            browser
+                .evaluate_script(&format!(
+                    "{script};[...document.images].map(image => {{ const box = image.getBoundingClientRect(); return `${{box.width}}x${{box.height}}` }}).join(' ')"
+                ))
+                .expect("images should measure")
+        };
+        assert_eq!(sizes(""), "84x29 84x42 60x30 25x25 50x40 25x25 84x29");
+        // a size written on the source later counts, and one on a source that went does not
+        assert_eq!(
+            sizes(
+                "document.images[0].previousSibling.width = 60; document.images[3].previousSibling.setAttribute('width', 70); document.images[6].previousSibling.remove()"
+            ),
+            "60x29 84x42 60x30 70x35 50x40 25x25 25x25"
+        );
+    }
+
+    #[test]
+    fn a_video_without_a_picture_has_a_size_and_no_ratio() {
+        let videos = [
+            "",
+            "width:100px",
+            "height:50px",
+            "max-width:100px",
+            "max-height:50px",
+            "aspect-ratio:2;width:80px",
+        ]
+        .map(|style| format!("<video style='{style}'></video>"));
+        let mut browser = Browser::new(bundle(&format!(
+            "{}<video width=200 height=50 style='width:100px;height:auto'></video>",
+            videos.concat()
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "[...document.querySelectorAll('video')].map(video => `${video.offsetWidth}x${video.offsetHeight}`).join(' ')"
+                )
+                .expect("videos should measure"),
+            "300x150 100x150 300x50 100x150 300x50 80x40 100x25"
+        );
+    }
+
+    #[test]
     fn srcset_and_picture_sources_choose_by_density_media_and_type() {
         let mut resources = bundle(
             r#"<style>img { display: block }</style>
@@ -23411,6 +23483,52 @@ b</code></pre>
                 .evaluate_script("document.getElementById('out').textContent")
                 .expect("output should read"),
             "load:af | complete:100001 | 4 | 0 | scrolled:afbd | eager:afbdc"
+        );
+    }
+
+    #[test]
+    fn a_lazy_image_with_auto_sizes_goes_by_the_width_it_is_laid_out_with() {
+        let images = [
+            r#"sizes="auto" loading="lazy" style="width:200px""#,
+            r#"sizes="AUTO, 800px" loading="lazy" style="width:220px;box-sizing:border-box;padding:10px""#,
+            r#"sizes="auto" loading="lazy""#,
+            r#"sizes="auto, 800px" style="width:200px""#,
+            r#"sizes="100px, auto" loading="lazy" style="width:400px""#,
+        ];
+        let set = [100, 200, 400, 800].map(|width| format!("px.png?{width} {width}w"));
+        let images = images.map(|image| format!("<img {image} srcset='{}'>", set.join(", ")));
+        let mut resources = bundle(&format!(
+            "<style>body {{ margin: 0; width: 200px }} img {{ display: block }}</style>{}\
+             <picture><source sizes=auto srcset='{set}'><img loading=lazy sizes=auto style='width:100px'></picture>\
+             <picture><source sizes=auto srcset='{set}'><img loading=lazy style='width:100px'></picture>",
+            images.concat(),
+            set = set.join(", "),
+        ));
+        let png = crate::png::encode_png(4, 3, 4, &[255; 4 * 3 * 4]);
+        (resources.insert("/px.png", "image/png", png)).expect("image should be accepted");
+        let mut browser = Browser::new(resources);
+        browser.set_viewport(
+            Size {
+                width: 700.0,
+                height: 400.0,
+            },
+            1.0,
+        );
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        for _ in 0..30 {
+            browser.advance_time(16).expect("timers should run");
+        }
+        let mut read = |script: &str| browser.evaluate_script(script).expect("it should run");
+        assert_eq!(
+            read("[...document.images].map(image => image.currentSrc.split('?')[1]).join(' ')"),
+            "200 200 400 800 100 100 800"
+        );
+        // and it keeps a size of its own whatever it shows
+        assert_eq!(
+            read("[...document.images].map(image => image.height).join(' ')"),
+            "150 150 150 150 300 150 75"
         );
     }
 
@@ -33933,6 +34051,15 @@ c</pre>
         ] {
             assert_eq!(measured(&format!("show('{html}')")).0, expected, "{html}");
         }
+        // the text ends where the box of the image does
+        let style = "display:block;width:40px;height:30px;font:16px/20px monospace";
+        let (_, _, canvas) = measured(&format!(
+            "show('<img src=no.png alt=\"many words wrap here\" style=\"{style}\">')"
+        ));
+        let drawn = |x, y| pixel_at(&canvas, x, y) != [255; 4];
+        assert!((16..40).any(|x| (20..40).any(|y| drawn(x, y))));
+        assert!(!(40..200).any(|x| (20..90).any(|y| drawn(x, y))));
+        assert!(!(12..200).any(|x| (50..90).any(|y| drawn(x, y))));
         let (text, icon, _) = measured("show('<img src=no.png width=10 height=10>')");
         assert!(text.starts_with("10 10 "), "{text}");
         assert!(icon.is_none_or(|icon| icon.width == 0.0));

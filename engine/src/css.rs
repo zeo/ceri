@@ -19051,8 +19051,11 @@ fn html_hints<'a>(document: &Document, node: NodeId, element: &'a Element) -> Hi
     let tag = element.name.as_str();
     let mut hints: Hints<'a> = Vec::new();
     let attr = |name: &str| element.attr(name);
+    // the source a picture's image was chosen from can size it in place of the image itself
+    let sized_by = (tag == "img").then(|| document.size_source(node)).flatten();
+    let size_attr = |name: &str| sized_by.unwrap_or(element).attr(name);
     let dimension = |name: &str, ignoring_zero: bool| {
-        attr(name)
+        size_attr(name)
             .and_then(parse_html_dimension)
             .filter(|&(value, _)| !ignoring_zero || value > 0.0)
             .map(|(value, percent)| format!("{value}{}", if percent { "%" } else { "px" }))
@@ -19141,7 +19144,7 @@ fn html_hints<'a>(document: &Document, node: NodeId, element: &'a Element) -> Hi
             // the size written on an image or a video gives its ratio until one loads
             if matches!(tag, "img" | "video" | "input")
                 && let [Some((width, false)), Some((height, false))] =
-                    ["width", "height"].map(|name| attr(name).and_then(parse_html_dimension))
+                    ["width", "height"].map(|name| size_attr(name).and_then(parse_html_dimension))
             {
                 hint(
                     &mut hints,
@@ -24607,7 +24610,7 @@ fn style_alt_part(style: &mut Style, part: PseudoElement, sized: Option<&Style>)
     style.display = Display::Block;
     let declarations: &[(&str, &str)] = match part {
         PseudoElement::AltText if sized.is_some() && !small => &OUTLINE,
-        PseudoElement::AltText => &[],
+        PseudoElement::AltText => &[("height", "100%"), ("overflow", "clip")],
         _ if small => &[("display", "none")],
         _ => &ICON,
     };
@@ -30998,6 +31001,7 @@ fieldset { margin-left: 2px; margin-right: 2px; padding: 0.35em 0.75em 0.625em; 
 legend { padding-left: 2px; padding-right: 2px }
 iframe { display: inline-block; border: 2px inset }
 video { object-fit: contain }
+img:is([sizes="auto" i], [sizes^="auto," i]) { contain: size !important; contain-intrinsic-size: 300px 150px }
 :not(:root):fullscreen { position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important; transform: none !important; object-fit: contain }
 iframe:fullscreen { border: none !important; padding: 0 !important }
 :root:-ceri-around-fullscreen { overflow: hidden !important }

@@ -991,6 +991,8 @@ pub struct Document {
     page_arrivals: Vec<NodeId>,
     // the forms of controls that a parse put outside the form they were written in
     parsed_forms: HashMap<NodeId, NodeId>,
+    // the source each picture's image was chosen from
+    picture_sources: HashMap<NodeId, NodeId>,
     // document nodes whose markup asks for the ways of old browsers
     quirks_documents: HashSet<NodeId>,
     // the encoding and type of what document nodes were read from, where that is not utf-8 html
@@ -1289,6 +1291,7 @@ impl Document {
             pageless_trees: HashSet::default(),
             page_arrivals: Vec::new(),
             parsed_forms: HashMap::default(),
+            picture_sources: HashMap::default(),
             quirks_documents: HashSet::default(),
             sources: HashMap::default(),
             inert_documents: HashSet::default(),
@@ -2099,6 +2102,12 @@ impl Document {
             self.structural_stamp = self.stamp;
         }
         self.follow_direction_of(parent, &[id]);
+        if (self.element(id)).is_some_and(|element| element.name == "source") {
+            let sized = (self.picture_sources.iter()).find(|&(_, &source)| source == id);
+            if let Some(image) = sized.map(|(&image, _)| image) {
+                self.set_picture_source(image, None);
+            }
+        }
         Some((parent, index))
     }
 
@@ -2508,6 +2517,33 @@ impl Document {
     #[inline]
     pub(crate) fn has_registered_properties(&self) -> bool {
         !self.registered_properties.is_empty()
+    }
+
+    pub(crate) fn set_picture_source(&mut self, image: NodeId, source: Option<NodeId>) {
+        let before = match source {
+            Some(source) => self.picture_sources.insert(image, source),
+            None => self.picture_sources.remove(&image),
+        };
+        if before.is_none() && source.is_none() {
+            return;
+        }
+        // the size is a hint in the cascade, as if it was written on the image
+        self.write_beside_sheets(true);
+        self.mark_attribute(image, "width");
+        self.selector_version = next_stamp();
+        self.note_selector_change(image, attribute_change("width", None, None));
+    }
+
+    pub(crate) fn picture_source(&self, image: NodeId) -> Option<NodeId> {
+        self.picture_sources.get(&image).copied()
+    }
+
+    // the source that sizes a picture's image, which one without a size of its own does not
+    pub(crate) fn size_source(&self, image: NodeId) -> Option<&Element> {
+        let source = self.picture_source(image)?;
+        let element = self.element(source)?;
+        let sizes = element.attr("width").or(element.attr("height")).is_some();
+        (sizes && self.parent(source) == self.parent(image)).then_some(element)
     }
 
     fn note_selector_change(&mut self, id: NodeId, changed: Box<[String]>) {
@@ -4680,6 +4716,7 @@ impl Document {
             self.template_contents.remove(&node);
             self.pageless_trees.remove(&node);
             self.parsed_forms.remove(&node);
+            self.picture_sources.remove(&node);
             self.quirks_documents.remove(&node);
             self.sources.remove(&node);
             self.inert_documents.remove(&node);

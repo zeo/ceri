@@ -179,6 +179,13 @@ impl ScriptRuntime {
         (0, 0)
     }
 
+    pub(crate) fn natural_video(&self, node: NodeId) -> crate::image::Natural {
+        crate::image::Natural {
+            ratio: None,
+            ..crate::image::Natural::of(self.video_size(node))
+        }
+    }
+
     pub(crate) fn video_content(&self, _node: NodeId) -> Option<Arc<Image>> {
         None
     }
