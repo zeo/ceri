@@ -147,7 +147,7 @@ impl SoftwareSurfaceState {
         size: (u32, u32),
     ) -> (Vec<[u32; 4]>, Vec<[u32; 4]>) {
         let damage = revision
-            .changed
+            .damage()
             .map(|(base, boxes)| (base, boxes.iter().collect::<Vec<_>>()));
         self.plan_damage(revision.id, damage.as_ref(), size, age, size)
     }
@@ -4086,7 +4086,7 @@ fn damage_boxes(
     size: (u32, u32),
 ) -> Vec<[u32; 4]> {
     let damage = revision
-        .changed
+        .damage()
         .map(|(base, boxes)| (base, boxes.iter().collect::<Vec<_>>()));
     damage_boxes_from_damage(damage.as_ref(), shown, can_reuse, size, size)
 }

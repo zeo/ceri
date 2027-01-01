@@ -333,6 +333,8 @@ mod border;
 mod bridge;
 #[cfg(feature = "media")]
 mod camera;
+#[cfg(all(feature = "windowed", target_os = "windows"))]
+mod card;
 mod cff;
 mod clip_path;
 mod color_glyph;
@@ -473,6 +475,8 @@ pub use printing::{PrintJob, PrintLayout};
 pub fn png_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     png::encode_png(width, height, 4, rgba)
 }
+#[cfg(all(feature = "windowed", target_os = "windows"))]
+pub use card::{Card, CardPicture, CardWindow, Part, PictureShown};
 pub use disk::{FileOpening, FileStatus, LentStorage, Removal, lend_storage};
 pub use inflate::{InflateError, inflate_what_is_there, zlib_decompress};
 pub use layout::{LayoutDocument, Rect, Size, ThumbDrag, layout};
@@ -492,7 +496,7 @@ pub use navigation::{
     UserPreferences, WindowLine, WindowRequest, WorkerAnswer, WorkerAsk, WorkerPacket,
     external_url, mime_type_for, source_text, storage_folder_names, stored_origin,
 };
-pub use paint::Canvas;
+pub use paint::{Canvas, Moved};
 #[cfg(all(feature = "windowed", target_os = "windows"))]
 pub use presenter::{
     GpuPresentPath, HeadlessD3d11Presenter, Nv12ColorSpace, Nv12ConvertBackend, Nv12Rect,

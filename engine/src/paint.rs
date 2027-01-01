@@ -75,7 +75,124 @@ pub(crate) struct Revision {
     pub(crate) id: u64,
     // the revision this one was painted over, and the boxes it repainted
     pub(crate) changed: Option<(u64, Boxes)>,
+    // the pixels that went elsewhere before those boxes were repainted
+    pub(crate) moved: Option<Moved>,
 }
+
+impl Revision {
+    // every pixel that is not what it was, for whoever cannot move pixels
+    pub(crate) fn damage(&self) -> Option<(u64, Boxes)> {
+        let (base, mut boxes) = self.changed?;
+        if let Some(moved) = self.moved {
+            boxes.push(moved.area);
+        }
+        Some((base, boxes))
+    }
+}
+
+// what shows in an area of a picture went this many device pixels right and down within it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Moved {
+    pub area: [u32; 4],
+    pub by: (i32, i32),
+}
+
+impl Moved {
+    // moves the pixels of a picture whose rows take `stride` bytes, and leaves those that nothing
+    // moved to
+    pub fn apply(self, pixels: &mut [u8], stride: usize) {
+        let [left, top, right, bottom] = self.area.map(|edge| edge as usize);
+        let aside = self.by.0.unsigned_abs() as usize;
+        let down = self.by.1.unsigned_abs() as usize;
+        if left + aside >= right || top + down >= bottom {
+            return;
+        }
+        let length = (right - left - aside) * 4;
+        let (from, to) = match self.by.0 < 0 {
+            true => ((left + aside) * 4, left * 4),
+            false => (left * 4, (left + aside) * 4),
+        };
+        let up = self.by.1 < 0;
+        let area = &mut pixels[top * stride..bottom * stride];
+        let count = bottom - top - down;
+        let threads = match count * length >= MOVED_TOGETHER {
+            true => std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
+            false => 1,
+        };
+        let share = count.div_ceil(threads);
+        // what goes far is mostly in the way of the other threads
+        if threads == 1 || share < 4 * down {
+            let mut copy = |row: usize| {
+                let (source, target) = if up {
+                    (row + down, row)
+                } else {
+                    (row, row + down)
+                };
+                let source = source * stride + from;
+                area.copy_within(source..source + length, target * stride + to);
+            };
+            // no row is read once it was written
+            match up {
+                true => (0..count).for_each(&mut copy),
+                false => (0..count).rev().for_each(&mut copy),
+            }
+            return;
+        }
+        // the rows a thread needs from past its own, which another is about to write
+        let past: Vec<Vec<u8>> = (0..count)
+            .step_by(share)
+            .map(|start| {
+                let first = if up {
+                    (start + share).min(count)
+                } else {
+                    start
+                };
+                let mut rows = Vec::with_capacity(down * length);
+                for row in first..first + down {
+                    rows.extend_from_slice(&area[row * stride + from..][..length]);
+                }
+                rows
+            })
+            .collect();
+        let written = match up {
+            true => &mut area[..count * stride],
+            false => &mut area[down * stride..],
+        };
+        let work = |own: &mut [u8], past: &[u8]| {
+            let rows = own.len() / stride;
+            let inside = rows.saturating_sub(down);
+            let mut copy = |source: usize, target: usize| {
+                let source = source * stride + from;
+                own.copy_within(source..source + length, target * stride + to);
+            };
+            match up {
+                true => (0..inside).for_each(|row| copy(row + down, row)),
+                false => (0..inside).rev().for_each(|row| copy(row, row + down)),
+            }
+            let (first, skipped) = match up {
+                true => (inside, down.saturating_sub(rows)),
+                false => (0, 0),
+            };
+            let past = past.chunks_exact(length).skip(skipped);
+            for (row, line) in (first..rows).zip(past) {
+                own[row * stride + to..][..length].copy_from_slice(line);
+            }
+        };
+        std::thread::scope(|scope| {
+            let mut shares = written.chunks_mut(share * stride).zip(&past);
+            let own = shares.next();
+            for (rows, past) in shares {
+                scope.spawn(|| work(rows, past));
+            }
+            if let Some((rows, past)) = own {
+                work(rows, past);
+            }
+        });
+    }
+}
+
+// fewer bytes than this one thread moves before others have started
+const MOVED_TOGETHER: usize = 4 << 20;
 
 // the device boxes a frame repainted, each its left, top, right and bottom; a frame damages
 // only a few areas, and past that many the last box grows to take the rest in
@@ -239,7 +356,7 @@ impl Canvas {
             masks: Vec::new(),
             revision: Revision {
                 id: next_revision(),
-                changed: None,
+                ..Default::default()
             },
             planes: None,
         }
@@ -395,7 +512,7 @@ impl Canvas {
         }
         canvas.revision = Revision {
             id: next_revision(),
-            changed: None,
+            ..Default::default()
         };
         canvas
     }
@@ -413,7 +530,7 @@ impl Canvas {
         }
         canvas.revision = Revision {
             id: next_revision(),
-            changed: None,
+            ..Default::default()
         };
         canvas
     }
@@ -9596,6 +9713,7 @@ fn repaint_with_layers(
     canvas.revision = Revision {
         id: next_revision(),
         changed: Some((canvas.revision.id, kept_box.into())),
+        moved: None,
     };
 }
 
@@ -9685,6 +9803,7 @@ pub(crate) fn repaint_areas(
                 canvas.revision = Revision {
                     id: next_revision(),
                     changed: Some((shown, boxes)),
+                    moved: None,
                 };
             }
             return;
@@ -9704,6 +9823,7 @@ pub(crate) fn repaint_areas(
         canvas.revision = Revision {
             id: next_revision(),
             changed: Some((shown, boxes)),
+            moved: None,
         };
     }
 }
@@ -10070,40 +10190,19 @@ pub(crate) fn scroll(
     } = plan;
     let shown = canvas.revision.id;
     let stride = canvas.bytes_per_row();
-    let (dx, dy) = (
-        shift.0.unsigned_abs() as usize,
-        shift.1.unsigned_abs() as usize,
-    );
-    let width = (moved.right - moved.left) as usize - dx;
-    let (from_x, to_x) = match shift.0 > 0 {
-        true => (moved.left as usize + dx, moved.left as usize),
-        false => (moved.left as usize, moved.left as usize + dx),
+    let moved = Moved {
+        area: [moved.left, moved.top, moved.right, moved.bottom],
+        by: (-shift.0, -shift.1),
     };
-    let rows = moved.top as usize..moved.bottom as usize - dy;
-    let mut copy = |row: usize| {
-        let (from, to) = match shift.1 > 0 {
-            true => (row + dy, row),
-            false => (row, row + dy),
-        };
-        canvas.pixels.copy_within(
-            from * stride + from_x * 4..from * stride + (from_x + width) * 4,
-            to * stride + to_x * 4,
-        );
-    };
-    // rows move up from the top down and down from the bottom up, so none is read once written
-    if shift.1 > 0 {
-        rows.for_each(&mut copy);
-    } else {
-        rows.rev().for_each(&mut copy);
-    }
+    moved.apply(&mut canvas.pixels, stride);
     let areas = merge_rects(repairs.into_iter().chain(changed).collect());
     let areas = with_readers(areas, document);
     let last = canvas.revision.id;
     repaint_areas(canvas, document, canvases, &areas);
-    let mut boxes = Boxes::from([moved.left, moved.top, moved.right, moved.bottom]);
+    let mut boxes = Boxes::default();
     if canvas.revision.id != last {
         match canvas.revision.changed {
-            Some((_, repainted)) => repainted.iter().for_each(|next| boxes.push(next)),
+            Some((_, repainted)) => boxes = repainted,
             // the repaint fell back to painting everything
             None => return,
         }
@@ -10111,6 +10210,7 @@ pub(crate) fn scroll(
     canvas.revision = Revision {
         id: next_revision(),
         changed: Some((shown, boxes)),
+        moved: Some(moved),
     };
 }
 
@@ -18330,6 +18430,52 @@ fn glyph_rows(character: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     // the pairs edge draws a 2px inset border of each color with
+    #[test]
+    fn pixels_move_the_same_whether_one_thread_or_several_move_them() {
+        // wide enough that several do
+        let (width, height) = (1300_usize, 1100_usize);
+        let stride = width * 4;
+        let before: Vec<u8> = (0..stride * height)
+            .map(|at| ((at / 4 * 31 + at / stride * 17) % 251) as u8)
+            .collect();
+        for by in [
+            (0, -7),
+            (0, 7),
+            (0, -60),
+            (3, 40),
+            (-5, -1),
+            (9, 0),
+            (0, 500),
+            (0, -1099),
+            (0, 2000),
+        ] {
+            for area in [[0, 0, 1300, 1100], [10, 20, 1290, 1060]] {
+                let mut pixels = before.clone();
+                Moved { area, by }.apply(&mut pixels, stride);
+                let [left, top, right, bottom] = area.map(|edge| edge as i32);
+                for y in 0..height as i32 {
+                    for x in (0..width as i32).step_by(97).chain([left, right - 1]) {
+                        let (from_x, from_y) = (x - by.0, y - by.1);
+                        let inside = |x: i32, y: i32| {
+                            (left..right).contains(&x) && (top..bottom).contains(&y)
+                        };
+                        let from = if inside(x, y) && inside(from_x, from_y) {
+                            (from_x, from_y)
+                        } else {
+                            (x, y)
+                        };
+                        let at = |(x, y): (i32, i32)| y as usize * stride + x as usize * 4;
+                        assert_eq!(
+                            pixels[at((x, y))..][..4],
+                            before[at(from)..][..4],
+                            "{by:?} {area:?} at {x}, {y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn glyph_clips_end_at_the_nearest_device_edge() {
         let rect = Rect {

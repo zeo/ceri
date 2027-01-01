@@ -120,6 +120,55 @@ fn graphics_api() -> Result<&'static GraphicsApi, String> {
     .map_err(Clone::clone)
 }
 
+pub(crate) fn create_device(warp: bool) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    let api = graphics_api()?;
+    let mut raw_device: *mut c_void = std::ptr::null_mut();
+    let mut raw_context: *mut c_void = std::ptr::null_mut();
+    // safety: the out pointers refer to live locals for the duration of the call
+    unsafe {
+        (api.create_device)(
+            std::ptr::null_mut(),
+            if warp {
+                D3D_DRIVER_TYPE_WARP
+            } else {
+                D3D_DRIVER_TYPE_HARDWARE
+            },
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            std::ptr::null(),
+            0,
+            D3D11_SDK_VERSION,
+            &mut raw_device,
+            std::ptr::null_mut(),
+            &mut raw_context,
+        )
+        .ok()
+    }
+    .map_err(failed("the Direct3D device could not be created"))?;
+    let device = (!raw_device.is_null())
+        .then(|| unsafe { ID3D11Device::from_raw(raw_device) })
+        .ok_or("Direct3D returned no device")?;
+    let context = (!raw_context.is_null())
+        .then(|| unsafe { ID3D11DeviceContext::from_raw(raw_context) })
+        .ok_or("Direct3D returned no device context")?;
+    Ok((device, context))
+}
+
+pub(crate) fn composition_device(device: &ID3D11Device) -> Result<IDCompositionDevice, String> {
+    let api = graphics_api()?;
+    let dxgi: IDXGIDevice = device.cast().map_err(failed("no DXGI device"))?;
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    // safety: the out pointer refers to a live local, and owns what the call puts there
+    unsafe {
+        (api.create_composition)(dxgi.as_raw(), &IDCompositionDevice::IID, &mut raw)
+            .ok()
+            .map_err(failed("no composition device"))?;
+        (!raw.is_null())
+            .then(|| IDCompositionDevice::from_raw(raw))
+            .ok_or_else(|| "no composition device".to_string())
+    }
+}
+
 unsafe fn create_dxgi_factory(api: &GraphicsApi) -> windows::core::Result<IDXGIFactory1> {
     let mut raw: *mut c_void = std::ptr::null_mut();
     // safety: raw receives an owning IDXGIFactory1 interface pointer on success
@@ -129,7 +178,7 @@ unsafe fn create_dxgi_factory(api: &GraphicsApi) -> windows::core::Result<IDXGIF
     }
 }
 
-const BUFFER_COUNT: u32 = 2;
+pub(crate) const BUFFER_COUNT: u32 = 2;
 // keep enough staging capacity for a 1080p frame without reallocating every present
 const STAGING_KEPT: usize = 16 << 20;
 // collapse to a full-frame present once dirty rects exceed this count or 70% of surface area
@@ -272,14 +321,14 @@ pub(crate) fn plan_present(
     })
 }
 
-fn failed(step: &'static str) -> impl Fn(windows::core::Error) -> String {
+pub(crate) fn failed(step: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |error| format!("{step}: {error}")
 }
 
 const MAX_FRAME_LATENCY: u32 = 1;
 const FRAME_LATENCY_WAIT_MS: u32 = 20;
 
-struct LatencyWaitableHandle(HANDLE);
+pub(crate) struct LatencyWaitableHandle(pub(crate) HANDLE);
 
 impl Drop for LatencyWaitableHandle {
     fn drop(&mut self) {
@@ -454,35 +503,7 @@ impl Presenter {
     fn build_detached(width: u32, height: u32, warp: bool) -> Result<Self, String> {
         let api = graphics_api()?;
         let (width, height) = (width.max(1), height.max(1));
-        let mut raw_device: *mut c_void = std::ptr::null_mut();
-        let mut raw_context: *mut c_void = std::ptr::null_mut();
-        // safety: the out pointers refer to live locals for the duration of the call
-        unsafe {
-            (api.create_device)(
-                std::ptr::null_mut(),
-                if warp {
-                    D3D_DRIVER_TYPE_WARP
-                } else {
-                    D3D_DRIVER_TYPE_HARDWARE
-                },
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                std::ptr::null(),
-                0,
-                D3D11_SDK_VERSION,
-                &mut raw_device,
-                std::ptr::null_mut(),
-                &mut raw_context,
-            )
-            .ok()
-        }
-        .map_err(failed("the Direct3D device could not be created"))?;
-        let device = (!raw_device.is_null())
-            .then(|| unsafe { ID3D11Device::from_raw(raw_device) })
-            .ok_or("Direct3D returned no device")?;
-        let context = (!raw_context.is_null())
-            .then(|| unsafe { ID3D11DeviceContext::from_raw(raw_context) })
-            .ok_or("Direct3D returned no device context")?;
+        let (device, context) = create_device(warp)?;
         // safety: plain COM calls on interfaces this function owns
         unsafe {
             let dxgi: IDXGIDevice = device.cast().map_err(failed("no DXGI device"))?;
@@ -498,13 +519,7 @@ impl Presenter {
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                     DXGI_ALPHA_MODE_PREMULTIPLIED,
                 )?;
-            let mut raw_comp: *mut c_void = std::ptr::null_mut();
-            (api.create_composition)(dxgi.as_raw(), &IDCompositionDevice::IID, &mut raw_comp)
-                .ok()
-                .map_err(failed("no composition device"))?;
-            let composition = (!raw_comp.is_null())
-                .then(|| IDCompositionDevice::from_raw(raw_comp))
-                .ok_or("no composition device")?;
+            let composition = composition_device(&device)?;
             let root = composition
                 .CreateVisual()
                 .map_err(failed("no composition visual"))?;
@@ -562,24 +577,15 @@ impl Presenter {
         revision: Option<Revision>,
         planes: &[PlaneFrame],
     ) -> Result<(), String> {
-        let mut scratch: Vec<[u32; 4]> = Vec::new();
-        let (revision_id, base_revision, raw_boxes) = match revision {
-            Some(Revision { id, changed }) => match changed {
-                Some((base, boxes)) => {
-                    scratch.extend(boxes.iter());
-                    (Some(id), Some(base), Some(scratch.as_slice()))
-                }
-                None => (Some(id), None, None),
-            },
-            None => (None, None, None),
-        };
+        let damage = revision.and_then(|revision| revision.damage());
+        let boxes: Option<Vec<[u32; 4]>> = damage.map(|(_, boxes)| boxes.iter().collect());
         self.present_with_damage(
             rgba,
             canvas,
             surface,
-            revision_id,
-            base_revision,
-            raw_boxes,
+            revision.map(|revision| revision.id),
+            damage.map(|(base, _)| base),
+            boxes.as_deref(),
             planes,
         )
     }
@@ -1852,14 +1858,14 @@ fn shows_hdr10(swapchain: &IDXGISwapChain1) -> bool {
     }
 }
 
-type CanvasSwapchain = (
+pub(crate) type CanvasSwapchain = (
     IDXGISwapChain1,
     DXGI_SWAP_CHAIN_FLAG,
     Option<LatencyWaitableHandle>,
     Option<u32>,
 );
 
-fn swapchain_for_canvas(
+pub(crate) fn swapchain_for_canvas(
     factory: &IDXGIFactory2,
     device: &ID3D11Device,
     size: (u32, u32),
@@ -3026,7 +3032,7 @@ fn d3d_compile() -> Result<CompileShaderFn, String> {
     .map_err(Clone::clone)
 }
 
-fn compile_hlsl(source: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>, String> {
+pub(crate) fn compile_hlsl(source: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>, String> {
     let compile = d3d_compile()?;
     let mut raw_code: *mut c_void = std::ptr::null_mut();
     let mut raw_errors: *mut c_void = std::ptr::null_mut();

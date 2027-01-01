@@ -5,7 +5,7 @@ use crate::navigation::{
     Browser, Departure, Entrance, HistoryPlace, LastFrame, NavigationError, NavigationFailure,
     NavigationStatus, UserPreferences,
 };
-use crate::paint::Canvas;
+use crate::paint::{Canvas, Moved};
 pub use crate::script::KeyModifiers;
 use crate::script::{Incoming, PauseSource};
 use std::cell::{Cell, RefCell};
@@ -415,9 +415,17 @@ impl Frame {
         self.canvas.revision().id
     }
 
+    // the revision this frame was painted over, where its pixels went, and the device boxes
+    // [left, top, right, bottom] painted after that
+    pub fn change(&self) -> Option<(u64, Option<Moved>, Vec<[u32; 4]>)> {
+        let revision = self.canvas.revision();
+        let (base, boxes) = revision.changed?;
+        Some((base, revision.moved, boxes.iter().collect()))
+    }
+
     // base revision and device-pixel damage rects [left, top, right, bottom] when incremental
     pub fn damage_rects(&self) -> Option<(u64, Vec<[u32; 4]>)> {
-        let (base, boxes) = self.canvas.revision().changed?;
+        let (base, boxes) = self.canvas.revision().damage()?;
         #[cfg(feature = "windowed")]
         {
             let bounds = boxes.bounds();
@@ -698,6 +706,7 @@ pub(crate) enum EngineWorkerCommand {
     WatchNames,
     FillLogin(Box<LoginFill>),
     TrimMemory,
+    Redraw,
     DropKeptPages,
     QueryMetrics {
         request_id: u64,
@@ -1168,6 +1177,11 @@ impl EngineWorker {
         let request_id = self.next_request();
         self.queue(EngineWorkerCommand::Render { request_id })?;
         Ok(request_id)
+    }
+
+    // has a frame come even if nothing changed, for a window that lost the last one
+    pub fn redraw(&mut self) -> Result<(), String> {
+        self.queue(EngineWorkerCommand::Redraw)
     }
 
     #[cfg(feature = "windowed")]
@@ -2346,6 +2360,10 @@ fn answer(
         }
         EngineWorkerCommand::TrimMemory => {
             host.trim_memory();
+            return None;
+        }
+        EngineWorkerCommand::Redraw => {
+            host.dirty = true;
             return None;
         }
         EngineWorkerCommand::DropKeptPages => {
