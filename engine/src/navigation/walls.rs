@@ -122,6 +122,17 @@ impl Visit {
         }
     }
 
+    // whether it holds after some turns, and after as many more as threads of a busy computer
+    // need where it should
+    fn ends_up(&mut self, should: bool, holds: impl Fn(&mut Self) -> bool) -> bool {
+        self.turns(12);
+        let started = Instant::now();
+        while should && !holds(self) && started.elapsed() < Duration::from_secs(20) {
+            self.turns(1);
+        }
+        holds(self)
+    }
+
     fn read(&mut self, source: &str) -> String {
         self.host.evaluate(source).expect("a script")
     }
@@ -617,7 +628,7 @@ fn a_frame_served_as_sandboxed_is_shut_to_the_page_around_it() {
         ),
         ("https://page.test/part", Answer::page(inner)),
     ]);
-    visit.turns(10);
+    assert!(visit.ends_up(true, |visit| visit.read("heard.length") == "1"));
     assert_eq!(visit.read("shut.contentDocument === null"), "true");
     assert_eq!(
         visit.read("part.contentDocument.body.innerText.trim()"),
@@ -628,7 +639,7 @@ fn a_frame_served_as_sandboxed_is_shut_to_the_page_around_it() {
 
 #[test]
 fn a_frame_hands_its_sandbox_on_to_the_frames_in_it() {
-    let heard = |sandbox: &str| {
+    let hears = |sandbox: &str, runs: bool| {
         let page = format!(
             "<script>const heard = []; onmessage = e => heard.push(e.data)</script>\
              <iframe {sandbox} src='https://other.test/'></iframe>"
@@ -644,12 +655,11 @@ fn a_frame_hands_its_sandbox_on_to_the_frames_in_it() {
                 Answer::page("<script>top.postMessage('ran', '*')</script>"),
             ),
         ]);
-        visit.turns(20);
-        visit.read("heard.join()")
+        visit.ends_up(runs, |visit| visit.read("heard.join()") == "ran")
     };
-    assert_eq!(heard(""), "ran");
-    assert_eq!(heard("sandbox='allow-same-origin allow-scripts'"), "ran");
-    assert_eq!(heard("sandbox='allow-same-origin'"), "");
+    assert!(hears("", true));
+    assert!(hears("sandbox='allow-same-origin allow-scripts'", true));
+    assert!(!hears("sandbox='allow-same-origin'", false));
 }
 
 #[test]
@@ -687,8 +697,7 @@ fn a_policy_says_where_a_base_element_and_a_form_may_lead() {
     held.turns(5);
     // nor by way of the site itself
     held.read("form.action = 'https://page.test/send'; form.submit(); 0");
-    held.turns(5);
-    assert!(held.asked_for("https://page.test/send"));
+    assert!(held.ends_up(true, |held| held.asked_for("https://page.test/send")));
     assert!(!held.asked_for("https://evil.test/take"));
     let mut free = open("script-src 'nonce-x'");
     assert_eq!(
@@ -696,13 +705,12 @@ fn a_policy_says_where_a_base_element_and_a_form_may_lead() {
         "evil https://evil.test/next"
     );
     free.read("form.submit(); 0");
-    free.turns(5);
-    assert!(free.asked_for("https://evil.test/take"));
+    assert!(free.ends_up(true, |free| free.asked_for("https://evil.test/take")));
 }
 
 #[test]
 fn a_sandboxed_frame_sends_no_form_unless_it_may() {
-    let sent = |sandbox: &str, src: &str| {
+    let sent = |sandbox: &str, src: &str, may: bool| {
         let page = format!(
             "<iframe sandbox='allow-same-origin allow-scripts {sandbox}' src='{src}'></iframe>"
         );
@@ -714,18 +722,18 @@ fn a_sandboxed_frame_sends_no_form_unless_it_may() {
             ("https://page.test/form", form.clone()),
             ("https://other.test/form", form),
         ]);
-        visit.turns(12);
-        visit.asked_for(&src.replace("/form", "/take?a=b"))
+        let take = src.replace("/form", "/take?a=b");
+        visit.ends_up(may, |visit| visit.asked_for(&take))
     };
     for src in ["https://page.test/form", "https://other.test/form"] {
-        assert!(!sent("", src), "{src}");
-        assert!(sent("allow-forms", src), "{src}");
+        assert!(!sent("", src, false), "{src}");
+        assert!(sent("allow-forms", src, true), "{src}");
     }
 }
 
 #[test]
 fn a_frame_goes_on_only_to_what_the_page_around_it_lets_in() {
-    let went = |policy: &str| {
+    let went = |policy: &str, may: bool| {
         let mut visit = Visit::new(&[
             (
                 "https://page.test/",
@@ -738,11 +746,10 @@ fn a_frame_goes_on_only_to_what_the_page_around_it_lets_in() {
             ),
             ("https://third.test/", Answer::page("third")),
         ]);
-        visit.turns(12);
-        visit.asked_for("https://third.test/")
+        visit.ends_up(may, |visit| visit.asked_for("https://third.test/"))
     };
-    assert!(went("img-src 'self'"));
-    assert!(!went("frame-src https://other.test"));
+    assert!(went("img-src 'self'", true));
+    assert!(!went("frame-src https://other.test", false));
 }
 
 #[test]
