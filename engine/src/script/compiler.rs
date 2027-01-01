@@ -2004,6 +2004,7 @@ impl Compiler {
         function: &FunctionNode,
         layers: &[Rc<Layout>],
     ) -> Result<Rc<Code>, ScriptError> {
+        crate::host::between::pause();
         self.functions.push(FunctionState::new(false, true, false));
         for layout in layers {
             let mut scope = ScopeInfo::new(ScopeKind::Outer, true);

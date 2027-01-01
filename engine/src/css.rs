@@ -3688,6 +3688,19 @@ impl HasAnswers {
         self.seeded = false;
     }
 
+    // goes on with another sheet, whose anchors are where `moved` says, if they are in it at all.
+    // those it has more are still to be asked about
+    fn follow(&mut self, moved: &[Option<usize>]) {
+        for answers in self.known.values_mut() {
+            answers.retain_mut(|answer| {
+                let place = moved.get(answer.index).copied().flatten();
+                answer.index = place.unwrap_or_default();
+                place.is_some()
+            });
+        }
+        self.seeded = false;
+    }
+
     fn forget_removed(&mut self, document: &Document) {
         const FEW: usize = 256;
         if self.known.len() > self.roomy.max(FEW) {
@@ -9904,6 +9917,8 @@ struct HasAnchor {
     // whether only a write to an element that answers, or above it, can turn a no into a yes
     from_above: bool,
     relative: RelativeSelector,
+    // the same for every anchor that asks the same
+    asks: u64,
     // whom the rule styles where the effect reaches no further than below the element
     subject: Subject,
 }
@@ -10100,6 +10115,7 @@ fn collect_compound_has_anchors(
                         keys,
                         unnoted: relative.selector.reads_unversioned(),
                         from_above: relative.answers_from_above(),
+                        asks: relative.fingerprint(),
                         relative: relative.clone(),
                         subject: subject.clone(),
                     });
@@ -17339,8 +17355,11 @@ impl Stylesheet {
                 let Some(element) = document.element(node) else {
                     continue;
                 };
+                let placed = document.last_placed_around(node);
                 for &(index, anchor) in &anchors {
-                    if anchor.matches_element(element) {
+                    if anchor.matches_element(element) && answers.of(node, index, placed).is_none()
+                    {
+                        crate::host::between::pause();
                         let answer = anchor.relative.found_from_anchor(document, node, state);
                         answers.note(node, index, answer, document.change_stamp());
                     }
@@ -17964,6 +17983,7 @@ impl Stylesheet {
         memo_live: bool,
         inherited: Option<&CustomMap>,
     ) -> Rc<Cascade> {
+        crate::host::between::pause();
         let cascade = || Rc::new(self.cascade(document, node, pseudo, state));
         let inline = if pseudo.is_none() {
             document
@@ -20479,6 +20499,23 @@ impl AttributeSelector {
 struct RelativeSelector {
     combinator: Combinator,
     selector: Selector,
+}
+
+impl RelativeSelector {
+    fn fingerprint(&self) -> u64 {
+        use std::hash::Hasher;
+        struct Written(crate::hashing::Fast);
+        impl std::fmt::Write for Written {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0.write(text.as_bytes());
+                Ok(())
+            }
+        }
+        let mut written = Written(Default::default());
+        // a hash takes everything
+        let _ = std::fmt::Write::write_fmt(&mut written, format_args!("{self:?}"));
+        written.0.finish()
+    }
 }
 
 pub(crate) struct ViewTransitionPseudoStyle {
@@ -25973,6 +26010,7 @@ fn parse_rules(source: &str, scope: &RuleScope, sink: &mut RuleSink<'_>) -> Resu
     };
     let mut cursor = 0;
     while let Some(item) = next_css_item(source, &mut cursor) {
+        crate::host::between::pause();
         match item {
             Err(error) => {
                 sink.drop_or_fail(error)?;

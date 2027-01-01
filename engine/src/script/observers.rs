@@ -994,6 +994,7 @@ impl ScriptRuntime {
     }
 
     fn observed_sizes(&mut self, node: NodeId) -> ResizeSizes {
+        crate::host::between::pause();
         self.in_frame(node, |rt| rt.resize_sizes(node))
             .unwrap_or_else(|| self.resize_sizes(node))
             .unwrap_or_default()
@@ -1320,6 +1321,7 @@ impl ScriptRuntime {
             .collect::<Vec<_>>();
         let mut entries = Vec::new();
         for (index, node) in nodes.into_iter().enumerate() {
+            crate::host::between::pause();
             let sight = match self.in_frame(node, |runtime| {
                 runtime.sight(node, config.root, config.margin)
             }) {

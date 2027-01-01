@@ -939,6 +939,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, ScriptError> {
+        crate::host::between::pause();
         self.parse_body(false)
     }
 

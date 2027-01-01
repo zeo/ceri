@@ -84,6 +84,27 @@ fn apart(before: &[Rc<ParsedSheet>], now: &[Rc<ParsedSheet>]) -> Vec<Rc<ParsedSh
     apart
 }
 
+// where the :has() anchors of a page's sheet, with those of the browser's own after them, are in
+// the next one
+fn moved_anchors(before: &Stylesheet, now: &Stylesheet) -> Vec<Option<usize>> {
+    let asks = |sheet: &Stylesheet| -> Vec<u64> {
+        (sheet.has_anchors().into_iter().flatten())
+            .map(|anchor| anchor.asks)
+            .collect()
+    };
+    let (last, next) = (asks(before), asks(now));
+    let own = with_user_agent_sheet(|ua| asks(ua).len());
+    let mut from = 0;
+    let moved = last.iter().map(|asked| {
+        let at = next[from..].iter().position(|asks| asks == asked)?;
+        from += at + 1;
+        Some(from - 1)
+    });
+    let moved: Vec<Option<usize>> = moved.collect();
+    let own = (0..own).map(|nth| Some(next.len() + nth));
+    moved.into_iter().chain(own).collect()
+}
+
 // what a sheet took the place of, and what came or went between the two
 #[derive(Debug)]
 pub(super) struct Succession {
@@ -402,7 +423,7 @@ impl Stylesheet {
         }
         // these go by a rule's place in the sheet
         kept.rule_sets.clear();
-        kept.has_answers.clear();
+        kept.has_answers.follow(&moved_anchors(before, self));
         crate::profile::count("kept: cascades carried over");
         *cascades = kept;
         true
@@ -412,6 +433,31 @@ impl Stylesheet {
 #[cfg(test)]
 mod tests {
     use crate::css::random_pages::{BOXES, Dice, on_a_fresh_page, page, seeds, styles};
+
+    #[test]
+    fn answers_of_has_go_with_what_was_asked_to_the_next_sheet() {
+        let sheet = |texts: &[&'static str]| {
+            super::Stylesheet::parse_parts(texts.iter().map(|text| (*text).into())).0
+        };
+        let (kept, gone, other) = (
+            "main:has(> .open, i) { color: red }",
+            "p:has(b) { color: blue }",
+            "u:has(+ s) { color: lime }",
+        );
+        let moved = super::moved_anchors(&sheet(&[kept, gone, gone]), &sheet(&[other, kept, gone]));
+        assert_eq!(moved[..4], [Some(1), Some(2), Some(3), None]);
+        // those of the browser's own sheet come after
+        let own = (4..).map(Some).take(moved.len() - 4);
+        assert!(moved[4..].iter().copied().eq(own));
+        let node = crate::dom::NodeId::from_raw(1);
+        let mut answers = super::HasAnswers::default();
+        for index in 0..4 {
+            answers.note(node, index, Some(node), index as u64);
+        }
+        answers.follow(&moved);
+        let known = [0, 1, 2, 3].map(|index| answers.of(node, index, 0).is_some());
+        assert_eq!(known, [false, true, true, true]);
+    }
 
     fn counted(work: impl FnOnce()) -> impl Fn(&str) -> u64 {
         crate::profile::enable(true);

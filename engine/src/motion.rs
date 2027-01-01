@@ -497,6 +497,7 @@ impl Motion {
             self.cancel_animations(node, clock);
         }
         for node in candidates {
+            crate::host::between::pause();
             self.settle_element(&mut pass, node, kept.get(&node));
         }
         let mut changed = pass.changed;
@@ -1079,7 +1080,10 @@ fn collect_candidates(
 ) -> Vec<NodeId> {
     let mut found: Vec<NodeId> = document
         .connected_elements()
-        .filter(|&(node, element)| stylesheet.may_animate_element(document, node, element, state))
+        .filter(|&(node, element)| {
+            crate::host::between::pause();
+            stylesheet.may_animate_element(document, node, element, state)
+        })
         .map(|(node, _)| node)
         .collect();
     if document.has_shadow_roots() {
@@ -1089,6 +1093,7 @@ fn collect_candidates(
                 .descendants(tree)
                 .filter_map(|node| document.shadow_root(node))
             {
+                crate::host::between::pause();
                 found.extend(stylesheet.shadow_motion_candidates(document, root, state));
                 trees.push(root);
             }
