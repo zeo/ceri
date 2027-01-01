@@ -12346,8 +12346,9 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_is_not_scrolled_on_in_a_font_that_came_after_it() {
-        let mut resources = bundle(r#"<p style="height: 900px">AAA</p>"#);
+    fn a_frame_scrolls_on_in_the_letters_it_was_laid_out_with() {
+        let mut resources =
+            bundle(r#"<p style="height: 900px; padding-top: 110px"><span>AAA</span></p>"#);
         let font = std::fs::read(format!(
             "{}/tests/fixtures/fonts/ceri-test.woff2",
             env!("CARGO_MANIFEST_DIR")
@@ -12366,17 +12367,27 @@ mod tests {
         };
         browser.paint(viewport).expect("a frame");
         let root = browser.document().expect("a document").borrow().root();
-        let mut scrolled = |script: &str| {
+        let scrolled = |browser: &mut Browser, script: &str, y: f32| {
             browser.evaluate_script(script).expect("a script");
             let frame = browser.last_frame().expect("a frame");
-            matches!(frame.scroll(root, (0.0, 20.0)), Scrolled::By(..))
+            match frame.scroll(root, (0.0, y)) {
+                Scrolled::By(_, canvas) => canvas.rgba_pixels().to_vec(),
+                _ => panic!("the frame stood still"),
+            }
         };
-        assert!(scrolled("document.body.offsetWidth"));
-        assert!(!scrolled(
+        let before = scrolled(&mut browser, "document.body.offsetWidth", 60.0);
+        scrolled(&mut browser, "", -60.0);
+        let wide = "document.querySelector('span').offsetWidth";
+        let width = browser.evaluate_script(wide).expect("a width");
+        let after = scrolled(
+            &mut browser,
             "const sheet = document.createElement('style');
              sheet.textContent = '@font-face { font-family: Late; src: url(/late.woff2) } p { font-family: Late }';
-             document.head.append(sheet); document.body.offsetWidth"
-        ));
+             document.head.append(sheet); document.body.offsetWidth",
+            60.0,
+        );
+        assert_ne!(browser.evaluate_script(wide).expect("a width"), width);
+        assert!(before == after, "the new letters came into the old lines");
     }
 
     #[test]

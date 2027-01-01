@@ -2481,6 +2481,8 @@ impl FontFamilies {
 // what text comes to in a set of faces
 #[derive(Default)]
 pub(crate) struct FontAnswers {
+    // whether any web face loads, asked where there are no system faces
+    has_usable_web_face: Cell<Option<bool>>,
     // the faces a stack's families supply, in order
     stacks: RefCell<HashMap<(FontStack, FontStyle), FaceList>>,
     primaries: RefCell<HashMap<(FontStack, FontStyle), Option<ChosenFace>>>,
@@ -2496,8 +2498,6 @@ pub struct FontSet {
     web_font_fetcher: RefCell<Option<WebFontFetcher>>,
     // none where text waits for its faces
     web_font_sender: RefCell<Option<WebFontSender>>,
-    // cached answer to whether any registered web face actually loads when no system source exists
-    has_usable_web_face: Cell<Option<bool>>,
     // counts the changes to the web faces, which change what text measures
     web_face_changes: Cell<u64>,
     answers: RefCell<Rc<FontAnswers>>,
@@ -2647,7 +2647,6 @@ impl FontSet {
             web_faces: RefCell::default(),
             web_font_fetcher: RefCell::default(),
             web_font_sender: RefCell::default(),
-            has_usable_web_face: Cell::new(None),
             web_face_changes: Cell::new(0),
             answers: RefCell::new(answers.clone()),
             without_web_faces: RefCell::new(answers),
@@ -2712,7 +2711,6 @@ impl FontSet {
 
     // what was answered with the web faces there were before
     fn forget_answers(&self) {
-        self.has_usable_web_face.set(None);
         self.web_face_changes.set(self.web_face_changes.get() + 1);
         *self.answers.borrow_mut() = if self.web_faces.borrow().is_empty() {
             self.without_web_faces.borrow().clone()
@@ -2778,19 +2776,20 @@ impl FontSet {
         if self.source.is_some() {
             return false;
         }
-        if let Some(has_usable) = self.has_usable_web_face.get() {
+        let answers = self.answers();
+        if let Some(has_usable) = answers.has_usable_web_face.get() {
             return !has_usable;
         }
         let faces = self.web_faces.borrow();
         if faces.is_empty() {
-            self.has_usable_web_face.set(Some(false));
+            answers.has_usable_web_face.set(Some(false));
             return true;
         }
         if faces
             .iter()
             .any(|web| matches!(web.source, FaceSource::Ready(_)))
         {
-            self.has_usable_web_face.set(Some(true));
+            answers.has_usable_web_face.set(Some(true));
             return false;
         }
         // prefer a face covering space so unused unicode-range subsets stay unloaded
@@ -2808,7 +2807,7 @@ impl FontSet {
                 .iter()
                 .filter(|web| !range_contains(&web.ranges, ' '))
                 .any(usable);
-        self.has_usable_web_face.set(Some(has_usable));
+        answers.has_usable_web_face.set(Some(has_usable));
         !has_usable
     }
 

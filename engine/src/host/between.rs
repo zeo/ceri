@@ -32,6 +32,12 @@ fn take_turn() {
     }
 }
 
+// whether a hand does something the page has yet to answer, which goes ahead of its own tasks
+pub(crate) fn input_waits() -> bool {
+    TURN.with_borrow(Clone::clone)
+        .is_some_and(|between| between.input_waits())
+}
+
 // what the worker's loop knows and the turns go on with
 #[derive(Default)]
 pub(super) struct Held {
@@ -46,6 +52,8 @@ pub(super) struct Held {
     pub(super) taken: HashSet<u64>,
     pub(super) wheel_run: Option<WheelRun>,
     pub(super) beat: Beat,
+    // whether the page's work comes before an input that the loop has in hand
+    pub(super) input_next: bool,
 }
 
 pub(super) struct Between {
@@ -102,18 +110,7 @@ impl Between {
             return;
         };
         let mut held = self.held.borrow_mut();
-        while let Ok(command) = self.commands.try_recv() {
-            match command {
-                // queued, each would have a turn of the page to itself after this work
-                EngineWorkerCommand::Taken => {
-                    let Held {
-                        beat, last_frame, ..
-                    } = &mut *held;
-                    beat.came(last.interval, last_frame);
-                }
-                command => self.queued.borrow_mut().push_back(command),
-            }
-        }
+        self.hear(last, &mut held);
         self.take_wheels(last, &mut held);
         // a frame no scroll is behind can wait for the page
         let now = Instant::now();
@@ -134,6 +131,7 @@ impl Between {
             self.due.set(now + Duration::from_millis(1));
             return;
         };
+        held.beat.step_due = false;
         let step = scroll.take_step(scroll.since_last_step(), last.scale);
         let (moved, canvas) = match last.scroll(scroll.node, step) {
             Scrolled::By(moved, canvas) => (moved, canvas),
@@ -159,6 +157,36 @@ impl Between {
             ..frame.clone()
         }));
         (self.send)(EngineWorkerEvent::Frame { request_id, result });
+    }
+
+    fn hear(&self, last: &LastFrame, held: &mut Held) {
+        while let Ok(command) = self.commands.try_recv() {
+            match command {
+                // queued, each would have a turn of the page to itself after this work
+                EngineWorkerCommand::Taken => {
+                    held.beat.came(last.interval, &mut held.last_frame);
+                }
+                command => self.queued.borrow_mut().push_back(command),
+            }
+        }
+    }
+
+    fn input_waits(&self) -> bool {
+        let shown = self.shown.borrow();
+        let mut held = self.held.borrow_mut();
+        if let Some((last, _)) = &*shown {
+            self.hear(last, &mut held);
+        }
+        let waits = |command: &EngineWorkerCommand| match command {
+            // one that goes on moves the page without it
+            EngineWorkerCommand::Input {
+                event: InputEvent::SmoothScroll { x, y, .. },
+                queued_at,
+                ..
+            } => WheelRun::that_goes_on(held.wheel_run, *queued_at, (*x, *y)).is_none(),
+            command => is_by_hand(command),
+        };
+        held.input_next || self.queued.borrow().iter().any(waits)
     }
 
     // the wheels that wait behind nothing that moves the page itself. what the browser asks of
@@ -506,6 +534,30 @@ mod tests {
             "180"
         );
         assert!(window.ask("String(turns.length)").parse::<usize>().unwrap() < 5);
+        window.worker.shutdown();
+    }
+
+    #[test]
+    fn a_key_goes_ahead_of_the_timers_that_are_due() {
+        let mut window = Window::open(
+            "<body>ready<script>
+                const log = [];
+                addEventListener('keydown', () => log.push('key'));
+                function start() {
+                    setTimeout(() => { while (!confirm('')); log.push('busy'); });
+                    for (const name of ['first', 'second']) setTimeout(() => log.push(name));
+                }
+             </script>",
+        );
+        window.ask("start(); ''");
+        window.look_until(|window| window.busy.load(Ordering::Acquire));
+        let key = InputEvent::KeyDown { key: "a".into() };
+        window.worker.input(key).expect("a key");
+        let started = Instant::now();
+        while window.ask("String(log.length)") != "4" {
+            assert!(started.elapsed() < Duration::from_secs(20));
+        }
+        assert_eq!(window.ask("log.join()"), "busy,key,first,second");
         window.worker.shutdown();
     }
 

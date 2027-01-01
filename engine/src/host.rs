@@ -489,8 +489,8 @@ struct EmulatedMetrics {
 #[derive(Clone, Copy, Default)]
 struct Beat {
     last: Option<Instant>,
-    // the page's turn is the one that follows it
-    now: bool,
+    // whether what moves has yet to take its step for the frame after that
+    step_due: bool,
 }
 
 impl Beat {
@@ -513,6 +513,7 @@ impl Beat {
     fn came(&mut self, frame: Duration, last_frame: &mut Option<Instant>) {
         let now = Instant::now();
         self.last = Some(now);
+        self.step_due = true;
         let before = now.checked_sub(self.slot(frame));
         *last_frame = last_frame.map(|at| before.map_or(at, |before| at.min(before)));
     }
@@ -1605,6 +1606,9 @@ fn run_live_engine_worker(
     let mut pending_pointer = 0;
     macro_rules! turns {
         (off_beat: $off_beat:literal) => {
+            turns!(off_beat: $off_beat, input_next: false)
+        };
+        (off_beat: $off_beat:literal, input_next: $input_next:expr) => {
             Turns {
                 between: &breaks,
                 shown: shown_frame.as_ref(),
@@ -1615,6 +1619,7 @@ fn run_live_engine_worker(
                 last_frame: &mut last_frame,
                 taken: &mut taken,
                 off_beat: $off_beat,
+                input_next: $input_next,
             }
         };
     }
@@ -1710,7 +1715,6 @@ fn run_live_engine_worker(
         woken |= wakes.take(command.as_ref());
         let taken_now = matches!(&command, Some(EngineWorkerCommand::Taken));
         let command = command.filter(|_| !taken_now);
-        host.beat.now = taken_now;
         if taken_now {
             host.beat.came(frame, &mut last_frame);
         }
@@ -1849,7 +1853,8 @@ fn run_live_engine_worker(
                 deferred.push_back(request_id);
                 command = None;
             }
-            let turns = turns!(off_beat: false);
+            let input_next = command.as_ref().is_some_and(is_by_hand);
+            let turns = turns!(off_beat: false, input_next: input_next);
             // the clock starts with the first page
             if host.browser.current_url().is_some()
                 && let Err(error) = turns.during(host, |host| host.tick(elapsed))
@@ -2098,6 +2103,7 @@ struct Turns<'a> {
     taken: &'a mut HashSet<u64>,
     // whether the work can come at any time, where a tick comes with the beat of the display
     off_beat: bool,
+    input_next: bool,
 }
 
 impl Turns<'_> {
@@ -2142,6 +2148,7 @@ impl Turns<'_> {
                 taken: std::mem::take(self.taken),
                 wheel_run: host.wheel_run,
                 beat: host.beat,
+                input_next: self.input_next,
             },
             patience,
         );
@@ -2391,6 +2398,29 @@ fn is_pointer_move(command: &EngineWorkerCommand) -> bool {
         command,
         EngineWorkerCommand::Input {
             event: InputEvent::PointerMove { .. } | InputEvent::PointerMotion { .. },
+            ..
+        }
+    )
+}
+
+// where the pointer is can wait for the page, unlike what a press, a wheel or a key does there
+fn is_by_hand(command: &EngineWorkerCommand) -> bool {
+    use InputEvent as E;
+    matches!(
+        command,
+        EngineWorkerCommand::Input {
+            event: E::PointerDown { .. }
+                | E::PointerUp { .. }
+                | E::Click { .. }
+                | E::Scroll { .. }
+                | E::SmoothScroll { .. }
+                | E::KeyDown { .. }
+                | E::KeyDownWithModifiers { .. }
+                | E::Key { .. }
+                | E::TextInput { .. }
+                | E::CompositionUpdate { .. }
+                | E::CompositionCommit { .. }
+                | E::CompositionCancel,
             ..
         }
     )
@@ -3796,11 +3826,12 @@ impl EngineHost {
             let frame = Duration::from_millis(self.browser.frame_interval());
             // ahead of the beat it would be a step of another length than the rest
             let least = match self.beat.slot(frame) {
-                slot if slot > frame && !self.beat.now => slot,
+                slot if slot > frame && !self.beat.step_due => slot,
                 _ if off_beat => frame,
                 _ => frame / 2,
             };
             if gone >= least.as_secs_f32() * 1000.0 {
+                self.beat.step_due = false;
                 let step = state.take_step(gone, self.browser.effective_dpr(self.scale));
                 let way = moved.entry(state.node).or_default();
                 *way = (way.0 + step.0, way.1 + step.1);
