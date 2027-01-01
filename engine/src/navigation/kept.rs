@@ -547,13 +547,66 @@ mod tests {
         assert_eq!(site.asked.borrow().len(), 3);
     }
 
+    // the reel with a sound track, if it has one
+    #[cfg(feature = "media")]
+    struct Heard(bool);
+
+    #[cfg(feature = "media")]
+    impl crate::MediaDecoder for Heard {
+        fn open(&self, source: &crate::MediaSource) -> Result<Box<dyn crate::VideoReader>, String> {
+            super::super::tests::Reel.open(source)
+        }
+
+        fn can_play(&self, mime_type: &str) -> &'static str {
+            super::super::tests::Reel.can_play(mime_type)
+        }
+
+        fn open_audio(
+            &self,
+            _: &crate::MediaSource,
+        ) -> Result<Box<dyn crate::sound::AudioReader>, String> {
+            match self.0 {
+                true => Ok(Box::new(Hum(0.0))),
+                false => Err("it has no sound".into()),
+            }
+        }
+    }
+
+    #[cfg(feature = "media")]
+    struct Hum(f64);
+
+    #[cfg(feature = "media")]
+    impl crate::sound::AudioReader for Hum {
+        fn info(&self) -> crate::sound::AudioInfo {
+            crate::sound::AudioInfo {
+                rate: 8_000,
+                channels: 1,
+                duration: 1.0,
+            }
+        }
+
+        fn seek(&mut self, seconds: f64) -> Result<(), String> {
+            self.0 = seconds;
+            Ok(())
+        }
+
+        fn read(&mut self) -> Result<Option<crate::sound::AudioChunk>, String> {
+            let time = self.0;
+            self.0 += 0.1;
+            Ok((time < 1.0).then(|| crate::sound::AudioChunk {
+                time,
+                samples: vec![0.1; 800],
+            }))
+        }
+    }
+
     #[cfg(feature = "media")]
     #[test]
     fn a_silent_video_stands_still_while_its_page_is_kept_and_a_heard_one_is_loaded_again() {
         const VIDEO: &str = "<video id=v src=/reel.mp4 muted loop></video>";
-        for (muted, asked) in [(true, 2), (false, 3)] {
+        for (muted, sounds, asked) in [(true, true, 2), (false, false, 2), (false, true, 3)] {
             let (browser, site) = site(VIDEO, None);
-            let decoder = std::sync::Arc::new(super::super::tests::Reel);
+            let decoder = std::sync::Arc::new(Heard(sounds));
             let mut browser = browser.with_media_decoder(decoder);
             browser.reload().expect("the page takes up the decoder");
             site.asked.borrow_mut().pop();
@@ -570,8 +623,8 @@ mod tests {
             browser.navigate("https://a.test/next").expect("next loads");
             browser.advance_time(700).expect("next runs");
             browser.back().expect("back");
-            assert_eq!(site.asked.borrow().len(), asked);
-            if muted {
+            assert_eq!(site.asked.borrow().len(), asked, "{muted} {sounds}");
+            if asked == 2 {
                 assert_eq!(browser.evaluate_script("v.currentTime"), time);
                 assert_eq!(browser.evaluate_script("v.paused").as_deref(), Ok("false"));
                 browser.advance_time(50).expect("home goes on");

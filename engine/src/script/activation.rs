@@ -3,6 +3,7 @@
 
 use super::events::{EventRecord, HostEventFields, ListenerTarget};
 use super::*;
+use crate::navigation::OpenIn;
 
 // a checkbox or radio button as it was before the click now on its way to the listeners
 pub(super) struct Toggled {
@@ -348,15 +349,20 @@ impl ScriptRuntime {
             && let Some((mut reference, target, download)) = link
         {
             let sandbox = self.sandbox_around(node);
-            let new_tab = trusted
-                && self.web_mode
-                && matches!(event.field("ctrlKey"), Some(Value::Bool(true)));
+            let held = |key| matches!(event.field(key), Some(Value::Bool(true)));
+            let place = match (held("ctrlKey"), held("shiftKey")) {
+                _ if !(trusted && self.web_mode) => None,
+                (true, false) => Some(OpenIn::BackgroundTab),
+                (true, true) => Some(OpenIn::Tab),
+                (false, true) => Some(OpenIn::Window),
+                (false, false) => None,
+            };
             // a frame handles its own fragments, while a page's base can move even a fragment
             let custom_base = match self.frame_of_node(node) {
                 Some(_) => !reference.trim_start().starts_with('#'),
                 None => self.web_mode && self.document.borrow().has_base_element(),
             };
-            if new_tab || custom_base {
+            if place.is_some() || custom_base {
                 let Some(url) = self.resolve_node_url(node, &reference) else {
                     return Ok(false);
                 };
@@ -369,23 +375,21 @@ impl ScriptRuntime {
                 if self.unless_sandboxed(sandbox.downloads, "a download", "allow-downloads") {
                     self.queue_navigation(NavigationRequest::Save(save));
                 }
-            } else if new_tab {
-                self.open_in_tab(
-                    reference,
-                    !matches!(event.field("shiftKey"), Some(Value::Bool(true))),
-                    self.frame_of_node(node),
-                );
+            } else if let Some(place) = place {
+                self.open_apart(reference, place, self.frame_of_node(node));
             } else if let Some(link) = self.target_link(node, &target) {
                 let url = (self.resolve_node_url(node, &reference))
                     .map_or(reference, |url| url.to_string());
                 self.navigate_link(&link, &url, self.frame_around(node))?;
+            } else if self.opens_apart(&target) {
+                let url = (self.resolve_node_url(node, &reference))
+                    .map_or(reference, |url| url.to_string());
+                self.open_target(node, url, &target)?;
             } else if let Some(owner) = self.target_frame(node, &target) {
                 if !self.may_leave_frame(node, Some(owner)) {
                     return Ok(false);
                 }
                 self.navigate_frame_address(owner, &reference, Some(node))?;
-            } else if target.trim().eq_ignore_ascii_case("_blank") && self.web_mode {
-                self.open_in_tab(reference, false, self.frame_of_node(node));
             } else if self.may_leave_frame(node, None) {
                 self.navigation.next.source = Some(node);
                 self.navigation.next.download = download;

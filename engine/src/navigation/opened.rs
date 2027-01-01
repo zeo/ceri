@@ -19,6 +19,21 @@ pub struct WindowRequest {
     // whether it asked for a small window of its own over a tab
     pub popup: bool,
     pub size: Option<Size>,
+    // where on the screen
+    pub at: Option<(f32, f32)>,
+}
+
+// where a link opens that does not go on in its own window
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OpenIn {
+    Tab,
+    BackgroundTab,
+    Window,
+    // a small one, as window.open asks for by its size
+    Popup {
+        size: Option<Size>,
+        at: Option<(f32, f32)>,
+    },
 }
 
 #[derive(Default)]
@@ -358,6 +373,7 @@ mod tests {
     struct Tabs {
         asked: RefCell<Vec<(WindowRequest, WindowLine)>>,
         plain: RefCell<Vec<String>>,
+        places: RefCell<Vec<OpenIn>>,
         closed: Cell<bool>,
         wants_a_click: Cell<bool>,
     }
@@ -365,6 +381,11 @@ mod tests {
     impl LinkOpener for Tabs {
         fn open(&self, url: &str) {
             self.plain.borrow_mut().push(url.to_string());
+        }
+
+        fn open_from(&self, _: Option<&str>, url: &str, place: OpenIn) {
+            self.places.borrow_mut().push(place);
+            self.open(url);
         }
 
         fn opens_windows(&self) -> bool {
@@ -494,7 +515,7 @@ mod tests {
         let mut page = window(&web, None, "https://page.test/");
         read(
             &mut page,
-            r#"window.open("/a", "one", "width=500, height=600"); window.open("/b", "_blank");
+            r#"window.open("/a", "one", "width=500, height=600, left=-20,top=40"); window.open("/b", "_blank");
             window.open("", "", "popup"); window.open("/c", "one");"#,
         );
         settle(&mut [&mut page]);
@@ -503,11 +524,12 @@ mod tests {
             width: 500.0,
             height: 600.0,
         };
-        let wanted = |url: &str, name: &str, popup, size| WindowRequest {
+        let wanted = |url: &str, name: &str, popup, size: Option<Size>| WindowRequest {
             url: url.into(),
             name: name.into(),
             popup,
             size,
+            at: size.map(|_| (-20.0, 40.0)),
         };
         let requests: Vec<_> = asked.iter().map(|(request, _)| request.clone()).collect();
         assert_eq!(
@@ -592,12 +614,48 @@ mod tests {
             *page.tabs.plain.borrow(),
             ["https://page.test/a", "https://page.test/b"]
         );
+        let small = OpenIn::Popup {
+            size: None,
+            at: None,
+        };
+        assert_eq!(*page.tabs.places.borrow(), [OpenIn::Tab, small]);
         read(&mut page, "window.close()");
         settle(&mut [&mut page]);
         assert!(
             !page.tabs.closed.get(),
             "only a window a script opened closes"
         );
+    }
+
+    #[test]
+    fn a_link_to_a_new_window_is_known_to_it_unless_rel_says_otherwise() {
+        let web = web(&[(
+            "https://page.test/",
+            None,
+            r#"<a id=blank target=_blank href=/a>x</a><a id=kept target=_BLANK rel=opener href=/b>x</a>
+            <a id=named target=side href=/c>x</a><a id=again target=side href=/d>x</a>
+            <a id=alone target=other rel="nofollow noreferrer" href=/e>x</a>
+            <form target=_blank action=/f><input name=q value=1><button id=form></button></form>"#,
+        )]);
+        let mut page = window(&web, None, "https://page.test/");
+        read(
+            &mut page,
+            "for (const link of [blank, kept, named, again, alone, form]) link.click();",
+        );
+        settle(&mut [&mut page]);
+        let asked: Vec<_> = (page.tabs.asked.borrow().iter())
+            .map(|(request, _)| format!("{} {}", request.url, request.name))
+            .collect();
+        assert_eq!(asked, ["https://page.test/b ", "https://page.test/c side"]);
+        assert_eq!(
+            *page.tabs.plain.borrow(),
+            [
+                "https://page.test/a",
+                "https://page.test/e",
+                "https://page.test/f?q=1"
+            ]
+        );
+        assert_eq!(read(&mut page, "location.href"), "https://page.test/");
     }
 
     #[test]

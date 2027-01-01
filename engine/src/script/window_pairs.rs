@@ -5,7 +5,7 @@ use super::messaging::Message;
 use super::remote::WindowLink;
 use super::*;
 use crate::layout::Size;
-use crate::navigation::WindowRequest;
+use crate::navigation::{OpenIn, WindowRequest};
 use std::rc::Weak;
 
 pub(super) const MAX_FRAMES: usize = 1024;
@@ -301,9 +301,26 @@ impl ScriptRuntime {
             found.map(|(_, value)| value.as_str())
         };
         let on = |name: &str| feature(name).is_some_and(|value| !matches!(value, "no" | "0"));
+        let number = |name: &str, other: &str| {
+            let value = feature(name).or_else(|| feature(other))?;
+            value.parse::<f64>().ok().filter(|value| value.is_finite())
+        };
+        let size = number("width", "innerwidth").zip(number("height", "innerheight"));
+        let size = size.filter(|(width, height)| *width >= 1.0 && *height >= 1.0);
+        let size = size.map(|(width, height)| Size {
+            width: width as f32,
+            height: height as f32,
+        });
+        let at = number("left", "screenx").zip(number("top", "screeny"));
+        let at = at.map(|(left, top)| (left as f32, top as f32));
+        let popup = feature("popup").map_or(size.is_some(), |_| on("popup"));
         if !self.hands_back_windows || on("noopener") || on("noreferrer") {
             if !blank {
-                self.open_in_tab(reference, false, self.script_frame());
+                let place = match popup {
+                    true => OpenIn::Popup { size, at },
+                    false => OpenIn::Tab,
+                };
+                self.open_apart(reference, place, self.script_frame());
             }
             return Ok(Value::Null);
         }
@@ -338,11 +355,6 @@ impl ScriptRuntime {
             "_blank" => String::new(),
             _ => name,
         };
-        let size = |name: &str, other: &str| {
-            let value = feature(name).or_else(|| feature(other))?;
-            value.parse::<f64>().ok().filter(|size| *size >= 1.0)
-        };
-        let size = size("width", "innerwidth").zip(size("height", "innerheight"));
         self.has_proxies = true;
         let far = FarSide::new(&name, Some(from.clone()));
         let window = far.window.clone();
@@ -353,11 +365,9 @@ impl ScriptRuntime {
         let request = WindowRequest {
             url,
             name,
-            popup: feature("popup").map_or(size.is_some(), |_| on("popup")),
-            size: size.map(|(width, height)| Size {
-                width: width as f32,
-                height: height as f32,
-            }),
+            popup,
+            size,
+            at,
         };
         self.opened_windows.push(OpenedWindow {
             far,
@@ -366,6 +376,41 @@ impl ScriptRuntime {
             document: self.navigation_document(self.script_frame()),
         });
         Ok(self.window_of(&window))
+    }
+
+    // whether a target is for a new window, as it names none there is
+    pub(super) fn opens_apart(&self, target: &str) -> bool {
+        let target = target.trim();
+        let stays = ["", "_self", "_parent", "_top"];
+        self.web_mode
+            && !stays.iter().any(|name| target.eq_ignore_ascii_case(name))
+            && self.frame_named(target).is_none()
+    }
+
+    // opens the page a link or a form of that target leads to. the new one gets to know this one
+    // unless rel says no, or the target is _blank and rel does not ask for it
+    pub(super) fn open_target(
+        &mut self,
+        node: NodeId,
+        url: String,
+        target: &str,
+    ) -> Result<(), ScriptError> {
+        let rel = self
+            .with_element(node, |element| element.attr("rel").map(str::to_lowercase))
+            .flatten()
+            .unwrap_or_default();
+        let says = |wanted: &str| rel.split_ascii_whitespace().any(|word| word == wanted);
+        let blank = target.trim().eq_ignore_ascii_case("_blank");
+        let alone = says("noopener") || says("noreferrer") || (blank && !says("opener"));
+        let frame = self.frame_of_node(node);
+        if alone || !AppUrl::parse_web(&url).is_ok_and(|url| url.is_web()) {
+            self.open_apart(url, OpenIn::Tab, frame);
+            return Ok(());
+        }
+        let realm = frame.and_then(|owner| self.frame_realm(owner)).unwrap_or(0);
+        let arguments = [url, target.trim().to_string()].map(|text| Value::String(text.into()));
+        self.with_realm(realm, |runtime| runtime.open_window(&arguments))?;
+        Ok(())
     }
 
     // the window of the code that runs

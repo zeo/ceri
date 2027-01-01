@@ -2082,6 +2082,14 @@ pub struct ScriptRuntime {
     in_idle_callback: bool,
     // whether the page's window shows; a hidden page runs no animation frames
     visible: bool,
+    // in a hidden page timers run together, once in so many milliseconds
+    timer_pace: u64,
+    hidden_since: Option<u64>,
+    // when the tab was last heard, and whether another part of it plays now
+    heard_at: Option<u64>,
+    heard_elsewhere: bool,
+    // of the timer that runs now
+    timer_chain: u8,
     // whether the window has the focus; one without it keeps its focused element, unfocused
     window_focused: bool,
     media_queries: Vec<geometry::MediaQueryRecord>,
@@ -3214,7 +3222,7 @@ pub(crate) enum NavigationRequest {
     },
     Open {
         reference: String,
-        background: bool,
+        place: crate::navigation::OpenIn,
         document: Option<String>,
     },
     Save(crate::navigation::SaveRequest),
@@ -3446,6 +3454,9 @@ struct ScheduledTask {
     id: u64,
     handle: Option<TaskHandle>,
     due: u64,
+    // when a timer would be due in a page that shows, and how many set one another up to it
+    asked: u64,
+    chain: u8,
     callback: Value,
     arguments: Vec<Value>,
     kind: TaskKind,
@@ -3516,8 +3527,36 @@ impl TaskQueue {
 const MAX_TASKS_PER_ADVANCE: usize = 10_000;
 // how long the tasks of a live page run before its window has a turn
 const TURN: std::time::Duration = std::time::Duration::from_millis(50);
+// a timer this far down a chain of timers waits longest in a page hidden for long
+const LONG_CHAIN: u8 = 5;
+const HIDDEN_FOR_LONG: u64 = 5 * 60_000;
+// what a page does as it is left goes on as it is, such as keeping what was typed
+const HIDDEN_JUST_NOW: u64 = 10_000;
+// how long a page that fell silent is still taken for one that is listened to
+const HEARD_FOR: u64 = 30_000;
 // how far back, in milliseconds, the missed turns of an interval are made up for
 const INTERVAL_CATCH_UP: u64 = 1_000;
+// how far apart the timers of a hidden page run, by how long it was hidden and silent for
+fn hidden_pace(hidden: u64, silent: Option<u64>, connected: bool) -> u64 {
+    if hidden < HIDDEN_JUST_NOW || silent.is_some_and(|silent| silent < HEARD_FOR) {
+        1
+    } else if hidden < HIDDEN_FOR_LONG || connected {
+        1_000
+    } else {
+        60_000
+    }
+}
+
+// when a timer runs in a page that runs them together once in `pace` milliseconds
+fn paced(due: u64, chain: u8, pace: u64) -> u64 {
+    let pace = if chain < LONG_CHAIN {
+        pace.min(1_000)
+    } else {
+        pace
+    };
+    due.div_ceil(pace).saturating_mul(pace)
+}
+
 // a browser drains the queue however long it runs; this gives up on a chain that never ends
 // after about ten seconds of it, well past the jobs a million awaits in a row take
 const MAX_MICROTASKS_PER_DRAIN: usize = 1 << 22;
@@ -3817,6 +3856,11 @@ impl ScriptRuntime {
             frame_interval: crate::navigation::FRAME_INTERVAL,
             in_idle_callback: false,
             visible: true,
+            timer_pace: 1,
+            hidden_since: None,
+            heard_at: None,
+            heard_elsewhere: false,
+            timer_chain: 0,
             window_focused: true,
             media_queries: Vec::new(),
             media_list_prototype: None,
@@ -6869,6 +6913,8 @@ impl ScriptRuntime {
     fn schedule_smooth_step(&mut self) {
         self.tasks.push(ScheduledTask {
             id: 0,
+            asked: 0,
+            chain: 0,
             due: self.clock.saturating_add(self.frame_interval),
             callback: Value::Undefined,
             arguments: Vec::new(),
@@ -6957,6 +7003,8 @@ impl ScriptRuntime {
             self.tasks.push(ScheduledTask {
                 // ahead of every callback due in the same frame
                 id: 0,
+                asked: 0,
+                chain: 0,
                 due: self.clock.saturating_add(self.frame_interval),
                 callback: Value::Undefined,
                 arguments: Vec::new(),
@@ -7263,6 +7311,46 @@ impl ScriptRuntime {
     // a page that loads in a hidden window starts hidden, with no event
     pub(crate) fn start_hidden(&mut self, hidden: bool) {
         self.visible = !hidden;
+        self.pace_timers();
+    }
+
+    // whether the tab plays sound outside of what this runtime knows of
+    pub(crate) fn note_sound_elsewhere(&mut self, plays: bool) {
+        self.heard_elsewhere = plays;
+    }
+
+    // timers of a page hidden for ten seconds wait for the next second, and after five minutes
+    // those of a long chain for the next minute, unless it is heard or keeps a socket open
+    fn pace_timers(&mut self) {
+        let pace = if self.visible {
+            self.hidden_since = None;
+            1
+        } else {
+            let since = *self.hidden_since.get_or_insert(self.clock);
+            if self.heard_elsewhere || self.is_playing_audio() {
+                self.heard_at = Some(self.clock);
+            }
+            let gone = |at: u64| self.clock.saturating_sub(at);
+            hidden_pace(
+                gone(since),
+                self.heard_at.map(gone),
+                self.sockets.has_connections(),
+            )
+        };
+        if std::mem::replace(&mut self.timer_pace, pace) == pace {
+            return;
+        }
+        let clock = self.clock;
+        for task in &mut self.tasks.pending {
+            if let Some(TaskHandle::Timer(_) | TaskHandle::Idle(_)) = task.handle {
+                // an interval makes up for none of the turns it was held back from
+                if pace == 1 && matches!(task.kind, TaskKind::Interval(_)) {
+                    task.asked = task.asked.max(clock);
+                }
+                task.due = paced(task.asked, task.chain, pace);
+            }
+        }
+        self.tasks.ordered = 0;
     }
 
     pub(crate) fn start_focused(&mut self, focused: bool) {
@@ -7280,8 +7368,9 @@ impl ScriptRuntime {
             return Ok(());
         }
         self.visible = visible;
+        self.pace_timers();
         for world in &mut self.content_worlds {
-            world.runtime.visible = visible;
+            world.runtime.start_hidden(!visible);
         }
         if !visible {
             self.leave_fullscreen()?;
@@ -7667,13 +7756,18 @@ impl ScriptRuntime {
         Ok(Value::Undefined)
     }
 
-    fn open_in_tab(&mut self, reference: String, background: bool, frame: Option<NodeId>) {
+    fn open_apart(
+        &mut self,
+        reference: String,
+        place: crate::navigation::OpenIn,
+        frame: Option<NodeId>,
+    ) {
         if !self.may_open_window(frame) {
             return;
         }
         self.queue_navigation(NavigationRequest::Open {
             reference,
-            background,
+            place,
             document: self.navigation_document(frame),
         });
     }
@@ -7715,6 +7809,7 @@ impl ScriptRuntime {
         if self.document.borrow().has_new_animations() {
             self.start_smil();
         }
+        self.pace_timers();
         let start = self.clock;
         let target = self.page_time.step(self.clock, milliseconds, one_frame);
         // a window whose scripts read the clock past this step was busy until the end of it,
@@ -7818,8 +7913,15 @@ impl ScriptRuntime {
                     }
                     due = due.max(target.saturating_sub(INTERVAL_CATCH_UP));
                 }
-                self.tasks.push(ScheduledTask { due, ..task });
+                let chain = task.chain.saturating_add(1);
+                self.tasks.push(ScheduledTask {
+                    due: paced(due, chain, self.timer_pace),
+                    asked: due,
+                    chain,
+                    ..task
+                });
             }
+            self.timer_chain = task.chain;
             let _profile = crate::profile::scope("script: callback");
             let prev_gc = self.gc_safepoint_allowed;
             self.gc_safepoint_allowed = self.outermost();
@@ -7836,6 +7938,7 @@ impl ScriptRuntime {
             }
             let drained = self.drain_microtasks();
             self.in_idle_callback = false;
+            self.timer_chain = 0;
             drained?;
             executed += 1;
         }
@@ -7902,8 +8005,10 @@ impl ScriptRuntime {
         self.observers_took = observed.elapsed();
         let _profile = crate::profile::scope("script: workers");
         self.pump_workers()?;
+        let heard = self.heard_elsewhere || (!self.visible && self.is_playing_audio());
         for index in 0..self.content_worlds.len() {
             let world = &mut self.content_worlds[index];
+            world.runtime.note_sound_elsewhere(heard);
             match world.runtime.advance(milliseconds, one_frame) {
                 Ok(count) => executed += count,
                 Err(error) => world.runtime.report(error.to_string()),
@@ -12419,6 +12524,9 @@ impl ScriptRuntime {
             if let Some(link) = apart {
                 return self.navigate_link(&link, &url.to_string(), self.frame_around(node));
             }
+            if self.opens_apart(&target) {
+                return self.open_target(node, url.to_string(), &target);
+            }
             if let Some(owner) = frame {
                 let referrer = self.referrer_to(Some(node), Some(&url));
                 self.request_frame(
@@ -15817,9 +15925,18 @@ impl ScriptRuntime {
     ) -> u64 {
         let id = self.next_task_id;
         self.next_task_id = self.next_task_id.saturating_add(1);
+        let (asked, chain) = (due, self.timer_chain.saturating_add(1));
+        let due = match handle {
+            Some(TaskHandle::Timer(_) | TaskHandle::Idle(_)) => {
+                paced(asked, chain, self.timer_pace)
+            }
+            _ => asked,
+        };
         self.tasks.push(ScheduledTask {
             id,
             due,
+            asked,
+            chain,
             callback,
             arguments,
             kind,
@@ -21007,6 +21124,11 @@ impl ScriptRuntime {
             frame_interval: _,
             in_idle_callback: _,
             visible: _,
+            timer_pace: _,
+            hidden_since: _,
+            heard_at: _,
+            heard_elsewhere: _,
+            timer_chain: _,
             window_focused: _,
             media_queries: _,
             media_list_prototype: _,
@@ -23578,6 +23700,60 @@ mod tests {
                 "false true false 4 false 2 2 true false 3 false 1--3 1,,3 [1,null,3] 3 true false 2 4 -1 true 0,0,0 2 true 2 false false false default 2 1 2"
             )
         );
+    }
+
+    #[test]
+    fn timers_of_a_hidden_page_wait_for_one_another() {
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(
+            Document::parse("<body></body>").unwrap(),
+        )));
+        runtime
+            .execute(
+                "let chained = 0, ticks = 0, once = 0, idle = 0;
+                const again = () => { chained++; setTimeout(again, 10); };
+                again();
+                setInterval(() => ticks++, 1500);
+                const rest = () => { idle++; requestIdleCallback(rest); };
+                requestIdleCallback(rest);
+                const said = () => { const all = [chained, ticks, once, idle > 180 ? 'many' : idle].join();
+                    chained = ticks = once = idle = 0; return all; };",
+            )
+            .unwrap();
+        let run = |runtime: &mut ScriptRuntime, milliseconds: u64| {
+            runtime.advance_time(milliseconds).unwrap();
+            runtime.execute("console.log(said())").unwrap();
+            runtime.logs().last().unwrap().clone()
+        };
+        assert_eq!(run(&mut runtime, 3_000), "301,2,0,many");
+        runtime.set_visible(false).unwrap();
+        assert_eq!(run(&mut runtime, 9_000), "900,6,0,many");
+        runtime.advance_time(1_000).unwrap();
+        runtime.advance_time(1_000).unwrap();
+        run(&mut runtime, 0);
+        assert_eq!(runtime.next_task_delay(), Some(1_000));
+        assert_eq!(run(&mut runtime, 60_000), "60,30,0,60");
+        for _ in 0..4 {
+            run(&mut runtime, 60_000);
+        }
+        // hidden for five minutes, and what is no part of a chain comes as before
+        assert_eq!(run(&mut runtime, 120_000), "2,2,0,2");
+        runtime.execute("setTimeout(() => once++, 1200)").unwrap();
+        assert_eq!(run(&mut runtime, 2_000), "0,0,1,0");
+        // a page that is heard is as good as seen, and for a while after
+        runtime.note_sound_elsewhere(true);
+        run(&mut runtime, 60_000);
+        assert_eq!(run(&mut runtime, 3_000), "300,2,0,many");
+        runtime.note_sound_elsewhere(false);
+        assert_eq!(run(&mut runtime, 3_000), "300,2,0,many");
+        run(&mut runtime, 60_000);
+        assert_eq!(run(&mut runtime, 120_000), "2,2,0,2");
+        runtime.set_visible(true).unwrap();
+        assert_eq!(run(&mut runtime, 3_000), "301,3,0,many");
+
+        assert_eq!(hidden_pace(HIDDEN_FOR_LONG, None, false), 60_000);
+        assert_eq!(hidden_pace(HIDDEN_FOR_LONG, None, true), 1_000);
+        assert_eq!(hidden_pace(HIDDEN_FOR_LONG, Some(HEARD_FOR), true), 1_000);
+        assert_eq!(hidden_pace(HIDDEN_FOR_LONG, Some(0), false), 1);
     }
 
     #[test]

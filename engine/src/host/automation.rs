@@ -31,6 +31,7 @@ fn merge_input(first: InputResult, second: InputResult) -> InputResult {
             Some(_) => second.link,
             None => first.link,
         },
+        dragged: second.dragged.or(first.dragged),
         context_menu: second.context_menu.or(first.context_menu),
         cursor: second.cursor.or(first.cursor),
         region: second.region.or(first.region),

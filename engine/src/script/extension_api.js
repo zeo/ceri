@@ -450,6 +450,23 @@
         return Object.setPrototypeOf(payload, null);
     }
 
+    function moveTabs(ids, options) {
+        const tabs = removeTabs(ids);
+        if (!tabs?.length || !options || typeof options !== "object" || Array.isArray(options)) return;
+        const payload = Object.create(null);
+        payload.tabs = tabs;
+        payload.many = Array.isArray(ids);
+        for (const key of Object.keys(options)) {
+            const value = options[key];
+            if (value == null) continue;
+            if (key !== "index" && key !== "windowId") return;
+            const least = key === "index" ? -1 : -2;
+            if (!Number.isInteger(value) || value < least || value > 0x7fffffff) return;
+            payload[key] = value;
+        }
+        if (payload.index !== undefined) return payload;
+    }
+
     function reloadTab(id, options) {
         if (typeof id === "object" && id !== null && options === undefined) {
             options = id;
@@ -508,6 +525,7 @@
         create: method("tabs.create", options => tabOptions(options, true)),
         update: method("tabs.update", updateTab, 2),
         remove: method("tabs.remove", removeTabs),
+        move: method("tabs.move", moveTabs, 2),
         reload: method("tabs.reload", reloadTab, 2),
         sendMessage: sendTabMessage
     };
@@ -519,19 +537,54 @@
     const windowEvents = new Map();
     function windowTypes(options) {
         const types = options.windowTypes;
-        if (types === undefined) return true;
+        if (types === undefined) return ["normal", "popup"];
         if (!Array.isArray(types) || types.some(type =>
             !["normal", "popup", "panel", "app", "devtools"].includes(type))) {
             throw new TypeError("Invalid window types");
         }
-        return !types.length || types.includes("normal");
+        return !types.length ? ["normal", "popup"] : types;
     }
     function windowQuery(id, options = {}, all = false) {
         if (!Number.isInteger(id) || id < -2 || id > 2147483647 ||
             !options || typeof options !== "object" || Array.isArray(options) ||
             Object.keys(options).some(key => key !== "windowTypes" && key !== "populate") ||
             (options.populate !== undefined && typeof options.populate !== "boolean")) return;
-        return { id, all, normal: windowTypes(options), populate: !!options.populate };
+        return { id, all, types: Object.setPrototypeOf([...windowTypes(options)], null), populate: !!options.populate };
+    }
+    function windowOptions(input, create) {
+        if (!input || typeof input !== "object" || Array.isArray(input)) return;
+        const payload = Object.create(null);
+        for (const key of Object.keys(input)) {
+            let value = input[key];
+            if (value == null) continue;
+            if (["left", "top", "width", "height"].includes(key)) {
+                const least = key === "left" || key === "top" ? -0x80000000 : 1;
+                if (!Number.isInteger(value) || value < least || value > 0x7fffffff) return;
+            } else if (key === "state") {
+                if (!["normal", "minimized", "maximized", "fullscreen", "locked-fullscreen"].includes(value)) return;
+            } else if (key === "focused" || key === (create ? "incognito" : "drawAttention")) {
+                if (typeof value !== "boolean") return;
+            } else if (create && key === "url") {
+                if (!(value = strings(Array.isArray(value) ? value : [value]))) return;
+            } else if (create && key === "tabId") {
+                if (tabIdentifier(value) === undefined) return;
+            } else if (create && key === "type") {
+                if (!["normal", "popup", "panel"].includes(value)) return;
+            } else if (create && key === "setSelfAsOpener") {
+                if (typeof value !== "boolean") return;
+                continue;
+            } else return;
+            payload[key] = value;
+        }
+        const sized = ["left", "top", "width", "height"].some(key => key in payload);
+        if (sized && payload.state !== undefined && payload.state !== "normal") return;
+        return payload;
+    }
+    function updateWindow(id, options) {
+        if (!Number.isInteger(id) || id < -2 || id > 0x7fffffff) return;
+        const payload = windowOptions(options, false);
+        if (payload) payload.id = id;
+        return payload;
     }
     chrome.windows = {
         WINDOW_ID_CURRENT: -2,
@@ -539,7 +592,12 @@
         get: method("windows.get", windowQuery, 2),
         getCurrent: method("windows.get", options => windowQuery(-2, options)),
         getLastFocused: method("windows.get", options => windowQuery(-2, options)),
-        getAll: method("windows.get", options => windowQuery(-2, options, true))
+        getAll: method("windows.get", options => windowQuery(-2, options, true)),
+        create: method("windows.create", (options = {}) => windowOptions(options, true)),
+        update: method("windows.update", updateWindow, 2),
+        remove: method("windows.remove", id =>
+            Number.isInteger(id) && id >= -2 && id <= 0x7fffffff ? id : undefined
+        )
     };
     for (const name of ["onCreated", "onRemoved", "onFocusChanged", "onBoundsChanged"]) {
         const listeners = new Map();
@@ -547,12 +605,12 @@
         chrome.windows[name] = event(listeners, watchTabs, (options = {}) => windowTypes(options));
     }
     listen("windows", event => {
-        const [name, detail] = event.payload;
+        const [name, detail, type] = event.payload;
         const listeners = windowEvents.get(name);
         if (!listeners?.size) return;
         const matches = [];
-        for (const [fn, include] of listeners) {
-            if (include) matches.push(fn);
+        for (const [fn, types] of listeners) {
+            if (types.includes(type)) matches.push(fn);
         }
         fire(matches, detail);
     });

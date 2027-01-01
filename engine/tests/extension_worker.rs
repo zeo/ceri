@@ -478,11 +478,12 @@ fn extension_windows_report_focus_and_bounds_and_support_populated_reads() {
     "#,
     );
     for payload in [
-        json!(["onCreated",{"id":1,"type":"normal"}]),
-        json!(["onBoundsChanged",{"id":1,"width":916}]),
-        json!(["onFocusChanged", -1]),
-        json!(["onFocusChanged", 1]),
-        json!(["onRemoved", 1]),
+        json!(["onCreated",{"id":1,"type":"normal"},"normal"]),
+        json!(["onBoundsChanged",{"id":1,"width":916},"normal"]),
+        json!(["onFocusChanged", -1, "normal"]),
+        json!(["onFocusChanged", 1, "normal"]),
+        json!(["onRemoved", 1, "normal"]),
+        json!(["onRemoved", 5, "popup"]),
     ] {
         worker.dispatch("windows", &payload.to_string()).unwrap();
     }
@@ -496,7 +497,7 @@ fn extension_windows_report_focus_and_bounds_and_support_populated_reads() {
     assert_eq!(
         host.responses.take(),
         [
-            json!({"id":1,"value":[["normal",916,-1,1,"closed1"],13,[],true,1,"No window with id: 2.",-1]})
+            json!({"id":1,"value":[["normal",916,-1,1,"closed1","closed5","popup"],13,[],true,1,"No window with id: 2.",-1]})
         ]
     );
     assert!(

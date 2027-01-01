@@ -1553,6 +1553,8 @@ impl ScriptRuntime {
         self.next_task_id = self.next_task_id.saturating_add(1);
         self.tasks.push(ScheduledTask {
             id,
+            asked: 0,
+            chain: 0,
             due,
             callback: Value::builtin(Builtin::native(native)),
             arguments: Vec::new(),

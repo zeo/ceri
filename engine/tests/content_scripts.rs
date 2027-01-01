@@ -1,7 +1,7 @@
 use ceri_engine::{
     AppUrl, Browser, CommandCall, CommandReply, CommandRouter, ContentScript, ContentScripts,
-    NavigationError, NavigationStatus, Resource, ResourceBundle, ResourceProvider, ScriptInjection,
-    ScriptTiming, Size, png_from_rgba,
+    NavigationError, NavigationStatus, OpenIn, Resource, ResourceBundle, ResourceProvider,
+    ScriptInjection, ScriptTiming, Size, png_from_rgba,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -2504,14 +2504,14 @@ fn extension_navigation_identifies_the_document_that_opens_a_tab() {
             true
         }
 
-        fn open_from(&self, document: Option<&str>, url: &str, _: bool) {
+        fn open_from(&self, document: Option<&str>, url: &str, _: OpenIn) {
             self.0
                 .borrow_mut()
                 .push((url.into(), document.unwrap().into()));
         }
 
         fn open_window_from(&self, document: Option<&str>, request: &WindowRequest, _: WindowLine) {
-            self.open_from(document, &request.url, false);
+            self.open_from(document, &request.url, OpenIn::Tab);
         }
     }
 

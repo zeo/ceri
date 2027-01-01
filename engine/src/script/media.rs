@@ -1193,6 +1193,8 @@ impl ScriptRuntime {
         let document = self.document.borrow();
         self.media.elements.iter().any(|(node, element)| {
             element.anchor.is_some()
+                && element.sound.is_some()
+                && element.volume > 0.0
                 && !element.paused
                 && !element
                     .muted
@@ -2823,6 +2825,8 @@ impl ScriptRuntime {
         for (id, callback) in callbacks {
             self.tasks.push(ScheduledTask {
                 id,
+                asked: 0,
+                chain: 0,
                 due: now,
                 callback,
                 arguments: vec![Value::Number(now as f64), metadata.clone()],

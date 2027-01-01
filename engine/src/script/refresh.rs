@@ -40,6 +40,8 @@ impl ScriptRuntime {
         };
         self.tasks.push(ScheduledTask {
             id: 0,
+            asked: 0,
+            chain: 0,
             due: self.clock.saturating_add(seconds.saturating_mul(1000)),
             callback: Value::Undefined,
             arguments: Vec::new(),

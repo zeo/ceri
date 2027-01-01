@@ -44544,19 +44544,35 @@ mod tests {
             ),
             (format!("<p>{sentence}{hebrew}{sentence}"), false),
             (format!("<p dir=rtl>{}", hebrew.repeat(9)), true),
-            (format!("<p dir=rtl>{}one two {}", hebrew.repeat(5), hebrew.repeat(4)), true),
+            (
+                format!(
+                    "<p dir=rtl>{}one two {}",
+                    hebrew.repeat(5),
+                    hebrew.repeat(4)
+                ),
+                true,
+            ),
         ] {
             let document = Document::parse(&format!("<!doctype html>{html}")).expect("document");
             let sheet = Stylesheet::parse(
                 "* { margin: 0 } p { width: 210px; text-align: justify; font: 16px/20px sans-serif }",
             )
             .expect("stylesheet");
-            let layout = layout(&document, &sheet, Size { width: 400.0, height: 300.0 });
+            let layout = layout(
+                &document,
+                &sheet,
+                Size {
+                    width: 400.0,
+                    height: 300.0,
+                },
+            );
             let mut lines: BTreeMap<i32, (f32, f32)> = BTreeMap::new();
             let mut ahead = vec![&layout.root];
             while let Some(part) = ahead.pop() {
                 for run in part.text.iter().filter(|run| !run.text.trim().is_empty()) {
-                    let line = lines.entry(run.line_y() as i32 / 20).or_insert((f32::MAX, 0.0));
+                    let line = lines
+                        .entry(run.line_y() as i32 / 20)
+                        .or_insert((f32::MAX, 0.0));
                     *line = (line.0.min(run.x), line.1.max(run.x + run.width));
                 }
                 ahead.extend(part.children.iter().map(|child| &**child));
@@ -44564,9 +44580,17 @@ mod tests {
             assert!(lines.len() > 2, "{html}");
             let last = *lines.keys().next_back().expect("lines");
             for (line, (left, right)) in &lines {
-                let (near, far) = if rtl { (210.0 - right, *left) } else { (*left, 210.0 - right) };
+                let (near, far) = if rtl {
+                    (210.0 - right, *left)
+                } else {
+                    (*left, 210.0 - right)
+                };
                 assert!(near.abs() < 6.0, "{html} {line}: {left} to {right}");
-                assert_eq!(far.abs() < 6.0, *line != last, "{html} {line}: {left} to {right}");
+                assert_eq!(
+                    far.abs() < 6.0,
+                    *line != last,
+                    "{html} {line}: {left} to {right}"
+                );
             }
         }
     }

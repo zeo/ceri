@@ -8,6 +8,7 @@ use super::object::{
 use super::operations::{is_callable, is_primitive, to_int32_number};
 use super::realm::{Builder, Native};
 use super::*;
+use crate::navigation::OpenIn;
 use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4125,7 +4126,11 @@ impl ScriptRuntime {
         {
             let href = self.document.borrow().link_reference(node);
             if let Some(url) = href.and_then(|href| self.resolve_document_url(&href)) {
-                self.open_in_tab(url.to_string(), true, self.frame_of_node(node));
+                let place = match self.pointer.modifiers.shift {
+                    true => OpenIn::Tab,
+                    false => OpenIn::BackgroundTab,
+                };
+                self.open_apart(url.to_string(), place, self.frame_of_node(node));
                 handled = true;
             }
         }

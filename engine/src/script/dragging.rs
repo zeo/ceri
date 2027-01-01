@@ -34,6 +34,16 @@ impl ScriptRuntime {
         self.drag.is_some()
     }
 
+    // the first address that a drag from the page carries
+    pub(crate) fn dragged_link(&self) -> Option<String> {
+        let drag = self.drag.as_ref().filter(|drag| drag.source.is_some())?;
+        let store = drag.store.borrow();
+        let list = store.text("text/uri-list")?;
+        let mut lines = list.lines().map(str::trim);
+        let link = lines.find(|line| !line.is_empty() && !line.starts_with('#'))?;
+        Some(link.to_string())
+    }
+
     // what letting go now would do
     pub(crate) fn drag_operation(&self) -> &'static str {
         self.drag.as_ref().map_or("none", |drag| drag.operation)
@@ -715,6 +725,14 @@ mod tests {
             r#"l.ondragstart = (e) => { for (const type of e.dataTransfer.types) console.log(type, e.dataTransfer.getData(type)); };"#,
         );
         carry(&mut host, &[(10.0, 170.0), (20.0, 170.0)]);
+        // the window hears of it too, wherever the pointer goes
+        let away = host
+            .input(InputEvent::PointerMove { x: 20.0, y: -30.0 })
+            .unwrap();
+        assert_eq!(
+            away.dragged.as_deref(),
+            Some("https://app.ceri.invalid/x?a=1&b=2")
+        );
         let seen = logs(&mut host);
         assert!(
             seen.contains(

@@ -227,6 +227,8 @@ pub struct InputResult {
     // the address of the link under the pointer after a pointer move. it comes from the document
     // and not from the page's scripts, so a page can't show the user another one
     pub link: Option<String>,
+    // the address the drag under way carries, which can be let go outside of the page
+    pub dragged: Option<String>,
     pub context_menu: Option<Box<ContextMenuTarget>>,
     // a press on an app-region drag area, which the window answers instead of the page
     pub region: Option<RegionPress>,
@@ -607,6 +609,8 @@ pub enum EngineWorkerEvent {
     },
     // the document may still be loading after its first frame
     PageLoading(bool),
+    // whether a live worker's page can be heard
+    Sounds(bool),
     NavigationChanged {
         url: String,
         title: Option<String>,
@@ -1258,6 +1262,30 @@ fn normalize_scale(scale: f32) -> f32 {
     }
 }
 
+// whether a page can be heard, for which the gaps between short sounds are no silence
+#[derive(Default)]
+struct Heard {
+    last: Option<Instant>,
+    told: bool,
+}
+
+impl Heard {
+    const SILENT_AFTER: Duration = Duration::from_secs(2);
+
+    fn changes(&mut self, plays: bool, now: Instant) -> Option<bool> {
+        if plays {
+            self.last = Some(now);
+        }
+        let heard = (self.last).is_some_and(|at| now - at < Self::SILENT_AFTER);
+        (std::mem::replace(&mut self.told, heard) != heard).then_some(heard)
+    }
+
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        let last = self.last.filter(|_| self.told)?;
+        Some(Self::SILENT_AFTER.saturating_sub(now - last))
+    }
+}
+
 struct NavTracker {
     loading: bool,
     url: String,
@@ -1439,6 +1467,7 @@ fn run_live_engine_worker(
     // whether a frame has been made since the page last rested
     let mut reserved = false;
     let mut nav = NavTracker::capture(host);
+    let mut heard = Heard::default();
     // longer than the second a live readout or a clock waits between its frames
     const REST_AFTER: Duration = Duration::from_secs(5);
     // a render that failed leaves the page stale, and asking again at once would fail the
@@ -1506,6 +1535,7 @@ fn run_live_engine_worker(
                     SCRIPTS_WITHIN.saturating_sub(since.elapsed())
                 })
             }))
+            .chain(heard.wait(Instant::now()))
             .chain(host.logins_wait())
             .chain(host.names_wait())
             .min();
@@ -1840,6 +1870,11 @@ fn run_live_engine_worker(
             }
         }
         if nav.changes(host, is_nav_cmd).any(|event| !send(event)) {
+            break;
+        }
+        if let Some(sounds) = heard.changes(host.browser.is_playing_audio(), Instant::now())
+            && !send(EngineWorkerEvent::Sounds(sounds))
+        {
             break;
         }
         if let Some(frame) = host.take_picture_in_picture()
@@ -2674,6 +2709,7 @@ impl EngineHost {
             handled: true,
             frame_requested: true,
             cursor: Some(self.browser.cursor()),
+            dragged: self.browser.dragged_link(),
             ..InputResult::default()
         }
     }
@@ -4078,6 +4114,7 @@ mod tests {
     struct Links {
         foreground: std::cell::RefCell<Vec<String>>,
         background: std::cell::RefCell<Vec<String>>,
+        windows: std::cell::RefCell<Vec<String>>,
     }
 
     impl crate::LinkOpener for Links {
@@ -4087,6 +4124,17 @@ mod tests {
 
         fn open_in_background(&self, url: &str) {
             self.background.borrow_mut().push(url.to_owned());
+        }
+
+        fn open_from(&self, _: Option<&str>, url: &str, place: crate::navigation::OpenIn) {
+            use crate::navigation::OpenIn;
+            match place {
+                OpenIn::Tab => self.open(url),
+                OpenIn::BackgroundTab => self.open_in_background(url),
+                OpenIn::Window | OpenIn::Popup { .. } => {
+                    self.windows.borrow_mut().push(url.to_owned());
+                }
+            }
         }
     }
 
@@ -4184,6 +4232,8 @@ mod tests {
             said(&mut host, "seen.join(',')"),
             "box:true:false,cancel:true:false,one:true:false,two:true:true"
         );
+        click(&mut host, 10.0, false, true);
+        assert_eq!(&*links.windows.borrow(), &["https://site.test/docs/next"]);
         assert_eq!(said(&mut host, "location.href"), "https://site.test/");
         click(&mut host, 10.0, false, false);
         assert_eq!(said(&mut host, "location.pathname"), "/docs/next");
@@ -6926,6 +6976,35 @@ mod tests {
             ),
         ] {
             assert_eq!(edited(html, &steps), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn a_page_is_heard_until_it_was_silent_for_a_while() {
+        let mut nav = Heard::default();
+        let start = Instant::now();
+        let at = |milliseconds| start + Duration::from_millis(milliseconds);
+        assert_eq!(nav.changes(false, at(0)), None);
+        assert_eq!(nav.changes(true, at(10)), Some(true));
+        assert_eq!(nav.changes(false, at(1_000)), None);
+        assert_eq!(nav.wait(at(1_010)), Some(Duration::from_millis(1_000)));
+        assert_eq!(nav.changes(true, at(1_500)), None);
+        assert_eq!(nav.changes(false, at(3_400)), None);
+        assert_eq!(nav.changes(false, at(3_500)), Some(false));
+        assert_eq!(nav.wait(at(3_500)), None);
+    }
+
+    #[test]
+    fn focus_shows_again_as_it_did_once_the_window_is_back() {
+        let show =
+            "js log(document.querySelector(':focus')?.id + ' ' + a.matches(':focus-visible'))";
+        for (first, expected) in [
+            ("key Tab", "a true undefined false a true"),
+            ("press 10,10", "a false undefined false a false"),
+        ] {
+            let page = "<style>button{display:block;height:30px}</style><button id=a>go</button>";
+            let steps = [first, show, "away", show, "back", show];
+            assert_eq!(edited(page, &steps), expected, "{first}");
         }
     }
 

@@ -2813,6 +2813,7 @@ impl AppWindow {
                 | EngineWorkerEvent::NavigationChanged { .. }
                 | EngineWorkerEvent::Departed(_)
                 | EngineWorkerEvent::PageLoading(_)
+                | EngineWorkerEvent::Sounds(_)
                 | EngineWorkerEvent::Console { .. }
                 | EngineWorkerEvent::Metrics { .. }
                 | EngineWorkerEvent::DomTree { .. }

@@ -484,6 +484,8 @@ impl ScriptRuntime {
         self.tasks.push(ScheduledTask {
             id: 0,
             due: self.clock.saturating_add(wait),
+            asked: 0,
+            chain: 0,
             callback: Value::builtin(Builtin::native(Native::SmilFrame)),
             arguments: Vec::new(),
             kind: TaskKind::AnimationFrame,

@@ -52,7 +52,7 @@ mod origin_folders;
 pub use origin_folders::{storage_folder_names, stored_origin};
 #[cfg(test)]
 mod walls;
-pub use opened::{WindowLine, WindowRequest};
+pub use opened::{OpenIn, WindowLine, WindowRequest};
 mod session;
 pub use session::{Departure, Entrance, HistoryEntry, HistoryPlace};
 
@@ -1867,8 +1867,8 @@ pub trait LinkOpener {
     // tells the page that the window closed
     fn open_window(&self, _request: &WindowRequest, _line: WindowLine) {}
 
-    fn open_from(&self, _document: Option<&str>, url: &str, background: bool) {
-        if background {
+    fn open_from(&self, _document: Option<&str>, url: &str, place: OpenIn) {
+        if place == OpenIn::BackgroundTab {
             self.open_in_background(url);
         } else {
             self.open(url);
@@ -3103,6 +3103,8 @@ pub struct Browser {
     local_files: bool,
     zoom: f32,
     muted: bool,
+    // whether another part of the tab is heard, for a page in a frame
+    sounds_around: bool,
     pointer_lock: bool,
     picture_in_picture: bool,
     user_stylesheet: Option<String>,
@@ -3746,6 +3748,7 @@ impl Browser {
             local_files: false,
             zoom: 1.0,
             muted: false,
+            sounds_around: false,
             pointer_lock: false,
             picture_in_picture: false,
             content_scripts: None,
@@ -6319,6 +6322,10 @@ impl Browser {
             .is_some_and(|page| page.runtime.dragging())
     }
 
+    pub(crate) fn dragged_link(&self) -> Option<String> {
+        self.page.as_ref()?.runtime.dragged_link()
+    }
+
     pub fn drag_to(&mut self, viewport: Size, x: f32, y: f32) -> Result<(), NavigationError> {
         let (x, y) = self.unzoom_point(x, y);
         let hit = self.input_hit(viewport, x, y)?;
@@ -7723,6 +7730,15 @@ impl Browser {
     fn advance(&mut self, milliseconds: u64, one_frame: bool) -> Result<usize, NavigationError> {
         let started = std::time::Instant::now();
         self.sort_out_kept_pages();
+        // the timers of a hidden page go on as they are while any part of the tab is heard
+        let sounds = !self.visible && (self.sounds_around || self.is_playing_audio());
+        if let Some(page) = self.page.as_mut() {
+            page.runtime.note_sound_elsewhere(sounds);
+        }
+        self.each_embedded(|host| {
+            host.browser_mut().sounds_around = sounds;
+            Ok(0)
+        });
         if let Some(bars) = &mut self.overlay_scrollbars
             && bars.hover.is_none()
             && !bars.pressed
@@ -9037,7 +9053,7 @@ impl Browser {
             // window per page, so an app page opens nowhere new
             NavigationRequest::Open {
                 reference,
-                background,
+                place,
                 document,
             } => {
                 if self.web_mode {
@@ -9054,7 +9070,7 @@ impl Browser {
                             .and_then(|base| base.resolve(trimmed).ok())
                             .map(|url| url.to_string())
                             .unwrap_or_else(|| trimmed.to_string());
-                        opener.open_from(document.as_deref(), &target, background);
+                        opener.open_from(document.as_deref(), &target, place);
                     }
                 } else if outside_app(&reference)
                     && let Some(opener) = &self.link_opener
@@ -19422,13 +19438,27 @@ return r.join(' | ');
         browser.set_user_preferences(preferences.clone());
         assert_eq!(read(&mut browser), "20,15,24,10,20,0,12.5 200");
         // a frame that was drawn leaves scripts the sizes it was drawn with
-        browser.evaluate_script("document.body.append('more')").expect("script");
-        browser.layout(Size { width: 800.0, height: 600.0 }).expect("frame");
-        browser.evaluate_script("document.body.append('again')").expect("script");
+        browser
+            .evaluate_script("document.body.append('more')")
+            .expect("script");
+        browser
+            .layout(Size {
+                width: 800.0,
+                height: 600.0,
+            })
+            .expect("frame");
+        browser
+            .evaluate_script("document.body.append('again')")
+            .expect("script");
         assert_eq!(read(&mut browser), "20,15,24,10,20,0,12.5 200");
         // and the frame has them as well
         let drawn = |browser: &Browser| {
-            let layout = browser.layout(Size { width: 800.0, height: 600.0 }).expect("frame");
+            let layout = browser
+                .layout(Size {
+                    width: 800.0,
+                    height: 600.0,
+                })
+                .expect("frame");
             find_box(&layout.root, "body").expect("a body").rect.height
         };
         let tall = drawn(&browser);
