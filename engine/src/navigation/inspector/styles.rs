@@ -2,11 +2,14 @@
 // its computed style, edits to sheets and style attributes, and pseudo-classes held on
 
 use super::{Failure, dom, frame_id, post};
+use crate::css::SheetString;
 use crate::css::{
     self, FORCEABLE_PSEUDO_CLASSES, MatchedRule, PseudoElement, Stylesheet, USER_AGENT_CSS,
 };
 use crate::dom::{NodeId, StylesheetSource};
-use crate::navigation::{AppUrl, Browser, Page, SheetText, joined_sheets, load_web_fonts};
+use crate::navigation::{
+    AppUrl, Browser, Page, SheetText, joined_sheets, load_web_fonts, sheet_starts,
+};
 use crate::script::NodeArgument;
 use serde_json::{Value as Json, json};
 use std::collections::BTreeSet;
@@ -38,14 +41,14 @@ struct Listed {
     owner: NodeId,
     inline: bool,
     url: String,
-    text: String,
+    text: SheetString,
 }
 
 // a sheet's text where a rule's places can be read, and where it starts in the joined text
 // the page's stylesheet was parsed from
 struct Source {
     id: Option<String>,
-    text: String,
+    text: SheetString,
     lines: Lines,
     start: Option<usize>,
 }
@@ -183,15 +186,10 @@ impl Browser {
     }
 
     fn sources(&self, page: &Page) -> Vec<Source> {
-        let mut start = 0;
-        self.listed_sheets(page)
-            .into_iter()
-            .map(|sheet| {
-                let at = (sheet.active && !sheet.text.is_empty()).then(|| {
-                    let at = start;
-                    start += sheet.text.len() + 1;
-                    at
-                });
+        let listed = self.listed_sheets(page);
+        let starts = sheet_starts(&page.layout_inputs.borrow().sheets);
+        (listed.into_iter().zip(starts))
+            .map(|(sheet, at)| {
                 let id = self
                     .inspection
                     .sheets
@@ -408,7 +406,7 @@ impl Browser {
                 .borrow()
                 .sheets
                 .get(index)
-                .map(|(_, text)| text.whole.clone())
+                .map(|(_, text)| text.whole.to_string())
                 .unwrap_or_default(),
             Target::Attribute(node) => page
                 .document
@@ -437,7 +435,7 @@ impl Browser {
             return Err((-32000, "No style sheet with given id found".into()));
         };
         sheet.1 = SheetText {
-            whole: text,
+            whole: text.as_str().into(),
             closed: sheet.1.closed,
             ..SheetText::default()
         };

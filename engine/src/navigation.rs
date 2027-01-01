@@ -9776,7 +9776,7 @@ impl Browser {
                     StylesheetSource::External(_) => String::new(),
                 };
                 let whole = SheetText {
-                    whole: text,
+                    whole: text.as_str().into(),
                     ..SheetText::default()
                 };
                 (source, whole)
@@ -10306,7 +10306,7 @@ pub(crate) type SheetSource = (
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SheetText {
     // with its imports in their places, as styles are worked out from it
-    pub(crate) whole: String,
+    pub(crate) whole: crate::css::SheetString,
     // as a link's sheet was written, where it has imports, whose rules are not the sheet's own
     own: Option<String>,
     // the text each of its imports gave, by address, for when a script writes to its rules
@@ -10589,7 +10589,7 @@ fn page_sheet(
         content_css
             .iter()
             .map(|css| css.as_str().into())
-            .chain(sheet_parts(sheets))
+            .chain(sheet_parts(sheets).map(|part| part.text))
             .chain(
                 (user_css.into_iter())
                     .flat_map(crate::css::rule_runs)
@@ -10602,9 +10602,13 @@ fn page_sheet(
             if !active || text.whole.is_empty() {
                 return None;
             }
+            let under = under_media(media.as_deref(), (&*text.whole).into())?;
             Some((
                 root,
-                under_media(media.as_deref(), text.whole.as_str().into())?.into_owned(),
+                match under {
+                    std::borrow::Cow::Borrowed(_) => text.whole.clone(),
+                    std::borrow::Cow::Owned(under) => under.as_str().into(),
+                },
             ))
         },
     ));
@@ -10613,36 +10617,68 @@ fn page_sheet(
 
 // the sheets as one text
 fn joined_sheets(sheets: &[(SheetSource, SheetText)]) -> String {
-    sheet_parts(sheets).collect::<Vec<_>>().join("\n")
+    let parts = sheet_parts(sheets).map(|part| part.text);
+    parts.collect::<Vec<_>>().join("\n")
+}
+
+// where the text of each sheet begins in all of them as one, for those that are in it
+fn sheet_starts(sheets: &[(SheetSource, SheetText)]) -> Vec<Option<usize>> {
+    let mut starts = vec![None; sheets.len()];
+    let mut offset = 0;
+    for part in sheet_parts(sheets) {
+        starts[part.sheet].get_or_insert(offset + part.lead);
+        offset += part.text.len() + 1;
+    }
+    starts
+}
+
+// a text that the page's sheet is made of, with what it is under around it
+struct SheetPart<'a> {
+    sheet: usize,
+    text: std::borrow::Cow<'a, str>,
+    // what comes before the sheet's own text
+    lead: usize,
 }
 
 // the text of each sheet, inside its element's media query when that has one
-fn sheet_parts(
-    sheets: &[(SheetSource, SheetText)],
-) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
-    sheets
-        .iter()
-        .filter(|(source, text)| source.5 && !text.whole.is_empty())
-        .flat_map(|((_, source, media, scoped, _, _), text)| {
-            let text = &text.whole;
+fn sheet_parts(sheets: &[(SheetSource, SheetText)]) -> impl Iterator<Item = SheetPart<'_>> {
+    // what the page takes from the sheets of shadow trees it takes once from those that are the
+    // same, which a page of many components has by the thousand
+    let mut taken = crate::hashing::HashSet::default();
+    let mut again = vec![false; sheets.len()];
+    for (index, ((_, _, media, scoped, _, active), text)) in sheets.iter().enumerate().rev() {
+        if *active && scoped.is_some() {
+            again[index] = !taken.insert((&text.whole, media));
+        }
+    }
+    (sheets.iter().enumerate())
+        .filter(move |(index, (source, text))| source.5 && !text.whole.is_empty() && !again[*index])
+        .flat_map(|(sheet, ((_, source, media, scoped, _, _), text))| {
+            let text = &*text.whole;
             let runs = match source {
                 // script goes on writing into these
                 StylesheetSource::Cssom(_) if scoped.is_none() => crate::css::rule_runs(text),
-                _ => vec![text.as_str()],
+                _ => vec![text],
             };
-            runs.into_iter().filter_map(|text| {
+            runs.into_iter().filter_map(move |run| {
                 // a shadow tree's sheet still names keyframes and fonts for the page and tells
                 // it what moves, while its style rules are held to a scope nothing is in
                 let text: std::borrow::Cow<'_, str> = match scoped {
-                    Some(_) => format!("@scope {} {{\n{text}\n}}", crate::css::SHADOW_SCOPE).into(),
-                    None => text.into(),
+                    Some(_) => format!("@scope {} {{\n{run}\n}}", crate::css::SHADOW_SCOPE).into(),
+                    None => run.into(),
                 };
-                under_media(media.as_deref(), text)
+                let within = text.len();
+                let text = under_media(media.as_deref(), text)?;
+                let opened = |outer: usize, inner: usize| outer.saturating_sub(inner + "\n}".len());
+                Some(SheetPart {
+                    sheet,
+                    lead: opened(within, run.len()) + opened(text.len(), within),
+                    text,
+                })
             })
         })
 }
 
-// a sheet's text held to its element's media attribute, or nothing where that is no query
 fn under_media<'a>(
     media: Option<&str>,
     text: std::borrow::Cow<'a, str>,
@@ -10812,7 +10848,7 @@ impl SheetImports {
             false => self.expand(&mut imported),
         };
         SheetText {
-            whole: sealed_sheet(whole),
+            whole: sealed_sheet(whole).as_str().into(),
             own: own.map(sealed_sheet),
             imported,
             closed,

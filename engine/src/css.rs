@@ -21,6 +21,7 @@ mod names_above;
 pub(crate) mod random_pages;
 mod rematch;
 mod restyled;
+mod sheet_string;
 mod siblings;
 mod succession;
 pub(crate) use kept_styles::{KeptStyles, paint_is_taken_on, with_kept_styles};
@@ -28,6 +29,7 @@ use names_above::{AskedAbove, NamesAbove, names_above};
 use rematch::{Rematched, Subject};
 use restyled::Dropped;
 pub(crate) use restyled::{Extent, Restyled, Restyles};
+pub(crate) use sheet_string::SheetString;
 use siblings::SiblingWrites;
 use succession::Succession;
 pub(crate) use succession::rule_runs;
@@ -9762,13 +9764,13 @@ pub struct Stylesheet {
     // none of their answers changes, whatever size the viewport takes
     media: Vec<Rc<crate::media::MediaQueryList>>,
     // preserve sheet boundaries when reusing parsed styles across shadow trees
-    shadow_sheets: RefCell<HashMap<Vec<String>, Rc<Stylesheet>>>,
+    shadow_sheets: RefCell<HashMap<Vec<SheetString>, Rc<Stylesheet>>>,
     // the sheet of each shadow root asked about, for the document and rules it leads with
     shadow_sheets_by_root: RefCell<ShadowSheets>,
     // set by parsing a shadow sheet, which the cascade of every element it styles does first
     shadow_replaces_content: std::cell::Cell<bool>,
     // an empty map means navigation checked the sources and none applied
-    tree_styles: Option<HashMap<NodeId, Vec<String>>>,
+    tree_styles: Option<HashMap<NodeId, Vec<SheetString>>>,
     // whether a selector reads text nodes or the style attribute, which change without the
     // document's selector version moving
     reads_unversioned: bool,
@@ -16638,7 +16640,7 @@ impl Stylesheet {
         layers.finish()
     }
 
-    pub(crate) fn set_tree_styles(&mut self, sources: impl Iterator<Item = (NodeId, String)>) {
+    pub(crate) fn set_tree_styles(&mut self, sources: impl Iterator<Item = (NodeId, SheetString)>) {
         let mut styles = HashMap::<_, Vec<_>>::default();
         for (root, text) in sources {
             styles.entry(root).or_default().push(text);
@@ -16709,7 +16711,7 @@ impl Stylesheet {
         let texts = match &self.tree_styles {
             Some(styles) => styles.get(&root)?.as_slice(),
             None => {
-                fallback = [document.shadow_style_text(root)];
+                fallback = [SheetString::from(&*document.shadow_style_text(root))];
                 &fallback
             }
         };
@@ -16720,7 +16722,7 @@ impl Stylesheet {
         if let Some(sheet) = sheets.get(texts) {
             return Some(sheet.clone());
         }
-        let parts = texts.iter().map(|text| Cow::Borrowed(text.as_str()));
+        let parts = texts.iter().map(|text| Cow::Borrowed(&**text));
         let sheet = Rc::new(Stylesheet::parse_parts(parts).0);
         if sheet.has_replacing_content {
             self.shadow_replaces_content.set(true);

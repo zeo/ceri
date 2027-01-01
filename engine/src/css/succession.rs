@@ -158,7 +158,7 @@ impl Changed {
         pseudos.dedup();
         let (old, new) = (before.tree_styles.as_ref(), now.tree_styles.as_ref());
         let roots = old.into_iter().chain(new).flat_map(HashMap::keys);
-        let sheets = |of: Option<&HashMap<NodeId, Vec<String>>>, root| of?.get(root).cloned();
+        let sheets = |of: Option<&HashMap<NodeId, Vec<SheetString>>>, root| of?.get(root).cloned();
         let trees = roots.filter(|root| sheets(old, root) != sheets(new, root));
         Some(Self {
             index: RuleIndex::build(&rules, 0..rules.len()),
