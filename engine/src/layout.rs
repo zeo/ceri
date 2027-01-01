@@ -2690,8 +2690,7 @@ impl<'a> Subject<'a> {
                 Child::Text(..) => break,
                 Child::Element(element) => {
                     let style = stylesheet.style_for_rc(element.style_context(parent, state));
-                    if style.display == Display::None || (!table && style.position.is_out_of_flow())
-                    {
+                    if style.display == Display::None {
                         continue;
                     }
                     if is_loose_table_part(&style) != table {
@@ -3060,7 +3059,7 @@ fn for_each_flow_child<'a>(
 }
 
 // the children of a table, a row group or a row, with a cell around each run of content that
-// is no part of a table
+// is no part of a table, out of the flow or not
 fn for_each_table_child<'a>(
     node: Subject<'a>,
     stylesheet: &Stylesheet,
@@ -3080,9 +3079,8 @@ fn for_each_table_child<'a>(
                 if style.display == Display::None {
                     return;
                 }
-                let out_of_flow = style.position.is_out_of_flow();
-                if out_of_flow || is_loose_table_part(&style) {
-                    in_cell &= out_of_flow;
+                if is_loose_table_part(&style) {
+                    in_cell = false;
                     visit(child, style, momentary);
                     return;
                 }
@@ -27571,7 +27569,6 @@ fn collapsed_border_strips(
 // with separated borders, or collapsed borders with per-edge conflict resolution
 struct TableStructure<'a> {
     captions: Vec<(Subject<'a>, Rc<Style>)>,
-    positioned: Vec<Subject<'a>>,
     table_columns: Vec<TableColumnSlot>,
     // the column elements in tree order, each with the columns it covers
     column_boxes: Vec<(Subject<'a>, Rc<Style>, std::ops::Range<usize>)>,
@@ -27640,7 +27637,6 @@ fn collect_table_structure<'a>(
         stylesheet.style_for_rc(child.style_context(parent, style_state))
     };
     let mut captions = Vec::new();
-    let mut positioned = Vec::new();
     let mut table_columns: Vec<TableColumnSlot> = Vec::new();
     let mut column_boxes = Vec::new();
     let mut col_groups: Vec<(Rc<Style>, std::ops::Range<usize>)> = Vec::new();
@@ -27657,140 +27653,132 @@ fn collect_table_structure<'a>(
         stylesheet,
         child_parent,
         style_state,
-        |child, child_style, child_momentary| {
-            if child_style.position.is_out_of_flow() {
-                // it sits in a row group of its own, which takes no height but is spaced as one
-                anonymous_group(&mut groups);
-                positioned.push(child);
-                return;
+        |child, child_style, child_momentary| match child_style.display {
+            Display::TableCaption => captions.push((child, child_style)),
+            Display::TableColumn => {
+                let span = table_col_span(child);
+                for _ in 0..span {
+                    table_columns.push(TableColumnSlot {
+                        col_style: Some(child_style.clone()),
+                        group_style: None,
+                    });
+                }
+                let end = table_columns.len();
+                column_boxes.push((child, child_style, end - span..end));
             }
-            match child_style.display {
-                Display::TableCaption => captions.push((child, child_style)),
-                Display::TableColumn => {
+            Display::TableColumnGroup => {
+                let cg_start = table_columns.len();
+                let group_at = column_boxes.len();
+                let cg_parent = table_child_parent(&child_style, child_parent, font_size);
+                let mut had_cols = false;
+                child.for_each_child(
+                    &NO_GENERATED_CONTENT,
+                    stylesheet,
+                    &cg_parent,
+                    style_state,
+                    |grandchild| {
+                        let Child::Element(grandchild) = grandchild else {
+                            return;
+                        };
+                        let col_style = style_of(grandchild, &cg_parent);
+                        if col_style.display == Display::None {
+                            return;
+                        }
+                        if col_style.display == Display::TableColumn {
+                            had_cols = true;
+                            let span = table_col_span(grandchild);
+                            for _ in 0..span {
+                                table_columns.push(TableColumnSlot {
+                                    col_style: Some(col_style.clone()),
+                                    group_style: Some(child_style.clone()),
+                                });
+                            }
+                            let end = table_columns.len();
+                            column_boxes.push((grandchild, col_style, end - span..end));
+                        }
+                    },
+                );
+                if !had_cols {
                     let span = table_col_span(child);
                     for _ in 0..span {
                         table_columns.push(TableColumnSlot {
-                            col_style: Some(child_style.clone()),
-                            group_style: None,
+                            col_style: None,
+                            group_style: Some(child_style.clone()),
                         });
                     }
-                    let end = table_columns.len();
-                    column_boxes.push((child, child_style, end - span..end));
                 }
-                Display::TableColumnGroup => {
-                    let cg_start = table_columns.len();
-                    let group_at = column_boxes.len();
-                    let cg_parent = table_child_parent(&child_style, child_parent, font_size);
-                    let mut had_cols = false;
-                    child.for_each_child(
-                        &NO_GENERATED_CONTENT,
-                        stylesheet,
-                        &cg_parent,
-                        style_state,
-                        |grandchild| {
-                            let Child::Element(grandchild) = grandchild else {
-                                return;
-                            };
-                            let col_style = style_of(grandchild, &cg_parent);
-                            if col_style.display == Display::None {
-                                return;
-                            }
-                            if col_style.display == Display::TableColumn {
-                                had_cols = true;
-                                let span = table_col_span(grandchild);
-                                for _ in 0..span {
-                                    table_columns.push(TableColumnSlot {
-                                        col_style: Some(col_style.clone()),
-                                        group_style: Some(child_style.clone()),
-                                    });
-                                }
-                                let end = table_columns.len();
-                                column_boxes.push((grandchild, col_style, end - span..end));
-                            }
-                        },
-                    );
-                    if !had_cols {
-                        let span = table_col_span(child);
-                        for _ in 0..span {
-                            table_columns.push(TableColumnSlot {
-                                col_style: None,
-                                group_style: Some(child_style.clone()),
+                let covered = cg_start..table_columns.len();
+                column_boxes.insert(group_at, (child, child_style.clone(), covered.clone()));
+                col_groups.push((child_style, covered));
+            }
+            Display::TableHeaderGroup | Display::TableRowGroup | Display::TableFooterGroup => {
+                let kind = match child_style.display {
+                    Display::TableHeaderGroup => 0,
+                    Display::TableFooterGroup => 2,
+                    _ => 1,
+                };
+                let group_parent = table_child_parent(&child_style, child_parent, font_size);
+                groups.push((Some((child, child_style)), kind));
+                let group = groups.len() - 1;
+                let mut loose: Option<usize> = None;
+                for_each_table_child(
+                    child,
+                    stylesheet,
+                    &group_parent,
+                    style_state,
+                    |grandchild, grandchild_style, grandchild_momentary| {
+                        let row_momentary = child_momentary || grandchild_momentary;
+                        if grandchild_style.display == Display::TableRow {
+                            loose = None;
+                            rows.push(TableRow {
+                                node: Some((grandchild, grandchild_style)),
+                                group,
+                                cells: Vec::new(),
+                                momentary: row_momentary,
                             });
-                        }
-                    }
-                    let covered = cg_start..table_columns.len();
-                    column_boxes.insert(group_at, (child, child_style.clone(), covered.clone()));
-                    col_groups.push((child_style, covered));
-                }
-                Display::TableHeaderGroup | Display::TableRowGroup | Display::TableFooterGroup => {
-                    let kind = match child_style.display {
-                        Display::TableHeaderGroup => 0,
-                        Display::TableFooterGroup => 2,
-                        _ => 1,
-                    };
-                    let group_parent = table_child_parent(&child_style, child_parent, font_size);
-                    groups.push((Some((child, child_style)), kind));
-                    let group = groups.len() - 1;
-                    let mut loose: Option<usize> = None;
-                    for_each_table_child(
-                        child,
-                        stylesheet,
-                        &group_parent,
-                        style_state,
-                        |grandchild, grandchild_style, grandchild_momentary| {
-                            let row_momentary = child_momentary || grandchild_momentary;
-                            if grandchild_style.display == Display::TableRow {
-                                loose = None;
+                        } else {
+                            let row = *loose.get_or_insert_with(|| {
                                 rows.push(TableRow {
-                                    node: Some((grandchild, grandchild_style)),
+                                    node: None,
                                     group,
                                     cells: Vec::new(),
-                                    momentary: row_momentary,
+                                    momentary: false,
                                 });
-                            } else {
-                                let row = *loose.get_or_insert_with(|| {
-                                    rows.push(TableRow {
-                                        node: None,
-                                        group,
-                                        cells: Vec::new(),
-                                        momentary: false,
-                                    });
-                                    rows.len() - 1
-                                });
-                                rows[row].cells.push((
-                                    grandchild,
-                                    grandchild_style,
-                                    grandchild_momentary,
-                                ));
-                            }
-                        },
-                    );
-                }
-                Display::TableRow => {
-                    let group = anonymous_group(&mut groups);
+                                rows.len() - 1
+                            });
+                            rows[row].cells.push((
+                                grandchild,
+                                grandchild_style,
+                                grandchild_momentary,
+                            ));
+                        }
+                    },
+                );
+            }
+            Display::TableRow => {
+                let group = anonymous_group(&mut groups);
+                rows.push(TableRow {
+                    node: Some((child, child_style)),
+                    group,
+                    cells: Vec::new(),
+                    momentary: child_momentary,
+                });
+            }
+            _ => {
+                let group = anonymous_group(&mut groups);
+                let reuse = rows
+                    .last()
+                    .is_some_and(|row| row.node.is_none() && row.group == group);
+                if !reuse {
                     rows.push(TableRow {
-                        node: Some((child, child_style)),
+                        node: None,
                         group,
                         cells: Vec::new(),
-                        momentary: child_momentary,
+                        momentary: false,
                     });
                 }
-                _ => {
-                    let group = anonymous_group(&mut groups);
-                    let reuse = rows
-                        .last()
-                        .is_some_and(|row| row.node.is_none() && row.group == group);
-                    if !reuse {
-                        rows.push(TableRow {
-                            node: None,
-                            group,
-                            cells: Vec::new(),
-                            momentary: false,
-                        });
-                    }
-                    if let Some(row) = rows.last_mut() {
-                        row.cells.push((child, child_style, child_momentary));
-                    }
+                if let Some(row) = rows.last_mut() {
+                    row.cells.push((child, child_style, child_momentary));
                 }
             }
         },
@@ -27802,7 +27790,6 @@ fn collect_table_structure<'a>(
     rows.sort_by_key(|row| (groups[row.group].1, row.group));
     TableStructure {
         captions,
-        positioned,
         table_columns,
         column_boxes,
         col_groups,
@@ -27955,11 +27942,7 @@ fn collect_table_cells<'a>(
                 stylesheet,
                 &row_parent,
                 style_state,
-                |cell, cell_style, momentary| {
-                    if !cell_style.position.is_out_of_flow() {
-                        row.cells.push((cell, cell_style, momentary));
-                    }
-                },
+                |cell, cell_style, momentary| row.cells.push((cell, cell_style, momentary)),
             );
             if crate::css::moment_reports() != before_cells {
                 row.momentary = true;
@@ -28954,9 +28937,6 @@ fn plain_row_cells<'a>(
         row_parent,
         style_state,
         |node, style, style_momentary| {
-            if style.position.is_out_of_flow() {
-                return;
-            }
             let columns = if style.display == Display::TableCell {
                 table_span(node, "colspan", 1000)
             } else {
@@ -29644,12 +29624,12 @@ fn layout_table_rows_and_sections<'a>(
     };
     let mut cursor_y = table_y_origin;
     let mut children: Vec<Rc<LayoutBox>> = Vec::new();
-    if !ctx.style.caption_bottom {
-        for caption in &structure.captions {
-            if let Some(laid_out) = ctx.caption_box(caption, cursor_y - ctx.frame.top) {
-                cursor_y = laid_out.rect.bottom() + laid_out.margin.bottom + ctx.frame.top;
-                children.push(laid_out);
-            }
+    let (below, above) =
+        (structure.captions.iter()).partition::<Vec<_>, _>(|(_, style)| style.caption_bottom);
+    for caption in above {
+        if let Some(laid_out) = ctx.caption_box(caption, cursor_y - ctx.frame.top) {
+            cursor_y = laid_out.rect.bottom() + laid_out.margin.bottom + ctx.frame.top;
+            children.push(laid_out);
         }
     }
     let grid_top = cursor_y;
@@ -29973,12 +29953,10 @@ fn layout_table_rows_and_sections<'a>(
         children.extend(collapsed_border_strips(ctx, cgrid, &row_y));
     }
     cursor_y = grid_top + grid_height;
-    if ctx.style.caption_bottom {
-        for caption in &structure.captions {
-            if let Some(laid_out) = ctx.caption_box(caption, cursor_y + ctx.frame.bottom) {
-                cursor_y = laid_out.rect.bottom() + laid_out.margin.bottom - ctx.frame.bottom;
-                children.push(laid_out);
-            }
+    for caption in below {
+        if let Some(laid_out) = ctx.caption_box(caption, cursor_y + ctx.frame.bottom) {
+            cursor_y = laid_out.rect.bottom() + laid_out.margin.bottom - ctx.frame.bottom;
+            children.push(laid_out);
         }
     }
     let baseline = row_y.first().zip(own_baselines.first());
@@ -30208,7 +30186,6 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         effective_content_height,
         table_y_origin,
     );
-    let positioned = structure.positioned;
 
     // an auto-width table shrinks to its columns, and auto margins center what is left
     let final_content_height = effective_content_height
@@ -30368,20 +30345,6 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     }
     apply_relative_offset(&mut layout, style, relative_basis, font_size);
     apply_transform(&mut layout, style, font_size);
-    let positioned_block = padding_block(&layout);
-    append_positioned_to(
-        &mut layout,
-        positioned,
-        PositionedLayoutContext {
-            containing_block: inherited_containing_block.within(node, style, positioned_block),
-            viewport: viewport_block(viewport),
-            viewport_size: viewport,
-            parent: child_parent,
-            stylesheet,
-            style_state,
-            track_viewport,
-        },
-    );
     apply_perspective(&mut layout, style, font_size);
     finalize_scroll(
         &mut layout,
@@ -51028,6 +50991,37 @@ mod tests {
     }
 
     #[test]
+    fn each_caption_stands_on_the_side_it_asks_for() {
+        for (markup, expected) in [
+            (
+                "<table id=t><caption id=low style='caption-side:bottom'><i></i></caption><tr><td id=cell><i></i></td></tr></table>",
+                &["t 0,0,30,40", "low 0,20,30,20", "cell 0,0,30,20"][..],
+            ),
+            (
+                "<table id=t style='caption-side:bottom'><caption id=high style='caption-side:top'><i></i></caption><tr><td id=cell><i></i></td></tr></table>",
+                &["t 0,0,30,40", "high 0,0,30,20", "cell 0,20,30,20"][..],
+            ),
+            (
+                "<table id=t><caption id=low style='caption-side:bottom'><i></i></caption><caption id=high><i></i></caption><caption id=lower style='caption-side:bottom;margin:3px'><i></i></caption><tr><td id=cell><i></i></td></tr></table>",
+                &[
+                    "t 0,0,36,86",
+                    "low 0,40,36,20",
+                    "high 0,0,36,20",
+                    "lower 3,63,30,20",
+                    "cell 0,20,36,20",
+                ][..],
+            ),
+            (
+                "<div id=t class=t><i></i><div id=low style='display:table-caption;caption-side:bottom'><i></i></div></div>",
+                &["t 0,0,30,40", "low 0,20,30,20"][..],
+            ),
+        ] {
+            let page = format!("{PLAIN}{markup}");
+            assert_eq!(placed(&page), expected, "{markup}");
+        }
+    }
+
+    #[test]
     fn tracks_an_item_spans_grow_up_to_their_own_items_first() {
         for (markup, expected) in [
             (
@@ -51068,6 +51062,50 @@ mod tests {
             ),
         ] {
             let page = format!("{PLAIN}<style>section {{ display: grid; }}</style>{markup}");
+            assert_eq!(placed(&page), expected, "{markup}");
+        }
+    }
+
+    #[test]
+    fn a_box_out_of_the_flow_among_table_parts_has_an_empty_cell_around_it() {
+        for (markup, expected) in [
+            (
+                "<table id=t style='border-spacing:10px'><tbody id=g><tr><td id=a><i></i></td></tr><tr id=h class=h><td><i></i></td></tr><tr class=h><td><i></i></td></tr><tr id=z><td><i></i></td></tr></tbody></table>",
+                &[
+                    "t 0,0,50,80",
+                    "g 10,10,30,60",
+                    "a 10,10,30,20",
+                    "h 10,40,5,5",
+                    "z 10,50,30,20",
+                ][..],
+            ),
+            (
+                "<table id=t style='border-spacing:10px'><tr id=g><td id=a><i></i></td><td id=h class=h></td><td id=z><i></i></td></tr></table>",
+                &[
+                    "t 0,0,100,40",
+                    "g 10,10,80,20",
+                    "a 10,10,30,20",
+                    "h 50,10,5,5",
+                    "z 60,10,30,20",
+                ][..],
+            ),
+            (
+                "<table id=t style='border-spacing:10px'><tr><td id=a><i></i></td></tr><tbody id=h class=h></tbody><tbody id=z><tr><td><i></i></td></tr></tbody></table>",
+                &[
+                    "t 0,0,50,80",
+                    "a 10,10,30,20",
+                    "h 10,40,5,5",
+                    "z 10,50,30,20",
+                ][..],
+            ),
+            (
+                "<div id=t class=t><div class=r><div class=h id=h></div><i id=a></i><div class=h id=z></div></div></div>",
+                &["t 0,0,30,20", "h 0,0,5,5", "a 0,0,30,20", "z 0,20,5,5"][..],
+            ),
+        ] {
+            let page = format!(
+                "{PLAIN}<style>.h {{ display: block; position: absolute; width: 5px; height: 5px; }}</style>{markup}"
+            );
             assert_eq!(placed(&page), expected, "{markup}");
         }
     }
