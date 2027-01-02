@@ -1,9 +1,13 @@
 // layers laid over a picture row by row, which threads share. a layer that has the picture's own
 // pixels gives its rows as they are, one with a pixel for many or a turned one works them out
 
-use super::{BlendMode, Canvas, DeviceBounds, Mask, TransformedLayer};
+use super::{
+    BlendMode, Canvas, DeviceBounds, Mask, NO_COLOR, Paint, Ramp, RampShape, RampTable,
+    TransformedLayer, conic_offset, in_bytes,
+};
 use crate::css::Color;
-use crate::scaled::{Beyond, Room, Scaled, Step, Texels};
+use crate::layout::Rect;
+use crate::scaled::{Beyond, Room, Scaled, Step, Texels, premultiplied};
 use crate::threads::{share_rows, sharers};
 use crate::transform::{Matrix, Unmapping};
 use std::ops::Range;
@@ -15,6 +19,11 @@ pub(super) trait Rows: Sync {
     const WORTH_ONE: usize;
 
     fn row<'a>(&'a self, row: u32, columns: Range<u32>, room: &'a mut Self::Room) -> &'a [[u8; 4]];
+
+    // those of so many columns of a row that all are clear outside of
+    fn seen(&self, _row: u32, columns: Range<u32>) -> Range<u32> {
+        columns
+    }
 }
 
 // a layer with the picture's own pixels, and the column and row of the picture it starts at
@@ -125,6 +134,289 @@ impl Rows for Tinted<'_> {
     }
 }
 
+// a row that all others are like
+pub(super) struct Alike {
+    pixels: Vec<[u8; 4]>,
+    left: u32,
+}
+
+impl Alike {
+    pub(super) fn new(pixels: Vec<[u8; 4]>, left: u32) -> Self {
+        Self { pixels, left }
+    }
+}
+
+impl Rows for Alike {
+    type Room = ();
+    const WORTH_ONE: usize = 512 * 1024;
+
+    fn row<'a>(&'a self, _row: u32, columns: Range<u32>, (): &'a mut ()) -> &'a [[u8; 4]] {
+        let at = |column: u32| (column - self.left) as usize;
+        &self.pixels[at(columns.start)..at(columns.end)]
+    }
+}
+
+// a few pixels that come again and again both ways
+pub(super) struct Tiled {
+    pixels: Vec<[u8; 4]>,
+    width: u32,
+    // the column and row of the picture that the first of them is for
+    at: (u32, u32),
+}
+
+impl Rows for Tiled {
+    type Room = Vec<[u8; 4]>;
+    const WORTH_ONE: usize = 256 * 1024;
+
+    fn row<'a>(&'a self, row: u32, columns: Range<u32>, room: &'a mut Self::Room) -> &'a [[u8; 4]] {
+        let width = self.width as usize;
+        let down = (row - self.at.1) as usize % (self.pixels.len() / width);
+        let line = &self.pixels[down * width..][..width];
+        let mut from = (columns.start - self.at.0) as usize % width;
+        room.clear();
+        while room.len() < columns.len() {
+            let more = (width - from).min(columns.len() - room.len());
+            room.extend_from_slice(&line[from..][..more]);
+            from = 0;
+        }
+        room
+    }
+}
+
+// a paint that has one color along each row
+pub(super) struct Painted<'a>(pub(super) &'a Paint);
+
+impl Rows for Painted<'_> {
+    type Room = Vec<[u8; 4]>;
+    const WORTH_ONE: usize = 64 * 1024;
+
+    fn row<'a>(&'a self, row: u32, columns: Range<u32>, room: &'a mut Self::Room) -> &'a [[u8; 4]] {
+        let color = self
+            .0
+            .color_at((columns.start as f32 + 0.5, row as f32 + 0.5));
+        let color = premultiplied(color);
+        if room.len() != columns.len() || room.first() != Some(&color) {
+            room.clear();
+            room.resize(columns.len(), color);
+        }
+        room
+    }
+}
+
+// a gradient over an area that its tile covers, worked out many pixels at a time. what each of them
+// is goes by its own column and row alone
+pub(super) struct Graded<'a> {
+    ramp: &'a Ramp,
+    table: &'a RampTable,
+    area: DeviceBounds,
+    // where its tile begins, and whether it comes again within the area
+    corner: (f32, f32),
+    repeat: (bool, bool),
+}
+
+impl<'a> Graded<'a> {
+    pub(super) fn new(ramp: &'a Ramp, area: DeviceBounds) -> Self {
+        let along = |(from, to): (u32, u32), repeat: bool, corner: f32, size: f32| {
+            let nth = |pixel: u32| ((pixel as f32 + 0.5 - corner) / size).floor();
+            let one = repeat && nth(from) == nth(to - 1);
+            match one {
+                true => (corner + nth(from) * size, false),
+                false => (corner, repeat),
+            }
+        };
+        let (corner, size, repeat) = (ramp.corner, ramp.size, ramp.repeat);
+        let across = along((area.left, area.right), repeat.0, corner.0, size.0);
+        let down = along((area.top, area.bottom), repeat.1, corner.1, size.1);
+        Self {
+            ramp,
+            table: ramp.table(),
+            area,
+            corner: (across.0, down.0),
+            repeat: (across.1, down.1),
+        }
+    }
+
+    // a tile of a few pixels that comes again both ways
+    pub(super) fn small_tile(&self) -> Option<Tiled> {
+        if self.repeat != (true, true) {
+            return None;
+        }
+        // one that ends between two pixels is whole again after a few
+        let whole = |size: f32| {
+            let many = (1..=4_u8).map(|times| size * f32::from(times));
+            let mut whole = many.filter(|size| size.fract() == 0.0 && *size <= 256.0);
+            let first = whole.next().filter(|size| *size >= 1.0);
+            first.map(|size| size as u32)
+        };
+        let DeviceBounds {
+            left,
+            top,
+            right,
+            bottom,
+        } = self.area;
+        let (width, height) = (whole(self.ramp.size.0)?, whole(self.ramp.size.1)?);
+        if u64::from(width) * u64::from(height) * 2
+            > u64::from(right - left) * u64::from(bottom - top)
+        {
+            return None;
+        }
+        let (mut pixels, mut room) = (Vec::new(), Vec::new());
+        for row in top..top + height {
+            pixels.extend_from_slice(self.row(row, left..left + width, &mut room));
+        }
+        let at = (left, top);
+        Some(Tiled { pixels, width, at })
+    }
+
+    // how far down its tile a row is
+    fn down(&self, row: u32) -> f32 {
+        let down = row as f32 + 0.5 - self.corner.1;
+        match self.repeat.1 {
+            true => down.rem_euclid(self.ramp.size.1),
+            false => down,
+        }
+    }
+
+    // the pixels from a column on, all of a tile that begins at such a place across
+    fn grade(&self, pixels: &mut [[u8; 4]], column: u32, tile: f32, down: f32) {
+        const MANY: usize = 256;
+        let (mut offsets, mut places) = ([0.0_f32; MANY], [0_i32; MANY]);
+        let (first, last) = self.ramp.ends();
+        let (colors, steps) = (&*self.table.colors, self.table.steps_per_offset);
+        for (nth, pixels) in pixels.chunks_mut(MANY).enumerate() {
+            let offsets = &mut offsets[..pixels.len()];
+            let places = &mut places[..pixels.len()];
+            let column = column as i32 + (nth * MANY) as i32;
+            match self.ramp.shape {
+                RampShape::Linear(start, axis) => {
+                    let term = (down - start.1) * axis.1;
+                    for (at, offset) in offsets.iter_mut().enumerate() {
+                        let across = (column + at as i32) as f32 + 0.5 - tile;
+                        *offset = (across - start.0) * axis.0 + term;
+                    }
+                }
+                RampShape::Radial(center, radii) => {
+                    let along = (down - center.1) / radii.1;
+                    for (at, offset) in offsets.iter_mut().enumerate() {
+                        let across = (column + at as i32) as f32 + 0.5 - tile;
+                        let beside = (across - center.0) / radii.0;
+                        *offset = (beside * beside + along * along).sqrt();
+                    }
+                }
+                RampShape::Conic(center, from, steep) => {
+                    for (at, offset) in offsets.iter_mut().enumerate() {
+                        let across = (column + at as i32) as f32 + 0.5 - tile;
+                        let beside = (across - center.0) * steep;
+                        *offset = conic_offset(beside, down - center.1, from);
+                    }
+                }
+            }
+            // the first color is for what is before the steps, which a ramp that comes again never
+            // has, and the last one for what is after them
+            let (mut least, mut most) = (0.0, (colors.len() - 1) as f32);
+            if self.ramp.repeating {
+                (least, most) = (1.0, most - 1.0);
+                let span = last - first;
+                let once = 1.0 / span;
+                for offset in offsets.iter_mut() {
+                    let turns = (*offset - first) * once;
+                    let held = if turns > -1e9 { turns } else { -1e9 };
+                    let held = if held < 1e9 { held } else { 1e9 };
+                    // within the range of whole numbers by now
+                    let whole = unsafe { held.to_int_unchecked::<i32>() } as f32;
+                    let whole = if whole > turns { whole - 1.0 } else { whole };
+                    *offset -= whole * span;
+                }
+            }
+            for (place, offset) in places.iter_mut().zip(offsets.iter()) {
+                let step = (*offset - first) * steps + 1.0;
+                let step = if step > least { step } else { least };
+                let step = if step < most { step } else { most };
+                // between the two by now, which also replaced what is no number
+                *place = unsafe { step.to_int_unchecked() };
+            }
+            let mut split = false;
+            for (pixel, place) in pixels.iter_mut().zip(places.iter()) {
+                *pixel = colors[*place as usize];
+                split |= *pixel == NO_COLOR;
+            }
+            if split {
+                for (pixel, offset) in pixels.iter_mut().zip(offsets.iter()) {
+                    if *pixel == NO_COLOR {
+                        *pixel = in_bytes(self.ramp.sample(*offset));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Rows for Graded<'_> {
+    type Room = Vec<[u8; 4]>;
+    const WORTH_ONE: usize = 128 * 1024;
+
+    fn row<'a>(&'a self, row: u32, columns: Range<u32>, room: &'a mut Self::Room) -> &'a [[u8; 4]] {
+        room.resize(columns.len(), [0; 4]);
+        let (corner, size, down) = (self.corner.0, self.ramp.size.0, self.down(row));
+        if !self.repeat.0 {
+            self.grade(room, columns.start, corner, down);
+            return room;
+        }
+        let mut column = columns.start;
+        while column < columns.end {
+            let nth = ((column as f32 + 0.5 - corner) / size).floor();
+            let next = (corner + (nth + 1.0) * size - 0.5).ceil();
+            let end = (next as u32).clamp(column + 1, columns.end);
+            let pixels = (column - columns.start) as usize..(end - columns.start) as usize;
+            self.grade(&mut room[pixels], column, corner + nth * size, down);
+            column = end;
+        }
+        room
+    }
+
+    fn seen(&self, row: u32, columns: Range<u32>) -> Range<u32> {
+        let Some((first, last)) = self.table.seen else {
+            return columns.start..columns.start;
+        };
+        if self.repeat.0 || self.ramp.repeating {
+            return columns;
+        }
+        // where along the ramp it begins and ends to show, if it does not do so all the way
+        let from = self.ramp.ends().0;
+        let at = |step: usize| from + step as f32 / self.table.steps_per_offset;
+        let begins = (first > 0).then(|| at(first - 1));
+        let ends = (last + 1 < self.table.colors.len()).then(|| at(last));
+        let down = self.down(row);
+        let (low, high) = match self.ramp.shape {
+            RampShape::Linear(start, axis) => {
+                let place = |offset: f32| (offset - (down - start.1) * axis.1) / axis.0 + start.0;
+                let (begins, ends) = (begins.map(place), ends.map(place));
+                match axis.0 > 0.0 {
+                    true => (begins, ends),
+                    false => (ends, begins),
+                }
+            }
+            RampShape::Radial(center, radii) => {
+                let along = (down - center.1) / radii.1;
+                let reach = ends.map(|ends| {
+                    let beside = ends * ends - along * along;
+                    beside.max(0.0).sqrt() * radii.0
+                });
+                let low = reach.map(|reach| center.0 - reach);
+                (low, reach.map(|reach| center.0 + reach))
+            }
+            RampShape::Conic(..) => (None, None),
+        };
+        // with two pixels more on both sides, as all this is rounded
+        let held = |across: f32| {
+            (across + self.corner.0).clamp(columns.start as f32, columns.end as f32) as u32
+        };
+        let low = low.map_or(columns.start, |low| held(low - 2.0));
+        let high = high.map_or(columns.end, |high| held(high + 2.0));
+        low..high.max(low)
+    }
+}
+
 // one of another size, and the column and row of the picture that its first ones are for
 pub(super) struct Placed<'a> {
     pub(super) scaled: Scaled<'a>,
@@ -202,6 +494,19 @@ impl Way {
 const FINE: f64 = 1.5;
 
 impl<'a> Turned<'a> {
+    // how many pixels of the picture along each side can go into one before it is laid, which are
+    // half of those that one of the layer covers, or one where that is too few to gain by it
+    fn pixels_in_one(&self) -> u32 {
+        let Some([a, b, _, d, e, _]) = self.unmapping.plane() else {
+            return 1;
+        };
+        let step = a.hypot(d).max(b.hypot(e)) * self.layer.canvas.scale / self.scale;
+        match (0.5 / step).log2() {
+            times if times >= 1.0 => 1 << (times as u32).min(6),
+            _ => 1,
+        }
+    }
+
     // the same where the layer is neither turned nor leant, only larger or smaller
     fn along_the_axes(&self, bounds: DeviceBounds) -> Option<Placed<'a>> {
         let [_, b, _, d, ..] = self.unmapping.plane()?;
@@ -485,9 +790,21 @@ impl Canvas {
                 rest[beyond..].fill(0.0);
                 continue;
             }
-            for (column, share) in columns.clone().zip(&mut *shares) {
+            let middle = row as f32 + 0.5;
+            let (touched, whole) = match mask {
+                Mask::Rounded(shape) => shape.runs(middle, columns.clone()),
+                Mask::Background(shape) => {
+                    (columns.clone(), shape.whole_run(middle, columns.clone()))
+                }
+                _ => (columns.clone(), columns.start..columns.start),
+            };
+            let at = |column: u32| (column - columns.start) as usize;
+            shares[..at(touched.start)].fill(0.0);
+            shares[at(touched.end)..].fill(0.0);
+            for column in (touched.start..whole.start).chain(whole.end..touched.end) {
+                let share = &mut shares[at(column)];
                 if *share > 0.0 {
-                    *share *= mask.coverage((column as f32 + 0.5, row as f32 + 0.5));
+                    *share *= mask.coverage((column as f32 + 0.5, middle));
                 }
             }
         }
@@ -518,6 +835,11 @@ impl Canvas {
             let (mut room, mut shares) = (R::Room::default(), Vec::new());
             for (nth, targets) in part.chunks_mut(stride).enumerate() {
                 let row = top + (first + nth) as u32;
+                let columns = layer.seen(row, columns.clone());
+                if columns.is_empty() {
+                    continue;
+                }
+                let (left, right) = (columns.start, columns.end);
                 let source = layer.row(row, columns.clone(), &mut room);
                 let target = &mut targets[left as usize * 4..right as usize * 4];
                 let target = target.as_chunks_mut::<4>().0;
@@ -616,9 +938,48 @@ impl Canvas {
             corner: self.shift,
             scale: self.scale,
         };
-        match turned.along_the_axes(bounds) {
-            Some(scaled) => self.lay(&scaled, bounds, opacity, mode),
-            None => self.lay(&turned, bounds, opacity, mode),
+        if let Some(scaled) = turned.along_the_axes(bounds) {
+            return self.lay(&scaled, bounds, opacity, mode);
         }
+        // one that has a pixel for many of the picture is turned with one for several as well, and
+        // made larger then
+        let many = turned.pixels_in_one();
+        if many == 1 {
+            return self.lay(&turned, bounds, opacity, mode);
+        }
+        // counted from where the layer's corner is shown, which goes along when the page scrolls
+        let origin = transform.map_point(layer.origin.0, layer.origin.1);
+        let origin = origin.unwrap_or(self.shift);
+        let start = |at: f32, shift: f32, first: u32| {
+            let corner = ((at - shift) * self.scale).round() as i64;
+            let first = i64::from(first) - i64::from(many);
+            first - (first - corner).rem_euclid(i64::from(many))
+        };
+        let left = start(origin.0, self.shift.0, bounds.left);
+        let top = start(origin.1, self.shift.1, bounds.top);
+        let count = |from: i64, to: u32| ((i64::from(to) - from) as u32).div_ceil(many) + 1;
+        let scale = self.scale / many as f32;
+        let mut small = Canvas::transparent(
+            Rect {
+                x: self.shift.0 + left as f32 / self.scale,
+                y: self.shift.1 + top as f32 / self.scale,
+                width: count(left, bounds.right) as f32 / scale,
+                height: count(top, bounds.bottom) as f32 / scale,
+            },
+            scale,
+        );
+        let all = DeviceBounds {
+            left: 0,
+            top: 0,
+            right: small.width,
+            bottom: small.height,
+        };
+        let turned = Turned {
+            corner: small.shift,
+            scale,
+            ..turned
+        };
+        small.lay(&turned, all, 1.0, BlendMode::Normal);
+        self.composite(small, bounds, opacity, mode);
     }
 }

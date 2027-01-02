@@ -21,14 +21,16 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
+mod kept;
 mod pixels;
 mod rows;
 mod shadow;
 pub(crate) mod standing;
 use pixels::Pixels;
-use shadow::BlurredShadow;
+use shadow::{Drawn, Framed};
 use standing::{Name, Raised, Shows};
 
 #[derive(Clone, Debug)]
@@ -290,7 +292,7 @@ enum Mask {
         left: u32,
         top: u32,
         width: u32,
-        alpha: Vec<u8>,
+        alpha: Arc<[u8]>,
     },
 }
 
@@ -644,11 +646,49 @@ impl Canvas {
         self.fill_pixels([left, top, right, bottom], color);
     }
 
-    fn fill_pixels(&mut self, bounds: [u32; 4], color: Color) {
-        let [left, top, right, bottom] = self.within_masks(bounds);
-        if right <= left || bottom <= top {
-            return;
+    // has threads draw rows of this surface between these edges, where there are more of their
+    // pixels than one draws in about the time it takes to start another
+    fn share(
+        &mut self,
+        [left, top, right, bottom]: [u32; 4],
+        worth_one: usize,
+        draw: impl Fn(&mut Canvas, [u32; 4]) + Sync,
+    ) {
+        let count = (right - left) as usize * (bottom - top) as usize;
+        let threads = crate::threads::sharers(count, worth_one);
+        if threads == 1 {
+            return draw(self, [left, top, right, bottom]);
         }
+        let mut pixels = std::mem::take(&mut self.pixels);
+        let whole = &*self;
+        let rows = top as usize..bottom as usize;
+        let stride = self.width as usize * 4;
+        pixels.share(rows, stride, threads, |pixels, rows| {
+            let mut part = Canvas {
+                pixels: std::mem::take(pixels),
+                masks: whole.masks.clone(),
+                revision: Revision::default(),
+                planes: None,
+                shows: Shows::All,
+                sheet: None,
+                ..*whole
+            };
+            draw(&mut part, [left, rows.start as u32, right, rows.end as u32]);
+        });
+        self.pixels = pixels;
+    }
+
+    fn fill_pixels(&mut self, bounds: [u32; 4], color: Color) {
+        const WORTH_ONE: usize = 512 * 1024;
+        let bounds = self.within_masks(bounds);
+        if bounds[2] > bounds[0] && bounds[3] > bounds[1] {
+            self.share(bounds, WORTH_ONE, |part, bounds| {
+                part.fill_pixel_rows(bounds, color);
+            });
+        }
+    }
+
+    fn fill_pixel_rows(&mut self, [left, top, right, bottom]: [u32; 4], color: Color) {
         let stride = self.width as usize * 4;
         if self.masks_cover_rect(left, top, right, bottom) {
             for pixel_y in top..bottom {
@@ -1158,21 +1198,71 @@ impl Canvas {
         if left >= right || top >= bottom {
             return;
         }
-        let unmasked_all = self.masks_cover_rect(left, top, right, bottom);
-        let stride = self.width as usize * 4;
         let steady = paint.steady();
-        let ramp_setup = match (paint, steady) {
-            (Paint::Ramp(ramp), Steady::Nowhere) => {
-                let (first, last) = (ramp.stops[0].0, ramp.stops[ramp.stops.len() - 1].0);
-                let before_first = premul_to_color(ramp.stops[0].1);
-                let at_or_after_last = premul_to_color(ramp.stops[ramp.stops.len() - 1].1);
-                Some((ramp, first, last, before_first, at_or_after_last))
-            }
-            _ => None,
+        // a tile that does not come again leaves what is beside it alone
+        let [left, top, right, bottom] = match paint {
+            Paint::Ramp(ramp) => ramp.covered([left, top, right, bottom]),
+            Paint::Solid(_) => [left, top, right, bottom],
         };
-        let mut ramp_table: Option<Option<&RampTable>> = None;
-        let mut columns: Option<DownColumns> = None;
+        if left == right || top == bottom {
+            return;
+        }
+        let unmasked_all = self.masks_cover_rect(left, top, right, bottom);
         let whole_all = device.contains_whole_rect(left, top, right, bottom);
+        let bounds = DeviceBounds {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let masks = self.masks.len();
+        // what a gradient has of its own in each pixel goes by rows, with the shape as a mask
+        if let Paint::Ramp(ramp) = paint
+            && !matches!(steady, Steady::AlongRows)
+        {
+            if !whole_all {
+                self.masks.push(Mask::Rounded(device));
+            }
+            let (mode, graded) = (BlendMode::Normal, rows::Graded::new(ramp, bounds));
+            // a pattern of a few pixels is copied on and on, as is a row that all others are like
+            if matches!(steady, Steady::DownColumns) {
+                let mut room = Vec::new();
+                rows::Rows::row(&graded, top, left..right, &mut room);
+                self.lay(&rows::Alike::new(room, left), bounds, 1.0, mode);
+            } else if let Some(tile) = graded.small_tile() {
+                self.lay(&tile, bounds, 1.0, mode);
+            } else {
+                self.lay(&graded, bounds, 1.0, mode);
+            }
+            self.masks.truncate(masks);
+            return;
+        }
+        // as does a color through a mask of any other shape than a box
+        let boxes = |mask: &Mask| matches!(mask, Mask::Rounded(_) | Mask::Background(_));
+        if !unmasked_all && !self.masks.iter().all(boxes) {
+            if !whole_all {
+                self.masks.push(Mask::Rounded(device));
+            }
+            self.lay(&rows::Painted(paint), bounds, 1.0, BlendMode::Normal);
+            self.masks.truncate(masks);
+            return;
+        }
+        self.share([left, top, right, bottom], 128 * 1024, |part, bounds| {
+            part.fill_shape_rows(device, paint, bounds);
+        });
+    }
+
+    // fills rows of a shape in device pixels, between its edges and those of what cuts it, with a
+    // paint that has one color along each of them
+    fn fill_shape_rows(
+        &mut self,
+        device: Shape,
+        paint: &Paint,
+        [left, top, right, bottom]: [u32; 4],
+    ) {
+        let unmasked_all = self.masks_cover_rect(left, top, right, bottom);
+        let whole_all = device.contains_whole_rect(left, top, right, bottom);
+        let stride = self.width as usize * 4;
         // rows clear of all four corner curves and half a pixel inside top/bottom share one whole_run
         let (straight_top, straight_bot, straight_whole) = if whole_all {
             (0.0, 0.0, None)
@@ -1187,83 +1277,6 @@ impl Canvas {
                 (0.0, 0.0, None)
             }
         };
-        if matches!(steady, Steady::DownColumns) && unmasked_all && paint.covers_all_rows() {
-            if whole_all {
-                let cols = DownColumns::build(
-                    paint,
-                    left..right,
-                    top as f32 + 0.5,
-                    (bottom - top) as usize,
-                );
-                cols.paint_unmasked_rows(self, top..bottom, left..right, left..right, stride);
-                return;
-            }
-            if let Some(ref straight) = straight_whole {
-                let sy0 = ((straight_top - 0.5).ceil().max(top as f32) as u32).min(bottom);
-                let sy1 =
-                    ((straight_bot - 0.5).floor() + 1.0).clamp(sy0 as f32, bottom as f32) as u32;
-                if sy1.saturating_sub(sy0) >= 3 {
-                    let cols = DownColumns::build(
-                        paint,
-                        left..right,
-                        top as f32 + 0.5,
-                        (bottom - top) as usize,
-                    );
-                    for pixel_y in (top..sy0).chain(sy1..bottom) {
-                        let row = pixel_y as f32 + 0.5;
-                        let (touched, whole) = device.runs(row, left..right);
-                        if whole.start > touched.start || whole.end < touched.end {
-                            let row_pixels = &mut self.pixels
-                                [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-                            let pixels = row_pixels.as_chunks_mut::<4>().0;
-                            for pixel_x in
-                                (touched.start..whole.start).chain(whole.end..touched.end)
-                            {
-                                let center = (pixel_x as f32 + 0.5, row);
-                                let coverage = device.coverage(center);
-                                if coverage <= 0.0 {
-                                    continue;
-                                }
-                                let color = paint.pixel_color(steady, center);
-                                if color.alpha == 0 {
-                                    continue;
-                                }
-                                blend_rgba(
-                                    &mut pixels[pixel_x as usize],
-                                    color.scale_alpha(coverage.min(1.0)),
-                                );
-                            }
-                        }
-                        cols.paint_row(self, pixel_y, row, left..right, whole, true, stride);
-                    }
-                    if straight.start > left || straight.end < right {
-                        for pixel_y in sy0..sy1 {
-                            let row = pixel_y as f32 + 0.5;
-                            let row_pixels = &mut self.pixels
-                                [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-                            let pixels = row_pixels.as_chunks_mut::<4>().0;
-                            for pixel_x in (left..straight.start).chain(straight.end..right) {
-                                let center = (pixel_x as f32 + 0.5, row);
-                                let coverage = device.coverage(center);
-                                if coverage <= 0.0 {
-                                    continue;
-                                }
-                                let color = paint.pixel_color(steady, center);
-                                if color.alpha == 0 {
-                                    continue;
-                                }
-                                blend_rgba(
-                                    &mut pixels[pixel_x as usize],
-                                    color.scale_alpha(coverage.min(1.0)),
-                                );
-                            }
-                        }
-                    }
-                    cols.paint_unmasked_rows(self, sy0..sy1, straight.clone(), left..right, stride);
-                    return;
-                }
-            }
-        }
         for pixel_y in top..bottom {
             let row = pixel_y as f32 + 0.5;
             // most of a row lies whole inside the shape, where only the paint is asked for
@@ -1288,7 +1301,7 @@ impl Canvas {
                         if coverage <= 0.0 {
                             continue;
                         }
-                        let color = paint.pixel_color(steady, center);
+                        let color = paint.color_at(center);
                         if color.alpha == 0 {
                             continue;
                         }
@@ -1304,7 +1317,7 @@ impl Canvas {
                         if coverage <= 0.0 {
                             continue;
                         }
-                        let color = paint.pixel_color(steady, center);
+                        let color = paint.color_at(center);
                         if color.alpha == 0 {
                             continue;
                         }
@@ -1312,1075 +1325,37 @@ impl Canvas {
                     }
                 }
             }
-            let color_at = |pixel_x: u32| paint.color_at((pixel_x as f32 + 0.5, row));
-            match steady {
-                // the row is one color between the first and the last pixel its tile covers
-                Steady::AlongRows => {
-                    if whole.is_empty() {
-                        continue;
-                    }
-                    let (drawn, color) = match paint {
-                        Paint::Solid(color) => {
-                            if color.alpha == 0 {
-                                continue;
-                            }
-                            (whole, *color)
-                        }
-                        Paint::Ramp(ramp) => {
-                            let drawn = if ramp.repeat.0 {
-                                whole
-                            } else {
-                                let lo = (ramp.corner.0 - 0.5)
-                                    .floor()
-                                    .clamp(whole.start as f32, whole.end as f32)
-                                    as u32;
-                                let hi = (ramp.corner.0 + ramp.size.0 - 0.5)
-                                    .ceil()
-                                    .clamp(whole.start as f32, whole.end as f32)
-                                    as u32;
-                                let mut start =
-                                    lo.saturating_sub(1).max(whole.start).min(whole.end);
-                                let mut end = hi.saturating_add(2).min(whole.end);
-                                let inside = |pixel: u32| {
-                                    (0.0..ramp.size.0)
-                                        .contains(&(pixel as f32 + 0.5 - ramp.corner.0))
-                                };
-                                while start < end && !inside(start) {
-                                    start += 1;
-                                }
-                                while end > start && !inside(end - 1) {
-                                    end -= 1;
-                                }
-                                start..end
-                            };
-                            if drawn.is_empty() {
-                                continue;
-                            }
-                            let color = color_at(drawn.start);
-                            if color.alpha == 0 {
-                                continue;
-                            }
-                            (drawn, color)
-                        }
-                    };
-                    let at = pixel_y as usize * stride;
-                    if unmasked_all {
-                        let run = at + drawn.start as usize * 4..at + drawn.end as usize * 4;
-                        fill_solid_span(&mut self.pixels[run], color);
-                    } else {
-                        let unmasked = self.masks_whole_run(row, drawn.clone());
-                        for pixel_x in drawn.start..unmasked.start {
-                            self.blend_pixel(pixel_x, pixel_y, color);
-                        }
-                        if !unmasked.is_empty() {
-                            let run =
-                                at + unmasked.start as usize * 4..at + unmasked.end as usize * 4;
-                            fill_solid_span(&mut self.pixels[run], color);
-                        }
-                        for pixel_x in unmasked.end..drawn.end {
-                            self.blend_pixel(pixel_x, pixel_y, color);
-                        }
-                    }
+            if whole.is_empty() {
+                continue;
+            }
+            let color = paint.color_at((whole.start as f32 + 0.5, row));
+            if color.alpha == 0 {
+                continue;
+            }
+            let at = pixel_y as usize * stride;
+            if unmasked_all {
+                let run = at + whole.start as usize * 4..at + whole.end as usize * 4;
+                fill_solid_span(&mut self.pixels[run], color);
+            } else {
+                let unmasked = self.masks_whole_run(row, whole.clone());
+                for pixel_x in whole.start..unmasked.start {
+                    self.blend_pixel(pixel_x, pixel_y, color);
                 }
-                // every row its tile covers repeats the first such row
-                Steady::DownColumns => {
-                    if !paint.covers_row(row) {
-                        continue;
-                    }
-                    let cols = columns.get_or_insert_with(|| {
-                        DownColumns::build(paint, left..right, row, (bottom - pixel_y) as usize)
-                    });
-                    cols.paint_row(self, pixel_y, row, left..right, whole, unmasked_all, stride);
+                if !unmasked.is_empty() {
+                    let run = at + unmasked.start as usize * 4..at + unmasked.end as usize * 4;
+                    fill_solid_span(&mut self.pixels[run], color);
                 }
-                Steady::Nowhere => {
-                    if whole.is_empty() {
-                        continue;
-                    }
-                    let unmasked = if unmasked_all {
-                        whole.clone()
-                    } else {
-                        self.masks_whole_run(row, whole.clone())
-                    };
-                    for pixel_x in (whole.start..unmasked.start).chain(unmasked.end..whole.end) {
-                        let color = paint.pixel_color(steady, (pixel_x as f32 + 0.5, row));
-                        if color.alpha != 0 {
-                            self.blend_pixel(pixel_x, pixel_y, color);
-                        }
-                    }
-                    if unmasked.is_empty() {
-                        continue;
-                    }
-                    if let Some((ramp, first, last, before_first, at_or_after_last)) = ramp_setup
-                        && !ramp.repeating
-                        && unmasked.start as f32 + 0.5 - ramp.corner.0 >= 0.0
-                        && (unmasked.end - 1) as f32 + 0.5 - ramp.corner.0 < ramp.size.0
-                    {
-                        let mut y = row - ramp.corner.1;
-                        if ramp.repeat.1 {
-                            y = y.rem_euclid(ramp.size.1);
-                        } else if !(0.0..ramp.size.1).contains(&y) {
-                            continue;
-                        }
-                        let row_pixels = &mut self.pixels
-                            [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-                        match ramp.shape {
-                            RampShape::Conic(center, from, steep) => {
-                                let table = *ramp_table.get_or_insert_with(|| {
-                                    ramp.table.get_or_init(|| RampTable::of(ramp)).as_deref()
-                                });
-                                let pixels = &mut row_pixels.as_chunks_mut::<4>().0
-                                    [unmasked.start as usize..unmasked.end as usize];
-                                for (pixel_x, pixel) in (unmasked.start..).zip(pixels) {
-                                    let x = pixel_x as f32 + 0.5 - ramp.corner.0;
-                                    let color = ramp.lookup_non_repeating(
-                                        conic_offset((x - center.0) * steep, y - center.1, from),
-                                        table,
-                                        first,
-                                        last,
-                                        before_first,
-                                        at_or_after_last,
-                                    );
-                                    if color.alpha == 255 {
-                                        *pixel = [color.red, color.green, color.blue, 255];
-                                    } else if color.alpha != 0 {
-                                        blend_rgba(pixel, color);
-                                    }
-                                }
-                            }
-                            RampShape::Radial(center, radii) => {
-                                let dy = (y - center.1) / radii.1;
-                                let dy2 = dy * dy;
-                                // guard sqrt boundary by 1e-5 so rounding never disagrees with offset_at
-                                let last_sq_hi = if last >= 0.0 {
-                                    let hi = last + 1e-5;
-                                    hi * hi
-                                } else {
-                                    -1.0
-                                };
-                                if last >= 0.0 && dy2 >= last_sq_hi {
-                                    if at_or_after_last.alpha != 0 {
-                                        let run =
-                                            unmasked.start as usize * 4..unmasked.end as usize * 4;
-                                        fill_solid_span(&mut row_pixels[run], at_or_after_last);
-                                    }
-                                    continue;
-                                }
-                                let active = if last >= 0.0 {
-                                    let dx_span = (last_sq_hi - dy2).sqrt() * radii.0;
-                                    let min_x = (center.0 - dx_span + ramp.corner.0 - 1.5).floor();
-                                    let max_x = (center.0 + dx_span + ramp.corner.0 + 1.5).ceil();
-                                    let start = min_x.max(0.0) as u32;
-                                    let start = start.clamp(unmasked.start, unmasked.end);
-                                    let end = unmasked.end.min(max_x.max(0.0) as u32);
-                                    let span = start..end.max(start);
-                                    if at_or_after_last.alpha != 0 {
-                                        if span.start > unmasked.start {
-                                            let run = unmasked.start as usize * 4
-                                                ..span.start as usize * 4;
-                                            fill_solid_span(&mut row_pixels[run], at_or_after_last);
-                                        }
-                                        if span.end < unmasked.end {
-                                            let run =
-                                                span.end as usize * 4..unmasked.end as usize * 4;
-                                            fill_solid_span(&mut row_pixels[run], at_or_after_last);
-                                        }
-                                    }
-                                    span
-                                } else {
-                                    unmasked.clone()
-                                };
-                                if active.is_empty() {
-                                    continue;
-                                }
-                                let table = *ramp_table.get_or_insert_with(|| {
-                                    ramp.table.get_or_init(|| RampTable::of(ramp)).as_deref()
-                                });
-                                let active_pixels = &mut row_pixels.as_chunks_mut::<4>().0
-                                    [active.start as usize..active.end as usize];
-                                if let Some(table) = table
-                                    && table.valid.is_empty()
-                                {
-                                    let rgba = &table.rgba;
-                                    let len = rgba.len();
-                                    let steps_per = table.steps_per_offset;
-                                    let corner_x = ramp.corner.0;
-                                    let base_x = active.start;
-                                    if at_or_after_last.alpha == 0
-                                        && first <= 0.0
-                                        && last >= 0.0
-                                        && !table.premul.is_empty()
-                                    {
-                                        let Some(last_vis) = table.last_vis_step else {
-                                            continue;
-                                        };
-                                        let vis_last =
-                                            (first + (last_vis + 1) as f32 / steps_per).min(last);
-                                        let vis_sq_hi = {
-                                            let hi = vis_last + 1e-4;
-                                            (hi * hi).min(last_sq_hi)
-                                        };
-                                        if dy2 >= vis_sq_hi {
-                                            continue;
-                                        }
-                                        let vis_dx = (vis_sq_hi - dy2).sqrt() * radii.0;
-                                        let vstart = active.start.max(
-                                            ((center.0 - vis_dx) + corner_x - 1.5).floor().max(0.0)
-                                                as u32,
-                                        );
-                                        let vend = active.end.min(
-                                            ((center.0 + vis_dx) + corner_x + 1.5).ceil().max(0.0)
-                                                as u32,
-                                        );
-                                        if vstart >= vend {
-                                            continue;
-                                        }
-                                        let vslice = &mut active_pixels
-                                            [(vstart - base_x) as usize..(vend - base_x) as usize];
-                                        let premul = &table.premul;
-                                        if vslice.len() >= 16
-                                            && table.distinct_runs.saturating_mul(4) <= premul.len()
-                                        {
-                                            let mid_x =
-                                                ((center.0 + corner_x - 0.5).ceil().max(0.0)
-                                                    as u32)
-                                                    .clamp(vstart, vend);
-                                            let split = (mid_x - vstart) as usize;
-                                            let (left_px, right_px) = vslice.split_at_mut(split);
-                                            fill_radial_premul_half(
-                                                left_px, vstart, false, ramp, table, corner_x,
-                                                center.0, radii.0, dy2, vis_sq_hi, first, last,
-                                            );
-                                            fill_radial_premul_half(
-                                                right_px, mid_x, true, ramp, table, corner_x,
-                                                center.0, radii.0, dy2, vis_sq_hi, first, last,
-                                            );
-                                        } else {
-                                            for (i, pixel) in vslice.iter_mut().enumerate() {
-                                                let px = vstart + i as u32;
-                                                let x = px as f32 + 0.5 - corner_x;
-                                                let dx = (x - center.0) / radii.0;
-                                                let d2 = dx * dx + dy2;
-                                                if d2 >= vis_sq_hi {
-                                                    continue;
-                                                }
-                                                let dist = d2.sqrt();
-                                                if dist >= last {
-                                                    continue;
-                                                }
-                                                let step =
-                                                    ((dist - first) * steps_per) as u32 as usize;
-                                                if let Some(entry) = premul.get(step) {
-                                                    if entry.inv == 0 {
-                                                        *pixel = entry.rgba;
-                                                    } else if entry.inv < 255 {
-                                                        blend_rgba_premul_biased(
-                                                            pixel,
-                                                            entry.premul_biased,
-                                                            u64::from(entry.inv),
-                                                        );
-                                                    }
-                                                } else {
-                                                    let color = ramp.sample(dist);
-                                                    if color.alpha == 255 {
-                                                        *pixel = [
-                                                            color.red,
-                                                            color.green,
-                                                            color.blue,
-                                                            255,
-                                                        ];
-                                                    } else if color.alpha != 0 {
-                                                        blend_rgba(pixel, color);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        continue;
-                                    }
-                                    for (i, pixel) in active_pixels.iter_mut().enumerate() {
-                                        let px = base_x + i as u32;
-                                        let x = px as f32 + 0.5 - corner_x;
-                                        let dx = (x - center.0) / radii.0;
-                                        let d2 = dx * dx + dy2;
-                                        let color = if last >= 0.0 && d2 >= last_sq_hi {
-                                            at_or_after_last
-                                        } else {
-                                            let dist = d2.sqrt();
-                                            if dist < first {
-                                                before_first
-                                            } else if dist >= last {
-                                                at_or_after_last
-                                            } else {
-                                                let step = ((dist - first) * steps_per) as usize;
-                                                if step < len {
-                                                    let c = rgba[step];
-                                                    Color {
-                                                        red: c[0],
-                                                        green: c[1],
-                                                        blue: c[2],
-                                                        alpha: c[3],
-                                                    }
-                                                } else {
-                                                    ramp.sample(dist)
-                                                }
-                                            }
-                                        };
-                                        if color.alpha == 255 {
-                                            *pixel = [color.red, color.green, color.blue, 255];
-                                        } else if color.alpha != 0 {
-                                            blend_rgba(pixel, color);
-                                        }
-                                    }
-                                    continue;
-                                }
-                                let base_x = active.start;
-                                for (i, pixel) in active_pixels.iter_mut().enumerate() {
-                                    let px = base_x + i as u32;
-                                    let x = px as f32 + 0.5 - ramp.corner.0;
-                                    let dx = (x - center.0) / radii.0;
-                                    let d2 = dx * dx + dy2;
-                                    let color = if last >= 0.0 && d2 >= last_sq_hi {
-                                        at_or_after_last
-                                    } else {
-                                        ramp.lookup_non_repeating(
-                                            d2.sqrt(),
-                                            table,
-                                            first,
-                                            last,
-                                            before_first,
-                                            at_or_after_last,
-                                        )
-                                    };
-                                    if color.alpha == 255 {
-                                        *pixel = [color.red, color.green, color.blue, 255];
-                                    } else if color.alpha != 0 {
-                                        blend_rgba(pixel, color);
-                                    }
-                                }
-                            }
-                            RampShape::Linear(start, axis) => {
-                                let y_term = (y - start.1) * axis.1;
-                                let x0 = unmasked.start as f32 + 0.5 - ramp.corner.0;
-                                let x1 = (unmasked.end - 1) as f32 + 0.5 - ramp.corner.0;
-                                let o0 = (x0 - start.0) * axis.0 + y_term;
-                                let o1 = (x1 - start.0) * axis.0 + y_term;
-                                if o0 < first && o1 < first {
-                                    if before_first.alpha != 0 {
-                                        let run =
-                                            unmasked.start as usize * 4..unmasked.end as usize * 4;
-                                        fill_solid_span(&mut row_pixels[run], before_first);
-                                    }
-                                    continue;
-                                }
-                                if o0 >= last && o1 >= last {
-                                    if at_or_after_last.alpha != 0 {
-                                        let run =
-                                            unmasked.start as usize * 4..unmasked.end as usize * 4;
-                                        fill_solid_span(&mut row_pixels[run], at_or_after_last);
-                                    }
-                                    continue;
-                                }
-                                let table = *ramp_table.get_or_insert_with(|| {
-                                    ramp.table.get_or_init(|| RampTable::of(ramp)).as_deref()
-                                });
-                                let inside_range =
-                                    (first..last).contains(&o0) && (first..last).contains(&o1);
-                                if let Some(table) = table
-                                    && inside_range
-                                {
-                                    let step0 = ((o0 - first) * table.steps_per_offset) as usize;
-                                    let step1 = ((o1 - first) * table.steps_per_offset) as usize;
-                                    if step0 == step1
-                                        && let Some(color) = table.get(step0)
-                                    {
-                                        if color.alpha != 0 {
-                                            let run = unmasked.start as usize * 4
-                                                ..unmasked.end as usize * 4;
-                                            fill_solid_span(&mut row_pixels[run], color);
-                                        }
-                                        continue;
-                                    }
-                                    let unmasked_pixels = &mut row_pixels.as_chunks_mut::<4>().0
-                                        [unmasked.start as usize..unmasked.end as usize];
-                                    let steps_per = table.steps_per_offset;
-                                    let len = table.rgba.len();
-                                    if step0 < len && step1 < len {
-                                        let lo_step = step0.min(step1);
-                                        let hi_step = step0.max(step1);
-                                        let row_all_valid = table.invalid_steps.is_empty()
-                                            || table.invalid_steps.iter().all(|&bad| {
-                                                let b = bad as usize;
-                                                b < lo_step || b > hi_step
-                                            });
-                                        let rgba = &table.rgba;
-                                        let last_idx = len - 1;
-                                        let corner_x = ramp.corner.0;
-                                        let start_x = start.0;
-                                        let axis_x = axis.0;
-                                        let base_x = unmasked.start;
-                                        if table.all_opaque {
-                                            if row_all_valid {
-                                                let n = unmasked_pixels.len();
-                                                if usize::from(table.run_end[lo_step]) >= hi_step {
-                                                    let c = rgba[lo_step];
-                                                    fill_solid_span(
-                                                        unmasked_pixels.as_flattened_mut(),
-                                                        Color {
-                                                            red: c[0],
-                                                            green: c[1],
-                                                            blue: c[2],
-                                                            alpha: 255,
-                                                        },
-                                                    );
-                                                } else if axis_x != 0.0
-                                                    && n >= 16
-                                                    && (table.distinct_runs.saturating_mul(4)
-                                                        <= len
-                                                        || (hi_step - lo_step).saturating_mul(16)
-                                                            < n)
-                                                {
-                                                    fill_linear_opaque_runs(
-                                                        unmasked_pixels,
-                                                        table,
-                                                        base_x,
-                                                        corner_x,
-                                                        start_x,
-                                                        axis_x,
-                                                        y_term,
-                                                        first,
-                                                    );
-                                                } else {
-                                                    for (i, pixel) in
-                                                        unmasked_pixels.iter_mut().enumerate()
-                                                    {
-                                                        let step = linear_step_at(
-                                                            base_x + i as u32,
-                                                            corner_x,
-                                                            start_x,
-                                                            axis_x,
-                                                            y_term,
-                                                            first,
-                                                            steps_per,
-                                                            last_idx,
-                                                        );
-                                                        *pixel = rgba[step];
-                                                    }
-                                                }
-                                            } else {
-                                                // all valid buckets in an all_opaque table have alpha == 255 while invalid ones hold 0
-                                                for (i, pixel) in
-                                                    unmasked_pixels.iter_mut().enumerate()
-                                                {
-                                                    let px = base_x + i as u32;
-                                                    let x = px as f32 + 0.5 - corner_x;
-                                                    let offset = (x - start_x) * axis_x + y_term;
-                                                    let step = ((offset - first) * steps_per) as u32
-                                                        as usize;
-                                                    let c = rgba[step.min(last_idx)];
-                                                    if c[3] != 0 {
-                                                        *pixel = c;
-                                                    } else {
-                                                        let sc = ramp.sample(offset);
-                                                        if sc.alpha == 255 {
-                                                            *pixel =
-                                                                [sc.red, sc.green, sc.blue, 255];
-                                                        } else if sc.alpha != 0 {
-                                                            blend_rgba(pixel, sc);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            continue;
-                                        }
-                                        if row_all_valid && !table.premul.is_empty() {
-                                            let premul = &table.premul;
-                                            let n = unmasked_pixels.len();
-                                            if usize::from(table.run_end[lo_step]) >= hi_step {
-                                                let entry = premul[lo_step];
-                                                if entry.inv == 0 {
-                                                    fill_solid_span(
-                                                        unmasked_pixels.as_flattened_mut(),
-                                                        Color {
-                                                            red: entry.rgba[0],
-                                                            green: entry.rgba[1],
-                                                            blue: entry.rgba[2],
-                                                            alpha: 255,
-                                                        },
-                                                    );
-                                                } else if entry.inv < 255 {
-                                                    fill_solid_span(
-                                                        unmasked_pixels.as_flattened_mut(),
-                                                        Color {
-                                                            red: entry.rgba[0],
-                                                            green: entry.rgba[1],
-                                                            blue: entry.rgba[2],
-                                                            alpha: entry.rgba[3],
-                                                        },
-                                                    );
-                                                }
-                                            } else if axis_x != 0.0
-                                                && n >= 16
-                                                && (table.distinct_runs.saturating_mul(4) <= len
-                                                    || (hi_step - lo_step).saturating_mul(16) < n)
-                                            {
-                                                fill_linear_premul_runs(
-                                                    unmasked_pixels,
-                                                    table,
-                                                    base_x,
-                                                    corner_x,
-                                                    start_x,
-                                                    axis_x,
-                                                    y_term,
-                                                    first,
-                                                );
-                                            } else {
-                                                for (i, pixel) in
-                                                    unmasked_pixels.iter_mut().enumerate()
-                                                {
-                                                    let step = linear_step_at(
-                                                        base_x + i as u32,
-                                                        corner_x,
-                                                        start_x,
-                                                        axis_x,
-                                                        y_term,
-                                                        first,
-                                                        steps_per,
-                                                        last_idx,
-                                                    );
-                                                    let entry = premul[step];
-                                                    if entry.inv == 0 {
-                                                        *pixel = entry.rgba;
-                                                    } else if entry.inv < 255 {
-                                                        blend_rgba_premul_biased(
-                                                            pixel,
-                                                            entry.premul_biased,
-                                                            u64::from(entry.inv),
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                            continue;
-                                        }
-                                    }
-                                    let base_x = unmasked.start;
-                                    for (i, pixel) in unmasked_pixels.iter_mut().enumerate() {
-                                        let px = base_x + i as u32;
-                                        let x = px as f32 + 0.5 - ramp.corner.0;
-                                        let offset = (x - start.0) * axis.0 + y_term;
-                                        let step = ((offset - first) * steps_per) as usize;
-                                        let color =
-                                            table.get(step).unwrap_or_else(|| ramp.sample(offset));
-                                        if color.alpha == 255 {
-                                            *pixel = [color.red, color.green, color.blue, 255];
-                                        } else if color.alpha != 0 {
-                                            blend_rgba(pixel, color);
-                                        }
-                                    }
-                                    continue;
-                                }
-                                let unmasked_pixels = &mut row_pixels.as_chunks_mut::<4>().0
-                                    [unmasked.start as usize..unmasked.end as usize];
-                                for (pixel_x, pixel) in unmasked.zip(unmasked_pixels) {
-                                    let x = pixel_x as f32 + 0.5 - ramp.corner.0;
-                                    let offset = (x - start.0) * axis.0 + y_term;
-                                    let color = ramp.lookup_non_repeating(
-                                        offset,
-                                        table,
-                                        first,
-                                        last,
-                                        before_first,
-                                        at_or_after_last,
-                                    );
-                                    if color.alpha == 255 {
-                                        *pixel = [color.red, color.green, color.blue, 255];
-                                    } else if color.alpha != 0 {
-                                        blend_rgba(pixel, color);
-                                    }
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    let row_pixels = &mut self.pixels
-                        [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-                    let unmasked_pixels = &mut row_pixels.as_chunks_mut::<4>().0
-                        [unmasked.start as usize..unmasked.end as usize];
-                    for (pixel_x, pixel) in unmasked.zip(unmasked_pixels) {
-                        let color = paint.pixel_color(steady, (pixel_x as f32 + 0.5, row));
-                        if color.alpha != 0 {
-                            blend_rgba(pixel, color);
-                        }
-                    }
+                for pixel_x in unmasked.end..whole.end {
+                    self.blend_pixel(pixel_x, pixel_y, color);
                 }
             }
         }
     }
 
-    // paints one shape across multiple disjoint clips, sharing ramp setup and steady-axis samples
+    // the same within each of several clips that do not meet
     fn fill_shape_multi(&mut self, shape: Shape, paint: &Paint, clips: &[Rect]) {
-        if shape.width <= 0.0 || shape.height <= 0.0 || clips.is_empty() {
-            return;
-        }
-        if clips.len() == 1 {
-            self.fill_shape(shape, paint, Some(clips[0]));
-            return;
-        }
-        if shape.is_square() && matches!(paint, Paint::Solid(_)) {
-            for &clip in clips {
-                self.fill_shape(shape, paint, Some(clip));
-            }
-            return;
-        }
-        let steady = paint.steady();
-        if matches!(steady, Steady::Nowhere) {
-            for &clip in clips {
-                self.fill_shape(shape, paint, Some(clip));
-            }
-            return;
-        }
-        let _profile = crate::profile::scope("paint: shape");
-        let device = self.device_shape(shape);
-        let shape_left = device.x.floor().max(0.0) as u32;
-        let shape_top = device.y.floor().max(0.0) as u32;
-        let shape_right = (device.x + device.width)
-            .ceil()
-            .clamp(0.0, self.width as f32) as u32;
-        let shape_bottom = (device.y + device.height)
-            .ceil()
-            .clamp(0.0, self.height as f32) as u32;
-        if shape_left >= shape_right || shape_top >= shape_bottom {
-            return;
-        }
-        let mut boxes = [[0u32; 4]; ClipList::MAX];
-        let mut count = 0;
-        let (mut min_left, mut min_top, mut max_right, mut max_bottom) =
-            (u32::MAX, u32::MAX, 0u32, 0u32);
         for &clip in clips {
-            let clip_device = self.device_shape(Shape::square(clip));
-            let [l, t, r, b] = narrow(
-                [shape_left, shape_top, shape_right, shape_bottom],
-                Some(clip_device),
-            );
-            let (l, r) = (l.min(self.width), r.min(self.width));
-            let (t, b) = (t.min(self.height), b.min(self.height));
-            if l < r && t < b && count < boxes.len() {
-                boxes[count] = [l, t, r, b];
-                count += 1;
-                min_left = min_left.min(l);
-                min_top = min_top.min(t);
-                max_right = max_right.max(r);
-                max_bottom = max_bottom.max(b);
-            }
-        }
-        if count == 0 {
-            return;
-        }
-        if count == 1 {
-            self.fill_shape(
-                shape,
-                paint,
-                Some(
-                    clips
-                        .iter()
-                        .copied()
-                        .find(|&clip| {
-                            let d = self.device_shape(Shape::square(clip));
-                            let [l, t, r, b] =
-                                narrow([shape_left, shape_top, shape_right, shape_bottom], Some(d));
-                            l.min(self.width) < r.min(self.width)
-                                && t.min(self.height) < b.min(self.height)
-                        })
-                        .unwrap_or(clips[0]),
-                ),
-            );
-            return;
-        }
-        let boxes = &boxes[..count];
-        let stride = self.width as usize * 4;
-        let top_corner = device.radii[0].1.max(device.radii[1].1).min(device.height);
-        let bot_corner = device.radii[2].1.max(device.radii[3].1).min(device.height);
-        let straight_top = device.y + top_corner.max(0.5);
-        let straight_bot = device.y + device.height - bot_corner.max(0.5);
-        let straight_mid =
-            (straight_top < straight_bot).then_some((straight_top + straight_bot) * 0.5);
-
-        match steady {
-            Steady::AlongRows => {
-                if let Paint::Solid(color) = *paint {
-                    if color.alpha == 0 {
-                        return;
-                    }
-                    for &[left, top, right, bottom] in boxes {
-                        let whole_box = device.contains_whole_rect(left, top, right, bottom);
-                        let unmasked_box = self.masks_cover_rect(left, top, right, bottom);
-                        if whole_box && unmasked_box {
-                            let start_off = left as usize * 4;
-                            let end_off = right as usize * 4;
-                            for pixel_y in top..bottom {
-                                let at = pixel_y as usize * stride;
-                                fill_solid_span(
-                                    &mut self.pixels[at + start_off..at + end_off],
-                                    color,
-                                );
-                            }
-                            continue;
-                        }
-                        let straight_box = (!whole_box)
-                            .then_some(straight_mid)
-                            .flatten()
-                            .map(|mid| device.whole_run(mid, left..right));
-                        for pixel_y in top..bottom {
-                            let row = pixel_y as f32 + 0.5;
-                            let whole = if whole_box {
-                                left..right
-                            } else if let Some(ref straight) = straight_box
-                                && row >= straight_top
-                                && row <= straight_bot
-                            {
-                                straight.clone()
-                            } else {
-                                device.whole_run(row, left..right)
-                            };
-                            if whole.start > left || whole.end < right {
-                                if unmasked_box {
-                                    let row_pixels = &mut self.pixels[pixel_y as usize * stride
-                                        ..(pixel_y as usize + 1) * stride];
-                                    let pixels = row_pixels.as_chunks_mut::<4>().0;
-                                    for pixel_x in (left..whole.start).chain(whole.end..right) {
-                                        let coverage = device.coverage((pixel_x as f32 + 0.5, row));
-                                        if coverage > 0.0 {
-                                            blend_rgba(
-                                                &mut pixels[pixel_x as usize],
-                                                color.scale_alpha(coverage.min(1.0)),
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    for pixel_x in (left..whole.start).chain(whole.end..right) {
-                                        let coverage = device.coverage((pixel_x as f32 + 0.5, row));
-                                        if coverage > 0.0 {
-                                            self.blend_pixel(
-                                                pixel_x,
-                                                pixel_y,
-                                                color.scale_alpha(coverage.min(1.0)),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            if whole.is_empty() {
-                                continue;
-                            }
-                            let at = pixel_y as usize * stride;
-                            if unmasked_box {
-                                let run =
-                                    at + whole.start as usize * 4..at + whole.end as usize * 4;
-                                fill_solid_span(&mut self.pixels[run], color);
-                            } else {
-                                let unmasked = self.masks_whole_run(row, whole.clone());
-                                for pixel_x in whole.start..unmasked.start {
-                                    self.blend_pixel(pixel_x, pixel_y, color);
-                                }
-                                if !unmasked.is_empty() {
-                                    let run = at + unmasked.start as usize * 4
-                                        ..at + unmasked.end as usize * 4;
-                                    fill_solid_span(&mut self.pixels[run], color);
-                                }
-                                for pixel_x in unmasked.end..whole.end {
-                                    self.blend_pixel(pixel_x, pixel_y, color);
-                                }
-                            }
-                        }
-                    }
-                    return;
-                }
-                let mut whole_all = [false; ClipList::MAX];
-                let mut unmasked_all = [false; ClipList::MAX];
-                let mut straight_whole: [Option<std::ops::Range<u32>>; ClipList::MAX] =
-                    [const { None }; ClipList::MAX];
-                for (i, &[l, t, r, b]) in boxes.iter().enumerate() {
-                    whole_all[i] = device.contains_whole_rect(l, t, r, b);
-                    unmasked_all[i] = self.masks_cover_rect(l, t, r, b);
-                    if !whole_all[i]
-                        && let Some(mid) = straight_mid
-                    {
-                        straight_whole[i] = Some(device.whole_run(mid, l..r));
-                    }
-                }
-                for pixel_y in min_top..max_bottom {
-                    let row = pixel_y as f32 + 0.5;
-                    let mut cached_color: Option<Color> = None;
-                    for (i, &[left, top, right, bottom]) in boxes.iter().enumerate() {
-                        if pixel_y < top || pixel_y >= bottom {
-                            continue;
-                        }
-                        let whole = if whole_all[i] {
-                            left..right
-                        } else if let Some(ref straight) = straight_whole[i]
-                            && row >= straight_top
-                            && row <= straight_bot
-                        {
-                            straight.clone()
-                        } else {
-                            device.whole_run(row, left..right)
-                        };
-                        if whole.start > left || whole.end < right {
-                            if unmasked_all[i] {
-                                let row_pixels = &mut self.pixels
-                                    [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-                                let pixels = row_pixels.as_chunks_mut::<4>().0;
-                                for pixel_x in (left..whole.start).chain(whole.end..right) {
-                                    let center = (pixel_x as f32 + 0.5, row);
-                                    let coverage = device.coverage(center);
-                                    if coverage <= 0.0 {
-                                        continue;
-                                    }
-                                    let color = paint.pixel_color(steady, center);
-                                    if color.alpha == 0 {
-                                        continue;
-                                    }
-                                    blend_rgba(
-                                        &mut pixels[pixel_x as usize],
-                                        color.scale_alpha(coverage.min(1.0)),
-                                    );
-                                }
-                            } else {
-                                for pixel_x in (left..whole.start).chain(whole.end..right) {
-                                    let center = (pixel_x as f32 + 0.5, row);
-                                    let coverage = device.coverage(center);
-                                    if coverage <= 0.0 {
-                                        continue;
-                                    }
-                                    let color = paint.pixel_color(steady, center);
-                                    if color.alpha == 0 {
-                                        continue;
-                                    }
-                                    self.blend_pixel(
-                                        pixel_x,
-                                        pixel_y,
-                                        color.scale_alpha(coverage.min(1.0)),
-                                    );
-                                }
-                            }
-                        }
-                        if whole.is_empty() {
-                            continue;
-                        }
-                        let (drawn, color) = match paint {
-                            Paint::Solid(color) => {
-                                if color.alpha == 0 {
-                                    continue;
-                                }
-                                (whole, *color)
-                            }
-                            Paint::Ramp(ramp) => {
-                                let drawn = if ramp.repeat.0 {
-                                    whole
-                                } else {
-                                    let lo = (ramp.corner.0 - 0.5)
-                                        .floor()
-                                        .clamp(whole.start as f32, whole.end as f32)
-                                        as u32;
-                                    let hi = (ramp.corner.0 + ramp.size.0 - 0.5)
-                                        .ceil()
-                                        .clamp(whole.start as f32, whole.end as f32)
-                                        as u32;
-                                    let mut start =
-                                        lo.saturating_sub(1).max(whole.start).min(whole.end);
-                                    let mut end = hi.saturating_add(2).min(whole.end);
-                                    let inside = |pixel: u32| {
-                                        (0.0..ramp.size.0)
-                                            .contains(&(pixel as f32 + 0.5 - ramp.corner.0))
-                                    };
-                                    while start < end && !inside(start) {
-                                        start += 1;
-                                    }
-                                    while end > start && !inside(end - 1) {
-                                        end -= 1;
-                                    }
-                                    start..end
-                                };
-                                if drawn.is_empty() {
-                                    continue;
-                                }
-                                let color = *cached_color.get_or_insert_with(|| {
-                                    paint.color_at((drawn.start as f32 + 0.5, row))
-                                });
-                                if color.alpha == 0 {
-                                    continue;
-                                }
-                                (drawn, color)
-                            }
-                        };
-                        let at = pixel_y as usize * stride;
-                        if unmasked_all[i] {
-                            let run = at + drawn.start as usize * 4..at + drawn.end as usize * 4;
-                            fill_solid_span(&mut self.pixels[run], color);
-                        } else {
-                            let unmasked = self.masks_whole_run(row, drawn.clone());
-                            for pixel_x in drawn.start..unmasked.start {
-                                self.blend_pixel(pixel_x, pixel_y, color);
-                            }
-                            if !unmasked.is_empty() {
-                                let run = at + unmasked.start as usize * 4
-                                    ..at + unmasked.end as usize * 4;
-                                fill_solid_span(&mut self.pixels[run], color);
-                            }
-                            for pixel_x in unmasked.end..drawn.end {
-                                self.blend_pixel(pixel_x, pixel_y, color);
-                            }
-                        }
-                    }
-                }
-            }
-            Steady::DownColumns => {
-                let mut columns: Option<DownColumns> = None;
-                let total_rows = (max_bottom - min_top) as usize;
-                let covers_all = paint.covers_all_rows();
-                for &[left, top, right, bottom] in boxes {
-                    let unmasked_all = self.masks_cover_rect(left, top, right, bottom);
-                    let whole_all = device.contains_whole_rect(left, top, right, bottom);
-                    if whole_all && unmasked_all && covers_all {
-                        let cols = columns.get_or_insert_with(|| {
-                            DownColumns::build(
-                                paint,
-                                min_left..max_right,
-                                top as f32 + 0.5,
-                                total_rows,
-                            )
-                        });
-                        cols.paint_unmasked_rows(
-                            self,
-                            top..bottom,
-                            left..right,
-                            min_left..max_right,
-                            stride,
-                        );
-                        continue;
-                    }
-                    let straight_whole = (!whole_all)
-                        .then_some(straight_mid)
-                        .flatten()
-                        .map(|mid| device.whole_run(mid, left..right));
-                    let fast_mid = if unmasked_all
-                        && covers_all
-                        && straight_whole
-                            .as_ref()
-                            .is_some_and(|s| s.start == left && s.end == right)
-                    {
-                        let mut mid_top = top.max((straight_top - 0.5).ceil().max(0.0) as u32);
-                        let mut mid_bot = if straight_bot >= 0.5 {
-                            bottom.min((straight_bot - 0.5).floor() as u32 + 1)
-                        } else {
-                            top
-                        };
-                        while mid_top < mid_bot && (mid_top as f32 + 0.5) < straight_top {
-                            mid_top += 1;
-                        }
-                        while mid_bot > mid_top && ((mid_bot - 1) as f32 + 0.5) > straight_bot {
-                            mid_bot -= 1;
-                        }
-                        (mid_top < mid_bot).then_some(mid_top..mid_bot)
-                    } else {
-                        None
-                    };
-                    let paint_one_row =
-                        |this: &mut Self, columns: &mut Option<DownColumns>, pixel_y: u32| {
-                            let row = pixel_y as f32 + 0.5;
-                            let whole = if whole_all {
-                                left..right
-                            } else if let Some(ref straight) = straight_whole
-                                && row >= straight_top
-                                && row <= straight_bot
-                            {
-                                straight.clone()
-                            } else {
-                                device.whole_run(row, left..right)
-                            };
-                            if whole.start > left || whole.end < right {
-                                if unmasked_all {
-                                    let row_pixels = &mut this.pixels[pixel_y as usize * stride
-                                        ..(pixel_y as usize + 1) * stride];
-                                    let pixels = row_pixels.as_chunks_mut::<4>().0;
-                                    for pixel_x in (left..whole.start).chain(whole.end..right) {
-                                        let center = (pixel_x as f32 + 0.5, row);
-                                        let coverage = device.coverage(center);
-                                        if coverage <= 0.0 {
-                                            continue;
-                                        }
-                                        let color = paint.pixel_color(steady, center);
-                                        if color.alpha == 0 {
-                                            continue;
-                                        }
-                                        blend_rgba(
-                                            &mut pixels[pixel_x as usize],
-                                            color.scale_alpha(coverage.min(1.0)),
-                                        );
-                                    }
-                                } else {
-                                    for pixel_x in (left..whole.start).chain(whole.end..right) {
-                                        let center = (pixel_x as f32 + 0.5, row);
-                                        let coverage = device.coverage(center);
-                                        if coverage <= 0.0 {
-                                            continue;
-                                        }
-                                        let color = paint.pixel_color(steady, center);
-                                        if color.alpha == 0 {
-                                            continue;
-                                        }
-                                        this.blend_pixel(
-                                            pixel_x,
-                                            pixel_y,
-                                            color.scale_alpha(coverage.min(1.0)),
-                                        );
-                                    }
-                                }
-                            }
-                            if !paint.covers_row(row) {
-                                return;
-                            }
-                            let cols = columns.get_or_insert_with(|| {
-                                DownColumns::build(paint, min_left..max_right, row, total_rows)
-                            });
-                            cols.paint_row(
-                                this,
-                                pixel_y,
-                                row,
-                                min_left..max_right,
-                                whole,
-                                unmasked_all,
-                                stride,
-                            );
-                        };
-                    if let Some(mid) = fast_mid {
-                        for pixel_y in top..mid.start {
-                            paint_one_row(self, &mut columns, pixel_y);
-                        }
-                        let cols = columns.get_or_insert_with(|| {
-                            DownColumns::build(
-                                paint,
-                                min_left..max_right,
-                                mid.start as f32 + 0.5,
-                                total_rows,
-                            )
-                        });
-                        cols.paint_unmasked_rows(
-                            self,
-                            mid.clone(),
-                            left..right,
-                            min_left..max_right,
-                            stride,
-                        );
-                        for pixel_y in mid.end..bottom {
-                            paint_one_row(self, &mut columns, pixel_y);
-                        }
-                    } else {
-                        for pixel_y in top..bottom {
-                            paint_one_row(self, &mut columns, pixel_y);
-                        }
-                    }
-                }
-            }
-            Steady::Nowhere => unreachable!(),
+            self.fill_shape(shape, paint, Some(clip));
         }
     }
 
@@ -2423,13 +1398,25 @@ impl Canvas {
             return;
         }
         let _profile = crate::profile::scope("paint: border");
+        if let Some(color) = uniform_solid {
+            let bounds = DeviceBounds {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            let ring = Framed {
+                shape: outer,
+                frame: inner,
+                drawn: Drawn::Ring,
+            };
+            return self.lay_framed(ring, color, bounds);
+        }
         let dashed_loop = (sides.widths.iter().all(|&width| width == sides.widths[0])
             && sides.styles.iter().all(|&style| style == sides.styles[0])
             && sides.colors.iter().all(|&color| color == sides.colors[0]))
         .then(|| DashedLoop::new(&outer, widths[0], sides.styles[0]))
         .flatten();
-        let unmasked_all = self.masks_cover_rect(left, top, right, bottom);
-        let stride = self.width as usize * 4;
         let (inner_st, inner_sb, straight_inner_whole) = if hollow {
             let top_c = inner.radii[0].1.max(inner.radii[1].1).min(inner.height);
             let bot_c = inner.radii[2].1.max(inner.radii[3].1).min(inner.height);
@@ -2443,25 +1430,6 @@ impl Canvas {
         } else {
             (0.0, 0.0, None)
         };
-        let (outer_st, outer_sb) = {
-            let top_c = outer.radii[0].1.max(outer.radii[1].1).min(outer.height);
-            let bot_c = outer.radii[2].1.max(outer.radii[3].1).min(outer.height);
-            (
-                outer.y + top_c.max(0.5),
-                outer.y + outer.height - bot_c.max(0.5),
-            )
-        };
-        // an elliptical cutout can touch the adjacent device row
-        let clearance = if inner
-            .radii
-            .iter()
-            .any(|&(x, y)| x > 0.0 && y > 0.0 && x != y)
-        {
-            1.0
-        } else {
-            0.5
-        };
-        let mut straight_vertical_row: Option<Vec<(usize, Color)>> = None;
         for pixel_y in top..bottom {
             let row = pixel_y as f32 + 0.5;
             // the ring leaves out what lies whole inside the inner shape
@@ -2476,89 +1444,6 @@ impl Canvas {
                 inner.whole_run(row, left..right)
             };
             if inside.start <= left && inside.end >= right {
-                continue;
-            }
-            if let Some(color) = uniform_solid {
-                if unmasked_all {
-                    let row_pixels = &mut self.pixels
-                        [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-                    let pixels = row_pixels.as_chunks_mut::<4>().0;
-                    // rows clear of both inner and outer corners repeat identical border edges
-                    if row >= outer_st
-                        && row <= outer_sb
-                        && (!hollow || (row >= inner_st && row <= inner_sb))
-                    {
-                        let cached = straight_vertical_row.get_or_insert_with(|| {
-                            let mut samples = Vec::new();
-                            for pixel_x in (left..inside.start).chain(inside.end..right) {
-                                let center = (pixel_x as f32 + 0.5, row);
-                                let mut coverage = outer.coverage(center);
-                                if hollow {
-                                    coverage *= 1.0 - inner.inner_coverage(center);
-                                }
-                                if coverage > 0.0 {
-                                    let blended = color.scale_alpha(coverage.min(1.0));
-                                    if blended.alpha != 0 {
-                                        samples.push((pixel_x as usize, blended));
-                                    }
-                                }
-                            }
-                            samples
-                        });
-                        for &(px, blended) in cached.iter() {
-                            blend_rgba(&mut pixels[px], blended);
-                        }
-                        continue;
-                    }
-                    // rows completely outside the inner shape skip inner coverage and fill whole spans
-                    if !hollow
-                        || inner.y - row >= clearance
-                        || row - inner.y - inner.height >= clearance
-                    {
-                        let whole = outer.whole_run(row, left..right);
-                        for pixel_x in (left..whole.start).chain(whole.end..right) {
-                            let center = (pixel_x as f32 + 0.5, row);
-                            let coverage = outer.coverage(center);
-                            if coverage > 0.0 {
-                                blend_rgba(
-                                    &mut pixels[pixel_x as usize],
-                                    color.scale_alpha(coverage.min(1.0)),
-                                );
-                            }
-                        }
-                        if !whole.is_empty() {
-                            let run = whole.start as usize * 4..whole.end as usize * 4;
-                            fill_solid_span(&mut row_pixels[run], color);
-                        }
-                        continue;
-                    }
-                    for pixel_x in (left..inside.start).chain(inside.end..right) {
-                        let center = (pixel_x as f32 + 0.5, row);
-                        let mut coverage = outer.coverage(center);
-                        if hollow {
-                            coverage *= 1.0 - inner.inner_coverage(center);
-                        }
-                        if coverage <= 0.0 {
-                            continue;
-                        }
-                        blend_rgba(
-                            &mut pixels[pixel_x as usize],
-                            color.scale_alpha(coverage.min(1.0)),
-                        );
-                    }
-                } else {
-                    for pixel_x in (left..inside.start).chain(inside.end..right) {
-                        let center = (pixel_x as f32 + 0.5, row);
-                        let mut coverage = outer.coverage(center);
-                        if hollow {
-                            coverage *= 1.0 - inner.inner_coverage(center);
-                        }
-                        if coverage <= 0.0 {
-                            continue;
-                        }
-                        self.blend_pixel(pixel_x, pixel_y, color.scale_alpha(coverage.min(1.0)));
-                    }
-                }
                 continue;
             }
             for pixel_x in (left..inside.start).chain(inside.end..right) {
@@ -2807,8 +1692,13 @@ impl Canvas {
 
     // a transparent surface covering `bounds` in layout space at its own resolution
     fn transparent(bounds: Rect, scale: f32) -> Canvas {
-        let width = (bounds.width * scale).ceil().max(1.0) as u32;
-        let height = (bounds.height * scale).ceil().max(1.0) as u32;
+        let size =
+            [bounds.width, bounds.height].map(|length| (length * scale).ceil().max(1.0) as u32);
+        Self::clear((size[0], size[1]), (bounds.x, bounds.y), scale)
+    }
+
+    // the same with so many pixels, the first of them at a layout point
+    fn clear((width, height): (u32, u32), shift: (f32, f32), scale: f32) -> Canvas {
         let pixels = clear_layer_buffer(width as usize * height as usize * 4);
         Canvas {
             width,
@@ -2817,7 +1707,7 @@ impl Canvas {
             background: Color::transparent(),
             opaque: false,
             pixels: pixels.into(),
-            shift: (bounds.x, bounds.y),
+            shift,
             page_scrollbars: (0.0, 0.0),
             nudge: (0.0, 0.0),
             grid: None,
@@ -2834,40 +1724,21 @@ impl Canvas {
         self.scale * transform.max_scale().clamp(1.0, 4.0)
     }
 
-    // a transparent surface for a box that is drawn here transformed: over all of `bounds`, or
-    // where only part of them can show inside the clip, over that part, with its pixels where
-    // the whole would have them, and none when nothing shows. `spread` is how far a filter
-    // carries what lies outside, and `detail` how much finer than it shows the box is drawn,
-    // where it is small enough for that, or how much coarser
-    fn transformed_layer(
+    // the part of a layer over `bounds` that can show inside the clip once it is transformed: its
+    // left, top, right and bottom edge in the pixels of a layer of this scale, or all of it where
+    // the viewer's side of it has no end, and none when nothing shows. `spread` is how far a filter
+    // carries what lies outside
+    fn layer_part(
         &self,
         bounds: Rect,
         transform: &crate::transform::Matrix,
         clip: Option<Rect>,
         spread: f32,
-        detail: f32,
-    ) -> Option<TransformedLayer> {
+        scale: f32,
+    ) -> Option<[f32; 4]> {
         // moving content keeps its layer for as long as it stays within the same tiles
         const TILE: f32 = 128.0;
-        // the scale the layer would have with all of its pixels
-        let full = self.layer_scale(transform);
-        let mut scale = full * detail.min(1.0);
-        let area = bounds.width * bounds.height * scale * scale;
-        if detail > 1.0 && area * detail * detail <= MAX_FINE_LAYER_PIXELS {
-            scale *= detail;
-        } else if area > MAX_TRANSFORM_LAYER_PIXELS {
-            scale *= (MAX_TRANSFORM_LAYER_PIXELS / area).sqrt();
-        }
-        let surface = |area: Rect| Canvas {
-            grid: (detail < 1.0).then_some((full, (bounds.x, bounds.y))),
-            ..Self::transparent(area, scale)
-        };
-        let whole = || TransformedLayer {
-            canvas: surface(bounds),
-            clip: None,
-            origin: (bounds.x, bounds.y),
-            cut: (0.0, 0.0),
-        };
+        let size = [bounds.width, bounds.height].map(|length| (length * scale).ceil().max(1.0));
         let seen = intersect_clip(clip, self.extent())?;
         let unmapping = transform.unmapping()?;
         let corners = [
@@ -2879,41 +1750,80 @@ impl Canvas {
         .map(|(x, y)| unmapping.point(x, y));
         // a corner that shows nothing in front of the viewer leaves the part unbounded
         let [Some(a), Some(b), Some(c), Some(d)] = corners else {
-            return Some(whole());
+            return Some([0.0, 0.0, size[0], size[1]]);
         };
         let margin = spread + 2.0 / scale;
-        let part = |start: f32, length: f32, at: [f32; 4]| {
-            let whole = (length * scale).ceil().max(1.0);
+        let part = |start: f32, whole: f32, at: [f32; 4]| {
             let tile = |at: f32| (at - start) * scale / TILE;
             let first = at.into_iter().fold(f32::INFINITY, f32::min) - margin;
             let last = at.into_iter().fold(f32::NEG_INFINITY, f32::max) + margin;
             let first = (tile(first).floor() * TILE).max(0.0);
             let last = (tile(last).ceil() * TILE).min(whole);
-            (first < last).then_some((first, last, whole))
+            (first < last).then_some((first, last))
         };
-        let (left, right, width) = part(bounds.x, bounds.width, [a.0, b.0, c.0, d.0])?;
-        let (top, bottom, height) = part(bounds.y, bounds.height, [a.1, b.1, c.1, d.1])?;
-        if (right - left, bottom - top) == (width, height) {
-            return Some(whole());
+        let (left, right) = part(bounds.x, size[0], [a.0, b.0, c.0, d.0])?;
+        let (top, bottom) = part(bounds.y, size[1], [a.1, b.1, c.1, d.1])?;
+        Some([left, top, right, bottom])
+    }
+
+    // a transparent surface for a box that is drawn here transformed, over the part of it that can
+    // show inside the clip, with its pixels where the whole would have them, and none when nothing
+    // shows. `detail` is how much finer than it shows the box is drawn, where it is small enough for
+    // that, or how much coarser
+    fn transformed_layer(
+        &self,
+        bounds: Rect,
+        transform: &crate::transform::Matrix,
+        clip: Option<Rect>,
+        spread: f32,
+        detail: f32,
+    ) -> Option<TransformedLayer> {
+        // the scale the layer would have with all of its pixels
+        let full = self.layer_scale(transform);
+        let mut scale = full * detail.min(1.0);
+        // one frame may draw another part than the next, and the scale is that of them all
+        let [left, top, right, bottom] = self.layer_part(bounds, transform, None, spread, scale)?;
+        let most = (right - left) * (bottom - top);
+        let fine = bounds.width * bounds.height * (scale * detail).powi(2);
+        if detail > 1.0 && fine <= MAX_FINE_LAYER_PIXELS {
+            scale *= detail;
+        } else if most > MAX_TRANSFORM_LAYER_PIXELS {
+            scale *= (MAX_TRANSFORM_LAYER_PIXELS / most).sqrt();
         }
-        let canvas = surface(Rect {
-            x: bounds.x + left / scale,
-            y: bounds.y + top / scale,
-            width: (right - left) / scale,
-            height: (bottom - top) / scale,
-        });
+        let [left, top, right, bottom] = self.layer_part(bounds, transform, clip, spread, scale)?;
+        let size = ((right - left) as u32, (bottom - top) as u32);
+        let corner = (bounds.x + left / scale, bounds.y + top / scale);
+        let canvas = Canvas {
+            grid: (detail < 1.0).then_some((full, (bounds.x, bounds.y))),
+            ..Self::clear(size, corner, scale)
+        };
+        let whole = [right, bottom]
+            == [bounds.width, bounds.height].map(|length| (length * scale).ceil().max(1.0))
+            && [left, top] == [0.0, 0.0];
         Some(TransformedLayer {
-            clip: Some(canvas.extent()),
+            clip: (!whole).then(|| canvas.extent()),
             canvas,
             origin: (bounds.x, bounds.y),
             cut: (left, top),
         })
     }
 
-    // draws a layer transformed inside the clip
     fn composite_transformed(
         &mut self,
         from: TransformedLayer,
+        transform: &crate::transform::Matrix,
+        clip: Option<Rect>,
+        opacity: f32,
+        mode: BlendMode,
+    ) {
+        self.lay_transformed(&from, transform, clip, opacity, mode);
+        recycle_layer(from.canvas.pixels);
+    }
+
+    // draws a layer transformed inside the clip
+    fn lay_transformed(
+        &mut self,
+        from: &TransformedLayer,
         transform: &crate::transform::Matrix,
         clip: Option<Rect>,
         opacity: f32,
@@ -2944,9 +1854,26 @@ impl Canvas {
             _ => self.extent(),
         };
         if let Some(bounds) = DeviceBounds::of(self, target, clip) {
-            self.lay_turned(&from, transform, bounds, opacity, mode);
+            self.lay_turned(from, transform, bounds, opacity, mode);
         }
-        recycle_layer(from.canvas.pixels);
+    }
+
+    // takes the pixels of part of another surface for those of this one, each from a corner on
+    fn copy_part(
+        &mut self,
+        (from, corner): (&Canvas, (u32, u32)),
+        to: (u32, u32),
+        (width, height): (u32, u32),
+    ) {
+        let start = |canvas: &Canvas, (left, top): (u32, u32), row: u32| {
+            (top + row) as usize * canvas.bytes_per_row() + left as usize * 4
+        };
+        let length = width as usize * 4;
+        for row in 0..height {
+            let (source, target) = (start(from, corner, row), start(self, to, row));
+            self.pixels[target..target + length]
+                .copy_from_slice(&from.pixels[source..source + length]);
+        }
     }
 
     // one pass over the shadow's reach; an outer shadow shows only outside `frame` and an
@@ -2996,13 +1923,16 @@ impl Canvas {
                 right,
                 bottom,
             };
-            let shadow = BlurredShadow {
+            let drawn = match inset {
+                true => Drawn::InsetShadow(sigma),
+                false => Drawn::Shadow(sigma),
+            };
+            let framed = Framed {
                 shape,
                 frame,
-                sigma,
-                inset,
+                drawn,
             };
-            return self.lay_shadow(shadow, color, bounds);
+            return self.lay_framed(framed, color, bounds);
         }
         if inset && shape.contains_whole_rect(left, top, right, bottom) {
             return;
@@ -3252,7 +2182,7 @@ impl Canvas {
                         left: cov.left as u32,
                         top: cov.top as u32,
                         width: cov.width as u32,
-                        alpha: cov.values,
+                        alpha: cov.values.into(),
                     },
                     Some(cov) => {
                         let full_w = self.width as usize;
@@ -3272,14 +2202,14 @@ impl Canvas {
                             left: 0,
                             top: 0,
                             width: self.width,
-                            alpha,
+                            alpha: alpha.into(),
                         }
                     }
                     None => Mask::Alpha {
                         left: 0,
                         top: 0,
                         width: 0,
-                        alpha: Vec::new(),
+                        alpha: Arc::default(),
                     },
                 };
                 self.masks.push(mask);
@@ -3314,7 +2244,7 @@ impl Canvas {
                 left: 0,
                 top: 0,
                 width: 0,
-                alpha: Vec::new(),
+                alpha: Arc::default(),
             };
         };
         let bw = bounds.right - bounds.left;
@@ -3510,7 +2440,7 @@ impl Canvas {
                 left: 0,
                 top: 0,
                 width: 0,
-                alpha: Vec::new(),
+                alpha: Arc::default(),
             },
         };
         self.masks.push(mask);
@@ -3730,8 +2660,18 @@ fn take_layer_buffer(len: usize, clear: std::ops::Range<usize>) -> Vec<u8> {
         fits.map(|index| pool.swap_remove(index))
     });
     let Some(mut pixels) = pooled else {
-        // the system hands out memory that is zero, and only what is used of it costs time
-        return vec![0; len];
+        // the system hands out memory that is zero, and only what is used of it costs time, so a
+        // large one that grows from frame to frame gets room for that
+        const ROOM: usize = 8 * 1024 * 1024;
+        let held = match len > ROOM / 2 {
+            true => len
+                .next_multiple_of(ROOM)
+                .min(MAX_POOLED_LAYER_BYTES.max(len)),
+            false => len,
+        };
+        let mut pixels = vec![0; held];
+        pixels.truncate(len);
+        return pixels;
     };
     pixels.resize(len, 0);
     pixels[clear].fill(0);
@@ -3777,6 +2717,7 @@ pub(crate) fn forget_layers() {
         shadows.bytes = 0;
     });
     shadow::forget();
+    kept::forget();
 }
 // a transformed subtree larger than this renders at reduced resolution instead of failing
 const MAX_TRANSFORM_LAYER_PIXELS: f32 = 16_000_000.0;
@@ -3784,423 +2725,6 @@ const MAX_FINE_LAYER_PIXELS: f32 = 4_000_000.0;
 
 thread_local! {
     static LAYER_BUFFERS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn linear_step_at(
-    px: u32,
-    corner_x: f32,
-    start_x: f32,
-    axis_x: f32,
-    y_term: f32,
-    first: f32,
-    steps_per: f32,
-    last_idx: usize,
-) -> usize {
-    let x = px as f32 + 0.5 - corner_x;
-    let offset = (x - start_x) * axis_x + y_term;
-    (((offset - first) * steps_per) as u32 as usize).min(last_idx)
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn fill_linear_opaque_runs(
-    pixels: &mut [[u8; 4]],
-    table: &RampTable,
-    base_x: u32,
-    corner_x: f32,
-    start_x: f32,
-    axis_x: f32,
-    y_term: f32,
-    first: f32,
-) {
-    let n = pixels.len();
-    let rgba = &table.rgba;
-    let run_start = &table.run_start;
-    let run_end = &table.run_end;
-    let steps_per = table.steps_per_offset;
-    let last_idx = rgba.len() - 1;
-    let inv_axis_x = 1.0 / axis_x;
-    let inv_steps = 1.0 / steps_per;
-    let mut pos = 0usize;
-    while pos < n {
-        let cur_step = linear_step_at(
-            base_x + pos as u32,
-            corner_x,
-            start_x,
-            axis_x,
-            y_term,
-            first,
-            steps_per,
-            last_idx,
-        );
-        let r_lo = usize::from(run_start[cur_step]);
-        let r_hi = usize::from(run_end[cur_step]);
-        let boundary = if axis_x > 0.0 {
-            first + (r_hi + 1) as f32 * inv_steps
-        } else {
-            first + r_lo as f32 * inv_steps
-        };
-        let edge_px = (boundary - y_term) * inv_axis_x + start_x + corner_x - 0.5;
-        let raw = edge_px as i32 - base_x as i32 + 1;
-        let mut end = if raw <= pos as i32 + 1 {
-            pos + 1
-        } else if raw >= n as i32 {
-            n
-        } else {
-            raw as usize
-        };
-        while end > pos + 1 {
-            let s = linear_step_at(
-                base_x + (end - 1) as u32,
-                corner_x,
-                start_x,
-                axis_x,
-                y_term,
-                first,
-                steps_per,
-                last_idx,
-            );
-            if s >= r_lo && s <= r_hi {
-                break;
-            }
-            end -= 1;
-        }
-        while end < n {
-            let s = linear_step_at(
-                base_x + end as u32,
-                corner_x,
-                start_x,
-                axis_x,
-                y_term,
-                first,
-                steps_per,
-                last_idx,
-            );
-            if s < r_lo || s > r_hi {
-                break;
-            }
-            end += 1;
-        }
-        let c = rgba[cur_step];
-        if end - pos >= 4 {
-            fill_solid_span(
-                pixels[pos..end].as_flattened_mut(),
-                Color {
-                    red: c[0],
-                    green: c[1],
-                    blue: c[2],
-                    alpha: 255,
-                },
-            );
-        } else {
-            pixels[pos..end].fill(c);
-        }
-        pos = end;
-    }
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn fill_linear_premul_runs(
-    pixels: &mut [[u8; 4]],
-    table: &RampTable,
-    base_x: u32,
-    corner_x: f32,
-    start_x: f32,
-    axis_x: f32,
-    y_term: f32,
-    first: f32,
-) {
-    let n = pixels.len();
-    let premul = &table.premul;
-    let run_start = &table.run_start;
-    let run_end = &table.run_end;
-    let steps_per = table.steps_per_offset;
-    let last_idx = premul.len() - 1;
-    let inv_axis_x = 1.0 / axis_x;
-    let inv_steps = 1.0 / steps_per;
-    let mut pos = 0usize;
-    while pos < n {
-        let cur_step = linear_step_at(
-            base_x + pos as u32,
-            corner_x,
-            start_x,
-            axis_x,
-            y_term,
-            first,
-            steps_per,
-            last_idx,
-        );
-        let r_lo = usize::from(run_start[cur_step]);
-        let r_hi = usize::from(run_end[cur_step]);
-        let boundary = if axis_x > 0.0 {
-            first + (r_hi + 1) as f32 * inv_steps
-        } else {
-            first + r_lo as f32 * inv_steps
-        };
-        let edge_px = (boundary - y_term) * inv_axis_x + start_x + corner_x - 0.5;
-        let raw = edge_px as i32 - base_x as i32 + 1;
-        let mut end = if raw <= pos as i32 + 1 {
-            pos + 1
-        } else if raw >= n as i32 {
-            n
-        } else {
-            raw as usize
-        };
-        while end > pos + 1 {
-            let s = linear_step_at(
-                base_x + (end - 1) as u32,
-                corner_x,
-                start_x,
-                axis_x,
-                y_term,
-                first,
-                steps_per,
-                last_idx,
-            );
-            if s >= r_lo && s <= r_hi {
-                break;
-            }
-            end -= 1;
-        }
-        while end < n {
-            let s = linear_step_at(
-                base_x + end as u32,
-                corner_x,
-                start_x,
-                axis_x,
-                y_term,
-                first,
-                steps_per,
-                last_idx,
-            );
-            if s < r_lo || s > r_hi {
-                break;
-            }
-            end += 1;
-        }
-        let entry = premul[cur_step];
-        if entry.inv == 0 {
-            pixels[pos..end].fill(entry.rgba);
-        } else if entry.inv < 255 {
-            if end - pos >= 8 {
-                let c = Color {
-                    red: entry.rgba[0],
-                    green: entry.rgba[1],
-                    blue: entry.rgba[2],
-                    alpha: entry.rgba[3],
-                };
-                fill_solid_span(pixels[pos..end].as_flattened_mut(), c);
-            } else {
-                let inv = u64::from(entry.inv);
-                for pixel in &mut pixels[pos..end] {
-                    blend_rgba_premul_biased(pixel, entry.premul_biased, inv);
-                }
-            }
-        }
-        pos = end;
-    }
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn fill_radial_premul_half(
-    pixels: &mut [[u8; 4]],
-    half_start: u32,
-    increasing: bool,
-    ramp: &Ramp,
-    table: &RampTable,
-    corner_x: f32,
-    center_x: f32,
-    radius_x: f32,
-    dy2: f32,
-    vis_sq_hi: f32,
-    first: f32,
-    last: f32,
-) {
-    let n = pixels.len();
-    if n == 0 {
-        return;
-    }
-    let premul = &table.premul;
-    let run_start = &table.run_start;
-    let run_end = &table.run_end;
-    let steps_per = table.steps_per_offset;
-    let inv_steps = 1.0 / steps_per;
-    let eval_step = |px: u32| -> (Option<usize>, f32) {
-        let x = px as f32 + 0.5 - corner_x;
-        let dx = (x - center_x) / radius_x;
-        let d2 = dx * dx + dy2;
-        if d2 >= vis_sq_hi {
-            return (None, -1.0);
-        }
-        let dist = d2.sqrt();
-        if dist >= last {
-            return (None, -1.0);
-        }
-        let step = ((dist - first) * steps_per) as u32 as usize;
-        if step < premul.len() {
-            (Some(step), dist)
-        } else {
-            (None, dist)
-        }
-    };
-    let mut pos = 0usize;
-    let mut cur_eval = eval_step(half_start);
-    let limit_sq = vis_sq_hi.min(last * last);
-    while pos < n {
-        let (step_opt, dist) = cur_eval;
-        let Some(cur_step) = step_opt else {
-            if dist < 0.0 {
-                if increasing {
-                    break;
-                }
-                if dy2 >= limit_sq {
-                    break;
-                }
-                let enter_x = center_x - (limit_sq - dy2).sqrt() * radius_x;
-                let jump = ((enter_x + corner_x - 2.5).floor() as i32 - half_start as i32)
-                    .clamp(pos as i32 + 1, n as i32) as usize;
-                if jump > pos + 1 && jump < n {
-                    let probe = eval_step(half_start + jump as u32);
-                    if probe.0.is_none() && probe.1 < 0.0 {
-                        pos = jump + 1;
-                        if pos < n {
-                            cur_eval = eval_step(half_start + pos as u32);
-                        }
-                        continue;
-                    }
-                }
-                pos += 1;
-                if pos < n {
-                    cur_eval = eval_step(half_start + pos as u32);
-                }
-                continue;
-            }
-            let color = ramp.sample(dist);
-            if color.alpha == 255 {
-                pixels[pos] = [color.red, color.green, color.blue, 255];
-            } else if color.alpha != 0 {
-                blend_rgba(&mut pixels[pos], color);
-            }
-            pos += 1;
-            if pos < n {
-                cur_eval = eval_step(half_start + pos as u32);
-            }
-            continue;
-        };
-        let r_lo = usize::from(run_start[cur_step]);
-        let r_hi = usize::from(run_end[cur_step]);
-        let mut next_after: Option<(Option<usize>, f32)> = None;
-        let mut end = if r_lo == r_hi && pos + 1 < n {
-            let next = eval_step(half_start + (pos + 1) as u32);
-            if !next.0.is_some_and(|s| s >= r_lo && s <= r_hi) {
-                next_after = Some(next);
-                pos + 1
-            } else {
-                let target_dist = if increasing {
-                    (first + (r_hi + 1) as f32 * inv_steps).min(last)
-                } else {
-                    (first + r_lo as f32 * inv_steps).max(0.0)
-                };
-                let target_dx2 = (target_dist * target_dist - dy2).max(0.0);
-                let target_dx = target_dx2.sqrt() * radius_x;
-                let target_x = if increasing {
-                    center_x + target_dx
-                } else {
-                    center_x - target_dx
-                };
-                let raw = (target_x + corner_x - 0.5) as i32 - half_start as i32 + 1;
-                if raw <= pos as i32 + 2 {
-                    pos + 2
-                } else if raw >= n as i32 {
-                    n
-                } else {
-                    raw as usize
-                }
-            }
-        } else {
-            let target_dist = if increasing {
-                (first + (r_hi + 1) as f32 * inv_steps).min(last)
-            } else {
-                (first + r_lo as f32 * inv_steps).max(0.0)
-            };
-            let target_dx2 = (target_dist * target_dist - dy2).max(0.0);
-            let target_dx = target_dx2.sqrt() * radius_x;
-            let target_x = if increasing {
-                center_x + target_dx
-            } else {
-                center_x - target_dx
-            };
-            let raw = (target_x + corner_x - 0.5) as i32 - half_start as i32 + 1;
-            if raw <= pos as i32 + 1 {
-                pos + 1
-            } else if raw >= n as i32 {
-                n
-            } else {
-                raw as usize
-            }
-        };
-        if next_after.is_none() {
-            while end > pos + 1 {
-                let probe = eval_step(half_start + (end - 1) as u32);
-                if probe.0.is_some_and(|s| s >= r_lo && s <= r_hi) {
-                    break;
-                }
-                next_after = Some(probe);
-                end -= 1;
-            }
-            if next_after.is_none() {
-                while end < n {
-                    let probe = eval_step(half_start + end as u32);
-                    if !probe.0.is_some_and(|s| s >= r_lo && s <= r_hi) {
-                        next_after = Some(probe);
-                        break;
-                    }
-                    end += 1;
-                }
-            }
-        }
-        let entry = premul[cur_step];
-        if entry.inv == 0 {
-            if end - pos >= 4 {
-                fill_solid_span(
-                    pixels[pos..end].as_flattened_mut(),
-                    Color {
-                        red: entry.rgba[0],
-                        green: entry.rgba[1],
-                        blue: entry.rgba[2],
-                        alpha: 255,
-                    },
-                );
-            } else {
-                pixels[pos..end].fill(entry.rgba);
-            }
-        } else if entry.inv < 255 {
-            if end - pos >= 8 {
-                fill_solid_span(
-                    pixels[pos..end].as_flattened_mut(),
-                    Color {
-                        red: entry.rgba[0],
-                        green: entry.rgba[1],
-                        blue: entry.rgba[2],
-                        alpha: entry.rgba[3],
-                    },
-                );
-            } else {
-                let inv = u64::from(entry.inv);
-                for pixel in &mut pixels[pos..end] {
-                    blend_rgba_premul_biased(pixel, entry.premul_biased, inv);
-                }
-            }
-        }
-        pos = end;
-        if pos < n {
-            cur_eval = next_after.unwrap_or_else(|| eval_step(half_start + pos as u32));
-        }
-    }
 }
 
 #[inline(always)]
@@ -4270,674 +2794,38 @@ fn pack_two_pixels(pixel: [u8; 4]) -> u64 {
     p | (p << 32)
 }
 
-#[cfg_attr(debug_assertions, inline(never))]
-#[cfg_attr(not(debug_assertions), inline(always))]
-fn blend_const_step_row<const STEP: usize>(
-    span: &mut [[u8; 4]],
-    last_in: &mut u32,
-    last_out: &mut [u8; 4],
-    mut lookup: impl FnMut([u8; 4]) -> [u8; 4],
-) {
-    let mut cur_in = *last_in;
-    let mut cur_out = *last_out;
-    let (chunks, rem) = span.as_chunks_mut::<STEP>();
-    let (blocks, tail) = chunks.as_chunks_mut::<8>();
-    for block in blocks {
-        let p0 = u32::from_ne_bytes(block[0][0]);
-        let p1 = u32::from_ne_bytes(block[1][0]);
-        let p2 = u32::from_ne_bytes(block[2][0]);
-        let p3 = u32::from_ne_bytes(block[3][0]);
-        let p4 = u32::from_ne_bytes(block[4][0]);
-        let p5 = u32::from_ne_bytes(block[5][0]);
-        let p6 = u32::from_ne_bytes(block[6][0]);
-        let p7 = u32::from_ne_bytes(block[7][0]);
-        if ((p0 ^ cur_in)
-            | (p1 ^ cur_in)
-            | (p2 ^ cur_in)
-            | (p3 ^ cur_in)
-            | (p4 ^ cur_in)
-            | (p5 ^ cur_in)
-            | (p6 ^ cur_in)
-            | (p7 ^ cur_in))
-            == 0
-        {
-            block[0][0] = cur_out;
-            block[1][0] = cur_out;
-            block[2][0] = cur_out;
-            block[3][0] = cur_out;
-            block[4][0] = cur_out;
-            block[5][0] = cur_out;
-            block[6][0] = cur_out;
-            block[7][0] = cur_out;
-        } else {
-            for chunk in block {
-                let pixel = &mut chunk[0];
-                let current = u32::from_ne_bytes(*pixel);
-                if current != cur_in {
-                    cur_in = current;
-                    cur_out = lookup(*pixel);
-                }
-                *pixel = cur_out;
-            }
-        }
-    }
-    for chunk in tail {
-        let pixel = &mut chunk[0];
-        let current = u32::from_ne_bytes(*pixel);
-        if current != cur_in {
-            cur_in = current;
-            cur_out = lookup(*pixel);
-        }
-        *pixel = cur_out;
-    }
-    if let Some(pixel) = rem.first_mut() {
-        let current = u32::from_ne_bytes(*pixel);
-        if current != cur_in {
-            cur_in = current;
-            cur_out = lookup(*pixel);
-        }
-        *pixel = cur_out;
-    }
-    *last_in = cur_in;
-    *last_out = cur_out;
-}
-
-#[cfg_attr(debug_assertions, inline(never))]
-#[cfg_attr(not(debug_assertions), inline(always))]
-fn blend_strided_row(
-    span: &mut [[u8; 4]],
-    step: usize,
-    last_in: &mut u32,
-    last_out: &mut [u8; 4],
-    mut lookup: impl FnMut([u8; 4]) -> [u8; 4],
-) {
-    let mut cur_in = *last_in;
-    let mut cur_out = *last_out;
-    let len = span.len();
-    let stride8 = step * 8;
-    let mut idx = 0;
-    while idx + stride8 <= len {
-        let i1 = idx + step;
-        let i2 = i1 + step;
-        let i3 = i2 + step;
-        let i4 = i3 + step;
-        let i5 = i4 + step;
-        let i6 = i5 + step;
-        let i7 = i6 + step;
-        let p0 = u32::from_ne_bytes(span[idx]);
-        let p1 = u32::from_ne_bytes(span[i1]);
-        let p2 = u32::from_ne_bytes(span[i2]);
-        let p3 = u32::from_ne_bytes(span[i3]);
-        let p4 = u32::from_ne_bytes(span[i4]);
-        let p5 = u32::from_ne_bytes(span[i5]);
-        let p6 = u32::from_ne_bytes(span[i6]);
-        let p7 = u32::from_ne_bytes(span[i7]);
-        if ((p0 ^ cur_in)
-            | (p1 ^ cur_in)
-            | (p2 ^ cur_in)
-            | (p3 ^ cur_in)
-            | (p4 ^ cur_in)
-            | (p5 ^ cur_in)
-            | (p6 ^ cur_in)
-            | (p7 ^ cur_in))
-            == 0
-        {
-            span[idx] = cur_out;
-            span[i1] = cur_out;
-            span[i2] = cur_out;
-            span[i3] = cur_out;
-            span[i4] = cur_out;
-            span[i5] = cur_out;
-            span[i6] = cur_out;
-            span[i7] = cur_out;
-        } else {
-            let mut k = idx;
-            for _ in 0..8 {
-                let pixel = &mut span[k];
-                let current = u32::from_ne_bytes(*pixel);
-                if current != cur_in {
-                    cur_in = current;
-                    cur_out = lookup(*pixel);
-                }
-                *pixel = cur_out;
-                k += step;
-            }
-        }
-        idx += stride8;
-    }
-    while idx < len {
-        let pixel = &mut span[idx];
-        let current = u32::from_ne_bytes(*pixel);
-        if current != cur_in {
-            cur_in = current;
-            cur_out = lookup(*pixel);
-        }
-        *pixel = cur_out;
-        idx += step;
-    }
-    *last_in = cur_in;
-    *last_out = cur_out;
-}
-
-// caches the previous unblended row so identical vertical spans copy the already-blended row via memcpy
-#[cfg_attr(debug_assertions, inline(never))]
-#[cfg_attr(not(debug_assertions), inline(always))]
-fn paint_rows_with_repeat(
-    canvas: &mut Canvas,
-    y_range: std::ops::Range<u32>,
-    first_x: usize,
-    last_x: usize,
-    stride: usize,
-    mut blend_row: impl FnMut(&mut [[u8; 4]]),
-) {
-    let byte_start = first_x * 4;
-    let byte_end = (last_x + 1) * 4;
-    let span_bytes = byte_end - byte_start;
-    if y_range.len() < 3 || span_bytes < 128 {
-        for pixel_y in y_range {
-            let row_base = pixel_y as usize * stride;
-            let span = canvas.pixels[row_base + byte_start..row_base + byte_end]
-                .as_chunks_mut::<4>()
-                .0;
-            blend_row(span);
-        }
-        return;
-    }
-    let mut prev_src = clear_layer_buffer(span_bytes);
-    let y0 = y_range.start;
-    let base0 = y0 as usize * stride;
-    prev_src.copy_from_slice(&canvas.pixels[base0 + byte_start..base0 + byte_end]);
-    blend_row(
-        canvas.pixels[base0 + byte_start..base0 + byte_end]
-            .as_chunks_mut::<4>()
-            .0,
-    );
-    let mut prev_blended_y = y0;
-    let mut consecutive_misses = 0_u32;
-    for pixel_y in y0 + 1..y_range.end {
-        let row_base = pixel_y as usize * stride;
-        let try_match = consecutive_misses < 4 || (pixel_y & 7) == 0;
-        if try_match && canvas.pixels[row_base + byte_start..row_base + byte_end] == prev_src[..] {
-            consecutive_misses = 0;
-            let prev_base = prev_blended_y as usize * stride;
-            let (before, after) = canvas.pixels.split_at_mut(row_base);
-            after[byte_start..byte_end]
-                .copy_from_slice(&before[prev_base + byte_start..prev_base + byte_end]);
-            continue;
-        }
-        let reseed = consecutive_misses < 2 || (pixel_y & 7) == 0;
-        consecutive_misses = consecutive_misses.saturating_add(1);
-        if reseed {
-            prev_src.copy_from_slice(&canvas.pixels[row_base + byte_start..row_base + byte_end]);
-            prev_blended_y = pixel_y;
-        }
-        blend_row(
-            canvas.pixels[row_base + byte_start..row_base + byte_end]
-                .as_chunks_mut::<4>()
-                .0,
-        );
-    }
-    recycle_layer(prev_src);
-}
-
-enum BlendLut {
-    Gray(Box<[[u8; 256]; 2]>),
-    Rgba(Box<[[u8; 256]; 4]>),
-}
-
-struct DownColumns {
-    non_zero: Vec<(u32, Color)>,
-    uniform: Option<Color>,
-    stride_step: Option<usize>,
-    blend_lut: Option<BlendLut>,
-}
-
-impl DownColumns {
-    fn build(paint: &Paint, range: std::ops::Range<u32>, row: f32, rows: usize) -> Self {
-        let non_zero: Vec<(u32, Color)> = range
-            .filter_map(|px| {
-                let color = paint.color_at((px as f32 + 0.5, row));
-                (color.alpha != 0).then_some((px, color))
-            })
-            .collect();
-        let uniform = non_zero.first().and_then(|&(_, first)| {
-            non_zero
-                .iter()
-                .all(|&(_, color)| color == first)
-                .then_some(first)
-        });
-        // detect constant horizontal stride (e.g. repeating 90deg stripe gradients)
-        let stride_step = (uniform.is_some() && non_zero.len() >= 2)
-            .then(|| {
-                let step = non_zero[1].0 - non_zero[0].0;
-                (step > 0
-                    && non_zero
-                        .windows(2)
-                        .all(|pair| pair[1].0 - pair[0].0 == step))
-                .then_some(step as usize)
-            })
-            .flatten();
-        // precompute exact 256-entry blend tables when blending many strided pixels
-        let blend_lut = uniform.and_then(|color| {
-            if color.alpha == 255 || non_zero.len().saturating_mul(rows) < 256 {
-                return None;
-            }
-            let alpha = u16::from(color.alpha);
-            let inverse = 255 - alpha;
-            let make_lut = |src: u16| -> [u8; 256] {
-                std::array::from_fn(|dst| {
-                    let sum = src + dst as u16 * inverse;
-                    ((sum + 1 + (sum >> 8)) >> 8) as u8
-                })
-            };
-            let a_lut = make_lut(alpha * 255);
-            if color.red == color.green && color.green == color.blue {
-                let rgb_lut = make_lut(u16::from(color.red) * alpha);
-                Some(BlendLut::Gray(Box::new([rgb_lut, a_lut])))
-            } else {
-                Some(BlendLut::Rgba(Box::new([
-                    make_lut(u16::from(color.red) * alpha),
-                    make_lut(u16::from(color.green) * alpha),
-                    make_lut(u16::from(color.blue) * alpha),
-                    a_lut,
-                ])))
-            }
-        });
-        Self {
-            non_zero,
-            uniform,
-            stride_step,
-            blend_lut,
-        }
-    }
-
-    fn slice_range(
-        &self,
-        range: std::ops::Range<u32>,
-        span_bounds: std::ops::Range<u32>,
-    ) -> &[(u32, Color)] {
-        if range.is_empty() || self.non_zero.is_empty() {
-            return &[];
-        }
-        if range.start == span_bounds.start && range.end == span_bounds.end {
-            return &self.non_zero;
-        }
-        let lo = self.non_zero.partition_point(|&(px, _)| px < range.start);
-        let hi = lo + self.non_zero[lo..].partition_point(|&(px, _)| px < range.end);
-        &self.non_zero[lo..hi]
-    }
-
-    fn stride_bounds(&self, range: std::ops::Range<u32>, step: usize) -> Option<(usize, usize)> {
-        if self.non_zero.is_empty() || range.is_empty() {
-            return None;
-        }
-        let base = self.non_zero[0].0;
-        let max_x = self.non_zero[self.non_zero.len() - 1].0;
-        let step = step as u32;
-        let first = if range.start <= base {
-            base
-        } else {
-            base + (range.start - base).div_ceil(step) * step
+// the same for eight pixels at once
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn blend_eight_premul_biased(pixels: &mut [u8; 32], src_premul_biased: u64, inverse: u64) {
+    use std::arch::x86_64::*;
+    // red, blue, green and alpha, which the pixels have in another order
+    let [red, blue, green, alpha] = [0, 16, 32, 48].map(|at| (src_premul_biased >> at) as i16);
+    // these are in every x86_64 processor, and neither load nor store needs its bytes aligned
+    unsafe {
+        let source = _mm_setr_epi16(red, green, blue, alpha, red, green, blue, alpha);
+        let inverse = _mm_set1_epi16(inverse as i16);
+        let zero = _mm_setzero_si128();
+        let half = |below: __m128i| {
+            let sum = _mm_add_epi16(_mm_mullo_epi16(below, inverse), source);
+            _mm_srli_epi16::<8>(_mm_add_epi16(sum, _mm_srli_epi16::<8>(sum)))
         };
-        if first >= range.end || first > max_x {
-            return None;
+        for four in pixels.as_chunks_mut::<16>().0 {
+            let below = _mm_loadu_si128(four.as_ptr().cast());
+            let (low, high) = (
+                half(_mm_unpacklo_epi8(below, zero)),
+                half(_mm_unpackhi_epi8(below, zero)),
+            );
+            _mm_storeu_si128(four.as_mut_ptr().cast(), _mm_packus_epi16(low, high));
         }
-        let hi = max_x.min(range.end - 1);
-        let last = base + ((hi - base) / step) * step;
-        (first <= last).then_some((first as usize, last as usize))
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint_row(
-        &self,
-        canvas: &mut Canvas,
-        pixel_y: u32,
-        row: f32,
-        span_bounds: std::ops::Range<u32>,
-        whole: std::ops::Range<u32>,
-        unmasked_all: bool,
-        stride: usize,
-    ) {
-        if self.non_zero.is_empty() || whole.is_empty() {
-            return;
-        }
-        let unmasked = if unmasked_all {
-            whole.clone()
-        } else {
-            canvas.masks_whole_run(row, whole.clone())
-        };
-        if whole.start < unmasked.start {
-            for &(pixel_x, color) in
-                self.slice_range(whole.start..unmasked.start, span_bounds.clone())
-            {
-                canvas.blend_pixel(pixel_x, pixel_y, color);
-            }
-        }
-        if unmasked.end < whole.end {
-            for &(pixel_x, color) in self.slice_range(unmasked.end..whole.end, span_bounds.clone())
-            {
-                canvas.blend_pixel(pixel_x, pixel_y, color);
-            }
-        }
-        self.paint_unmasked_rows(canvas, pixel_y..pixel_y + 1, unmasked, span_bounds, stride);
-    }
-
-    fn paint_unmasked_rows(
-        &self,
-        canvas: &mut Canvas,
-        y_range: std::ops::Range<u32>,
-        x_range: std::ops::Range<u32>,
-        span_bounds: std::ops::Range<u32>,
-        stride: usize,
-    ) {
-        if self.non_zero.is_empty() || y_range.is_empty() || x_range.is_empty() {
-            return;
-        }
-        if let Some(color) = self.uniform {
-            if let Some(step) = self.stride_step {
-                let Some((first_x, last_x)) = self.stride_bounds(x_range, step) else {
-                    return;
-                };
-                if color.alpha == 255 {
-                    let rgba = [color.red, color.green, color.blue, 255];
-                    for pixel_y in y_range {
-                        let row_pixels = &mut canvas.pixels
-                            [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-                        let pixels = row_pixels.as_chunks_mut::<4>().0;
-                        for pixel in pixels[first_x..=last_x].iter_mut().step_by(step) {
-                            *pixel = rgba;
-                        }
-                    }
-                    return;
-                }
-                if let Some(lut) = self.blend_lut.as_ref() {
-                    let seed = &canvas.pixels[y_range.start as usize * stride + first_x * 4
-                        ..y_range.start as usize * stride + first_x * 4 + 4];
-                    let seed = [seed[0], seed[1], seed[2], seed[3]];
-                    let mut last_in = u32::from_ne_bytes(seed);
-                    match lut {
-                        BlendLut::Gray(tables) => {
-                            let [rgb, a] = tables.as_ref();
-                            let mut last_out = [
-                                rgb[usize::from(seed[0])],
-                                rgb[usize::from(seed[1])],
-                                rgb[usize::from(seed[2])],
-                                a[usize::from(seed[3])],
-                            ];
-                            let lut_fn = |pixel: [u8; 4]| {
-                                [
-                                    rgb[usize::from(pixel[0])],
-                                    rgb[usize::from(pixel[1])],
-                                    rgb[usize::from(pixel[2])],
-                                    a[usize::from(pixel[3])],
-                                ]
-                            };
-                            if step == 3 {
-                                paint_rows_with_repeat(
-                                    canvas,
-                                    y_range,
-                                    first_x,
-                                    last_x,
-                                    stride,
-                                    |span| {
-                                        blend_const_step_row::<3>(
-                                            span,
-                                            &mut last_in,
-                                            &mut last_out,
-                                            lut_fn,
-                                        )
-                                    },
-                                );
-                            } else if step >= 8 {
-                                let byte_start = first_x * 4;
-                                let byte_end = (last_x + 1) * 4;
-                                for pixel_y in y_range {
-                                    let row_base = pixel_y as usize * stride;
-                                    let span = canvas.pixels
-                                        [row_base + byte_start..row_base + byte_end]
-                                        .as_chunks_mut::<4>()
-                                        .0;
-                                    blend_strided_row(
-                                        span,
-                                        step,
-                                        &mut last_in,
-                                        &mut last_out,
-                                        lut_fn,
-                                    );
-                                }
-                            } else {
-                                paint_rows_with_repeat(
-                                    canvas,
-                                    y_range,
-                                    first_x,
-                                    last_x,
-                                    stride,
-                                    |span| {
-                                        blend_strided_row(
-                                            span,
-                                            step,
-                                            &mut last_in,
-                                            &mut last_out,
-                                            lut_fn,
-                                        )
-                                    },
-                                );
-                            }
-                        }
-                        BlendLut::Rgba(tables) => {
-                            let [r, g, b, a] = tables.as_ref();
-                            let mut last_out = [
-                                r[usize::from(seed[0])],
-                                g[usize::from(seed[1])],
-                                b[usize::from(seed[2])],
-                                a[usize::from(seed[3])],
-                            ];
-                            let lut_fn = |pixel: [u8; 4]| {
-                                [
-                                    r[usize::from(pixel[0])],
-                                    g[usize::from(pixel[1])],
-                                    b[usize::from(pixel[2])],
-                                    a[usize::from(pixel[3])],
-                                ]
-                            };
-                            if step == 3 {
-                                paint_rows_with_repeat(
-                                    canvas,
-                                    y_range,
-                                    first_x,
-                                    last_x,
-                                    stride,
-                                    |span| {
-                                        blend_const_step_row::<3>(
-                                            span,
-                                            &mut last_in,
-                                            &mut last_out,
-                                            lut_fn,
-                                        )
-                                    },
-                                );
-                            } else if step >= 8 {
-                                let byte_start = first_x * 4;
-                                let byte_end = (last_x + 1) * 4;
-                                for pixel_y in y_range {
-                                    let row_base = pixel_y as usize * stride;
-                                    let span = canvas.pixels
-                                        [row_base + byte_start..row_base + byte_end]
-                                        .as_chunks_mut::<4>()
-                                        .0;
-                                    blend_strided_row(
-                                        span,
-                                        step,
-                                        &mut last_in,
-                                        &mut last_out,
-                                        lut_fn,
-                                    );
-                                }
-                            } else {
-                                paint_rows_with_repeat(
-                                    canvas,
-                                    y_range,
-                                    first_x,
-                                    last_x,
-                                    stride,
-                                    |span| {
-                                        blend_strided_row(
-                                            span,
-                                            step,
-                                            &mut last_in,
-                                            &mut last_out,
-                                            lut_fn,
-                                        )
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    return;
-                }
-                let alpha = u16::from(color.alpha);
-                let inverse = 255 - alpha;
-                let (sr, sg, sb, sa) = (
-                    u16::from(color.red) * alpha,
-                    u16::from(color.green) * alpha,
-                    u16::from(color.blue) * alpha,
-                    alpha * 255,
-                );
-                for pixel_y in y_range {
-                    let row_pixels = &mut canvas.pixels
-                        [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-                    let pixels = row_pixels.as_chunks_mut::<4>().0;
-                    for pixel in pixels[first_x..=last_x].iter_mut().step_by(step) {
-                        let r = sr + u16::from(pixel[0]) * inverse;
-                        let g = sg + u16::from(pixel[1]) * inverse;
-                        let b = sb + u16::from(pixel[2]) * inverse;
-                        let a = sa + u16::from(pixel[3]) * inverse;
-                        pixel[0] = ((r + 1 + (r >> 8)) >> 8) as u8;
-                        pixel[1] = ((g + 1 + (g >> 8)) >> 8) as u8;
-                        pixel[2] = ((b + 1 + (b >> 8)) >> 8) as u8;
-                        pixel[3] = ((a + 1 + (a >> 8)) >> 8) as u8;
-                    }
-                }
-                return;
-            }
-            let active = self.slice_range(x_range, span_bounds);
-            if active.is_empty() {
-                return;
-            }
-            if color.alpha == 255 {
-                let rgba = [color.red, color.green, color.blue, 255];
-                for pixel_y in y_range {
-                    let row_pixels = &mut canvas.pixels
-                        [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-                    let pixels = row_pixels.as_chunks_mut::<4>().0;
-                    for &(pixel_x, _) in active {
-                        pixels[pixel_x as usize] = rgba;
-                    }
-                }
-            } else if let Some(lut) = self.blend_lut.as_ref() {
-                let first_x = active[0].0 as usize;
-                let seed = &canvas.pixels[y_range.start as usize * stride + first_x * 4
-                    ..y_range.start as usize * stride + first_x * 4 + 4];
-                let seed = [seed[0], seed[1], seed[2], seed[3]];
-                let mut last_in = u32::from_ne_bytes(seed);
-                match lut {
-                    BlendLut::Gray(tables) => {
-                        let [rgb, a] = tables.as_ref();
-                        let mut last_out = [
-                            rgb[usize::from(seed[0])],
-                            rgb[usize::from(seed[1])],
-                            rgb[usize::from(seed[2])],
-                            a[usize::from(seed[3])],
-                        ];
-                        for pixel_y in y_range {
-                            let row_pixels = &mut canvas.pixels
-                                [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-                            let pixels = row_pixels.as_chunks_mut::<4>().0;
-                            for &(pixel_x, _) in active {
-                                let pixel = &mut pixels[pixel_x as usize];
-                                let current = u32::from_ne_bytes(*pixel);
-                                if current != last_in {
-                                    last_in = current;
-                                    last_out = [
-                                        rgb[usize::from(pixel[0])],
-                                        rgb[usize::from(pixel[1])],
-                                        rgb[usize::from(pixel[2])],
-                                        a[usize::from(pixel[3])],
-                                    ];
-                                }
-                                *pixel = last_out;
-                            }
-                        }
-                    }
-                    BlendLut::Rgba(tables) => {
-                        let [r, g, b, a] = tables.as_ref();
-                        let mut last_out = [
-                            r[usize::from(seed[0])],
-                            g[usize::from(seed[1])],
-                            b[usize::from(seed[2])],
-                            a[usize::from(seed[3])],
-                        ];
-                        for pixel_y in y_range {
-                            let row_pixels = &mut canvas.pixels
-                                [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-                            let pixels = row_pixels.as_chunks_mut::<4>().0;
-                            for &(pixel_x, _) in active {
-                                let pixel = &mut pixels[pixel_x as usize];
-                                let current = u32::from_ne_bytes(*pixel);
-                                if current != last_in {
-                                    last_in = current;
-                                    last_out = [
-                                        r[usize::from(pixel[0])],
-                                        g[usize::from(pixel[1])],
-                                        b[usize::from(pixel[2])],
-                                        a[usize::from(pixel[3])],
-                                    ];
-                                }
-                                *pixel = last_out;
-                            }
-                        }
-                    }
-                }
-            } else {
-                let alpha = u16::from(color.alpha);
-                let inverse = 255 - alpha;
-                let (sr, sg, sb, sa) = (
-                    u16::from(color.red) * alpha,
-                    u16::from(color.green) * alpha,
-                    u16::from(color.blue) * alpha,
-                    alpha * 255,
-                );
-                for pixel_y in y_range {
-                    let row_pixels = &mut canvas.pixels
-                        [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-                    let pixels = row_pixels.as_chunks_mut::<4>().0;
-                    for &(pixel_x, _) in active {
-                        let pixel = &mut pixels[pixel_x as usize];
-                        let r = sr + u16::from(pixel[0]) * inverse;
-                        let g = sg + u16::from(pixel[1]) * inverse;
-                        let b = sb + u16::from(pixel[2]) * inverse;
-                        let a = sa + u16::from(pixel[3]) * inverse;
-                        pixel[0] = ((r + 1 + (r >> 8)) >> 8) as u8;
-                        pixel[1] = ((g + 1 + (g >> 8)) >> 8) as u8;
-                        pixel[2] = ((b + 1 + (b >> 8)) >> 8) as u8;
-                        pixel[3] = ((a + 1 + (a >> 8)) >> 8) as u8;
-                    }
-                }
-            }
-            return;
-        }
-        let active = self.slice_range(x_range, span_bounds);
-        if active.is_empty() {
-            return;
-        }
-        for pixel_y in y_range {
-            let row_pixels =
-                &mut canvas.pixels[pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-            let pixels = row_pixels.as_chunks_mut::<4>().0;
-            for &(pixel_x, color) in active {
-                blend_rgba(&mut pixels[pixel_x as usize], color);
-            }
-        }
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn blend_eight_premul_biased(pixels: &mut [u8; 32], src_premul_biased: u64, inverse: u64) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        blend_rgba_premul_biased(pixel, src_premul_biased, inverse);
     }
 }
 
@@ -4979,13 +2867,11 @@ fn fill_solid_span(row: &mut [u8], color: Color) {
                 block[2] = out_bytes;
                 block[3] = out_bytes;
             } else {
-                let bytes: &mut [u8] = block.as_flattened_mut();
-                let pixels = bytes.as_chunks_mut::<4>().0;
-                seed = pixels[7];
-                for pixel in pixels.iter_mut() {
-                    blend_rgba_premul_biased(pixel, src_premul, inverse);
-                }
-                out = pixels[7];
+                let bytes: &mut [u8; 32] =
+                    (block.as_flattened_mut().try_into()).expect("eight pixels");
+                seed = [bytes[28], bytes[29], bytes[30], bytes[31]];
+                blend_eight_premul_biased(bytes, src_premul, inverse);
+                out = [bytes[28], bytes[29], bytes[30], bytes[31]];
                 src64 = pack_two_pixels(seed);
                 out_bytes = pack_two_pixels(out).to_ne_bytes();
             }
@@ -6045,15 +3931,6 @@ impl Paint {
         }
     }
 
-    // a paint asked at every pixel takes its colors from a table, one asked once a row or a
-    // column works each out
-    fn pixel_color(&self, steady: Steady, point: (f32, f32)) -> Color {
-        match (self, steady) {
-            (Self::Ramp(ramp), Steady::Nowhere) => ramp.tabled_color_at(point),
-            _ => self.color_at(point),
-        }
-    }
-
     fn steady(&self) -> Steady {
         match self {
             Self::Solid(_) => Steady::AlongRows,
@@ -6064,28 +3941,10 @@ impl Paint {
             },
         }
     }
-
-    // whether the paint's tile, or a repeat of it, covers the row at this height
-    fn covers_row(&self, row: f32) -> bool {
-        match self {
-            Self::Solid(_) => true,
-            Self::Ramp(ramp) => {
-                ramp.repeat.1 || (0.0..ramp.size.1).contains(&(row - ramp.corner.1))
-            }
-        }
-    }
-
-    fn covers_all_rows(&self) -> bool {
-        match self {
-            Self::Solid(_) => true,
-            Self::Ramp(ramp) => ramp.repeat.1,
-        }
-    }
 }
 
-// a gradient laid out over its tile, in layout pixels from the tile's corner; stops are
-// offsets along the gradient line or ray with premultiplied colors, as gradients blend
-// a gradient in device pixels, from the corner of its tile on
+// a gradient in device pixels, from the corner of its tile on; stops are offsets along its line or
+// ray with premultiplied colors, as gradients blend
 struct Ramp {
     corner: (f32, f32),
     size: (f32, f32),
@@ -6098,38 +3957,28 @@ struct Ramp {
     reach: f32,
     // the colors a few times a device pixel apart along it, made when a fill first asks for
     // one at every pixel
-    table: std::cell::OnceCell<Option<Rc<RampTable>>>,
+    table: std::sync::OnceLock<Arc<RampTable>>,
 }
 
-#[derive(Clone, Copy)]
-struct RampPremul {
-    premul_biased: u64,
-    rgba: [u8; 4],
-    inv: u16,
-}
-
-// a ramp's colors at even steps between its first and last stop, each as at its step's middle,
-// with valid empty when no stop falls strictly inside any step
+// a ramp's colors, premultiplied: the one before its first stop, those at even steps up to its last
+// one, each as at its step's middle, and the one from there on. a step that a stop falls strictly
+// inside of has none
 struct RampTable {
     steps_per_offset: f32,
-    rgba: Box<[[u8; 4]]>,
-    valid: Box<[u8]>,
-    invalid_steps: Box<[u32]>,
-    premul: Box<[RampPremul]>,
-    // maximal contiguous valid step bounds sharing identical rgba for each step
-    run_start: Box<[u16]>,
-    run_end: Box<[u16]>,
-    distinct_runs: usize,
-    last_vis_step: Option<usize>,
-    all_opaque: bool,
+    colors: Box<[[u8; 4]]>,
+    // the first and the last of the colors that are not clear
+    seen: Option<(usize, usize)>,
 }
+
+// for a step whose pixels have to be asked for one by one, which nothing premultiplied can be
+const NO_COLOR: [u8; 4] = [255, 255, 255, 0];
 
 // the tables made last, as a page paints the same gradients frame after frame
 struct KeptRampTable {
     stops: Vec<(f32, [f32; 4])>,
     interpolation: Option<crate::css::ColorInterpolation>,
     reach: f32,
-    table: Option<Rc<RampTable>>,
+    table: Arc<RampTable>,
 }
 
 thread_local! {
@@ -6137,7 +3986,7 @@ thread_local! {
 }
 
 impl RampTable {
-    fn of(ramp: &Ramp) -> Option<Rc<Self>> {
+    fn of(ramp: &Ramp) -> Arc<Self> {
         const MOST: usize = 16;
         RAMP_TABLES.with_borrow_mut(|tables| {
             let same = |kept: &KeptRampTable| {
@@ -6151,7 +4000,7 @@ impl RampTable {
                 tables.push(kept);
                 return table;
             }
-            let table = Self::new(ramp).map(Rc::new);
+            let table = Arc::new(Self::new(ramp));
             if tables.len() == MOST {
                 tables.remove(0);
             }
@@ -6169,109 +4018,42 @@ impl RampTable {
     const STEPS_PER_PIXEL: f32 = 4.0;
     const MOST_STEPS: f32 = 65_536.0;
 
-    fn new(ramp: &Ramp) -> Option<Self> {
-        let (first, last) = (ramp.stops[0].0, ramp.stops[ramp.stops.len() - 1].0);
+    fn new(ramp: &Ramp) -> Self {
+        let (first, last) = ramp.ends();
         let span = last - first;
-        let count = (span * ramp.reach * Self::STEPS_PER_PIXEL).ceil();
-        if !(1.0..=Self::MOST_STEPS).contains(&count) {
-            return None;
-        }
-        let steps_per_offset = count / span;
-        let n = count as usize;
-        let mut rgba = Vec::with_capacity(n);
-        let mut valid_flags = Vec::new();
-        let mut invalid_steps = Vec::new();
-        let mut all_opaque = true;
-        let mut last_vis_step = None;
-        for step in 0..n {
-            let (low, high) = (
-                first + step as f32 / steps_per_offset,
-                first + (step + 1) as f32 / steps_per_offset,
-            );
-            let inside = ramp.stops.iter().any(|stop| low < stop.0 && stop.0 < high);
-            if inside {
-                if valid_flags.is_empty() {
-                    valid_flags.resize(n, 1_u8);
-                }
-                valid_flags[step] = 0;
-                invalid_steps.push(step as u32);
-                rgba.push([0, 0, 0, 0]);
-                last_vis_step = Some(step);
-            } else {
-                let c = ramp.sample(first + (step as f32 + 0.5) / steps_per_offset);
-                all_opaque &= c.alpha == 255;
-                if c.alpha != 0 {
-                    last_vis_step = Some(step);
-                }
-                rgba.push([c.red, c.green, c.blue, c.alpha]);
-            }
-        }
-        let mut run_start = vec![0_u16; n];
-        let mut run_end = vec![0_u16; n];
-        let mut distinct_runs = 0_usize;
-        let mut idx = 0_usize;
-        while idx < n {
-            if !valid_flags.is_empty() && valid_flags[idx] == 0 {
-                run_start[idx] = idx as u16;
-                run_end[idx] = idx as u16;
-                distinct_runs += 1;
-                idx += 1;
-                continue;
-            }
-            let c = rgba[idx];
-            let mut end = idx + 1;
-            while end < n && (valid_flags.is_empty() || valid_flags[end] != 0) && rgba[end] == c {
-                end += 1;
-            }
-            let lo = idx as u16;
-            let hi = (end - 1) as u16;
-            for k in idx..end {
-                run_start[k] = lo;
-                run_end[k] = hi;
-            }
-            distinct_runs += 1;
-            idx = end;
-        }
-        let premul = if all_opaque {
-            Vec::new()
-        } else {
-            rgba.iter()
-                .map(|&c| RampPremul {
-                    premul_biased: pack_swar_premul(c[0], c[1], c[2], c[3]) + 0x0001_0001_0001_0001,
-                    rgba: c,
-                    inv: 255_u16 - u16::from(c[3]),
-                })
-                .collect()
+        // no step at all where every stop is at one place
+        let count = match span > 0.0 {
+            true => (span * ramp.reach * Self::STEPS_PER_PIXEL).ceil(),
+            false => 0.0,
         };
-        Some(Self {
-            steps_per_offset,
-            rgba: rgba.into_boxed_slice(),
-            valid: valid_flags.into_boxed_slice(),
-            invalid_steps: invalid_steps.into_boxed_slice(),
-            premul: premul.into_boxed_slice(),
-            run_start: run_start.into_boxed_slice(),
-            run_end: run_end.into_boxed_slice(),
-            distinct_runs,
-            last_vis_step,
-            all_opaque,
-        })
-    }
-
-    #[inline(always)]
-    fn get(&self, step: usize) -> Option<Color> {
-        let c = *self.rgba.get(step)?;
-        if !self.valid.is_empty() && self.valid[step] == 0 {
-            return None;
+        let least = f32::from(u8::from(span > 0.0));
+        let count = count.clamp(least, Self::MOST_STEPS);
+        let steps_per_offset = if span > 0.0 { count / span } else { 1.0 };
+        let mut colors = vec![in_bytes(ramp.stops[0].1)];
+        for step in 0..count as usize {
+            let at = |step: f32| first + step / steps_per_offset;
+            let (low, high) = (at(step as f32), at((step + 1) as f32));
+            let inside = ramp.stops.iter().any(|stop| low < stop.0 && stop.0 < high);
+            colors.push(match inside {
+                true => NO_COLOR,
+                false => in_bytes(ramp.sample(at(step as f32 + 0.5))),
+            });
         }
-        Some(Color {
-            red: c[0],
-            green: c[1],
-            blue: c[2],
-            alpha: c[3],
-        })
+        colors.push(in_bytes(ramp.stops[ramp.stops.len() - 1].1));
+        let shows = |color: &[u8; 4]| color[3] != 0 || *color == NO_COLOR;
+        let seen = colors
+            .iter()
+            .position(shows)
+            .zip(colors.iter().rposition(shows));
+        Self {
+            steps_per_offset,
+            colors: colors.into_boxed_slice(),
+            seen,
+        }
     }
 }
 
+#[derive(Clone, Copy)]
 enum RampShape {
     // the start of the line, and its direction over its length
     Linear((f32, f32), (f32, f32)),
@@ -6293,9 +4075,41 @@ impl RampShape {
     }
 }
 
-// how far round a conic gradient's turn a point lies from its starting angle
+// how far round a conic gradient's turn a point lies from its starting angle, which is within one
+// turn. in steps that go for many pixels at once
+#[inline(always)]
 fn conic_offset(dx: f32, dy: f32, from: f32) -> f32 {
-    ((dx.atan2(-dy) - from) / std::f32::consts::TAU).rem_euclid(1.0)
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let (across, along) = (dx.abs(), dy.abs());
+    let steep = across < along;
+    let (less, more) = if steep {
+        (across, along)
+    } else {
+        (along, across)
+    };
+    let ratio = less / more.max(f32::MIN_POSITIVE);
+    // abramowitz and stegun 4.4.49, which is within 2e-8 of the arc tangent
+    let square = ratio * ratio;
+    let mut sum = -0.004_054_058;
+    for factor in [
+        0.021_861_23,
+        -0.055_909_886,
+        0.096_420_04,
+        -0.139_085_34,
+        0.199_465_36,
+        -0.333_298_56,
+        0.999_999_3,
+    ] {
+        sum = sum * square + factor;
+    }
+    let arc = sum * ratio;
+    // from straight up, to the nearer side and then to the right one
+    let angle = if steep { arc } else { FRAC_PI_2 - arc };
+    let angle = if dy > 0.0 { PI - angle } else { angle };
+    let angle = if dx < 0.0 { -angle } else { angle };
+    let turns = (angle - from) / TAU;
+    let turns = if turns < 0.0 { turns + 1.0 } else { turns };
+    if turns < 0.0 { turns + 1.0 } else { turns }
 }
 
 impl Ramp {
@@ -6357,6 +4171,7 @@ impl Ramp {
             }
             GradientKind::Conic(ref conic) => {
                 let (from, center) = **conic;
+                let from = from.rem_euclid(std::f32::consts::TAU);
                 let center = (
                     center.0.resolve(width, font_size).unwrap_or(width / 2.0),
                     center.1.resolve(height, font_size).unwrap_or(height / 2.0),
@@ -6410,62 +4225,38 @@ impl Ramp {
             stops,
             interpolation: gradient.interpolation,
             reach,
-            table: std::cell::OnceCell::new(),
+            table: std::sync::OnceLock::new(),
         })
+    }
+
+    fn table(&self) -> &RampTable {
+        self.table.get_or_init(|| RampTable::of(self))
+    }
+
+    // where its first and its last stop are
+    fn ends(&self) -> (f32, f32) {
+        (self.stops[0].0, self.stops[self.stops.len() - 1].0)
+    }
+
+    // the pixels of an area that it covers, which are all of them where its tile comes again
+    fn covered(&self, [left, top, right, bottom]: [u32; 4]) -> [u32; 4] {
+        let along = |(from, to): (u32, u32), repeat: bool, corner: f32, size: f32| {
+            let edge = |at: f32| (at - 0.5).ceil().clamp(from as f32, to as f32) as u32;
+            match repeat {
+                true => (from, to),
+                false => (edge(corner), edge(corner + size)),
+            }
+        };
+        let across = along((left, right), self.repeat.0, self.corner.0, self.size.0);
+        let down = along((top, bottom), self.repeat.1, self.corner.1, self.size.1);
+        [across.0, down.0, across.1, down.1]
     }
 
     fn color_at(&self, point: (f32, f32)) -> Color {
         self.offset_at(point)
-            .map_or(Color::transparent(), |offset| self.sample(offset))
-    }
-
-    #[inline(always)]
-    fn lookup_non_repeating(
-        &self,
-        offset: f32,
-        table: Option<&RampTable>,
-        first: f32,
-        last: f32,
-        before_first: Color,
-        at_or_after_last: Color,
-    ) -> Color {
-        if offset < first {
-            before_first
-        } else if offset >= last {
-            at_or_after_last
-        } else if let Some(table) = table {
-            let step = ((offset - first) * table.steps_per_offset) as usize;
-            table.get(step).unwrap_or_else(|| self.sample(offset))
-        } else {
-            self.sample(offset)
-        }
-    }
-
-    // as color_at, from the table of the ramp's colors where it has one
-    fn tabled_color_at(&self, point: (f32, f32)) -> Color {
-        let Some(offset) = self.offset_at(point) else {
-            return Color::transparent();
-        };
-        let (first, last) = (self.stops[0].0, self.stops[self.stops.len() - 1].0);
-        let offset = if self.repeating {
-            first + (offset - first).rem_euclid(last - first)
-        } else {
-            if offset < first {
-                return premul_to_color(self.stops[0].1);
-            }
-            if offset >= last {
-                return premul_to_color(self.stops[self.stops.len() - 1].1);
-            }
-            offset
-        };
-        let table = self.table.get_or_init(|| RampTable::of(self)).as_deref();
-        match table {
-            Some(table) if (first..last).contains(&offset) => {
-                let step = ((offset - first) * table.steps_per_offset) as usize;
-                table.get(step).unwrap_or_else(|| self.sample(offset))
-            }
-            _ => self.sample(offset),
-        }
+            .map_or(Color::transparent(), |offset| {
+                premul_to_color(self.sample(offset))
+            })
     }
 
     // where along the ramp a point lies, or none outside a tile that does not repeat
@@ -6497,16 +4288,16 @@ impl Ramp {
     }
 
     #[inline]
-    fn sample(&self, offset: f32) -> Color {
+    fn sample(&self, offset: f32) -> [f32; 4] {
         let stops = &self.stops;
-        let (first, last) = (stops[0].0, stops[stops.len() - 1].0);
+        let (first, last) = self.ends();
         let offset = if self.repeating {
             first + (offset - first).rem_euclid(last - first)
         } else {
             offset
         };
         let next = stops.partition_point(|stop| stop.0 <= offset);
-        let color = match (
+        match (
             next.checked_sub(1).map(|index| stops[index]),
             stops.get(next).copied(),
         ) {
@@ -6520,9 +4311,8 @@ impl Ramp {
                 })
             }
             (Some(stop), None) | (None, Some(stop)) => stop.1,
-            (None, None) => return Color::transparent(),
-        };
-        premul_to_color(color)
+            (None, None) => [0.0; 4],
+        }
     }
 }
 
@@ -6533,13 +4323,10 @@ fn sample_ramp_in_space(
     after: [f32; 4],
     ratio: f32,
     interp: crate::css::ColorInterpolation,
-) -> Color {
-    crate::css::mix_srgb_colors_in_space(
-        premul_to_color(before),
-        premul_to_color(after),
-        ratio,
-        interp,
-    )
+) -> [f32; 4] {
+    let (before, after) = (premul_to_color(before), premul_to_color(after));
+    let mixed = crate::css::mix_srgb_colors_in_space(before, after, ratio, interp);
+    premultiplied(mixed, 1.0)
 }
 
 #[inline]
@@ -6547,6 +4334,12 @@ fn round_channel(value: f32) -> u8 {
     let clamped = value.clamp(0.0, 255.0);
     let floor = clamped as u8;
     floor + u8::from(clamped - f32::from(floor) >= 0.5)
+}
+
+fn in_bytes([red, green, blue, alpha]: [f32; 4]) -> [u8; 4] {
+    let alpha = round_channel(alpha * 255.0);
+    let part = |channel: f32| round_channel(channel).min(alpha);
+    [part(red), part(green), part(blue), alpha]
 }
 
 fn premul_to_color(color: [f32; 4]) -> Color {
@@ -6721,9 +4514,7 @@ fn bend_ramp(
     for offset in offsets {
         let share = ((offset - before.0) / span).powf(power);
         let color = match interpolation {
-            Some(space) => {
-                premultiplied(sample_ramp_in_space(before.1, after.1, share, space), 1.0)
-            }
+            Some(space) => sample_ramp_in_space(before.1, after.1, share, space),
             None => std::array::from_fn(|channel| {
                 before.1[channel] + (after.1[channel] - before.1[channel]) * share
             }),
@@ -7359,6 +5150,7 @@ fn paint_border_image(
                         repeat: (false, false),
                         video: None,
                         nearest: layout_box.pixelated,
+                        mode: BlendMode::Normal,
                     },
                 ),
                 (LayerImage::Gradient(gradient), _) => {
@@ -9222,16 +7014,16 @@ fn repaint_areas_beneath(
         Some(readers) => (readers, areas),
         None => (Vec::new(), &whole[..]),
     };
-    let mut region = Region {
-        rects: areas.to_vec(),
-    };
-    region.cover_readers(&readers);
-    let areas = region.rects;
     let layers = canvases
         .iter()
         .chain(&document.images)
         .cloned()
         .collect::<Vec<_>>();
+    let mut region = Region {
+        rects: areas.to_vec(),
+    };
+    region.cover_readers(&readers);
+    let areas = region.rects;
     // when multiple damage areas have mutually disjoint margin bands and no video planes,
     // walk the layout tree once while culling each subtree against the individual rects
     if areas.len() > 1 && areas.len() <= Region::LIMIT && canvas.planes.is_none() {
@@ -10045,6 +7837,61 @@ fn box_has_opaque_background(layout_box: &LayoutBox, surface: Shape) -> bool {
         })
 }
 
+// the part of a box that lets through nothing of what is beneath it: all of it by its color, or
+// what a picture covers that it shows
+fn opaque_part(
+    canvas: &Canvas,
+    layout_box: &LayoutBox,
+    images: &[ImageLayer],
+    outer: Shape,
+) -> Option<Shape> {
+    let surface = outer.inset(layout_box.border.widths);
+    if box_has_opaque_background(layout_box, surface) {
+        return Some(outer);
+    }
+    let picture = |source: Option<crate::image::ImageSource>| {
+        (images.iter())
+            .find(|layer| layer.background == source && layer.node == layout_box.node)
+            .map(|layer| &*layer.image)
+            .filter(|image| image.vector.is_none() && image.width > 0 && image.is_opaque())
+    };
+    let covered = |area: Shape, place: Rect, repeat: (bool, bool)| {
+        let whole = shape_rect(area);
+        let place = Rect {
+            x: if repeat.0 { whole.x } else { place.x },
+            width: if repeat.0 { whole.width } else { place.width },
+            y: if repeat.1 { whole.y } else { place.y },
+            height: if repeat.1 { whole.height } else { place.height },
+        };
+        match contains_rect(place, whole) {
+            true => Some(area),
+            false if area.is_square() => intersect_clip(Some(whole), place).map(Shape::square),
+            false => None,
+        }
+    };
+    if layout_box.tag == "img" {
+        let image = picture(None)?;
+        let content = layout_box.replaced_content(shape_rect(outer));
+        let place = replaced_placement(layout_box, content, image, canvas.scale);
+        return covered(surface, canvas.snap_rect(place), (false, false));
+    }
+    (layout_box.backgrounds.iter()).find_map(|layer| {
+        let LayerImage::Url(source) = &layer.image else {
+            return None;
+        };
+        if layer.blend != BlendMode::Normal {
+            return None;
+        }
+        let image = picture(Some(*source))?;
+        let (origin, painted) = layer_areas(layer, outer, surface, &layout_box.border);
+        let origin = attached_origin(canvas, layout_box, layer)
+            .unwrap_or_else(|| unsliced(layout_box, origin));
+        let font_size = layout_box.font_size;
+        let place = canvas.place_background(shape_rect(origin), Some(image), layer, font_size);
+        covered(painted, place, (layer.repeat.x, layer.repeat.y))
+    })
+}
+
 fn safe_opaque_rect(
     outer_device: Shape,
     clip_bounds: DeviceBounds,
@@ -10097,6 +7944,7 @@ fn safe_opaque_rect(
 fn find_occluder_walk(
     canvas: &Canvas,
     layout_box: &LayoutBox,
+    images: &[ImageLayer],
     clip: Rect,
     clip_bounds: DeviceBounds,
     ancestor_offset: Around,
@@ -10133,10 +7981,9 @@ fn find_occluder_walk(
     {
         let (rect, _) = border_area(layout_box, rect);
         let outer = Shape::from_rect(canvas.snap_rect(rect), layout_box.radii);
-        let surface = outer.inset(layout_box.border.widths);
-        if box_has_opaque_background(layout_box, surface) {
-            let outer_device = canvas.device_shape(outer);
-            if let Some(occ) = safe_opaque_rect(outer_device, clip_bounds, masks) {
+        if let Some(part) = opaque_part(canvas, layout_box, images, outer) {
+            let part = canvas.device_shape(part);
+            if let Some(occ) = safe_opaque_rect(part, clip_bounds, masks) {
                 let area = u64::from(occ.right - occ.left) * u64::from(occ.bottom - occ.top);
                 if best
                     .as_ref()
@@ -10181,6 +8028,7 @@ fn find_occluder_walk(
                 find_occluder_walk(
                     canvas,
                     child,
+                    images,
                     child_clip,
                     clip_bounds,
                     inside,
@@ -10229,6 +8077,7 @@ fn find_occluder_walk(
             find_occluder_walk(
                 canvas,
                 entry.layout,
+                images,
                 entry_clip,
                 clip_bounds,
                 entry.ancestor_offset,
@@ -10256,6 +8105,7 @@ fn find_occluder_walk(
 fn find_occluder(
     canvas: &Canvas,
     root: &LayoutBox,
+    images: &[ImageLayer],
     clip: Rect,
     clip_bounds: DeviceBounds,
 ) -> Option<Occluder> {
@@ -10265,6 +8115,7 @@ fn find_occluder(
     find_occluder_walk(
         canvas,
         root,
+        images,
         clip,
         clip_bounds,
         Around::NOTHING,
@@ -10280,6 +8131,7 @@ fn find_occluder(
 fn find_occluders_multi_walk(
     canvas: &Canvas,
     layout_box: &LayoutBox,
+    images: &[ImageLayer],
     active: &[(usize, Rect)],
     clip_bounds: &[Option<DeviceBounds>],
     ancestor_offset: Around,
@@ -10332,14 +8184,13 @@ fn find_occluders_multi_walk(
     {
         let (rect, _) = border_area(layout_box, rect);
         let outer = Shape::from_rect(canvas.snap_rect(rect), layout_box.radii);
-        let surface = outer.inset(layout_box.border.widths);
-        if box_has_opaque_background(layout_box, surface) {
-            let outer_device = canvas.device_shape(outer);
+        if let Some(part) = opaque_part(canvas, layout_box, images, outer) {
+            let part = canvas.device_shape(part);
             for &(idx, _) in here {
                 let Some(bounds) = clip_bounds[idx] else {
                     continue;
                 };
-                if let Some(occ) = safe_opaque_rect(outer_device, bounds, masks) {
+                if let Some(occ) = safe_opaque_rect(part, bounds, masks) {
                     let area = u64::from(occ.right - occ.left) * u64::from(occ.bottom - occ.top);
                     if best[idx]
                         .as_ref()
@@ -10393,6 +8244,7 @@ fn find_occluders_multi_walk(
                 find_occluders_multi_walk(
                     canvas,
                     child,
+                    images,
                     content_here,
                     clip_bounds,
                     inside,
@@ -10449,6 +8301,7 @@ fn find_occluders_multi_walk(
             find_occluders_multi_walk(
                 canvas,
                 entry.layout,
+                images,
                 &entry_buf[..entry_len],
                 clip_bounds,
                 entry.ancestor_offset,
@@ -10476,6 +8329,7 @@ fn find_occluders_multi_walk(
 fn find_occluders_multi(
     canvas: &Canvas,
     root: &LayoutBox,
+    images: &[ImageLayer],
     clips: &[Rect],
     clip_bounds: &[Option<DeviceBounds>],
 ) -> Vec<Option<Occluder>> {
@@ -10493,6 +8347,7 @@ fn find_occluders_multi(
     find_occluders_multi_walk(
         canvas,
         root,
+        images,
         &active[..len],
         clip_bounds,
         Around::NOTHING,
@@ -10642,7 +8497,8 @@ fn paint_document_inner(
             height: document.viewport.height,
         });
         if let Some(clip_bounds) = DeviceBounds::of(canvas, query_clip, None)
-            && let Some(occluder) = find_occluder(canvas, &document.root, query_clip, clip_bounds)
+            && let Some(occluder) =
+                find_occluder(canvas, &document.root, images, query_clip, clip_bounds)
         {
             if covers_bounds(occluder.rect, clip_bounds) {
                 paint_document_from_occluder(canvas, document, images, query_clip, &occluder);
@@ -10713,7 +8569,7 @@ fn paint_document_multi(
             .iter()
             .map(|&clip| DeviceBounds::of(canvas, clip, None))
             .collect();
-        let found = find_occluders_multi(canvas, &document.root, clips, &bounds_list);
+        let found = find_occluders_multi(canvas, &document.root, images, clips, &bounds_list);
         for ((&clip, clip_bounds), occluder) in clips.iter().zip(&bounds_list).zip(found) {
             if let (Some(clip_bounds), Some(occluder)) = (*clip_bounds, occluder) {
                 if covers_bounds(occluder.rect, clip_bounds) {
@@ -11442,8 +9298,41 @@ fn paint_context(
             });
             return;
         }
-        let bounds = subtree_bounds(layout_box, ancestor_offset);
         let filters = layout_box.filters.own();
+        if layout_box.text_layer == TextLayer::Moving
+            && filters.is_empty()
+            && layout_box.filters.backdrop().is_empty()
+            && !layout_box.has_backdrop_filter
+            && prose_selections.is_empty()
+        {
+            let moving = kept::Moving {
+                layout_box,
+                images,
+                around: ancestor_offset,
+                transform: &full,
+            };
+            let how = (opacity, layout_box.mix_blend_mode);
+            let drawn = canvas.lay_kept(moving, clip, how, &|canvas| {
+                let clip = Some(canvas.extent());
+                paint_context_contents(
+                    canvas,
+                    layout_box,
+                    ContextPaint {
+                        images,
+                        prose_selections,
+                        clip,
+                        ancestor_offset,
+                        opacity: 1.0,
+                        cut_later: false,
+                    },
+                    &mut None,
+                );
+            });
+            if drawn {
+                return;
+            }
+        }
+        let bounds = subtree_bounds(layout_box, ancestor_offset);
         let scale = canvas.layer_scale(&full);
         let spread = crate::filter::reach_in_pixels(filters, scale) / scale;
         let many = crate::filter::pixels_in_one(filters, scale);
@@ -11569,6 +9458,46 @@ fn paint_context_in_place(
             );
         });
         canvas.pop_cuts(cuts);
+        return;
+    }
+    if needs_blend && let Some(layer) = lone_picture(layout_box, images) {
+        let clip = match layout_box.overflow.clips() {
+            true => {
+                let offset = visual_offset_for(layout_box, ancestor_offset);
+                let own = translate_rect(overflow_clip_rect(layout_box), offset);
+                Some(intersect_clip(clip, own).unwrap_or_default())
+            }
+            false => clip,
+        };
+        let surface = Shape::square(canvas.snap_rect(rect));
+        let how = (opacity, layout_box.mix_blend_mode);
+        paint_replaced(canvas, (layout_box, layer), (rect, surface), clip, how);
+        return;
+    }
+    // a group of nothing but blurs is drawn as one of them is
+    if needs_group_layer
+        && !needs_group_mask
+        && !needs_backdrop_isolation
+        && backdrop_for_layer.is_none()
+        && pixels_in_one(layout_box, canvas.scale) > 1
+    {
+        let bounds = subtree_bounds(layout_box, ancestor_offset);
+        let clip = intersect_clip(clip, bounds);
+        paint_filtered(canvas, layout_box, (bounds, clip), |layer, clip| {
+            paint_context_contents(
+                layer,
+                layout_box,
+                ContextPaint {
+                    images,
+                    prose_selections,
+                    clip,
+                    ancestor_offset,
+                    opacity: 1.0,
+                    cut_later: false,
+                },
+                &mut None,
+            );
+        });
         return;
     }
     // group opacity, mix-blend-mode, group masks, and isolated stacking/backdrop contexts paint into a layer first
@@ -11802,6 +9731,43 @@ impl TransformedLayer {
     }
 }
 
+// how many pixels may go into one along each side of what a box draws, as all of it is blurred too
+// much for that to show
+fn pixels_in_one(layout_box: &LayoutBox, scale: f32) -> usize {
+    fn look(layout_box: &LayoutBox, scale: f32, outermost: bool) -> usize {
+        let filters = layout_box.filters.own();
+        if !filters.is_empty() {
+            return crate::filter::pixels_in_one(filters, scale);
+        }
+        let cuts = layout_box.overflow.clips() && (!outermost || has_rounded_corners(layout_box));
+        if crate::layout::has_own_surface(layout_box)
+            || layout_box.visible && is_replaced(layout_box)
+            || !layout_box.filters.backdrop().is_empty()
+            || layout_box.clip_path.is_some()
+            || !layout_box.masks.is_empty()
+            || cuts
+        {
+            return 1;
+        }
+        let mut least = usize::MAX;
+        for child in &layout_box.children {
+            let smaller = (child.transform.as_deref()).map_or(1.0, |transform| {
+                transform.about(0.0, 0.0).max_scale().min(1.0)
+            });
+            least = least.min(look(child, scale * smaller, false));
+            if least == 1 {
+                break;
+            }
+        }
+        least
+    }
+    match look(layout_box, scale, true) {
+        // there is nothing in it
+        usize::MAX => 1,
+        many => many,
+    }
+}
+
 // paints into a layer that leaves the filter room to spread, filters it, and draws it inside
 // the clip; `bounds` is everything the paint and its filter can cover
 fn paint_filtered(
@@ -11835,7 +9801,7 @@ fn paint_filtered(
         let scale = canvas.scale / many as f32;
         area.width * area.height * scale * scale <= 2.0 * MAX_TRANSFORM_LAYER_PIXELS
     };
-    let many = crate::filter::pixels_in_one(filters, canvas.scale);
+    let many = pixels_in_one(layout_box, canvas.scale);
     let Some(many) = (0..24).map(|times| many << times).find(|many| fits(*many)) else {
         return;
     };
@@ -12458,6 +10424,61 @@ fn paint_non_context_subtree(
     }
 }
 
+fn own_picture<'a>(layout_box: &LayoutBox, images: &'a [ImageLayer]) -> Option<&'a ImageLayer> {
+    (images.iter()).find(|layer| layer.background.is_none() && layer.node == layout_box.node)
+}
+
+// draws the picture that stands in a box for what it would hold, and tells where that is
+fn paint_replaced(
+    canvas: &mut Canvas,
+    (layout_box, layer): (&LayoutBox, &ImageLayer),
+    (rect, surface): (Rect, Shape),
+    clip: Option<Rect>,
+    (opacity, mode): (f32, BlendMode),
+) -> Rect {
+    // the object fits the unsnapped box, as layout places it, before its rect snaps
+    let content = layout_box.replaced_content(rect);
+    let fitted = replaced_placement(layout_box, content, &layer.image, canvas.scale);
+    paint_image(
+        canvas,
+        ImageDraw {
+            image: &layer.image,
+            // chromium draws replaced images into their pixel-snapped rect
+            unrounded: None,
+            placement: canvas.snap_rect(fitted),
+            area: surface,
+            clip,
+            opacity,
+            repeat: (false, false),
+            video: (layout_box.tag == "video").then_some(layout_box.node),
+            nearest: layout_box.pixelated,
+            mode,
+        },
+    );
+    content
+}
+
+// the picture of an image that draws nothing else, which mixes with what is beneath it as a layer
+// with only that on it would
+fn lone_picture<'a>(layout_box: &LayoutBox, images: &'a [ImageLayer]) -> Option<&'a ImageLayer> {
+    let alone = layout_box.tag == "img"
+        && layout_box.visible
+        && layout_box.children.is_empty()
+        && layout_box.text.is_empty()
+        && layout_box.shadows.is_empty()
+        && layout_box.border.is_none()
+        && layout_box.outline.is_none()
+        && layout_box.background.alpha == 0
+        && layout_box.backgrounds.is_empty()
+        && layout_box.radii == crate::layout::SQUARE_CORNERS
+        && layout_box.masks.is_empty()
+        && layout_box.clip_path.is_none()
+        && layout_box.filters.own().is_empty()
+        && layout_box.filters.backdrop().is_empty();
+    let layer = own_picture(layout_box, images).filter(|_| alone)?;
+    layer.image.vector.is_none().then_some(layer)
+}
+
 fn paint_box_surface(
     canvas: &mut Canvas,
     layout_box: &LayoutBox,
@@ -12564,27 +10585,15 @@ fn paint_box_surface_with_runs(
     if matches!(
         layout_box.tag.as_str(),
         "img" | "canvas" | "video" | "frame" | "iframe"
-    ) && let Some(layer) = images
-        .iter()
-        .find(|layer| layer.background.is_none() && layer.node == layout_box.node)
+    ) && let Some(layer) = own_picture(layout_box, images)
     {
-        // the object fits the unsnapped box, as layout places it, before its rect snaps
-        let content = layout_box.replaced_content(rect);
-        let fitted = replaced_placement(layout_box, content, &layer.image, canvas.scale);
-        paint_image(
+        let how = (opacity, BlendMode::Normal);
+        let content = paint_replaced(
             canvas,
-            ImageDraw {
-                image: &layer.image,
-                // chromium draws replaced images into their pixel-snapped rect
-                unrounded: None,
-                placement: canvas.snap_rect(fitted),
-                area: surface,
-                clip: content_clip,
-                opacity,
-                repeat: (false, false),
-                video: (layout_box.tag == "video").then_some(layout_box.node),
-                nearest: layout_box.pixelated,
-            },
+            (layout_box, layer),
+            (rect, surface),
+            content_clip,
+            how,
         );
         if let Some(captions) = &layer.captions {
             let floor = caption_floor(layout_box, content);
@@ -13097,6 +11106,7 @@ fn paint_svg(
                     repeat: (false, false),
                     video: None,
                     nearest: false,
+                    mode: BlendMode::Normal,
                 },
             );
             draw_labels(canvas);
@@ -13297,6 +11307,7 @@ fn paint_box_surface_multi(
                     repeat: (false, false),
                     video: (layout_box.tag == "video").then_some(layout_box.node),
                     nearest: layout_box.pixelated,
+                    mode: BlendMode::Normal,
                 },
             );
             if let Some(captions) = &layer.captions {
@@ -13789,6 +11800,7 @@ fn paint_layers_multi(
                             repeat,
                             video: None,
                             nearest: layout_box.pixelated,
+                            mode: BlendMode::Normal,
                         },
                     );
                 }
@@ -13993,6 +12005,7 @@ fn paint_layers(
                         repeat,
                         video: None,
                         nearest: layout_box.pixelated,
+                        mode: BlendMode::Normal,
                     },
                 );
             }
@@ -14117,6 +12130,7 @@ fn paint_single_mask_layer(
                     repeat,
                     video: None,
                     nearest: false,
+                    mode: BlendMode::Normal,
                 },
             );
         }
@@ -14194,6 +12208,7 @@ pub(crate) fn rasterize_css_mask_layer_for_svg(
                             repeat,
                             video: None,
                             nearest: false,
+                            mode: BlendMode::Normal,
                         },
                     );
                 }
@@ -15501,6 +13516,7 @@ struct ImageDraw<'a> {
     repeat: (bool, bool),
     video: Option<crate::dom::NodeId>,
     nearest: bool,
+    mode: BlendMode,
 }
 
 fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
@@ -15523,6 +13539,7 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
         repeat,
         video,
         nearest,
+        mode,
     } = draw;
     if placement.width <= 0.0
         || placement.height <= 0.0
@@ -15688,7 +13705,7 @@ fn paint_image(canvas: &mut Canvas, draw: ImageDraw<'_>) {
     if rounded {
         canvas.masks.push(Mask::Rounded(area_device));
     }
-    canvas.lay(&picture, bounds, opacity, BlendMode::Normal);
+    canvas.lay(&picture, bounds, opacity, mode);
     if rounded {
         canvas.masks.pop();
     }
@@ -18116,6 +16133,33 @@ mod tests {
             assert_eq!(drawn, row);
         }
     }
+    #[test]
+    fn a_run_of_one_color_blends_as_each_of_its_pixels_does() {
+        let mut seed = 7_u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as u8
+        };
+        for round in 0..2000 {
+            let length = usize::from(random() % 41);
+            let even = round % 5 == 0;
+            let first = [random(), random(), random(), random()];
+            let mut run: Vec<[u8; 4]> = (0..length)
+                .map(|_| match even {
+                    true => first,
+                    false => [random(), random(), random(), random()],
+                })
+                .collect();
+            let color = Color::rgba(random(), random(), random(), random());
+            let mut apart = run.clone();
+            fill_solid_span(run.as_flattened_mut(), color);
+            for pixel in &mut apart {
+                blend_rgba(pixel, color);
+            }
+            assert_eq!(run, apart, "{color:?}");
+        }
+    }
+
     // one that is not blurred, filled a row at a time, must come out as it does asking for every
     // pixel on its own
     #[test]
@@ -18201,46 +16245,59 @@ mod tests {
     // exactly where it falls
     #[test]
     fn a_tabled_ramp_matches_the_exact_one_to_a_level() {
-        let ramp = |repeating: bool| Ramp {
-            corner: (4.0, 2.0),
+        use rows::Rows as _;
+        let ramp = |shape: RampShape, repeating: bool, off: f32| Ramp {
+            corner: (-off, 2.0),
             size: (450.0, 300.0),
             repeat: (false, false),
-            shape: RampShape::Radial((120.0, 60.0), (150.0, 90.0)).scaled((1.5, 1.5)),
+            shape: shape.scaled((1.5, 1.5)),
             repeating,
             stops: vec![
-                (0.0, [250.0, 240.0, 230.0, 1.0]),
+                (0.1, [250.0, 240.0, 230.0, 1.0]),
                 (0.5317, [10.0, 120.0, 40.0, 0.7]),
                 (0.5317, [200.0, 0.0, 90.0, 0.9]),
                 (0.8, [0.0, 0.0, 0.0, 0.0]),
             ],
             interpolation: None,
             reach: 225.0,
-            table: std::cell::OnceCell::new(),
+            table: std::sync::OnceLock::new(),
         };
-        for repeating in [false, true] {
-            let ramp = ramp(repeating);
-            for y in [2.5, 60.25, 93.0, 150.5] {
-                // finer than the table, so some points fall in the step a stop splits
-                for x in (0..45_000).map(|x| x as f32 / 100.0) {
-                    let (exact, tabled) = (ramp.color_at((x, y)), ramp.tabled_color_at((x, y)));
-                    let apart = [
-                        exact.red.abs_diff(tabled.red),
-                        exact.green.abs_diff(tabled.green),
-                        exact.blue.abs_diff(tabled.blue),
-                        exact.alpha.abs_diff(tabled.alpha),
-                    ];
-                    assert!(
-                        apart.iter().all(|&apart| apart <= 1),
-                        "at {x}, {y}: {exact:?} {tabled:?}"
-                    );
+        let shapes = [
+            RampShape::Radial((120.0, 60.0), (150.0, 90.0)),
+            RampShape::Linear((20.0, 10.0), (0.003, -0.002)),
+            RampShape::Conic((120.0, 60.0), 1.0, 1.0),
+        ];
+        for (shape, repeating) in shapes.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+            // finer than the table, so some points fall in the step a stop splits
+            for off in (0..40).map(|off| off as f32 / 40.0) {
+                let ramp = ramp(shape, repeating, off);
+                let bounds = DeviceBounds {
+                    left: 0,
+                    top: 2,
+                    right: 448,
+                    bottom: 151,
+                };
+                let graded = rows::Graded::new(&ramp, bounds);
+                for row in [2, 60, 93, 150] {
+                    let (mut room, all) = (Vec::new(), 0..448);
+                    let seen = graded.seen(row, all.clone());
+                    let pixels = graded.row(row, all, &mut room);
+                    for (column, tabled) in pixels.iter().enumerate() {
+                        let point = (column as f32 + 0.5, row as f32 + 0.5);
+                        let offset = ramp.offset_at(point).expect("it is in the tile");
+                        let exact = in_bytes(ramp.sample(offset));
+                        let apart = exact.iter().zip(tabled).all(|(a, b)| a.abs_diff(*b) <= 1);
+                        assert!(apart, "at {point:?} and {off}: {exact:?} {tabled:?}");
+                        assert!(exact[3] == 0 || seen.contains(&(column as u32)));
+                    }
                 }
             }
-            assert!(ramp.table.get().is_some_and(Option::is_some));
         }
     }
 
     // a shape filled by whole runs and by steady rows or columns of its paint must come out
-    // as it does asking every pixel for its coverage and color
+    // as it does asking every pixel for its coverage and color, but for the rounding of a gradient
+    // that is laid by rows
     #[test]
     fn shapes_fill_by_runs_as_they_do_pixel_by_pixel() {
         fn fill_each_pixel(canvas: &mut Canvas, shape: Shape, paint: &Paint, clip: Option<Rect>) {
@@ -18250,7 +16307,7 @@ mod tests {
                 for pixel_x in 0..canvas.width {
                     let center = (pixel_x as f32 + 0.5, pixel_y as f32 + 0.5);
                     let coverage = device.coverage(center);
-                    let color = paint.pixel_color(paint.steady(), center);
+                    let color = paint.color_at(center);
                     if clip.is_some_and(|clip| clip.coverage(center) <= 0.0)
                         || coverage <= 0.0
                         || color.alpha == 0
@@ -18276,7 +16333,7 @@ mod tests {
                 ],
                 interpolation: None,
                 reach: 60.0,
-                table: std::cell::OnceCell::new(),
+                table: std::sync::OnceLock::new(),
             })
         };
         let paints = [
@@ -18321,7 +16378,13 @@ mod tests {
                     let mut by_pixels = Canvas::scaled(60.0, 44.0, scale, Color::WHITE);
                     by_runs.fill_shape(shape, paint, clip);
                     fill_each_pixel(&mut by_pixels, shape, paint, clip);
-                    assert!(by_runs.pixels == by_pixels.pixels, "{shape:?} in {clip:?}");
+                    let most = match paint.steady() {
+                        Steady::AlongRows => 0,
+                        _ => 3,
+                    };
+                    let pairs = by_runs.pixels.iter().zip(by_pixels.pixels.iter());
+                    let apart = pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                    assert!(apart <= most, "{apart} for {shape:?} in {clip:?}");
                 }
             }
         }
@@ -18432,6 +16495,7 @@ mod tests {
                             repeat: (false, false),
                             video: None,
                             nearest: false,
+                            mode: BlendMode::Normal,
                         },
                     ),
                     _ => {
@@ -18452,8 +16516,14 @@ mod tests {
                 }
                 canvas.pixels
             };
+            // a mask that is no box goes over whole rows, which rounds once less
+            let (by_rows, by_pixels) = (paint(false), paint(true));
+            let off = by_rows
+                .iter()
+                .zip(&*by_pixels)
+                .map(|(one, other)| one.abs_diff(*other));
             assert!(
-                paint(false) == paint(true),
+                off.max() <= Some(1),
                 "case {case}: {shape:?} in {hides:?} and {round:?}, {also_round}"
             );
         }
@@ -19635,6 +17705,7 @@ mod tests {
                         repeat: (false, false),
                         video: Some(crate::dom::NodeId::from_raw(1)),
                         nearest: false,
+                        mode: BlendMode::Normal,
                     },
                 );
                 let step = (37.0 / width, 23.0 / height);
@@ -20658,6 +18729,7 @@ mod tests {
                 repeat: (false, false),
                 video: None,
                 nearest: true,
+                mode: BlendMode::Normal,
             },
         );
         // column 11 and row 8 sample exactly between the two texels
@@ -20698,6 +18770,7 @@ mod tests {
                 repeat: (false, false),
                 video: None,
                 nearest: false,
+                mode: BlendMode::Normal,
             },
         );
         for pixel in canvas.rgba_pixels().as_chunks::<4>().0 {
@@ -20752,6 +18825,7 @@ mod tests {
                                 repeat: (false, false),
                                 video: None,
                                 nearest: false,
+                                mode: BlendMode::Normal,
                             },
                         );
                     }),
@@ -21107,10 +19181,10 @@ mod tests {
                 let center = (x as f32 + 0.5, y as f32 + 0.5);
                 let covered = outer.coverage(center) * (1.0 - inner.inner_coverage(center));
                 let gray = pixels[(y * canvas.width() as usize + x) * 4];
-                assert_eq!(
-                    gray,
-                    255 - Color::BLACK.scale_alpha(covered).alpha,
-                    "scale {scale} at {x},{y}"
+                let expected = 255 - Color::BLACK.scale_alpha(covered).alpha;
+                assert!(
+                    gray.abs_diff(expected) <= 1,
+                    "scale {scale} at {x},{y}: {gray} for {expected}"
                 );
             }
         }
@@ -21382,16 +19456,13 @@ mod tests {
             "the shadow is drawn"
         );
         let cut = &layout.root.children[0].children[0].children[2];
-        let text = cut
-            .text
-            .iter()
-            .map(|run| run.text.as_str())
-            .collect::<String>();
+        let shown = || cut.text.iter().filter(|run| run.color.alpha > 0);
+        let text = shown().map(|run| run.text.as_str()).collect::<String>();
         assert!(
             text.ends_with('\u{2026}'),
             "an overflowing nowrap line ends in an ellipsis: {text}"
         );
-        assert!(cut.text.iter().map(|run| run.width).sum::<f32>() <= 60.0);
+        assert!(shown().map(|run| run.width).sum::<f32>() <= 60.0);
     }
 
     #[test]

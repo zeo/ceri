@@ -98,12 +98,19 @@ pub(crate) fn lay_shares(
     }
     let whole = (opacity * 256.0).round();
     let factor = |share: f32| (whole * share + 0.5) as u16;
+    // a mask that fades from one row to the next lets all of a row through alike
+    let first = shares.first().copied().unwrap_or_default();
+    let alike = |some: &[f32]| some.iter().fold(true, |all, share| all & (*share == first));
+    if shares.chunks(64).all(alike) {
+        return lay_over(target, source, factor(first).into());
+    }
     let (targets, target_rest) = target.as_flattened_mut().as_chunks_mut::<16>();
     let (sources, source_rest) = source.as_flattened().as_chunks::<16>();
     let (fours, rest) = shares.as_chunks::<4>();
-    for ((target, source), shares) in targets.iter_mut().zip(sources).zip(fours) {
+    for ((target, source), [a, b, c, d]) in targets.iter_mut().zip(sources).zip(fours) {
         if u128::from_le_bytes(*source) != 0 {
-            lay_four_by(target, source, shares.map(factor));
+            let factors = [factor(*a), factor(*b), factor(*c), factor(*d)];
+            lay_four_by(target, source, factors);
         }
     }
     let pixels = target_rest.as_chunks_mut::<4>().0.iter_mut();
@@ -129,7 +136,8 @@ fn lay_four_by(target: &mut Four, source: &Four, factors: [u16; 4]) {
         let below = _mm_loadu_si128(target.as_ptr().cast());
         let above = _mm_loadu_si128(source.as_ptr().cast());
         // each of the four for all the channels of its pixel
-        let each: [[u16; 4]; 4] = factors.map(|factor| [factor; 4]);
+        let [a, b, c, d] = factors;
+        let each = [[a; 4], [b; 4], [c; 4], [d; 4]];
         let each: *const __m128i = each.as_ptr().cast();
         let low = half(
             _mm_unpacklo_epi8(below, zero),

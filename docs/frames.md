@@ -28,6 +28,8 @@ Most frames change little: a playhead moves, a counter ticks, the pointer crosse
 | The canvas | Never thrown away while the size holds: damaged areas are repainted over it. While the window still holds the last frame, the next one is painted over the frame before it, which first catches up on the areas it missed, so no frame is copied. |
 | A scrolled frame | A scroll by whole device pixels moves the pixels and repaints what came into view. |
 | What a scroller keeps in view | While something above it changes its height, the scroller follows what shows in it to the fraction of a pixel, so that stays on the pixels it is on. Only what changed is painted, and a scroll meanwhile moves the rest. |
+| What a box in motion looks like | Anything in it is drawn otherwise, or its scale changes by more than a tenth up or a quarter down. This is for boxes with a running animation or transition of a transform, or with `will-change: transform`, as long as they have no filter. A layer holds the tiles of 128 pixels that show, and draws more of them only as they come into view. 512 boxes and 96 MB in all, the ones not drawn for the longest dropped first. |
+| The picture of an iframe | Something in it changes while it is in view. One out of view keeps its last picture and is painted when it comes back. |
 | Rasters of SVG scenes that are slow to draw | The scene, the scale or the subpixel offset changes. Six million pixels in all, oldest dropped first. |
 
 A change of the hovered element is narrower than the rest of the state. Only the elements on one of the two ancestor chains and not the other change whether they are hovered, and a rule can follow that only through a `:hover` compound one of them fits. The cascades and boxes of those subtrees are dropped, with the chain above each for the boxes. A sheet with `:hover` inside `:not()`, `:is()`, `:where()` or `:has()` drops everything on a hover change.
@@ -112,4 +114,4 @@ Measured on 2026-11-20 on a Ryzen 7 7800X3D, one thread, release build, 3840 by 
 | First frame (script, layout, paint of everything) | about 270 ms | about 100 ms |
 | Paint of everything alone | 184 ms | 85 ms |
 
-A paint of everything is still what a window resize pays at each step. At this size it is single-threaded fill work: SVG scenes 24 ms on their first draw, opaque fills 17 ms, shadows 16 ms, gradients 8 ms, text 6 ms.
+A paint of everything is still what a window resize pays at each step. In this measurement that was fill work on one thread: SVG scenes 24 ms on their first draw, opaque fills 17 ms, shadows 16 ms, gradients 8 ms, text 6 ms. Since then the rows of large fills, gradients, pictures, layers and blurs are shared among up to six threads, half of those the processor has (`threads.rs`).

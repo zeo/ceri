@@ -41735,14 +41735,15 @@ pub(crate) enum PaintDiff {
 }
 
 impl LayoutBox {
-    // classifies own-box visual changes while exhaustively naming every field so new fields
-    // cannot be missed by damage tracking
-    pub(crate) fn paint_diff(&self, other: &Self) -> PaintDiff {
+    // whether a box draws what another does of its own, wherever the two are and however a
+    // transform, an opacity or a blend mode of theirs has that come out. every field is named, so
+    // that a new one cannot be missed by damage tracking
+    pub(crate) fn looks_like(&self, other: &Self) -> bool {
         let Self {
             children: _,
             node,
             tag,
-            rect,
+            rect: _,
             background,
             backgrounds,
             masks,
@@ -41751,28 +41752,28 @@ impl LayoutBox {
             pixelated,
             replaced,
             top_layer,
-            transform,
+            transform: _,
             backface_hidden,
             text_layer,
             preserve_3d,
             clip_path,
             radii,
-            opacity,
-            mix_blend_mode,
+            opacity: _,
+            mix_blend_mode: _,
             view_transition_name: _,
             view_transition_snapshot,
             shadows,
             filters,
             border,
             outline,
-            text,
+            text: _,
             control_value,
             control_selection,
             control_focused,
             resize,
             control_insets,
             position,
-            visual_offset,
+            visual_offset: _,
             z_index,
             creates_stacking_context,
             placement: _,
@@ -41789,8 +41790,8 @@ impl LayoutBox {
             control,
             selection,
             selection_color,
-            scroll_content,
-            scroll_offset,
+            scroll_content: _,
+            scroll_offset: _,
             overscroll_behavior: _,
             scroll_snap: _,
             anchor_style: _,
@@ -41815,7 +41816,7 @@ impl LayoutBox {
             grid_tracks: _,
             zoom: _,
         } = self;
-        let style_same = *node == other.node
+        *node == other.node
             && *tag == other.tag
             && *background == other.background
             && *backgrounds == other.backgrounds
@@ -41826,14 +41827,11 @@ impl LayoutBox {
             && *pixelated == other.pixelated
             && *replaced == other.replaced
             && *top_layer == other.top_layer
-            && *transform == other.transform
             && *backface_hidden == other.backface_hidden
             && *text_layer == other.text_layer
             && *preserve_3d == other.preserve_3d
             && *clip_path == other.clip_path
             && *radii == other.radii
-            && *opacity == other.opacity
-            && *mix_blend_mode == other.mix_blend_mode
             && *view_transition_snapshot == other.view_transition_snapshot
             && *shadows == other.shadows
             && *filters == other.filters
@@ -41859,29 +41857,37 @@ impl LayoutBox {
             && *selection == other.selection
             && *selection_color == other.selection_color
             && *svg == other.svg
-            && (*scrollbar == other.scrollbar
-                || scrollbar.overlays() && other.scrollbar.overlays())
+            && (*scrollbar == other.scrollbar || scrollbar.overlays() && other.scrollbar.overlays())
             && *stable_gutter == other.stable_gutter
-            && *from_right == other.from_right;
-        let same_offset = *scroll_offset == other.scroll_offset;
+            && *from_right == other.from_right
+    }
+
+    // classifies what is another about a box itself
+    pub(crate) fn paint_diff(&self, other: &Self) -> PaintDiff {
+        let style_same = self.looks_like(other)
+            && self.transform == other.transform
+            && self.opacity == other.opacity
+            && self.mix_blend_mode == other.mix_blend_mode;
+        let same_offset = self.scroll_offset == other.scroll_offset;
         if !style_same
-            || (!(same_offset && *scroll_content == other.scroll_content)
-                && backgrounds
+            || (!(same_offset && self.scroll_content == other.scroll_content)
+                && self
+                    .backgrounds
                     .iter()
                     .any(|layer| layer.attachment == crate::css::Attachment::Local))
             // a control scrolls the text it draws itself
-            || (!same_offset && control.is_some())
+            || (!same_offset && self.control.is_some())
         {
             return PaintDiff::Visual;
         }
-        let scroll_same = *scrollbar == other.scrollbar
+        let scroll_same = self.scrollbar == other.scrollbar
             && same_offset
-            && (*scroll_content == other.scroll_content
-                || (!self.is_document() && *overflow != Overflow::Auto));
-        let same_place = *rect == other.rect
-            && *visual_offset == other.visual_offset
+            && (self.scroll_content == other.scroll_content
+                || (!self.is_document() && self.overflow != Overflow::Auto));
+        let same_place = self.rect == other.rect
+            && self.visual_offset == other.visual_offset
             && self.held_back() == other.held_back();
-        match (same_place, *text == other.text, scroll_same) {
+        match (same_place, self.text == other.text, scroll_same) {
             (true, true, true) => PaintDiff::Same,
             (true, true, false) => PaintDiff::ScrollContentOnly,
             (_, _, true) => PaintDiff::RectOrTextOnly,

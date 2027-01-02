@@ -112,10 +112,14 @@ impl Vector {
     }
 }
 
-// the next smaller mip, built only when a draw needs it (a half-size thumbnail needs one);
-// a picture is no longer written once it is shared, so the chain never goes stale
+// what is worked out of a picture when a draw first needs it: the next smaller mip, which a
+// half-size thumbnail does, and whether all of it is opaque. a picture is no longer written once
+// it is shared, so neither goes stale
 #[derive(Default)]
-pub(crate) struct Levels(std::sync::OnceLock<Option<Box<Image>>>);
+pub(crate) struct Levels {
+    next: std::sync::OnceLock<Option<Box<Image>>>,
+    opaque: std::sync::OnceLock<bool>,
+}
 
 impl Clone for Levels {
     fn clone(&self) -> Self {
@@ -132,6 +136,27 @@ impl PartialEq for Levels {
 impl fmt::Debug for Levels {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("Levels")
+    }
+}
+
+// what four pixels are together
+#[inline(always)]
+fn mean(above: [[u8; 4]; 2], below: [[u8; 4]; 2]) -> Color {
+    // every other channel has room for the sum of four
+    const EVERY_OTHER: u32 = 0x00FF_00FF;
+    let (mut even, mut odd) = (0x0002_0002_u32, 0x0002_0002_u32);
+    for pixel in [above[0], above[1], below[0], below[1]] {
+        let pixel = u32::from_le_bytes(pixel);
+        even += pixel & EVERY_OTHER;
+        odd += (pixel >> 8) & EVERY_OTHER;
+    }
+    let all = ((even >> 2) & EVERY_OTHER) | (((odd >> 2) & EVERY_OTHER) << 8);
+    let [red, green, blue, alpha] = all.to_le_bytes();
+    Color {
+        red,
+        green,
+        blue,
+        alpha,
     }
 }
 
@@ -166,7 +191,7 @@ impl Image {
         for _ in 0..index {
             let Some(next) = current
                 .levels
-                .0
+                .next
                 .get_or_init(|| current.halved().map(Box::new))
             else {
                 break;
@@ -176,12 +201,43 @@ impl Image {
         current
     }
 
+    // whether no part of its pixels lets through what is beneath
+    pub(crate) fn is_opaque(&self) -> bool {
+        let opaque = || self.pixels.iter().all(|pixel| pixel.alpha == 255);
+        *self.levels.opaque.get_or_init(opaque)
+    }
+
+    // its pixels as they are laid over others, where they are what they would be premultiplied
+    pub(crate) fn texels(&self) -> Option<&[[u8; 4]]> {
+        (self.premultiplied || self.is_opaque()).then(|| {
+            // a color is four bytes in this order, as its repr says
+            unsafe { std::slice::from_raw_parts(self.pixels.as_ptr().cast(), self.pixels.len()) }
+        })
+    }
+
     fn halved(&self) -> Option<Image> {
         if self.width <= 1 && self.height <= 1 {
             return None;
         }
         let (width, height) = ((self.width / 2).max(1), (self.height / 2).max(1));
         let mut pixels = Vec::with_capacity(width as usize * height as usize);
+        if let Some(texels) = self.texels().filter(|_| self.width > 1) {
+            let wide = self.width as usize;
+            let line = |at: u32| &texels[at.min(self.height - 1) as usize * wide..][..wide];
+            for row in 0..height {
+                let above = line(row * 2).as_chunks::<2>().0.iter();
+                let below = line(row * 2 + 1).as_chunks::<2>().0;
+                pixels.extend(above.zip(below).map(|(above, below)| mean(*above, *below)));
+            }
+            return Some(Image {
+                width,
+                height,
+                pixels,
+                premultiplied: self.premultiplied,
+                levels: Levels::default(),
+                vector: None,
+            });
+        }
         for row in 0..height {
             for column in 0..width {
                 let x = column * 2;
@@ -196,16 +252,9 @@ impl Image {
                 ];
                 // with four opaque texels the alpha weighting cancels out exactly
                 if self.premultiplied || texels.iter().all(|texel| texel.alpha == 255) {
-                    let [a, b, c, d] = texels;
-                    let mean = |a, b, c, d| {
-                        ((u16::from(a) + u16::from(b) + u16::from(c) + u16::from(d) + 2) / 4) as u8
-                    };
-                    pixels.push(Color {
-                        red: mean(a.red, b.red, c.red, d.red),
-                        green: mean(a.green, b.green, c.green, d.green),
-                        blue: mean(a.blue, b.blue, c.blue, d.blue),
-                        alpha: mean(a.alpha, b.alpha, c.alpha, d.alpha),
-                    });
+                    let [a, b, c, d] =
+                        texels.map(|texel| [texel.red, texel.green, texel.blue, texel.alpha]);
+                    pixels.push(mean([a, b], [c, d]));
                     continue;
                 }
                 let mut sum = [0_u32; 4];
@@ -736,11 +785,11 @@ mod tests {
         let image = Image::new(31, 33);
         let half = image.level(1);
         assert_eq!((half.width, half.height), (15, 16));
-        assert!(half.levels.0.get().is_none());
+        assert!(half.levels.next.get().is_none());
         let quarter = image.level(2);
         assert!(std::ptr::eq(half.level(1), quarter));
         assert_eq!((quarter.width, quarter.height), (7, 8));
-        assert!(quarter.levels.0.get().is_none());
+        assert!(quarter.levels.next.get().is_none());
         let one = image.level(5);
         assert_eq!((one.width, one.height), (1, 1));
         assert!(std::ptr::eq(image.level(usize::MAX), one));

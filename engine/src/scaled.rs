@@ -69,8 +69,9 @@ pub(crate) struct Scaled<'a> {
     held: Range<usize>,
     columns: Vec<Step>,
     rows: Vec<Step>,
-    // whether the columns are those of the lines as they are
+    // whether the columns are those of the lines as they are, and whether any of them is clear
     even: bool,
+    clears: bool,
 }
 
 // two lines as they go across, and what their pixels are worked out in
@@ -110,10 +111,15 @@ impl<'a> Scaled<'a> {
                 *at = if *at == CLEAR { held.end } else { *at } - held.start;
             }
         }
-        // a line as it is has no clear pixel after it
-        let even = columns.len() <= (held.end - held.start) as usize
+        let count = held.end - held.start;
+        let clears = (columns.iter()).any(|step| step.near >= count || step.far >= count);
+        let even = !clears
             && (columns.iter().enumerate())
                 .all(|(nth, step)| step.on == 0 && step.near as usize == nth);
+        let texels = match texels {
+            Texels::Picture(image) => image.texels().map_or(texels, Texels::Premultiplied),
+            _ => texels,
+        };
         Self {
             texels,
             width: width as usize,
@@ -121,6 +127,7 @@ impl<'a> Scaled<'a> {
             columns,
             rows,
             even,
+            clears,
         }
     }
 
@@ -168,7 +175,7 @@ impl<'a> Scaled<'a> {
         let start = at as usize * self.width;
         let held = start + self.held.start..start + self.held.end;
         match self.texels {
-            Texels::Premultiplied(pixels) if self.even => return &pixels[held],
+            Texels::Premultiplied(pixels) if !self.clears => return &pixels[held],
             Texels::Premultiplied(pixels) => {
                 texels.clear();
                 texels.extend_from_slice(&pixels[held]);
@@ -176,11 +183,7 @@ impl<'a> Scaled<'a> {
             Texels::Picture(image) => {
                 texels.clear();
                 let colors = image.pixels[held].iter();
-                if image.premultiplied {
-                    texels.extend(colors.map(|it| [it.red, it.green, it.blue, it.alpha]));
-                } else {
-                    texels.extend(colors.map(|color| premultiplied(*color)));
-                }
+                texels.extend(colors.map(|color| premultiplied(*color)));
             }
         }
         texels.push([0; 4]);
@@ -189,7 +192,7 @@ impl<'a> Scaled<'a> {
 }
 
 #[inline(always)]
-fn premultiplied(color: Color) -> [u8; 4] {
+pub(crate) fn premultiplied(color: Color) -> [u8; 4] {
     let Color {
         red,
         green,

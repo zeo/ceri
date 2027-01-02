@@ -2,13 +2,72 @@
 // whole is not copied: it begins at another row of its memory instead
 
 use super::Moved;
-use std::ops::{Deref, DerefMut, Range};
+use crate::threads::share_rows;
+use std::ops::{Deref, DerefMut, Index, IndexMut, Range, RangeFrom, RangeTo};
+use std::slice::SliceIndex;
 
 #[derive(Debug, Default)]
 pub(super) struct Pixels {
     held: Vec<u8>,
     start: usize,
     length: usize,
+    lent: Option<Lent>,
+}
+
+// some rows of another picture, in place of memory of its own. they are asked for by where they
+// are in that picture, which has so many bytes before them
+#[derive(Debug)]
+struct Lent {
+    bytes: *mut u8,
+    before: usize,
+}
+
+// it stands for the &mut [u8] that it is made from
+unsafe impl Send for Lent {}
+unsafe impl Sync for Lent {}
+
+// a place in a picture, given by one in the whole of it
+pub(super) trait Place: SliceIndex<[u8]> {
+    fn after(self, before: usize) -> Self;
+}
+
+impl Place for usize {
+    fn after(self, before: usize) -> Self {
+        self - before
+    }
+}
+
+impl Place for Range<usize> {
+    fn after(self, before: usize) -> Self {
+        self.start - before..self.end - before
+    }
+}
+
+impl Place for RangeFrom<usize> {
+    fn after(self, before: usize) -> Self {
+        self.start - before..
+    }
+}
+
+impl Place for RangeTo<usize> {
+    fn after(self, before: usize) -> Self {
+        ..self.end - before
+    }
+}
+
+impl<P: Place> Index<P> for Pixels {
+    type Output = P::Output;
+
+    fn index(&self, place: P) -> &P::Output {
+        &(**self)[place.after(self.before())]
+    }
+}
+
+impl<P: Place> IndexMut<P> for Pixels {
+    fn index_mut(&mut self, place: P) -> &mut P::Output {
+        let before = self.before();
+        &mut (**self)[place.after(before)]
+    }
 }
 
 // for half of the picture again, in whole pixels
@@ -22,6 +81,7 @@ impl From<Vec<u8>> for Pixels {
             start: 0,
             length: held.len(),
             held,
+            lent: None,
         }
     }
 }
@@ -53,14 +113,21 @@ impl Deref for Pixels {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.held[self.shown()]
+        match &self.lent {
+            // the rows are lent to this alone for as long as it is there
+            Some(lent) => unsafe { std::slice::from_raw_parts(lent.bytes, self.length) },
+            None => &self.held[self.shown()],
+        }
     }
 }
 
 impl DerefMut for Pixels {
     fn deref_mut(&mut self) -> &mut [u8] {
         let shown = self.shown();
-        &mut self.held[shown]
+        match &mut self.lent {
+            Some(lent) => unsafe { std::slice::from_raw_parts_mut(lent.bytes, self.length) },
+            None => &mut self.held[shown],
+        }
     }
 }
 
@@ -74,6 +141,34 @@ impl Pixels {
 
     fn shown(&self) -> Range<usize> {
         self.start..self.start + self.length
+    }
+
+    fn before(&self) -> usize {
+        self.lent.as_ref().map_or(0, |lent| lent.before)
+    }
+
+    // has threads work on so many of these rows each, as on a picture that holds no others
+    pub(super) fn share(
+        &mut self,
+        rows: Range<usize>,
+        stride: usize,
+        threads: usize,
+        work: impl Fn(&mut Pixels, Range<usize>) + Sync,
+    ) {
+        let bytes = &mut self[rows.start * stride..rows.end * stride];
+        share_rows(bytes, stride, threads, |nth, part| {
+            let first = rows.start + nth;
+            let mut lent = Pixels {
+                held: Vec::new(),
+                start: 0,
+                length: part.len(),
+                lent: Some(Lent {
+                    bytes: part.as_mut_ptr(),
+                    before: first * stride,
+                }),
+            };
+            work(&mut lent, first..first + part.len() / stride);
+        });
     }
 
     // does what `Moved::apply` does, which copies all that moves

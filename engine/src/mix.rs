@@ -597,6 +597,13 @@ pub(crate) fn mix_row(
     shares: (Option<&[f32]>, f32),
     mode: BlendMode,
 ) {
+    if mode == BlendMode::PlusLighter && shares == (None, 1.0) {
+        let channels = target.as_flattened_mut().iter_mut();
+        for (channel, more) in channels.zip(source.as_flattened()) {
+            *channel = channel.saturating_add(*more);
+        }
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // the processor has the instructions it is built with
