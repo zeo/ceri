@@ -2933,7 +2933,7 @@ impl ScriptRuntime {
         {
             return self.document.borrow().is_connected(owner);
         }
-        let mut chain = vec![node];
+        let mut chain = Vec::new();
         {
             let document = self.document.borrow();
             if self.frame_unrendered || !document.is_connected(node) {
@@ -2960,19 +2960,18 @@ impl ScriptRuntime {
             }
         }
         self.with_computed_styles(Some(node), |sheet, document, state| {
-            let root = chain.pop()?;
-            let (mut style, mut size) = sheet.computed_style(document, root, state)?;
-            for child in chain.into_iter().rev() {
+            let (own, ..) = sheet.computed_with_text(document, node, state)?;
+            for around in chain {
+                let (style, ..) = sheet.computed_with_text(document, around, state)?;
                 if style.display == Display::None
                     || style.content_visibility == ContentVisibility::Hidden
                 {
                     return Some(false);
                 }
-                (style, size) = sheet.child_style(document, child, &style, size, state);
             }
             Some(
-                !matches!(style.display, Display::None | Display::Contents)
-                    && style.visibility == Visibility::Visible,
+                !matches!(own.display, Display::None | Display::Contents)
+                    && own.visibility == Visibility::Visible,
             )
         })
         .unwrap_or(true)
@@ -3896,8 +3895,8 @@ impl ScriptRuntime {
                     .filter(|&ancestor| document.element(ancestor).is_some())
                     .any(|ancestor| {
                         stylesheet
-                            .computed_style(document, ancestor, state)
-                            .is_none_or(|(style, _)| style.container_type.is_some())
+                            .computed_with_text(document, ancestor, state)
+                            .is_none_or(|(style, ..)| style.container_type.is_some())
                     }),
             )
         })
