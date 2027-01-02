@@ -15089,14 +15089,33 @@ fn layout_element_with_clamp(
         .or(control_display_value.as_ref())
     {
         let mut context = inline_context;
+        let mut start = content_y;
         if control_placeholder.is_some() {
             context.color = Color::opaque(117, 117, 117);
+            context.text.text_fill = None;
             if let Some(placeholder) = pseudo_style(PseudoElement::Placeholder) {
                 context.color = placeholder.color;
-                context.opacity = placeholder.opacity;
+                context.opacity = match placeholder.visibility {
+                    Visibility::Visible => placeholder.opacity,
+                    _ => 0.0,
+                };
                 context.text = *child_text.child(&placeholder);
+                context.text.text_fill =
+                    (placeholder.text_fill).filter(|fill| Some(*fill) != style.text_fill);
+                context.weight = placeholder.font_weight;
+                context.align = placeholder.text_align;
+                let size = placeholder.font_size.resolve(font_size, font_size);
+                context.font_size = size.unwrap_or(font_size);
+                context.line_height = used_line_height(&placeholder, context.font_size);
+                // in a field of one line it stands on the line that what is typed will
+                if name == "input" {
+                    let above = |line_height: f32, style: &Style, font_size: f32| {
+                        line_extent(line_height, &style_metrics(style, font_size)).0
+                    };
+                    start += above(line_height, style, font_size)
+                        - above(context.line_height, &placeholder, context.font_size);
+                }
             }
-            context.text.text_fill = None;
         }
         context.text.space_collapse = SpaceCollapse::Preserve;
         context.text.wrap &= name == "textarea"
@@ -15104,7 +15123,10 @@ fn layout_element_with_clamp(
                 .element()
                 .and_then(|element| element.attr("wrap"))
                 .is_none_or(|wrap| !wrap.eq_ignore_ascii_case("off"));
-        line.y = layout_control_text(node, value, context, content_y, &mut text);
+        line.y = layout_control_text(node, value, context, start, &mut text);
+        if control_placeholder.is_some() && name == "input" {
+            line.y = content_y + line_height;
+        }
     }
     if ellipsis || clamp.is_some() {
         line.mark = Some(Box::new(TextPlacer::ellipsis(inline_context)));
@@ -41480,19 +41502,23 @@ fn text_control_value(node: Subject<'_>, style_state: &StyleState) -> Option<Str
             .control_values
             .get(&node.node)
             .cloned()
-            .or_else(|| element.attr("value").map(str::to_string))
+            .or_else(|| element.attr("value").map(on_one_line))
             .unwrap_or_default(),
     )
 }
 
+fn on_one_line(value: &str) -> String {
+    value.replace(['\r', '\n'], "")
+}
+
 fn text_control_placeholder(element: &Element) -> Option<String> {
-    if !matches!(element.name.as_str(), "input" | "textarea") {
-        return None;
-    }
-    element
-        .attr("placeholder")
-        .filter(|value| !value.is_empty())
-        .map(|value| value.replace("\r\n", "\n").replace('\r', "\n"))
+    let placeholder = element.attr("placeholder")?;
+    let text = match element.name.as_str() {
+        "input" => on_one_line(placeholder),
+        "textarea" => placeholder.replace("\r\n", "\n").replace('\r', "\n"),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 fn text_control_display_value(element: &Element, value: &str) -> String {
