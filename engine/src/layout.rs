@@ -2699,7 +2699,7 @@ impl ParentStyle {
     fn without_lines(mut self) -> Self {
         if self.text.decoration.has_lines() {
             let mut text = *self.text;
-            text.decoration = text.decoration.with_lines_of(Default::default());
+            text.decoration = text.decoration.without_lines();
             self.text = SharedText::of(&text);
         }
         self
@@ -2725,7 +2725,11 @@ impl ParentStyle {
     }
 }
 
-fn inherited_font(text: &InheritedText, weight: FontWeight, font_size: f32) -> FontStyle {
+pub(crate) fn inherited_font(
+    text: &InheritedText,
+    weight: FontWeight,
+    font_size: f32,
+) -> FontStyle {
     FontStyle {
         weight: weight.0,
         stretch: text.font_stretch,
@@ -3481,6 +3485,9 @@ impl InlineContext {
     fn glyph_paint(&self) -> (Color, crate::css::TextDecoration) {
         let color = self.color.scale_alpha(self.opacity);
         let mut decoration = self.text.decoration;
+        if self.opacity < 1.0 {
+            decoration.drawn = decoration.drawn.scale_alpha(self.opacity);
+        }
         let Some(fill) = self.text.text_fill else {
             return (color, decoration);
         };
@@ -36912,7 +36919,15 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         LineShift::Raise(raise) => raise,
         LineShift::Top | LineShift::Bottom => 0.0,
     };
-    let child_parent = parent.child(&style, font_size, style.opacity * parent.opacity);
+    let mut child_parent = parent.child(&style, font_size, style.opacity * parent.opacity);
+    // lines drawn through raised text stay where they are
+    let drawn = style.text_decoration.drawn;
+    let dropped = drawn.dropped(raise - context.raise);
+    if dropped != drawn {
+        let mut text = *child_parent.text;
+        text.decoration.drawn = dropped;
+        child_parent.text = SharedText::of(&text);
+    }
     let child_context = InlineContext {
         font_size,
         line_height,
@@ -52127,7 +52142,14 @@ mod tests {
             collect_text_runs(&page.root)
                 .iter()
                 .filter(|run| !run.text.trim().is_empty())
-                .map(|run| (run.decoration.underline, run.decoration.line_through))
+                .map(|run| {
+                    let font = (run.font_stack, run.font_size, run.font);
+                    let lines = run.decoration.lines(font);
+                    (
+                        lines.iter().any(|(lines, _)| lines.underline),
+                        lines.iter().any(|(lines, _)| lines.line_through),
+                    )
+                })
                 .collect::<Vec<_>>()
         };
         assert_eq!(lines("<u>a<p>b</p></u>"), [(false, false); 2]);

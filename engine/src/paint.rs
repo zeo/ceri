@@ -5281,27 +5281,15 @@ fn text_run_ink(run: &TextRun, offset: (f32, f32)) -> Rect {
     // glyphs, accents and italic slants can slightly overhang their advance box
     let mut h_pad = (run.font_size * 0.5).max(2.0) + stroke;
     let mut v_top = (run.font_size * 0.4).max(2.0) + stroke;
-    let deco = if run.decoration.has_lines() {
-        let l4 = run.decoration.l4_data();
-        let thick = match l4.thickness {
-            crate::css::DecorationThickness::Length(len) => len
-                .resolve(run.font_size, run.font_size)
-                .unwrap_or_else(|| auto_decoration_thickness(run.font_size))
-                .max(0.0),
-            _ => auto_decoration_thickness(run.font_size),
-        };
-        let u_off = match l4.underline_offset {
-            crate::css::UnderlineOffset::Auto => (run.font_size * 0.1).max(1.0),
-            crate::css::UnderlineOffset::Length(len) => len
-                .resolve(run.font_size, run.font_size)
-                .unwrap_or(0.0)
-                .abs(),
-        };
-        thick * 4.0 + u_off
-    } else {
-        0.0
-    };
-    let mut v_bot = stroke + deco;
+    let mut v_bot = stroke;
+    if run.decoration.has_lines() {
+        // a wavy one goes up and down by more than it is thick
+        for line in run_lines(&crate::font::active_fonts(), run) {
+            let reach = line.thickness * 4.0 + 1.0;
+            v_top = v_top.max(reach - line.top);
+            v_bot = v_bot.max(line.top + reach - cross);
+        }
+    }
     if run.decoration.has_emphasis() {
         let l4 = run.decoration.l4_data();
         let em_pad = (run.font_size * 0.5).max(4.0) + l4.emphasis_clearance + 4.0;
@@ -14594,7 +14582,7 @@ fn paint_highlighted_text(
                 decoration,
                 ..run.clone()
             };
-            paint_decoration_lines(canvas, &run, Some(area), offset);
+            paint_decoration_lines(canvas, &run, None, Some(area), offset);
         }
     }
 }
@@ -16013,16 +16001,14 @@ fn paint_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, offset: (f
             });
         }
         let mut overhang = run.font_size + run.decoration.stroke.width.max(0.0);
-        if run.decoration.has_emphasis() || run.decoration.has_lines() {
+        if run.decoration.has_emphasis() {
             let l4 = run.decoration.l4_data();
-            let u_off = match l4.underline_offset {
-                crate::css::UnderlineOffset::Auto => 0.0,
-                crate::css::UnderlineOffset::Length(len) => len
-                    .resolve(run.font_size, run.font_size)
-                    .unwrap_or(0.0)
-                    .abs(),
-            };
-            overhang += u_off + l4.emphasis_clearance + (run.font_size * 0.5).max(4.0);
+            overhang += l4.emphasis_clearance + (run.font_size * 0.5).max(4.0);
+        }
+        if run.decoration.has_lines() {
+            for line in run_lines(&crate::font::active_fonts(), run) {
+                overhang = overhang.max(line.top.abs() + line.thickness * 4.0 + 1.0);
+            }
         }
         if intersect_clip(Some(clip), outset_rect(bounds, overhang)).is_none() {
             return;
@@ -16054,9 +16040,7 @@ fn paint_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, offset: (f
     } else {
         paint_glyphs(canvas, run, clip, offset, false);
     }
-    if run.decoration.has_lines() {
-        paint_decoration_lines(canvas, run, clip, offset);
-    }
+    paint_decoration_lines(canvas, run, None, clip, offset);
     if run.decoration.has_emphasis() {
         paint_horizontal_emphasis(canvas, run, clip, offset);
     }
@@ -16091,12 +16075,7 @@ fn paint_vertical_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, o
     if run.text_orientation == crate::css::TextOrientation::Upright {
         let fonts = crate::font::active_fonts();
         let step = run.font_size + run.letter_spacing;
-        let mut cell_deco = crate::css::TextDecoration {
-            underline: false,
-            overline: false,
-            line_through: false,
-            ..run.decoration
-        };
+        let mut cell_deco = run.decoration.without_lines();
         cell_deco.clear_emphasis();
         for (index, ch) in run.text.chars().enumerate() {
             let mut single = String::with_capacity(ch.len_utf8());
@@ -16118,59 +16097,37 @@ fn paint_vertical_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, o
             };
             paint_text(canvas, &cell, clip, offset);
         }
-        if run.decoration.has_lines() {
-            let l4 = run.decoration.l4_data();
-            let thickness = resolve_decoration_thickness(&fonts, run, &l4);
-            if thickness > 0.0 {
-                let color = run.decoration.color.unwrap_or(run.color);
-                let right_edge = run.x + offset.0 + strip;
-                let left_edge = run.x + offset.0;
-                let u_off = match l4.underline_offset {
-                    crate::css::UnderlineOffset::Auto => 0.0,
-                    crate::css::UnderlineOffset::Length(len) => {
-                        len.resolve(run.font_size, run.font_size).unwrap_or(0.0)
-                    }
-                };
-                if run.decoration.underline {
-                    let x = if run.writing_mode.is_vertical_rl() {
-                        right_edge + u_off
-                    } else {
-                        left_edge - u_off
-                    };
+        let font = (run.font_stack, run.font_size, run.font);
+        for (lines, color) in run.decoration.lines(font) {
+            let thickness = decoration_thickness(&fonts, run, &lines);
+            if thickness <= 0.0 {
+                continue;
+            }
+            let (left, right) = (run.x + offset.0, run.x + offset.0 + strip);
+            let away = match lines.offset {
+                crate::css::UnderlineOffset::Auto => 0.0,
+                crate::css::UnderlineOffset::Length(length) => {
+                    length.resolve(lines.font.1, lines.font.1).unwrap_or(0.0)
+                }
+            };
+            let (under, over) = if run.writing_mode.is_vertical_rl() {
+                (right + away, left)
+            } else {
+                (left - away, right)
+            };
+            for (drawn, x) in [
+                (lines.underline, under),
+                (lines.overline, over),
+                (lines.line_through, left + (strip - thickness) * 0.5),
+            ] {
+                if drawn {
                     fill_rect_optional(
                         canvas,
                         x,
                         run.y + offset.1,
                         thickness,
                         run.width,
-                        color,
-                        clip,
-                    );
-                }
-                if run.decoration.overline {
-                    let x = if run.writing_mode.is_vertical_rl() {
-                        left_edge
-                    } else {
-                        right_edge
-                    };
-                    fill_rect_optional(
-                        canvas,
-                        x,
-                        run.y + offset.1,
-                        thickness,
-                        run.width,
-                        color,
-                        clip,
-                    );
-                }
-                if run.decoration.line_through {
-                    fill_rect_optional(
-                        canvas,
-                        run.x + offset.0 + (strip - thickness) * 0.5,
-                        run.y + offset.1,
-                        thickness,
-                        run.width,
-                        color,
+                        color.unwrap_or(run.color),
                         clip,
                     );
                 }
@@ -16367,9 +16324,7 @@ fn paint_text_shadow(
     let at = (offset.0 + shadow.x, offset.1 + shadow.y);
     if shadow.blur <= 0.0 {
         paint_glyphs_colored(canvas, run, color, clip, at, true);
-        if run.decoration.has_lines() {
-            paint_decoration_lines_colored(canvas, run, color, clip, at);
-        }
+        paint_decoration_lines(canvas, run, Some(color), clip, at);
         return;
     }
     let blur = (shadow.blur).min(2.0 * crate::filter::MAX_MASK_SIGMA / canvas.scale);
@@ -16453,9 +16408,7 @@ fn paint_text_shadow(
     {
         let mut layer = make_layer();
         paint_glyphs_colored(&mut layer, run, solid, None, at, true);
-        if run.decoration.has_lines() {
-            paint_decoration_lines_colored(&mut layer, run, solid, None, at);
-        }
+        paint_decoration_lines(&mut layer, run, Some(solid), None, at);
         tint(canvas, &blurred(layer));
         return;
     }
@@ -16509,23 +16462,16 @@ fn paint_text_shadow(
     });
 }
 
-// underline, overline and line-through, placed from the font's ascent, in the decoration's
-// style and color
-fn paint_decoration_lines(
-    canvas: &mut Canvas,
-    run: &TextRun,
-    clip: Option<Rect>,
-    offset: (f32, f32),
-) {
-    paint_decoration_lines_colored(canvas, run, run.color, clip, offset);
-}
-
-fn font_underline_thickness(fonts: &crate::font::FontSet, run: &TextRun) -> Option<f32> {
+fn font_underline_thickness(
+    fonts: &crate::font::FontSet,
+    text: &str,
+    (stack, size, style): crate::css::LineFont,
+) -> Option<f32> {
     if fonts.is_builtin() {
         return None;
     }
-    let sample = run.text.chars().find(|c| !c.is_whitespace()).unwrap_or('x');
-    let chosen = fonts.face_for(sample, run.font_stack, run.font)?;
+    let sample = text.chars().find(|c| !c.is_whitespace()).unwrap_or('x');
+    let chosen = fonts.face_for(sample, stack, style)?;
     let start = chosen.face.table(b"post")?;
     let data = chosen.face.data();
     if start + 12 > data.len() {
@@ -16536,48 +16482,89 @@ fn font_underline_thickness(fonts: &crate::font::FontSet, run: &TextRun) -> Opti
         return None;
     }
     let upem = chosen.face.units_per_em().max(1.0);
-    Some((f32::from(thick) / upem * run.font_size).max(1.0))
+    Some((f32::from(thick) / upem * size).max(1.0))
 }
 
-fn resolve_decoration_thickness(
+fn decoration_thickness(
     fonts: &crate::font::FontSet,
     run: &TextRun,
-    l4: &crate::css::TextDecorationL4Data,
+    lines: &crate::css::LinesOf,
 ) -> f32 {
-    let default_t = auto_decoration_thickness(run.font_size);
-    match l4.thickness {
-        crate::css::DecorationThickness::Auto => default_t,
+    let size = lines.font.1;
+    // a tenth of the font size in whole pixels and never under one, as chromium draws auto lines
+    let auto = (size / 10.0).floor().max(1.0);
+    match lines.thickness {
+        crate::css::DecorationThickness::Auto => auto,
         crate::css::DecorationThickness::FromFont => {
-            font_underline_thickness(fonts, run).unwrap_or(default_t)
+            font_underline_thickness(fonts, &run.text, lines.font).unwrap_or(auto)
         }
-        crate::css::DecorationThickness::Length(len) => len
-            .resolve(run.font_size, run.font_size)
-            .unwrap_or(default_t)
-            .max(0.0),
+        crate::css::DecorationThickness::Length(length) => {
+            length.resolve(size, size).unwrap_or(auto).max(0.0)
+        }
     }
 }
 
-// a tenth of the font size in whole pixels and never under one, as chromium draws auto lines
-fn auto_decoration_thickness(font_size: f32) -> f32 {
-    (font_size / 10.0).floor().max(1.0)
+// a line drawn under, over or through a run, from the top of the run on
+struct RunLine {
+    top: f32,
+    thickness: f32,
+    style: crate::css::DecorationStyle,
+    // none follows the text's
+    color: Option<Color>,
+    // whether it stops for what crosses it
+    beside_ink: bool,
+}
+
+fn run_lines(fonts: &crate::font::FontSet, run: &TextRun) -> Vec<RunLine> {
+    let own = (run.font_stack, run.font_size, run.font);
+    let baseline = fonts.metrics(own.0, own.1, own.2).ascent();
+    let mut all = Vec::new();
+    for (lines, color) in run.decoration.lines(own) {
+        let thickness = decoration_thickness(fonts, run, &lines);
+        if thickness <= 0.0 {
+            continue;
+        }
+        let (stack, size, style) = lines.font;
+        let metrics = fonts.metrics(stack, size, style);
+        let (ascent, baseline) = (metrics.ascent(), baseline + lines.drop);
+        let mut add = |top: f32, beside_ink: bool| {
+            all.push(RunLine {
+                top,
+                thickness,
+                style: lines.style,
+                color,
+                beside_ink,
+            });
+        };
+        if lines.underline {
+            add(underline_top(baseline, metrics.descent(), &lines), true);
+        }
+        // blink sits an overline on the ascent and centers a line-through two thirds of the
+        // ascent down from it
+        if lines.overline {
+            add(baseline - ascent - thickness, true);
+        }
+        if lines.line_through {
+            add(baseline - ascent / 3.0 - thickness / 2.0, false);
+        }
+    }
+    all
 }
 
 // an underline under the text hangs from the font's descent, and its offset counts from there
-fn resolve_underline_y(
-    baseline: f32,
-    size: f32,
-    descent: f32,
-    l4: &crate::css::TextDecorationL4Data,
-) -> f32 {
-    let (from, auto) = if l4.underline_under {
+fn underline_top(baseline: f32, descent: f32, lines: &crate::css::LinesOf) -> f32 {
+    let size = lines.font.1;
+    let (from, auto) = if lines.under {
         (baseline + descent, 0.0)
     } else {
         // blink's gap of half a tenth of the font size, rounded up to whole pixels
         (baseline, (size / 20.0).ceil().max(1.0))
     };
-    match l4.underline_offset {
+    match lines.offset {
         crate::css::UnderlineOffset::Auto => from + auto,
-        crate::css::UnderlineOffset::Length(len) => from + len.resolve(size, size).unwrap_or(auto),
+        crate::css::UnderlineOffset::Length(length) => {
+            from + length.resolve(size, size).unwrap_or(auto)
+        }
     }
 }
 
@@ -16603,6 +16590,7 @@ fn compute_skip_ink_segments(
     top: f32,
     width: f32,
     thickness: f32,
+    style: crate::css::DecorationStyle,
     offset: (f32, f32),
     skip_ink: crate::css::SkipInk,
 ) -> Vec<(f32, f32)> {
@@ -16635,7 +16623,7 @@ fn compute_skip_ink_segments(
         }
     }
     // only what crosses the line itself interrupts it, and not what comes close to it
-    let (band_top, band_height) = match run.decoration.style {
+    let (band_top, band_height) = match style {
         crate::css::DecorationStyle::Double => (top, thickness * 3.0),
         crate::css::DecorationStyle::Wavy => (top - 1.0, (thickness + 2.0).max(2.0)),
         _ => (top, thickness),
@@ -16831,31 +16819,28 @@ fn draw_decoration_stroke(
     }
 }
 
-fn paint_decoration_lines_colored(
+// the lines under, over and through a run, all in one color where that is given
+fn paint_decoration_lines(
     canvas: &mut Canvas,
     run: &TextRun,
-    base_color: Color,
+    recolored: Option<Color>,
     clip: Option<Rect>,
     offset: (f32, f32),
 ) {
-    let fonts = crate::font::active_fonts();
-    let decoration = run.decoration;
-    let l4 = decoration.l4_data();
-    let size = run.font_size;
-    let metrics = fonts.metrics(run.font_stack, size, run.font);
-    let ascent = metrics.ascent();
-    let baseline = run.y + offset.1 + ascent;
-    let thickness = resolve_decoration_thickness(&fonts, run, &l4);
-    if thickness <= 0.0 {
+    if !run.decoration.has_lines() {
         return;
     }
-    let color = decoration.color.unwrap_or(base_color);
+    let fonts = crate::font::active_fonts();
     // a space a run picked up after its last word belongs to the text that follows, so the
     // lines stop at the word; a run of spaces alone was given its lines by layout
     let trailing = run.text.len() - run.text.trim_end_matches(' ').len();
     let tail = if trailing > 0 && trailing < run.text.len() {
-        fonts.measure(&" ".repeat(trailing), run.font_stack, size, run.font)
-            + run.letter_spacing * trailing as f32
+        fonts.measure(
+            &" ".repeat(trailing),
+            run.font_stack,
+            run.font_size,
+            run.font,
+        ) + run.letter_spacing * trailing as f32
     } else {
         0.0
     };
@@ -16864,66 +16849,47 @@ fn paint_decoration_lines_colored(
     if width <= 0.0 {
         return;
     }
-    let mut lines: Vec<(f32, bool)> = Vec::new();
-    if decoration.underline {
-        let descent = metrics.descent();
-        lines.push((resolve_underline_y(baseline, size, descent, &l4), true));
-    }
-    // blink sits an overline on the ascent and centers a line-through two thirds of the ascent
-    // down from it
-    if decoration.overline {
-        lines.push((baseline - ascent - thickness, true));
-    }
-    if decoration.line_through {
-        lines.push((baseline - ascent / 3.0 - thickness / 2.0, false));
-    }
-    for (top, can_skip_ink) in lines {
-        if can_skip_ink && l4.skip_ink != crate::css::SkipInk::None {
-            let segments = compute_skip_ink_segments(
-                canvas,
-                run,
-                left,
-                top,
-                width,
-                thickness,
-                offset,
-                l4.skip_ink,
-            );
-            for (seg_l, seg_r) in segments {
-                let seg_clip = Rect {
-                    x: seg_l,
-                    y: -1.0e6,
-                    width: (seg_r - seg_l).max(0.0),
-                    height: 2.0e6,
-                };
-                let combined = match clip {
-                    Some(c) => intersect_clip(Some(c), seg_clip),
-                    None => Some(seg_clip),
-                };
-                if combined.is_some() {
-                    draw_decoration_stroke(
-                        canvas,
-                        decoration.style,
-                        left,
-                        top,
-                        width,
-                        thickness,
-                        color,
-                        combined,
-                    );
-                }
-            }
-        } else {
+    let skip_ink = run.decoration.l4_data().skip_ink;
+    for line in run_lines(&fonts, run) {
+        let top = run.y + offset.1 + line.top;
+        let color = recolored.or(line.color).unwrap_or(run.color);
+        let stroke = |canvas: &mut Canvas, clip: Option<Rect>| {
             draw_decoration_stroke(
                 canvas,
-                decoration.style,
+                line.style,
                 left,
                 top,
                 width,
-                thickness,
+                line.thickness,
                 color,
                 clip,
             );
+        };
+        if !line.beside_ink || skip_ink == crate::css::SkipInk::None {
+            stroke(canvas, clip);
+            continue;
+        }
+        let segments = compute_skip_ink_segments(
+            canvas,
+            run,
+            left,
+            top,
+            width,
+            line.thickness,
+            line.style,
+            offset,
+            skip_ink,
+        );
+        for (start, end) in segments {
+            let segment = Rect {
+                x: start,
+                y: -1.0e6,
+                width: (end - start).max(0.0),
+                height: 2.0e6,
+            };
+            if let Some(within) = intersect_clip(clip, segment) {
+                stroke(canvas, Some(within));
+            }
         }
     }
 }
@@ -19731,18 +19697,53 @@ mod tests {
 
     #[test]
     fn an_underline_under_the_text_hangs_from_the_descent() {
-        let mut l4 = crate::css::TextDecorationL4Data::default();
+        let fonts = crate::font::active_fonts();
+        let run = TextRun {
+            text: "x".to_string(),
+            x: 0.0,
+            y: 0.0,
+            width: 8.0,
+            font_size: 16.0,
+            letter_spacing: 0.0,
+            font_stack: crate::font::FontStack::default(),
+            color: Color::BLACK,
+            font: crate::font::FontStyle::NORMAL,
+            rtl: false,
+            writing_mode: crate::css::WritingMode::HorizontalTb,
+            text_orientation: crate::css::TextOrientation::Mixed,
+            decoration: Default::default(),
+            node: None,
+            node_offset: 0,
+            source_len: 1,
+            line_advance: 0.0,
+            relative_y: 0.0,
+        };
+        let mut decoration = crate::css::TextDecoration {
+            underline: true,
+            ..Default::default()
+        };
+        let lines = |decoration: crate::css::TextDecoration, size: f32| {
+            let font = (run.font_stack, size, run.font);
+            decoration.lines(font)[0].0
+        };
         // edge's auto lines at 20 and 22px: two pixels thick, one and two below the baseline
-        assert_eq!(resolve_underline_y(30.0, 20.0, 5.0, &l4), 31.0);
-        assert_eq!(resolve_underline_y(30.0, 22.0, 5.0, &l4), 32.0);
+        assert_eq!(underline_top(30.0, 5.0, &lines(decoration, 20.0)), 31.0);
+        assert_eq!(underline_top(30.0, 5.0, &lines(decoration, 22.0)), 32.0);
         assert_eq!(
-            [15.0, 20.0, 29.0, 48.0].map(auto_decoration_thickness),
+            [15.0, 20.0, 29.0, 48.0].map(|size| decoration_thickness(
+                &fonts,
+                &run,
+                &lines(decoration, size)
+            )),
             [1.0, 2.0, 2.0, 4.0]
         );
-        l4.underline_under = true;
-        assert_eq!(resolve_underline_y(30.0, 20.0, 5.0, &l4), 35.0);
-        l4.underline_offset = crate::css::UnderlineOffset::Length(crate::css::Length::px(4.0));
-        assert_eq!(resolve_underline_y(30.0, 20.0, 5.0, &l4), 39.0);
+        decoration.mutate_l4(|data| data.underline_under = true);
+        assert_eq!(underline_top(30.0, 5.0, &lines(decoration, 20.0)), 35.0);
+        decoration.mutate_l4(|data| {
+            let offset = crate::css::Length::px(4.0);
+            data.underline_offset = crate::css::UnderlineOffset::Length(offset);
+        });
+        assert_eq!(underline_top(30.0, 5.0, &lines(decoration, 20.0)), 39.0);
         assert_eq!(
             crate::css::parse_underline_position("Left Under"),
             Some(true)

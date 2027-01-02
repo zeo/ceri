@@ -221,11 +221,168 @@ pub struct TextDecoration {
     pub(crate) l4: TextDecorationL4,
     pub(crate) shadows: TextShadowList,
     pub(crate) stroke: TextStroke,
+    // the lines that elements around this one draw through its text
+    pub(crate) drawn: DrawnLines,
+}
+
+// what lines an element draws and where, by the font it has itself
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LinesOf {
+    pub(crate) underline: bool,
+    pub(crate) overline: bool,
+    pub(crate) line_through: bool,
+    pub(crate) style: DecorationStyle,
+    pub(crate) thickness: DecorationThickness,
+    pub(crate) offset: UnderlineOffset,
+    pub(crate) under: bool,
+    pub(crate) font: LineFont,
+    // how far its baseline is below that of the text
+    pub(crate) drop: f32,
+}
+
+pub(crate) type LineFont = (crate::font::FontStack, f32, crate::font::FontStyle);
+
+// the lines of up to two elements around a text, those of the outer one first. the colors are
+// beside the number that the rest is kept under, as they are what moves
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DrawnLines {
+    number: u32,
+    colors: [Color; 2],
+}
+
+impl Default for DrawnLines {
+    fn default() -> Self {
+        Self {
+            number: 0,
+            colors: [Color::transparent(); 2],
+        }
+    }
+}
+
+thread_local! {
+    static DRAWN_LINES: RefCell<Vec<Vec<LinesOf>>> = const { RefCell::new(Vec::new()) };
+}
+
+impl DrawnLines {
+    fn list(self) -> Vec<LinesOf> {
+        (self.number as usize)
+            .checked_sub(1)
+            .map_or_else(Vec::new, |at| {
+                DRAWN_LINES.with_borrow(|lists| lists[at].clone())
+            })
+    }
+
+    fn of(list: Vec<LinesOf>, colors: [Color; 2]) -> Self {
+        let number = DRAWN_LINES.with_borrow_mut(|lists| {
+            let known = lists.iter().position(|known| *known == list);
+            known.unwrap_or_else(|| {
+                lists.push(list);
+                lists.len() - 1
+            }) as u32
+                + 1
+        });
+        Self { number, colors }
+    }
+
+    fn with(self, lines: LinesOf, color: Color) -> Self {
+        let (mut list, mut colors) = (self.list(), self.colors);
+        if list.len() == colors.len() {
+            list.remove(0);
+            colors[0] = colors[1];
+        }
+        colors[list.len()] = color;
+        list.push(lines);
+        Self::of(list, colors)
+    }
+
+    // for text whose baseline is so much higher
+    pub(crate) fn dropped(self, by: f32) -> Self {
+        if self.number == 0 || by == 0.0 {
+            return self;
+        }
+        let mut list = self.list();
+        for lines in &mut list {
+            lines.drop += by;
+        }
+        Self::of(list, self.colors)
+    }
+
+    pub(crate) fn scale_alpha(mut self, opacity: f32) -> Self {
+        for color in &mut self.colors {
+            *color = color.scale_alpha(opacity);
+        }
+        self
+    }
 }
 
 impl TextDecoration {
     pub(crate) fn has_lines(&self) -> bool {
+        self.has_own_lines() || self.drawn.number != 0
+    }
+
+    fn has_own_lines(&self) -> bool {
         self.underline || self.overline || self.line_through
+    }
+
+    fn own_lines(&self, font: LineFont) -> LinesOf {
+        let data = self.l4.data();
+        LinesOf {
+            underline: self.underline,
+            overline: self.overline,
+            line_through: self.line_through,
+            style: self.style,
+            thickness: data.thickness,
+            offset: data.underline_offset,
+            under: data.underline_under,
+            font,
+            drop: 0.0,
+        }
+    }
+
+    // all the lines of a text in that font, and their color where it is not the text's own
+    pub(crate) fn lines(&self, font: LineFont) -> Vec<(LinesOf, Option<Color>)> {
+        let drawn = self.drawn.list().into_iter();
+        let mut all: Vec<_> = (drawn.zip(self.drawn.colors))
+            .map(|(lines, color)| (lines, Some(color)))
+            .collect();
+        if self.has_own_lines() {
+            all.push((self.own_lines(font), self.color));
+        }
+        all
+    }
+
+    // what an element starts with in one that has this, its text in that color and font
+    fn handed_down(self, color: Color, font: impl FnOnce() -> LineFont) -> Self {
+        let mut drawn = self.drawn;
+        if self.has_own_lines() {
+            drawn = drawn.with(self.own_lines(font()), self.color.unwrap_or(color));
+        }
+        Self {
+            drawn,
+            ..self.without_own_lines()
+        }
+    }
+
+    // only what is inherited, and the lines drawn through it from around
+    fn without_own_lines(mut self) -> Self {
+        if self.l4.data().thickness != DecorationThickness::Auto {
+            self.mutate_l4(|data| data.thickness = DecorationThickness::Auto);
+        }
+        Self {
+            underline: false,
+            overline: false,
+            line_through: false,
+            style: DecorationStyle::Solid,
+            color: None,
+            ..self
+        }
+    }
+
+    pub(crate) fn without_lines(self) -> Self {
+        Self {
+            drawn: DrawnLines::default(),
+            ..self.without_own_lines()
+        }
     }
 
     #[inline]
@@ -245,6 +402,7 @@ impl TextDecoration {
             l4: TextDecorationL4::intern(l4),
             shadows: self.shadows,
             stroke: self.stroke,
+            drawn: self.drawn,
             ..other
         }
     }
@@ -9381,6 +9539,10 @@ impl Style {
         parent_weight: FontWeight,
         parent_text: InheritedText,
     ) -> Self {
+        let text_decoration = parent_text.decoration.handed_down(parent_color, || {
+            let font = crate::layout::inherited_font(&parent_text, parent_weight, parent_font_size);
+            (parent_text.family, parent_font_size, font)
+        });
         let default_overflow = if name == "foreignObject" {
             Overflow::Hidden
         } else {
@@ -9490,7 +9652,7 @@ impl Style {
             font_variations: parent_text.font_variations,
             optical_sizing: parent_text.optical_sizing,
             font_features: parent_text.font_features,
-            text_decoration: parent_text.decoration,
+            text_decoration,
             text_overflow_ellipsis: false,
             border: [BorderSide::INITIAL; 4],
             border_image: None,
@@ -15511,14 +15673,15 @@ impl Stylesheet {
                 }
                 continue;
             }
-            // a declaration replaces the lines an element draws itself, and keeps those its
-            // ancestors draw through it
-            if matches!(property, "text-decoration" | "text-decoration-line") {
-                let drawn = parent_text_value.decoration;
-                let own = &mut style.text_decoration;
-                own.underline = drawn.underline;
-                own.overline = drawn.overline;
-                own.line_through = drawn.line_through;
+            match property {
+                "text-decoration" => {
+                    style.text_decoration = style.text_decoration.without_own_lines();
+                }
+                "text-decoration-line" => {
+                    let own = &mut style.text_decoration;
+                    (own.underline, own.overline, own.line_through) = (false, false, false);
+                }
+                _ => {}
             }
             apply_zoomed(&mut style, property, &value);
             if property == "color-scheme" {
@@ -15833,8 +15996,7 @@ impl Stylesheet {
         }
         // an element without a box draws no lines itself, and those drawn through it go on
         if style.display == Display::Contents {
-            style.text_decoration =
-                (style.text_decoration).with_lines_of(parent_text_value.decoration);
+            style.text_decoration = style.text_decoration.without_own_lines();
         }
         // a table clips what overflows it or shows it, and never scrolls
         if matches!(style.display, Display::Table | Display::InlineTable)
