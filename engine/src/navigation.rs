@@ -8772,7 +8772,7 @@ impl Browser {
                 if *last.offsets == *offsets {
                     return None;
                 }
-                let moved = crate::layout::rescroll(&last.layout, &offsets)?;
+                let moved = crate::layout::rescroll_for_now(&last.layout, &offsets);
                 let mut plan =
                     crate::paint::scroll_repaint(&last.canvas, &last.layout, &moved, self.sheets)?;
                 plan.follow(last.scale, (&moved, &layout));
