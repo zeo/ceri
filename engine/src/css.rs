@@ -29171,13 +29171,6 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "text-align" => style.text_align = from.text_align,
         "text-align-last" => style.text_align_last = from.text_align_last,
         "text-transform" => style.text_transform = from.text_transform,
-        "text-decoration" | "text-decoration-line" => {
-            style.text_decoration = style.text_decoration.with_lines_of(from.text_decoration);
-        }
-        "text-decoration-thickness" => {
-            let t = from.text_decoration.l4_data().thickness;
-            style.text_decoration.mutate_l4(|d| d.thickness = t);
-        }
         "text-underline-offset" => {
             let o = from.text_decoration.l4_data().underline_offset;
             style.text_decoration.mutate_l4(|d| d.underline_offset = o);
@@ -29214,6 +29207,19 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
                 .mutate_l4(|d| d.emphasis_position = ep);
         }
         "text-shadow" => style.text_decoration.shadows = from.text_decoration.shadows,
+        "-webkit-text-stroke" => {
+            let (stroke, from) = (
+                &mut style.text_decoration.stroke,
+                from.text_decoration.stroke,
+            );
+            (stroke.width, stroke.color) = (from.width, from.color);
+        }
+        "-webkit-text-stroke-width" => {
+            style.text_decoration.stroke.width = from.text_decoration.stroke.width;
+        }
+        "-webkit-text-stroke-color" => {
+            style.text_decoration.stroke.color = from.text_decoration.stroke.color;
+        }
         "paint-order" => style.text_decoration.stroke.under = from.text_decoration.stroke.under,
         "visibility" => style.visibility = from.visibility,
         "cursor" => style.cursor = from.cursor,
@@ -29238,7 +29244,6 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "caret-color" => style.caret_color = from.caret_color,
         "scrollbar-color" => style.scrollbar_color = from.scrollbar_color,
         "-webkit-text-fill-color" => style.text_fill = from.text_fill,
-        "background-clip" => style.background_clip_text = from.background_clip_text,
         "white-space" => {
             style.space_collapse = from.space_collapse;
             style.wrap = from.wrap;
@@ -29273,6 +29278,63 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         _ => return false,
     }
     true
+}
+
+// one of the background's lists taken from another's
+fn copy_layers(
+    own: Option<LayerList>,
+    from: Option<LayerList>,
+    property: &str,
+) -> Option<LayerList> {
+    let (mut layers, source) = (layers_snapshot(own, 0), layers_snapshot(from, 0));
+    match property {
+        "background-image" => {
+            (layers.images, layers.resolutions) = (source.images, source.resolutions);
+        }
+        "background-size" => layers.sizes = source.sizes,
+        "background-position" => layers.positions = source.positions,
+        "background-position-x" | "background-position-y" => {
+            let start = (Length::percent(0.0), Length::percent(0.0));
+            let count = layers.positions.len().max(source.positions.len());
+            layers.positions = (0..count)
+                .map(|nth| {
+                    let (x, y) = cycled_layer(&layers.positions, nth, start);
+                    let from = cycled_layer(&source.positions, nth, start);
+                    match property {
+                        "background-position-x" => (from.0, y),
+                        _ => (x, from.1),
+                    }
+                })
+                .collect();
+            if layers.positions.iter().all(|position| *position == start) {
+                layers.positions.clear();
+            }
+        }
+        "background-repeat" => layers.repeats = source.repeats,
+        "background-blend-mode" => layers.blends = source.blends,
+        _ => {
+            let source = source.mask.map(|lists| *lists).unwrap_or_default();
+            let lists = layers.mask_mut();
+            match property {
+                "background-clip" => lists.clips = source.clips,
+                "background-origin" => lists.origins = source.origins,
+                _ => lists.attachments = source.attachments,
+            }
+            layers.normalize_mask();
+        }
+    }
+    let key = format!("from {:?}", from.map(|list| list.0));
+    (layers != Layers::default()).then(|| intern_layers(own, property, &key, layers))
+}
+
+fn overflow_of_both(axes: [Overflow; 2]) -> Overflow {
+    if axes.iter().any(|axis| axis.scrolls()) {
+        return Overflow::Auto;
+    }
+    [Overflow::Hidden, Overflow::Clip]
+        .into_iter()
+        .find(|kind| axes.contains(kind))
+        .unwrap_or(Overflow::Visible)
 }
 
 #[cold]
@@ -29409,8 +29471,14 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
             style.overflow_x = from.overflow_x;
             style.overflow_y = from.overflow_y;
         }
-        "overflow-x" => style.overflow_x = from.overflow_x,
-        "overflow-y" => style.overflow_y = from.overflow_y,
+        "overflow-x" => {
+            style.overflow_x = from.overflow_x;
+            style.overflow = overflow_of_both(style.overflow_axes());
+        }
+        "overflow-y" => {
+            style.overflow_y = from.overflow_y;
+            style.overflow = overflow_of_both(style.overflow_axes());
+        }
         "overflow-anchor" => style.overflow_anchor_none = from.overflow_anchor_none,
         "content-visibility" => style.content_visibility = from.content_visibility,
         "text-box-trim" => style.text_box_trim = from.text_box_trim,
@@ -29468,7 +29536,94 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
             style.background_clip_text = from.background_clip_text;
         }
         "background-color" => style.background = from.background,
-        "background-image" => style.backgrounds = from.backgrounds,
+        "background-clip" => {
+            style.background_clip_text = from.background_clip_text;
+            style.backgrounds = copy_layers(style.backgrounds, from.backgrounds, property);
+        }
+        "background-image"
+        | "background-size"
+        | "background-position"
+        | "background-position-x"
+        | "background-position-y"
+        | "background-repeat"
+        | "background-origin"
+        | "background-attachment"
+        | "background-blend-mode" => {
+            style.backgrounds = copy_layers(style.backgrounds, from.backgrounds, property);
+        }
+        "text-decoration" => {
+            style.text_decoration = style.text_decoration.with_lines_of(from.text_decoration);
+        }
+        "text-decoration-line" => {
+            let (lines, from) = (&mut style.text_decoration, from.text_decoration);
+            (lines.underline, lines.overline) = (from.underline, from.overline);
+            lines.line_through = from.line_through;
+        }
+        "text-decoration-style" => style.text_decoration.style = from.text_decoration.style,
+        "text-decoration-color" => style.text_decoration.color = from.text_decoration.color,
+        "text-decoration-thickness" => {
+            let thickness = from.text_decoration.l4_data().thickness;
+            style
+                .text_decoration
+                .mutate_l4(|data| data.thickness = thickness);
+        }
+        "aspect-ratio" => {
+            style.aspect_ratio = from.aspect_ratio;
+            style.aspect_ratio_auto = from.aspect_ratio_auto;
+        }
+        "object-fit" => style.object_fit = from.object_fit,
+        "object-position" => style.object_position = from.object_position,
+        "appearance" => style.appearance_none = from.appearance_none,
+        "field-sizing" => style.field_sizing_content = from.field_sizing_content,
+        "scroll-behavior" => style.scroll_behavior_smooth = from.scroll_behavior_smooth,
+        "resize" => style.resize = from.resize,
+        "table-layout" => style.table_fixed = from.table_fixed,
+        "container" => {
+            style.container_name = from.container_name;
+            style.container_type = from.container_type;
+        }
+        "container-name" => style.container_name = from.container_name,
+        "container-type" => style.container_type = from.container_type,
+        "order" => style.order = from.order,
+        "flex" => {
+            (style.flex_grow, style.flex_shrink) = (from.flex_grow, from.flex_shrink);
+            (style.flex_basis, style.flex_content) = (from.flex_basis, from.flex_content);
+        }
+        "flex-grow" => style.flex_grow = from.flex_grow,
+        "flex-shrink" => style.flex_shrink = from.flex_shrink,
+        "flex-basis" => {
+            (style.flex_basis, style.flex_content) = (from.flex_basis, from.flex_content);
+        }
+        "flex-flow" => {
+            (style.flex_direction, style.flex_wrap) = (from.flex_direction, from.flex_wrap);
+        }
+        "grid" | "grid-template" => {
+            style.grid_template_columns = from.grid_template_columns;
+            style.grid_template_rows = from.grid_template_rows;
+            style.grid_template_areas = from.grid_template_areas;
+            if property == "grid" {
+                style.grid_auto_columns = from.grid_auto_columns;
+                style.grid_auto_rows = from.grid_auto_rows;
+                style.grid_auto_flow_column = from.grid_auto_flow_column;
+                style.grid_auto_flow_dense = from.grid_auto_flow_dense;
+            }
+        }
+        "grid-template-columns" => style.grid_template_columns = from.grid_template_columns,
+        "grid-template-rows" => style.grid_template_rows = from.grid_template_rows,
+        "grid-template-areas" => style.grid_template_areas = from.grid_template_areas,
+        "grid-auto-columns" => style.grid_auto_columns = from.grid_auto_columns,
+        "grid-auto-rows" => style.grid_auto_rows = from.grid_auto_rows,
+        "grid-auto-flow" => {
+            style.grid_auto_flow_column = from.grid_auto_flow_column;
+            style.grid_auto_flow_dense = from.grid_auto_flow_dense;
+        }
+        "grid-area" => (style.grid_row, style.grid_column) = (from.grid_row, from.grid_column),
+        "grid-column" => style.grid_column = from.grid_column,
+        "grid-row" => style.grid_row = from.grid_row,
+        "grid-column-start" => style.grid_column.start = from.grid_column.start,
+        "grid-column-end" => style.grid_column.end = from.grid_column.end,
+        "grid-row-start" => style.grid_row.start = from.grid_row.start,
+        "grid-row-end" => style.grid_row.end = from.grid_row.end,
         "border" => {
             style.border = from.border;
             style.border_image = from.border_image;
@@ -29503,7 +29658,15 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "border-top-right-radius" => style.border_radius[1] = from.border_radius[1],
         "border-bottom-right-radius" => style.border_radius[2] = from.border_radius[2],
         "border-bottom-left-radius" => style.border_radius[3] = from.border_radius[3],
-        "outline" => style.outline = from.outline,
+        "outline" => {
+            let offset = style.outline.offset;
+            style.outline = from.outline;
+            style.outline.offset = offset;
+        }
+        "outline-width" => style.outline.side.width = from.outline.side.width,
+        "outline-style" => style.outline.side.style = from.outline.side.style,
+        "outline-color" => style.outline.side.color = from.outline.side.color,
+        "outline-offset" => style.outline.offset = from.outline.offset,
         "box-shadow" => style.shadows = from.shadows,
         "filter" => {
             style.filter = from.filter;
@@ -29723,8 +29886,22 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "justify-content" => style.justify_content = from.justify_content,
         "align-items" => style.align_items = from.align_items,
         "justify-items" => style.justify_items = from.justify_items,
-        "align-self" => style.align_self = from.align_self,
-        "justify-self" => style.justify_self = from.justify_self,
+        "place-content" | "place-items" | "place-self" => {
+            let part = property.trim_start_matches("place-");
+            for side in ["align", "justify"] {
+                reset_property(style, from, &format!("{side}-{part}"));
+            }
+        }
+        "align-self" => {
+            style.align_self = from.align_self;
+            let centered = (from.anchor).is_some_and(|it| it.data().align_self_anchor_center);
+            mutate_anchor_style(style, |data| data.align_self_anchor_center = centered);
+        }
+        "justify-self" => {
+            style.justify_self = from.justify_self;
+            let centered = (from.anchor).is_some_and(|it| it.data().justify_self_anchor_center);
+            mutate_anchor_style(style, |data| data.justify_self_anchor_center = centered);
+        }
         "align-content" => style.align_content = from.align_content,
         "transform" => {
             style.transform = from.transform;
@@ -32066,12 +32243,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 ("overflow-y", Some([y])) => style.overflow_y = *y,
                 _ => {}
             }
-            style.overflow = match style.overflow_axes() {
-                axes if axes.iter().any(|axis| axis.scrolls()) => Overflow::Auto,
-                axes if axes.contains(&Overflow::Hidden) => Overflow::Hidden,
-                axes if axes.contains(&Overflow::Clip) => Overflow::Clip,
-                _ => Overflow::Visible,
-            };
+            style.overflow = overflow_of_both(style.overflow_axes());
         }
         "visibility" => {
             style.visibility = match value.trim().to_ascii_lowercase().as_str() {
@@ -32713,10 +32885,10 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "background" => {
-            if let Some((layers, color)) = parse_layer_shorthand(value, false) {
+            if let Some((layers, color, behind_text)) = parse_layer_shorthand(value, false) {
                 style.backgrounds = Some(intern_layers(None, property, value, layers));
                 style.background = color;
-                style.background_clip_text = false;
+                style.background_clip_text = behind_text;
             }
         }
         "background-clip" => {
@@ -32772,7 +32944,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             } else if let Some(id) = crate::svg::parse_url_ref(value) {
                 style.masks = None;
                 style.svg.set_mask_url(id);
-            } else if let Some((layers, _)) = parse_layer_shorthand(value, true) {
+            } else if let Some((layers, ..)) = parse_layer_shorthand(value, true) {
                 style.masks = Some(intern_layers(None, property, value, layers));
                 style.svg.set_mask_url(0);
             }
@@ -35059,7 +35231,10 @@ fn extract_background_parts(value: &str) -> Option<[String; 5]> {
                     "local" => "local",
                     _ => "scroll",
                 };
-            } else if !matches!(lower.as_str(), "border-box" | "padding-box" | "content-box") {
+            } else if !matches!(
+                lower.as_str(),
+                "border-box" | "padding-box" | "content-box" | "text"
+            ) {
                 pos_words.push(word);
             }
         }
@@ -39016,9 +39191,11 @@ fn parse_url(word: &str) -> Option<String> {
 
 // every layer of the shorthand resets all four lists; only the last may carry the color
 // a mask takes no color, and its mode and composite words are the alpha and add it draws with
-fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
+fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color, bool)> {
     let mut layers = Layers::default();
     let mut background = Color::transparent();
+    // whether the first layer shows through the text alone
+    let mut behind_text = false;
     let mut background_boxes = Vec::new();
     let mut background_attachments = Vec::new();
     let parts = split_top_level(value);
@@ -39061,6 +39238,7 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
         let mut origin: Option<MaskBox> = None;
         let mut clip: Option<MaskBox> = None;
         let mut attachment = Attachment::Scroll;
+        let mut through_text = false;
         for word in split_words(place).into_iter().chain(trailing) {
             let parsed_image = if image.is_none() {
                 if mask {
@@ -39113,6 +39291,9 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
                 } else {
                     return None;
                 }
+            } else if !mask && !through_text && word.eq_ignore_ascii_case("text") {
+                through_text = true;
+                behind_text |= index == 0;
             } else if !mask
                 && index + 1 == parts.len()
                 && let Some(color) = parse_color(word)
@@ -39181,7 +39362,7 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
             .collect();
     }
     layers.normalize_resolutions();
-    Some((layers, background))
+    Some((layers, background, behind_text))
 }
 
 fn parse_background_size(value: &str) -> Option<BackgroundSize> {
@@ -41317,6 +41498,55 @@ mod tests {
         assert_eq!(style.scrollbar_gutter, super::ScrollbarGutter::BothEdges);
     }
 
+    // each property by values that are not its initial one, of which most take some
+    #[test]
+    fn what_a_property_sets_goes_with_it_to_another_style() {
+        let plain = "7px | 3 | .3 | 33% | 2s | red | none | auto | center | dashed | \"a b\" | \
+            1 / 3 | 10px 20px | 7px solid red | url(a.png) | linear-gradient(red, blue) | \
+            scale(2) | blur(3px) | inset(1px) | ray(45deg) | 45deg | a 1 | underline | --a | x | \
+            paint | size | 3px 3px red | circle | rotate(3deg) | ltr rtl | flip-block | \
+            entry 10% | a x | counter(a) | left top | cubic-bezier(0, 0, 1, 2)";
+        let initial = initial_style(1.0);
+        let mut moved = 0;
+        let mut left = Vec::new();
+        for name in crate::properties::names() {
+            let property = crate::properties::standard(name);
+            let keywords = keyword_grammar(property).map_or("", |(_, keywords)| keywords);
+            let values = keywords.split(' ').chain(plain.split(" | ").map(str::trim));
+            for value in values.filter(|value| supports_declaration(property, value)) {
+                let mut declared = initial;
+                apply_declaration(&mut declared, property, value);
+                if declared == initial {
+                    continue;
+                }
+                moved += 1;
+                let copy = |style: &mut Style, from: &Style| {
+                    if !reset_inherited_property(style, from, property) {
+                        reset_property(style, from, property);
+                    }
+                };
+                let mut taken = initial;
+                copy(&mut taken, &declared);
+                // the same layers can be kept under more than one number
+                for (own, other) in [
+                    (&mut taken.backgrounds, declared.backgrounds),
+                    (&mut taken.masks, declared.masks),
+                ] {
+                    if layers_snapshot(*own, 0) == layers_snapshot(other, 0) {
+                        *own = other;
+                    }
+                }
+                let whole = taken == declared;
+                copy(&mut declared, &initial);
+                if !whole || declared != initial {
+                    left.push(format!("{property}: {value}"));
+                }
+            }
+        }
+        assert!(moved > 600, "{moved}");
+        assert!(left.is_empty(), "{left:#?}");
+    }
+
     #[test]
     fn inherit_copies_a_non_inherited_property_from_the_parent() {
         let stylesheet = Stylesheet::parse(
@@ -42455,8 +42685,46 @@ mod tests {
                 CustomPropsRef::Props(state.custom_properties.get(&card).expect("card variables"))
             )
             .as_deref(),
-            Some("#123456")
+            Some("#abcdef")
         );
+    }
+
+    #[test]
+    fn a_custom_property_takes_others_as_they_are_where_it_is_declared() {
+        let of_child = |parent: &str, child: &str, name: &str| {
+            let document = Document::parse_markup(&format!(
+                "<div style='{parent}'><div id='child' style='{child}'></div></div>"
+            ))
+            .expect("document should parse");
+            let child = document.find_element_by_id("child").expect("the child");
+            let stylesheet = Stylesheet::parse("").expect("stylesheet should parse");
+            let state = StyleState::default();
+            stylesheet.custom_property_value(&document, child, name, &state)
+        };
+        for (parent, child, expected) in [
+            ("--a: 10px; --b: var(--a)", "--a: 5px", Some("10px")),
+            (
+                "--a: 10px; --b: var(--a)",
+                "--a: 5px; --b: inherit",
+                Some("10px"),
+            ),
+            ("--b: var(--a, 1px)", "--a: 5px", Some("1px")),
+            (
+                "--a: 10px",
+                "--a: 5px; --b: calc(var(--a) * 2)",
+                Some("calc(5px * 2)"),
+            ),
+            ("--b: 9px", "--b: var(--none)", None),
+            ("--b: 9px", "--b: var(--none, initial)", None),
+            ("--b: 9px", "--b: var(--none, unset)", Some("9px")),
+            ("--b: 9px", "--b: var(--b)", None),
+            ("", "--a: var(--b, 1px); --b: var(--a, 2px)", None),
+            ("", "--a: var(--a); --b: var(--a, 2px)", Some("2px")),
+            ("", "--a: 4px; --b: var(--a, var(--b))", Some("4px")),
+        ] {
+            let value = of_child(parent, child, "--b");
+            assert_eq!(value.as_deref(), expected, "{child} in {parent}");
+        }
     }
 
     #[test]
