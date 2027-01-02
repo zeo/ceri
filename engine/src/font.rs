@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use crate::color_glyph::ColorGlyph;
 
@@ -2132,12 +2133,52 @@ impl WebFontRequest {
 
 type WebFontLoader = dyn Fn(Option<&WebFontSender>) -> Poll<Option<Rc<FontFace>>>;
 
+// what text is like until its font is here, as font-display asks
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FontDisplay {
+    // not to be seen for up to three seconds
+    #[default]
+    Block,
+    Swap,
+    // not to be seen for a moment, and set in the font only where that comes soon
+    Fallback,
+    Optional,
+}
+
+impl FontDisplay {
+    pub(crate) fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "swap" => Self::Swap,
+            "fallback" => Self::Fallback,
+            "optional" => Self::Optional,
+            _ => Self::Block,
+        }
+    }
+
+    // how long text waits for the font unseen, and how long the font may take to be used at all
+    fn patience(self) -> (Duration, Duration) {
+        let (moment, long) = (Duration::from_millis(100), Duration::from_secs(3));
+        match self {
+            Self::Block => (long, Duration::MAX),
+            Self::Swap => (Duration::ZERO, Duration::MAX),
+            Self::Fallback => (moment, moment + long),
+            Self::Optional => (Duration::ZERO, moment),
+        }
+    }
+}
+
+thread_local! {
+    // until when some text may wait for its font unseen, so drawing asks only then
+    static UNSEEN_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
 // where the bytes of an @font-face rule come from
 pub(crate) struct WebFontSource {
     // tells the face apart from others, so a sheet that is read again keeps the ones it loaded
     pub(crate) key: String,
     pub(crate) sender: Option<WebFontSender>,
     pub(crate) loader: Box<WebFontLoader>,
+    pub(crate) display: FontDisplay,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2152,23 +2193,47 @@ pub(crate) struct LazyWebFace {
     source: WebFontSource,
     // text is set without the face until its bytes are here
     waiting: Cell<bool>,
-    loaded: std::cell::OnceCell<Option<Rc<FontFace>>>,
+    // when text first asked for it, and whether that text is not to be seen for now
+    asked: OnceCell<Instant>,
+    unseen: Cell<bool>,
+    // it took longer than text that is set in another face waits for it
+    late: Cell<bool>,
+    loaded: OnceCell<Option<Rc<FontFace>>>,
 }
 
 impl LazyWebFace {
+    // takes the face if it is here, and answers whether text looks otherwise now
     fn poll(&self, wait: bool) -> bool {
         let sender = self.source.sender.as_ref().filter(|_| !wait);
+        let (unseen, patience) = self.source.display.patience();
         match (self.source.loader)(sender) {
             Poll::Pending => {
-                self.waiting.set(true);
-                false
+                let asked = *self.asked.get_or_init(Instant::now);
+                if !self.waiting.replace(true) {
+                    self.unseen.set(!unseen.is_zero());
+                    if self.unseen.get() {
+                        let until = UNSEEN_UNTIL.get().max(Some(asked + unseen));
+                        UNSEEN_UNTIL.set(until);
+                    }
+                    return false;
+                }
+                self.unseen.get() && asked.elapsed() >= unseen && self.unseen.replace(false)
             }
             Poll::Ready(face) => {
+                let took = self.asked.get().map(Instant::elapsed);
+                self.late
+                    .set(!wait && took.is_some_and(|took| took > patience));
                 self.waiting.set(false);
+                self.unseen.set(false);
                 self.loaded.get_or_init(|| face);
                 true
             }
         }
+    }
+
+    // the face that text is set in
+    fn taken(&self) -> Option<Rc<FontFace>> {
+        self.loaded.get()?.clone().filter(|_| !self.late.get())
     }
 }
 
@@ -2187,7 +2252,10 @@ impl FaceSource {
         Self::linked(Rc::new(LazyWebFace {
             source,
             waiting: Cell::new(false),
-            loaded: std::cell::OnceCell::new(),
+            asked: OnceCell::new(),
+            unseen: Cell::new(false),
+            late: Cell::new(false),
+            loaded: OnceCell::new(),
         }))
     }
 
@@ -2230,7 +2298,7 @@ impl FaceSource {
                 if face.loaded.get().is_none() && !face.waiting.get() {
                     face.poll(false);
                 }
-                face.loaded.get()?.clone()
+                face.taken()
             }
         }
     }
@@ -2348,9 +2416,9 @@ impl StackSource {
     fn resolve(&self, pending: &mut bool) -> Option<Rc<FontFace>> {
         match self {
             Self::Face(FaceSource::Lazy { file, requested }) if *pending => {
-                let ready = file.loaded.get()?;
+                file.loaded.get()?;
                 requested.set(true);
-                ready.clone()
+                file.taken()
             }
             Self::Face(face) => {
                 let ready = face.resolve();
@@ -2392,6 +2460,21 @@ impl StackFace {
         }
         let face = self.source.resolve(pending)?;
         face.has_glyph(character).then_some(face)
+    }
+
+    // whether a character this face may draw is not to be seen until the face is here, none
+    // where it is up to the next face
+    fn hides(&self, character: char) -> Option<bool> {
+        if !range_contains(&self.ranges, character) {
+            return None;
+        }
+        match &self.source {
+            StackSource::Face(FaceSource::Lazy { file, .. }) if file.waiting.get() => {
+                file.unseen.get().then_some(true)
+            }
+            // no face is sent for just to draw without it
+            _ => self.covers(character, &mut true).map(|_| false),
+        }
     }
 }
 
@@ -2670,6 +2753,36 @@ impl FontSet {
 
     pub(crate) fn web_font_sender(&self) -> Option<WebFontSender> {
         self.web_font_sender.borrow().clone()
+    }
+
+    // whether text is not to be seen yet, as the face it is to be set in is on its way
+    pub(crate) fn hides(&self, text: &str, stack: FontStack, style: FontStyle) -> bool {
+        let Some(until) = UNSEEN_UNTIL.get() else {
+            return false;
+        };
+        if Instant::now() >= until {
+            UNSEEN_UNTIL.set(None);
+            return false;
+        }
+        let drawn = text.chars().find(|character| !character.is_whitespace());
+        drawn.is_some_and(|character| {
+            let faces = self.stack_faces(stack, style);
+            let hides = faces.iter().find_map(|face| face.hides(character));
+            hides.unwrap_or(false)
+        })
+    }
+
+    // how long until text that waits for its face unseen is shown in another one
+    pub(crate) fn shows_in(&self) -> Option<Duration> {
+        let faces = self.web_faces.borrow();
+        let waits = faces.iter().filter_map(|web| match &web.source {
+            FaceSource::Lazy { file, .. } if file.unseen.get() => {
+                let (unseen, _) = file.source.display.patience();
+                Some(unseen.saturating_sub(file.asked.get()?.elapsed()))
+            }
+            _ => None,
+        });
+        waits.min()
     }
 
     // whether text is set without a face whose bytes are on their way
@@ -5380,6 +5493,7 @@ pub(crate) mod tests {
             key: key.to_string(),
             sender: None,
             loader: Box::new(move |_| Poll::Ready(loader())),
+            display: FontDisplay::Block,
         }
     }
 
@@ -5488,6 +5602,7 @@ pub(crate) mod tests {
                         log.borrow_mut().push(name);
                         Poll::Pending
                     }),
+                    display: FontDisplay::Swap,
                 },
                 &LoadedFaces::default(),
             );
@@ -5531,6 +5646,7 @@ pub(crate) mod tests {
                             Poll::Pending
                         }
                     }),
+                    display: FontDisplay::Swap,
                 },
                 &LoadedFaces::default(),
             );

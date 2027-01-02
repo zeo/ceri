@@ -11426,6 +11426,16 @@ b
                     ("font/woff2", font.to_vec())
                 }
                 "/script" => ("text/html", b"<body></body>".to_vec()),
+                "/block" | "/swap" | "/optional" => (
+                    "text/html",
+                    format!(
+                        "<style>@font-face {{ font-family: Slow; font-display: {}; src: url(/slow.woff2) }}
+                        body {{ margin: 0; background: white; color: black; font: 20px Slow }}</style>
+                        <span id=letters>A A</span>",
+                        &url.path()[1..]
+                    )
+                    .into_bytes(),
+                ),
                 "/" => (
                     "text/html",
                     b"<style>
@@ -11546,6 +11556,56 @@ b
             std::thread::yield_now();
         }
         worker.shutdown();
+    }
+
+    #[test]
+    fn text_waits_for_its_font_as_font_display_asks() {
+        // whether letters show while their font is on its way, and whether they are set in it when
+        // that takes a fifth of a second
+        for (display, shown, taken) in [
+            ("block", false, true),
+            ("swap", true, true),
+            ("optional", true, false),
+        ] {
+            let site = FontSite::default();
+            let arrives = site.0.clone();
+            let mut worker = font_worker(site);
+            let blocked = arrives.lock().unwrap();
+            let started = Instant::now();
+            let address = format!("https://font.test/{display}");
+            worker.navigate(&address).expect("navigate");
+            let width = "String(letters.offsetWidth)";
+            let before = worker_script(&mut worker, width);
+            let inked = |event| match event {
+                EngineWorkerEvent::Frame {
+                    result: Ok(frame), ..
+                } => Some(frame.map(|frame| {
+                    let (pixels, _) = frame.canvas.rgba_pixels().as_chunks::<4>();
+                    pixels.iter().any(|pixel| pixel[0] < 128)
+                })),
+                _ => None,
+            };
+            worker.render().expect("render");
+            let now = wait_for(&mut worker, inked);
+            // after three seconds letters no longer wait unseen
+            if started.elapsed() < Duration::from_millis(2500) {
+                assert_eq!(now, Some(shown), "{display}");
+            }
+            thread::sleep(Duration::from_millis(200));
+            drop(blocked);
+            while worker_script(&mut worker, "document.fonts.status") != "loaded" {
+                assert!(started.elapsed() < Duration::from_secs(20), "{display}");
+            }
+            let after = worker_script(&mut worker, width);
+            assert_eq!(after != before, taken, "{display}");
+            let mut now = now;
+            while now != Some(true) {
+                assert!(started.elapsed() < Duration::from_secs(20), "{display}");
+                worker.render().expect("render");
+                now = wait_for(&mut worker, inked).or(now);
+            }
+            worker.shutdown();
+        }
     }
 
     #[test]

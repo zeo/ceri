@@ -7493,6 +7493,7 @@ impl ScriptRuntime {
                     .saturating_add(self.frame_interval)
                     .saturating_sub(self.clock)
             }))
+            .chain(self.font_delay().filter(|_| self.visible))
             .chain(
                 self.content_worlds
                     .iter()

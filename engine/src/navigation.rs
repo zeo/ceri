@@ -10994,7 +10994,7 @@ fn read_font(
 pub(crate) fn web_font_source(
     fonts: &FontSet,
     sources: Vec<FontFaceSource>,
-    adjust: crate::font::FaceAdjust,
+    (adjust, display): (crate::font::FaceAdjust, crate::font::FontDisplay),
     origin: &str,
     fetch: crate::font::WebFontFetcher,
 ) -> crate::font::WebFontSource {
@@ -11004,7 +11004,8 @@ pub(crate) fn web_font_source(
     let next = Cell::new(0);
     let outstanding = Cell::new(None);
     crate::font::WebFontSource {
-        key: format!("{origin} {sources:?} {adjust:?}"),
+        key: format!("{origin} {sources:?} {adjust:?} {display:?}"),
+        display,
         sender: fonts.web_font_sender(),
         loader: Box::new(move |sender| {
             while let Some(source) = sources.get(next.get()) {
@@ -11047,7 +11048,11 @@ fn load_web_fonts(
         let (family, ranges) = (&rule.family, rule.ranges.clone());
         let inline = matches!(sources.as_slice(), [FontFaceSource::Url(url)] if is_data(url));
         let source = if let Some(fetch) = fetcher.clone().filter(|_| !inline) {
-            web_font_source(fonts, sources, rule.adjust, base.origin(), fetch)
+            let display = (rule.descriptors.iter())
+                .find(|(name, _)| name == "font-display")
+                .map(|(_, value)| crate::font::FontDisplay::parse(value));
+            let looks = (rule.adjust, display.unwrap_or_default());
+            web_font_source(fonts, sources, looks, base.origin(), fetch)
         } else {
             let fetch = |url: &str| {
                 let url = base.resolve(url).ok()?;

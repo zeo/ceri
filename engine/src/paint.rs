@@ -16884,6 +16884,9 @@ fn paint_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, offset: (f
             return;
         }
     }
+    if crate::font::active_fonts().hides(&run.text, run.font_stack, run.font) {
+        return;
+    }
     let _profile = crate::profile::scope("paint: text");
     if !run.decoration.shadows.is_empty() {
         // css paints text-shadow lists back-to-front so the first shadow sits on top

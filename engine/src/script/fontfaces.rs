@@ -49,6 +49,7 @@ const DESCRIPTORS: [(&str, &str, &str); 12] = [
     ("lineGapOverride", "line-gap-override", "normal"),
     ("sizeAdjust", "size-adjust", "100%"),
 ];
+const DISPLAY: usize = 5;
 type Descriptors = [String; DESCRIPTORS.len()];
 
 enum Source {
@@ -601,6 +602,12 @@ impl ScriptRuntime {
         true
     }
 
+    // when text that waits for its font unseen is to be shown in another one
+    pub(super) fn font_delay(&self) -> Option<u64> {
+        let fonts = self.layout_inputs.as_ref()?.borrow().fonts.clone();
+        fonts.shows_in().map(|wait| wait.as_millis() as u64 + 1)
+    }
+
     fn complete_font_requests(&mut self) {
         let mut requests = std::mem::take(&mut self.font_requests);
         requests.retain(|(object, source)| {
@@ -621,6 +628,7 @@ impl ScriptRuntime {
             return Some(source);
         }
         let adjust = adjustment(&state.descriptors.borrow());
+        let display = crate::font::FontDisplay::parse(&state.descriptors.borrow()[DISPLAY]);
         let face = match &state.source {
             Source::Sheet => return None,
             Source::Bytes(bytes) => crate::font::FontFace::parse(bytes.clone())
@@ -646,7 +654,11 @@ impl ScriptRuntime {
                     .unwrap_or_else(|| self.web_font_fetcher());
                 let origin = base.as_ref().map_or("", AppUrl::origin);
                 FaceSource::lazy(crate::navigation::web_font_source(
-                    &fonts, sources, adjust, origin, fetch,
+                    &fonts,
+                    sources,
+                    (adjust, display),
+                    origin,
+                    fetch,
                 ))
             }
         };
