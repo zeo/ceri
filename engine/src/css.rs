@@ -833,7 +833,7 @@ fn parse_text_shadows(value: &str) -> Option<TextShadowList> {
                 if color_after_length || length == Length::Auto || length.has_percent() {
                     return None;
                 }
-                let px = length.resolve(0.0, 16.0)?;
+                let px = length.resolve(0.0, crate::border::unit_font())?;
                 lengths.push(px);
                 saw_length = true;
             } else {
@@ -15422,15 +15422,18 @@ impl Stylesheet {
         } else {
             parent_font_size
         };
-        // border, outline and stroke widths keep pixels alone, so their font relative lengths
-        // resolve against this element's font size as they apply
+        // border, outline and stroke widths, and the offsets of outlines and shadows, keep pixels
+        // alone, so their font relative lengths resolve against this element's font size as they
+        // apply
         let _unit_font = values
             .iter()
             .any(|&(_, _, _, property, value)| {
                 (matches!(
                     property,
                     "outline"
+                        | "outline-offset"
                         | "outline-width"
+                        | "text-shadow"
                         | "-webkit-text-stroke"
                         | "-webkit-text-stroke-width"
                 ) || property.strip_prefix("border").is_some_and(|side| {
@@ -15447,8 +15450,9 @@ impl Stylesheet {
                                 | "-inline-end"
                                 | "-block-start"
                                 | "-block-end"
+                                | "-spacing"
                         )
-                })) && [b"em".as_slice(), b"ex", b"ch", b"var("]
+                })) && [b"em".as_slice(), b"ex", b"ch", b"lh", b"cap", b"var("]
                     .iter()
                     .any(|unit| contains_ascii_ci(value, unit))
             })
@@ -32133,9 +32137,10 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             style.container_type = parse_container_type(container_type);
         }
         "border-spacing" => {
+            let font = crate::border::unit_font();
             let lengths = split_words(value)
                 .into_iter()
-                .map(|word| parse_length(word).and_then(|length| length.resolve(0.0, 16.0)))
+                .map(|word| parse_length(word).and_then(|length| length.resolve(0.0, font)))
                 .collect::<Option<Vec<_>>>();
             match lengths.as_deref() {
                 Some([both]) => style.border_spacing = (both.max(0.0), both.max(0.0)),
@@ -45775,6 +45780,20 @@ mod tests {
         assert_eq!(pair("two"), [some("x"), some("y")]);
         assert_eq!(pair("three"), [None, some("y")]);
         assert_eq!(pair("four"), [None, some("y")]);
+    }
+
+    #[test]
+    fn what_is_kept_in_pixels_is_measured_in_the_elements_own_font() {
+        let sheet = Stylesheet::parse(
+            "p { font-size: 40px; text-shadow: 1em 0 .5em red; outline-offset: .5em; border-spacing: 1em 2em }",
+        )
+        .unwrap();
+        let element = Element::new("p");
+        let style = sheet.style_for(context(&placed(&element, &[]), &StyleState::default()));
+        let shadow = style.text_decoration.shadows.list()[0];
+        assert_eq!((shadow.x, shadow.y, shadow.blur), (40.0, 0.0, 20.0));
+        assert_eq!(style.outline.offset, 20.0);
+        assert_eq!(style.border_spacing, (40.0, 80.0));
     }
 
     #[test]

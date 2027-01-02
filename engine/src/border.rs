@@ -624,7 +624,8 @@ pub(crate) fn apply(
             }
         }
         "outline-offset" => {
-            if let Some(offset) = parse_length(value).and_then(|length| length.resolve(0.0, 16.0)) {
+            let offset = parse_length(value).and_then(|length| length.resolve(0.0, unit_font()));
+            if let Some(offset) = offset {
                 style.outline.offset = offset;
             }
         }
