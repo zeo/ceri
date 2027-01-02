@@ -159,14 +159,17 @@ impl FontFace {
             return Err("font has no usable unicode character map".to_string());
         }
         let os2 = tables.get(b"OS/2").map(|table| table.0);
-        // directwrite, which chromium draws text with on windows, takes a face's line metrics
-        // from OS/2: the typographic ones when the face asks for them, else the windows
-        // ascent and descent with what they leave of the hhea line gap
-        let windows_metrics = os2.filter(|_| cfg!(windows)).and_then(|os2| {
+        // a face's line metrics are the typographic ones in OS/2 when it asks for them. else
+        // directwrite, which chromium draws text with on windows, takes the windows ascent and
+        // descent there with what they leave of the hhea line gap
+        let table_metrics = os2.and_then(|os2| {
             let signed = |at: usize| read_i16(&data, os2 + at).ok().map(f32::from);
             let unsigned = |at: usize| read_u16(&data, os2 + at).ok().map(f32::from);
             if read_u16(&data, os2 + 62).ok()? & 0x80 != 0 {
                 return Some((signed(68)?, signed(70)?, signed(72)?));
+            }
+            if !cfg!(windows) {
+                return None;
             }
             let (up, down) = (unsigned(74)?, unsigned(76)?);
             (up + down > 0.0).then(|| {
@@ -174,7 +177,7 @@ impl FontFace {
                 (up, -down, gap.max(0.0))
             })
         });
-        let (ascent, descent, line_gap) = windows_metrics.unwrap_or((ascent, descent, line_gap));
+        let (ascent, descent, line_gap) = table_metrics.unwrap_or((ascent, descent, line_gap));
         let weight = os2
             .and_then(|os2| read_u16(&data, os2 + 4).ok())
             .filter(|weight| (1..=1000).contains(weight))
@@ -3610,6 +3613,42 @@ impl FontSet {
             size
         };
         FontMetrics { face, size }
+    }
+
+    // how the faces measure that text is drawn with besides the first of its list
+    pub(crate) fn other_metrics(
+        &self,
+        text: &str,
+        stack: FontStack,
+        size: f32,
+        style: FontStyle,
+        ligatures: bool,
+    ) -> Vec<FontMetrics> {
+        let Some(primary) = self.primary(stack, style) else {
+            return Vec::new();
+        };
+        let glyphs = &primary.ascii_metrics().glyphs;
+        let drawn = |byte: u8| {
+            glyphs
+                .get(usize::from(byte))
+                .is_some_and(|glyph| *glyph != 0)
+        };
+        if text.bytes().all(drawn) {
+            return Vec::new();
+        }
+        let run = self.shape(text, stack, size, style, ligatures);
+        let mut faces: Vec<Rc<FontFace>> = vec![primary];
+        for chosen in run.glyphs.iter().filter_map(|glyph| glyph.face.as_ref()) {
+            if !faces.iter().any(|face| Rc::ptr_eq(face, &chosen.face)) {
+                faces.push(chosen.face.clone());
+            }
+        }
+        let size = drawn_size(size);
+        let metrics = |face| FontMetrics {
+            face: Some(face),
+            size,
+        };
+        faces.into_iter().skip(1).map(metrics).collect()
     }
 
     pub fn ascent(&self, stack: FontStack, size: f32) -> f32 {

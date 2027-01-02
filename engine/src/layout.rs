@@ -2477,6 +2477,8 @@ struct InlineFragment {
     edge: Option<(usize, bool)>,
     // the bidi embedding level; odd levels run right to left
     level: u8,
+    // whether the line is as high as the fonts on it ask
+    by_fonts: bool,
     // half the leading, between the top of the line and the glyph box
     leading: f32,
     // how far below its top the baseline sits, and where the line puts it
@@ -2487,6 +2489,27 @@ struct InlineFragment {
 }
 
 impl InlineFragment {
+    // the room it needs on a line above and below the baseline, in which every font it is drawn
+    // with takes part where the height of the line is left to them
+    fn extent(&self) -> (f32, f32) {
+        let first = (self.baseline, self.line_height - self.baseline);
+        if !self.by_fonts {
+            return first;
+        }
+        let ligatures = self.letter_spacing == 0.0;
+        let others = crate::font::active_fonts().other_metrics(
+            &self.text,
+            self.font_stack,
+            self.font_size,
+            self.font,
+            ligatures,
+        );
+        others.iter().fold(first, |(above, below), metrics| {
+            let (own_above, own_below) = line_extent(metrics.line_height(), metrics);
+            (above.max(own_above), below.max(own_below))
+        })
+    }
+
     fn empty(edge: Option<(usize, bool)>, width: f32, level: u8) -> Self {
         Self {
             text: String::new(),
@@ -2505,6 +2528,7 @@ impl InlineFragment {
             atomic: None,
             edge,
             level,
+            by_fonts: false,
             leading: 0.0,
             baseline: 0.0,
             shift: LineShift::Raise(0.0),
@@ -3272,6 +3296,13 @@ impl InlineContext {
 
     fn font(&self) -> FontStyle {
         inherited_font(&self.text, self.weight, self.font_size)
+    }
+
+    fn letter_spacing(&self) -> f32 {
+        let spacing = self.text.letter_spacing;
+        spacing
+            .resolve(self.font_size, self.font_size)
+            .unwrap_or(0.0)
     }
 
     // the same place in the text for a piece that inherits from an element without a box
@@ -15061,6 +15092,7 @@ fn layout_element_with_clamp(
                     atomic: Some(Box::new(picture)),
                     edge: None,
                     level: line.base_level(),
+                    by_fonts: false,
                     leading: 0.0,
                     baseline: *height,
                     shift: LineShift::Raise(0.0),
@@ -15104,6 +15136,7 @@ fn layout_element_with_clamp(
                     atomic: Some(Box::new(bullet)),
                     edge: None,
                     level: line.base_level(),
+                    by_fonts: false,
                     leading: 0.0,
                     baseline: 0.0,
                     shift: LineShift::Top,
@@ -36970,11 +37003,7 @@ impl TextPlacer {
         let mut placer = Self {
             context,
             source,
-            letter_spacing: context
-                .text
-                .letter_spacing
-                .resolve(context.font_size, context.font_size)
-                .unwrap_or(0.0),
+            letter_spacing: context.letter_spacing(),
             word_spacing: context
                 .text
                 .word_spacing
@@ -37341,6 +37370,7 @@ impl TextPlacer {
             atomic: None,
             edge: None,
             level,
+            by_fonts: self.context.text.line_height == Length::Auto,
             leading: self.leading,
             baseline: self.baseline,
             shift: LineShift::Raise(self.context.raise),
@@ -38049,6 +38079,7 @@ impl TextPlacer {
                         atomic: None,
                         edge: None,
                         level: space_level,
+                        by_fonts: false,
                         leading,
                         baseline,
                         shift,
@@ -38337,6 +38368,7 @@ impl TextPlacer {
             atomic: None,
             edge: None,
             level,
+            by_fonts: self.context.text.line_height == Length::Auto,
             leading: self.leading,
             baseline: self.baseline,
             shift: LineShift::Raise(self.context.raise),
@@ -38515,6 +38547,7 @@ fn append_atomic(
         atomic: Some(Box::new(laid_out)),
         edge: None,
         level: atomic_level,
+        by_fonts: false,
         leading: 0.0,
         baseline,
         shift,
@@ -38523,7 +38556,8 @@ fn append_atomic(
     if line.balance.is_some() {
         let space_before = if line.trailing_space && line.has_content() {
             let font = context.font();
-            let space = measure_text(" ", context.text.family, context.font_size, font, 0.0)
+            let spacing = context.letter_spacing();
+            let space = measure_text(" ", context.text.family, context.font_size, font, spacing)
                 + line.trailing_word_spacing;
             let space_level = if line.bidi.is_some() {
                 line.trailing_space_level
@@ -38547,6 +38581,7 @@ fn append_atomic(
                 atomic: None,
                 edge: None,
                 level: space_level,
+                by_fonts: false,
                 leading: half_leading(context.line_height, &context.metrics()),
                 baseline: line_extent(context.line_height, &context.metrics()).0,
                 shift: LineShift::Raise(context.raise),
@@ -38603,7 +38638,7 @@ fn append_atomic(
                     context.text.family,
                     context.font_size,
                     context.font(),
-                    0.0,
+                    context.letter_spacing(),
                 ) + line.trailing_word_spacing
             }
         };
@@ -39161,8 +39196,9 @@ fn flush_line_inner(
         match fragment.shift {
             LineShift::Raise(raise) => {
                 let (above, below) = extents_of(&mut held, holder, (&mut above, &mut below));
-                *above = above.max(fragment.baseline + raise);
-                *below = below.max(fragment.line_height - fragment.baseline - raise);
+                let (own_above, own_below) = fragment.extent();
+                *above = above.max(own_above + raise);
+                *below = below.max(own_below - raise);
             }
             LineShift::Top => from_top = from_top.max(fragment.line_height),
             LineShift::Bottom => from_bottom = from_bottom.max(fragment.line_height),
@@ -40049,6 +40085,7 @@ fn clone_text_fragment(fragment: &InlineFragment) -> InlineFragment {
         atomic: None,
         edge: None,
         level: fragment.level,
+        by_fonts: fragment.by_fonts,
         leading: fragment.leading,
         baseline: fragment.baseline,
         shift: fragment.shift,
