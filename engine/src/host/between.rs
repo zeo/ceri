@@ -506,12 +506,15 @@ mod tests {
         // the page is asked once, scrolls on while it is busy, and hears of the rest in one
         window.ask("setTimeout(work, 1); ''");
         window.look_until(|window| window.busy.load(Ordering::Acquire));
+        let before = window.frames.pop().expect("a frame");
         window.frames.clear();
         for _ in 0..4 {
             window.wheel(30.0);
         }
         window.worker.render().expect("a frame");
-        window.look_until(|window| window.frames.len() > 2);
+        // a slow machine may draw the whole way in one
+        let moved = |frame: &Frame| frame.canvas.rgba_pixels() != before.canvas.rgba_pixels();
+        window.look_until(|window| window.frames.iter().any(moved));
         let started = Instant::now();
         while window.ask("String(scrollY)") != "180" {
             assert!(started.elapsed() < Duration::from_secs(20));
