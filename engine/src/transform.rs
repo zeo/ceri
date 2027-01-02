@@ -1095,7 +1095,7 @@ fn parse_motion_svg_path(arguments: &str) -> Option<OffsetPath> {
                 .strip_prefix('\'')
                 .and_then(|s| s.strip_suffix('\''))
         })?;
-    let segments: Rc<[crate::svg::Segment]> = Rc::from(crate::svg::parse_path(unquoted));
+    let segments: Rc<[crate::svg::Segment]> = Rc::from(crate::svg::parse_whole_path(unquoted)?);
     (!segments.is_empty()).then_some(OffsetPath::Path { segments })
 }
 

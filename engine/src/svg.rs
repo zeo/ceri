@@ -1576,13 +1576,23 @@ impl PathBuilder {
 
 // the path data grammar; an error keeps the segments before it, as rendering does
 pub(crate) fn parse_path(data: &str) -> Vec<Segment> {
+    read_path(data).0
+}
+
+// the same for a path in css, which an error makes void
+pub(crate) fn parse_whole_path(data: &str) -> Option<Vec<Segment>> {
+    let (segments, whole) = read_path(data);
+    whole.then_some(segments)
+}
+
+fn read_path(data: &str) -> (Vec<Segment>, bool) {
     let mut cursor = Cursor::new(data);
     let mut path = PathBuilder::default();
     let mut repeat = None;
-    loop {
+    let whole = loop {
         cursor.skip_separators();
         let Some(&byte) = cursor.bytes.get(cursor.at) else {
-            break;
+            break true;
         };
         let letter = if byte.is_ascii_alphabetic() {
             cursor.at += 1;
@@ -1590,13 +1600,12 @@ pub(crate) fn parse_path(data: &str) -> Vec<Segment> {
         } else if let Some(letter) = repeat {
             letter
         } else {
-            break;
+            break false;
         };
-        if path.segments.is_empty() && !matches!(letter, b'M' | b'm') {
-            break;
-        }
-        if path.command(letter, &mut cursor).is_none() {
-            break;
+        if path.segments.is_empty() && !matches!(letter, b'M' | b'm')
+            || path.command(letter, &mut cursor).is_none()
+        {
+            break false;
         }
         // coordinates after a moveto are implicit linetos
         repeat = match letter {
@@ -1605,8 +1614,8 @@ pub(crate) fn parse_path(data: &str) -> Vec<Segment> {
             b'Z' | b'z' => None,
             letter => Some(letter),
         };
-    }
-    path.segments
+    };
+    (path.segments, whole)
 }
 
 type CachedPath = (Rc<[Segment]>, Option<Extent>);

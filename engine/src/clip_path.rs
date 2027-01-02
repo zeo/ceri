@@ -605,7 +605,10 @@ fn parse_rect(arguments: &str) -> Option<Shape> {
 
 fn parse_path_shape(arguments: &str) -> Option<Shape> {
     let trimmed = arguments.trim();
-    let (even_odd, path_str) = if let Some((head, tail)) = trimmed.split_once(',') {
+    let quoted = trimmed.starts_with(['"', '\'']);
+    let (even_odd, path_str) = if let Some((head, tail)) = trimmed.split_once(',')
+        && !quoted
+    {
         let rule = head.trim().to_ascii_lowercase();
         let even_odd = match rule.as_str() {
             "evenodd" => true,
@@ -624,7 +627,7 @@ fn parse_path_shape(arguments: &str) -> Option<Shape> {
                 .strip_prefix('\'')
                 .and_then(|s| s.strip_suffix('\''))
         })?;
-    let segments: Rc<[crate::svg::Segment]> = Rc::from(crate::svg::parse_path(unquoted));
+    let segments: Rc<[crate::svg::Segment]> = Rc::from(crate::svg::parse_whole_path(unquoted)?);
     (!segments.is_empty()).then_some(Shape::Path { even_odd, segments })
 }
 
@@ -962,7 +965,7 @@ mod tests {
             ))
         );
         assert!(matches!(
-            region(r#"path("M 0 0 L 20 0 L 20 20 Z")"#, 100.0, 40.0),
+            region(r#"path("M 0 0 L 20,0 Q 20 10, 20 20 Z")"#, 100.0, 40.0),
             Some(ClipRegion::Path {
                 even_odd: false,
                 ..
@@ -997,6 +1000,7 @@ mod tests {
             "circle() ellipse()",
             "xywh(0 0 -10px 10px)",
             r#"path("")"#,
+            r#"path("M 0 0 L 6")"#,
         ] {
             assert_eq!(region(invalid, 10.0, 10.0), None, "{invalid}");
         }
