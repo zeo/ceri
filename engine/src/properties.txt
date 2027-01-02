@@ -631,4 +631,4 @@ zoom
 -webkit-user-drag
 -webkit-user-modify
 -webkit-user-select = user-select
--webkit-writing-mode
+-webkit-writing-mode = writing-mode
