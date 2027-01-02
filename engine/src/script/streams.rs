@@ -490,6 +490,13 @@ pub(super) struct Readable {
     bytes: Option<ByteSource>,
 }
 
+impl Readable {
+    // by a reader, or by a body method that took all there was at once
+    fn is_locked(&self) -> bool {
+        self.reader.is_some() || matches!(&self.source, Source::Body(body) if body.borrow().locked)
+    }
+}
+
 pub(super) struct Reader {
     stream: Option<Rc<RefCell<Readable>>>,
     // a default reader's reads or a BYOB reader's read-into requests
@@ -1270,7 +1277,7 @@ impl ScriptRuntime {
         } else {
             "ReadableStreamDefaultReader"
         };
-        if stream.borrow().reader.is_some() {
+        if stream.borrow().is_locked() {
             return Err(self.type_error(format!("{failed}{name} constructor can only accept readable streams that are not yet locked to a reader")));
         }
         if byob && stream.borrow().bytes.is_none() {
@@ -1341,20 +1348,19 @@ impl ScriptRuntime {
             return Ok(());
         }
         stream.borrow_mut().pulling = true;
-        let pulled = self.pull_source(stream);
+        let pulled = self.pull_source(stream).unwrap_or_else(|error| {
+            // what is thrown comes no sooner than what a promise is rejected with
+            let reason = self.take_thrown(error);
+            Some(self.rejected_promise_value(reason))
+        });
         match pulled {
-            Ok(Some(promise)) => {
+            Some(promise) => {
                 let fulfilled = self.stream_step(StreamFunction::Pulled(stream.clone(), true));
                 let rejected = self.stream_step(StreamFunction::Pulled(stream.clone(), false));
                 self.promise_then(promise, Some(&fulfilled), Some(&rejected))?;
                 Ok(())
             }
-            Ok(None) => self.pull_settled(stream),
-            Err(error) => {
-                let reason = self.take_thrown(error);
-                self.error_readable(stream, reason);
-                Ok(())
-            }
+            None => self.pull_settled(stream),
         }
     }
 
@@ -1521,6 +1527,7 @@ impl ScriptRuntime {
             // a byte stream that cannot close cleanly is errored instead, which is all a
             // source with no caller to throw to can do
             self.byte_close(stream);
+            self.answer_waiting_views(stream);
             return;
         }
         let empty = {
@@ -1762,8 +1769,12 @@ impl ScriptRuntime {
             reasons: RefCell::new([Value::Undefined, Value::Undefined]),
             cancel_promise: Self::pending_promise(),
         });
+        // an error reaches the branches also where nothing is being read
+        let closed = tee.reader.borrow().closed.clone();
+        let failed = self.stream_step(StreamFunction::TeeRead(tee.clone(), false));
+        self.promise_then(closed, None, Some(&failed))?;
         let bytes = stream.borrow().bytes.is_some();
-        Ok(std::array::from_fn(|index| {
+        let halves = std::array::from_fn(|index| {
             let source = Source::Tee(tee.clone(), index);
             let state = if bytes {
                 byte_state(source)
@@ -1771,13 +1782,19 @@ impl ScriptRuntime {
                 readable_state(source, 1.0, None)
             };
             let (value, branch) = self.new_readable(state, None);
-            branch.borrow_mut().started = true;
             tee.branches.borrow_mut().push(branch);
             let Value::Object(object) = value else {
                 unreachable!()
             };
             object
-        }))
+        });
+        let branches = tee.branches.borrow().clone();
+        for branch in branches {
+            let ready = self.fulfilled_promise(Value::Undefined);
+            let started = self.stream_step(StreamFunction::Started(branch, true));
+            self.promise_then(ready, Some(&started), None)?;
+        }
+        Ok(halves)
     }
 
     fn tee_pull(&mut self, tee: &Rc<TeeState>) -> Result<(), ScriptError> {
@@ -1967,7 +1984,7 @@ impl ScriptRuntime {
             F::From => self.stream_of_iterable(first),
             F::Locked => {
                 let stream = self.readable_of(&this)?;
-                let locked = stream.borrow().reader.is_some();
+                let locked = stream.borrow().is_locked();
                 Ok(Value::Bool(locked))
             }
             F::Cancel => {
@@ -1978,7 +1995,7 @@ impl ScriptRuntime {
                         return Ok(Value::Promise(self.rejected_promise_value(reason)));
                     }
                 };
-                if stream.borrow().reader.is_some() {
+                if stream.borrow().is_locked() {
                     return Ok(Value::Promise(self.rejected_promise("Cannot cancel a stream that already has a reader")));
                 }
                 Ok(Value::Promise(self.cancel_readable(&stream, first)?))
@@ -3080,58 +3097,66 @@ impl ScriptRuntime {
             .borrow()
             .clone()
             .map_or(Value::Undefined, Value::Object);
-        let outcome = match &state.transformer {
-            Transformer::Script {
-                object,
-                transform: Some(transform),
-                ..
-            } => self.call_function(transform.clone(), object.clone(), vec![chunk, controller]),
-            Transformer::Script { .. } => self
-                .transform_enqueue(state, chunk)
-                .map(|_| Value::Undefined),
-            Transformer::Encode(pending) => {
-                let text = self.coerce_string(chunk)?;
-                let mut units: Vec<u16> = pending.borrow_mut().take().into_iter().collect();
-                units.extend(text.encode_utf16());
-                if let Some(&last) = units.last()
-                    && (0xd800..0xdc00).contains(&last)
-                {
-                    *pending.borrow_mut() = units.pop();
+        // what goes wrong in here is for both sides to hear
+        let outcome = (|| -> Result<Value, ScriptError> {
+            match &state.transformer {
+                Transformer::Script {
+                    object,
+                    transform: Some(transform),
+                    ..
+                } => self.call_function(transform.clone(), object.clone(), vec![chunk, controller]),
+                Transformer::Script { .. } => self
+                    .transform_enqueue(state, chunk)
+                    .map(|_| Value::Undefined),
+                Transformer::Encode(pending) => {
+                    let text = self.coerce_string(chunk)?;
+                    let mut units: Vec<u16> = pending.borrow_mut().take().into_iter().collect();
+                    units.extend(text.encode_utf16());
+                    if let Some(&last) = units.last()
+                        && (0xd800..0xdc00).contains(&last)
+                    {
+                        *pending.borrow_mut() = units.pop();
+                    }
+                    if units.is_empty() {
+                        return Ok(Value::Undefined);
+                    }
+                    let bytes = String::from_utf16_lossy(&units).into_bytes();
+                    let length = bytes.len();
+                    let array = typed::new_typed(
+                        typed::ElementKind::Uint8,
+                        Rc::new(RefCell::new(bytes.into())),
+                        0,
+                        length,
+                    );
+                    self.transform_enqueue(state, array)
+                        .map(|_| Value::Undefined)
                 }
-                if units.is_empty() {
-                    return Ok(Value::Undefined);
+                Transformer::Decode(decoder) => {
+                    let decode = self.get_property(decoder, "decode")?;
+                    let options = plain_object([("stream".to_string(), Value::Bool(true))]);
+                    let text = self.call_function(decode, decoder.clone(), vec![chunk, options])?;
+                    if matches!(&text, Value::String(text) if !text.is_empty()) {
+                        self.transform_enqueue(state, text)?;
+                    }
+                    Ok(Value::Undefined)
                 }
-                let bytes = String::from_utf16_lossy(&units).into_bytes();
-                let length = bytes.len();
-                let array = typed::new_typed(
-                    typed::ElementKind::Uint8,
-                    Rc::new(RefCell::new(bytes.into())),
-                    0,
-                    length,
-                );
-                self.transform_enqueue(state, array)
-                    .map(|_| Value::Undefined)
+                Transformer::Compress { input, .. } => {
+                    let shared = match &chunk {
+                        Value::Bytes(bytes) => self.is_shared_buffer(bytes),
+                        Value::TypedArray(array) => self.is_shared_buffer(&array.borrow().buffer),
+                        _ => false,
+                    };
+                    if shared || matches!(chunk, Value::Undefined) {
+                        return Err(self.type_error(
+                            "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'",
+                        ));
+                    }
+                    let bytes = self.buffer_source_bytes(&chunk)?;
+                    input.borrow_mut().extend(bytes);
+                    Ok(Value::Undefined)
+                }
             }
-            Transformer::Decode(decoder) => {
-                let decode = self.get_property(decoder, "decode")?;
-                let options = plain_object([("stream".to_string(), Value::Bool(true))]);
-                let text = self.call_function(decode, decoder.clone(), vec![chunk, options])?;
-                if matches!(&text, Value::String(text) if !text.is_empty()) {
-                    self.transform_enqueue(state, text)?;
-                }
-                Ok(Value::Undefined)
-            }
-            Transformer::Compress { input, .. } => {
-                if matches!(chunk, Value::Undefined) {
-                    return Err(self.type_error(
-                        "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'",
-                    ));
-                }
-                let bytes = self.buffer_source_bytes(&chunk)?;
-                input.borrow_mut().extend(bytes);
-                Ok(Value::Undefined)
-            }
-        };
+        })();
         match outcome {
             Ok(value) => {
                 let promise = self.promise_resolve(value)?;
@@ -3152,75 +3177,79 @@ impl ScriptRuntime {
             .borrow()
             .clone()
             .map_or(Value::Undefined, Value::Object);
-        let outcome = match &state.transformer {
-            Transformer::Script {
-                object,
-                flush: Some(flush),
-                ..
-            } => self.call_function(flush.clone(), object.clone(), vec![controller]),
-            Transformer::Script { .. } => Ok(Value::Undefined),
-            Transformer::Encode(pending) => {
-                if pending.borrow_mut().take().is_some() {
-                    let bytes = vec![0xef, 0xbf, 0xbd];
-                    let array = typed::new_typed(
-                        typed::ElementKind::Uint8,
-                        Rc::new(RefCell::new(bytes.into())),
-                        0,
-                        3,
-                    );
-                    self.transform_enqueue(state, array)?;
-                }
-                Ok(Value::Undefined)
-            }
-            Transformer::Decode(decoder) => {
-                let decode = self.get_property(decoder, "decode")?;
-                let text = self.call_function(decode, decoder.clone(), Vec::new())?;
-                if matches!(&text, Value::String(text) if !text.is_empty()) {
-                    self.transform_enqueue(state, text)?;
-                }
-                Ok(Value::Undefined)
-            }
-            Transformer::Compress {
-                format,
-                decompress,
-                input,
-            } => {
-                let input = std::mem::take(&mut *input.borrow_mut());
-                let coded = match (format, decompress) {
-                    (Compression::Gzip, false) => Some(crate::deflate::gzip(&input)),
-                    (Compression::Deflate, false) => Some(crate::deflate::zlib_compress(&input)),
-                    (Compression::DeflateRaw, false) => {
-                        let zlib = crate::deflate::zlib_compress(&input);
-                        zlib.get(2..zlib.len().saturating_sub(4))
-                            .map(<[u8]>::to_vec)
+        let outcome = (|| -> Result<Value, ScriptError> {
+            match &state.transformer {
+                Transformer::Script {
+                    object,
+                    flush: Some(flush),
+                    ..
+                } => self.call_function(flush.clone(), object.clone(), vec![controller]),
+                Transformer::Script { .. } => Ok(Value::Undefined),
+                Transformer::Encode(pending) => {
+                    if pending.borrow_mut().take().is_some() {
+                        let bytes = vec![0xef, 0xbf, 0xbd];
+                        let array = typed::new_typed(
+                            typed::ElementKind::Uint8,
+                            Rc::new(RefCell::new(bytes.into())),
+                            0,
+                            3,
+                        );
+                        self.transform_enqueue(state, array)?;
                     }
-                    (Compression::Gzip, true) => gunzip(&input),
-                    (Compression::Deflate, true) => decompress_zlib_exact(&input),
-                    (Compression::DeflateRaw, true) => {
-                        crate::inflate::inflate(&input, MAX_INFLATED_BYTES)
-                            .ok()
-                            .filter(|(_, used)| *used == input.len())
-                            .map(|(bytes, _)| bytes)
+                    Ok(Value::Undefined)
+                }
+                Transformer::Decode(decoder) => {
+                    let decode = self.get_property(decoder, "decode")?;
+                    let text = self.call_function(decode, decoder.clone(), Vec::new())?;
+                    if matches!(&text, Value::String(text) if !text.is_empty()) {
+                        self.transform_enqueue(state, text)?;
                     }
-                };
-                match coded {
-                    Some(bytes) => {
-                        if !bytes.is_empty() {
-                            let length = bytes.len();
-                            let array = typed::new_typed(
-                                typed::ElementKind::Uint8,
-                                Rc::new(RefCell::new(bytes.into())),
-                                0,
-                                length,
-                            );
-                            self.transform_enqueue(state, array)?;
+                    Ok(Value::Undefined)
+                }
+                Transformer::Compress {
+                    format,
+                    decompress,
+                    input,
+                } => {
+                    let input = std::mem::take(&mut *input.borrow_mut());
+                    let coded = match (format, decompress) {
+                        (Compression::Gzip, false) => Some(crate::deflate::gzip(&input)),
+                        (Compression::Deflate, false) => {
+                            Some(crate::deflate::zlib_compress(&input))
                         }
-                        Ok(Value::Undefined)
+                        (Compression::DeflateRaw, false) => {
+                            let zlib = crate::deflate::zlib_compress(&input);
+                            zlib.get(2..zlib.len().saturating_sub(4))
+                                .map(<[u8]>::to_vec)
+                        }
+                        (Compression::Gzip, true) => gunzip(&input),
+                        (Compression::Deflate, true) => decompress_zlib_exact(&input),
+                        (Compression::DeflateRaw, true) => {
+                            crate::inflate::inflate(&input, MAX_INFLATED_BYTES)
+                                .ok()
+                                .filter(|(_, used)| *used == input.len())
+                                .map(|(bytes, _)| bytes)
+                        }
+                    };
+                    match coded {
+                        Some(bytes) => {
+                            if !bytes.is_empty() {
+                                let length = bytes.len();
+                                let array = typed::new_typed(
+                                    typed::ElementKind::Uint8,
+                                    Rc::new(RefCell::new(bytes.into())),
+                                    0,
+                                    length,
+                                );
+                                self.transform_enqueue(state, array)?;
+                            }
+                            Ok(Value::Undefined)
+                        }
+                        None => Err(self.type_error("The compressed data was not valid")),
                     }
-                    None => Err(self.type_error("The compressed data was not valid")),
                 }
             }
-        };
+        })();
         match outcome {
             Ok(value) => {
                 let promise = self.promise_resolve(value)?;
@@ -3322,7 +3351,7 @@ impl ScriptRuntime {
                 ));
             }
         };
-        if source.borrow().reader.is_some() {
+        if source.borrow().is_locked() {
             return Ok(self.rejected_promise("Cannot pipe a locked ReadableStream"));
         }
         if dest.borrow().writer.is_some() {
@@ -3604,7 +3633,7 @@ impl ScriptRuntime {
                 let readable = self.get_property(&first, "readable")?;
                 let dest = self.writable_of(&writable)?;
                 self.readable_of(&readable)?;
-                if source.borrow().reader.is_some() {
+                if source.borrow().is_locked() {
                     return Err(self.type_error("Cannot pipe a locked ReadableStream"));
                 }
                 if dest.borrow().writer.is_some() {
@@ -4211,9 +4240,41 @@ mod tests {
             await reader.read();
             reader.releaseLock();
             results.push(test(()=>new Response(stream)),test(()=>response.clone()),response.bodyUsed);
+            const whole = new Response('body');
+            whole.text();
+            results.push(whole.body.locked,test(()=>whole.body.getReader()));
             return results.join('|');
         "#),
-            "TypeError|TypeError|TypeError|TypeError|TypeError|false|TypeError|TypeError|true"
+            "TypeError|TypeError|TypeError|TypeError|TypeError|false|TypeError|TypeError|true|true|TypeError"
+        );
+    }
+
+    #[test]
+    fn the_end_of_a_stream_reaches_every_reader_that_waits() {
+        assert_eq!(
+            run(r#"
+            const told = (promise) => promise.then((it) => String(it?.done), (error) => error.name ?? error);
+            const all = async (...promises) => out.push(...await Promise.all(promises.map(told)));
+            const out = [];
+            const textless = { toString() { throw 'no text'; } };
+            const shared = new Uint8Array(new SharedArrayBuffer(1));
+            for (const [stream, chunk] of [[new CompressionStream('gzip'), shared], [new TextEncoderStream(), textless]]) {
+                const reader = stream.readable.getReader(), writer = stream.writable.getWriter();
+                await all(reader.read(), writer.write(chunk), reader.closed);
+            }
+            let control;
+            const branches = new ReadableStream({ start(c) { control = c; c.enqueue(1); } }).tee();
+            await new Promise((done) => setTimeout(done, 1));
+            control.error('gone');
+            await all(...branches.map((branch) => branch.getReader().closed));
+            const lastly = new ReadableStream({ start(c) { c.enqueue('a'); }, pull() { throw 'late'; } }, { highWaterMark: 1 });
+            const [first] = lastly.tee().map((branch) => branch.getReader());
+            await all(first.read(), first.read(), first.closed);
+            const reader = new Response('a').clone().body.getReader({ mode: 'byob' });
+            await all(reader.read(new Uint8Array(1)), reader.read(new Uint8Array(1)));
+            return out.join('|');
+        "#),
+            "TypeError|TypeError|TypeError|no text|no text|no text|gone|gone|false|late|late|false|true"
         );
     }
 

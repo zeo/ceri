@@ -435,6 +435,15 @@ impl ScriptRuntime {
         None
     }
 
+    // tells the reads that wait with a view of their own that a stream has closed, for a source
+    // that is no script's and so would not respond to them
+    pub(super) fn answer_waiting_views(&mut self, stream: &Rc<RefCell<Readable>>) {
+        if matches!(stream.borrow().state, State::Closed) {
+            invalidate_request(stream);
+            self.respond_closed(stream);
+        }
+    }
+
     // a default read of a byte stream: queued bytes first, else an allocated pull-into
     pub(super) fn byte_read(
         &mut self,
@@ -742,6 +751,25 @@ impl ScriptRuntime {
         self.respond_internal(&stream, view.length)
     }
 
+    fn respond_closed(&mut self, stream: &Rc<RefCell<Readable>>) {
+        let released = byte_source(&mut stream.borrow_mut())
+            .pending
+            .front()
+            .is_some_and(|head| head.taker == Taker::Released);
+        if released {
+            pop_pending(stream);
+        }
+        let reader = stream.borrow().reader.clone();
+        if let Some(reader) = reader.filter(|reader| reader.borrow().byob) {
+            while !reader.borrow().requests.is_empty() {
+                let Some(descriptor) = pop_pending(stream) else {
+                    break;
+                };
+                self.commit_pull_into(stream, descriptor);
+            }
+        }
+    }
+
     fn respond_internal(
         &mut self,
         stream: &Rc<RefCell<Readable>>,
@@ -749,22 +777,7 @@ impl ScriptRuntime {
     ) -> Result<(), ScriptError> {
         invalidate_request(stream);
         if matches!(stream.borrow().state, State::Closed) {
-            let released = byte_source(&mut stream.borrow_mut())
-                .pending
-                .front()
-                .is_some_and(|head| head.taker == Taker::Released);
-            if released {
-                pop_pending(stream);
-            }
-            let reader = stream.borrow().reader.clone();
-            if let Some(reader) = reader.filter(|reader| reader.borrow().byob) {
-                while !reader.borrow().requests.is_empty() {
-                    let Some(descriptor) = pop_pending(stream) else {
-                        break;
-                    };
-                    self.commit_pull_into(stream, descriptor);
-                }
-            }
+            self.respond_closed(stream);
         } else {
             let (taker, short) = {
                 let mut borrowed = stream.borrow_mut();

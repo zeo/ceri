@@ -16125,6 +16125,7 @@ impl ScriptRuntime {
         }
         body.consumed = true;
         body.disturbed = true;
+        body.locked = true;
         Ok(body.empty())
     }
 
@@ -16135,6 +16136,7 @@ impl ScriptRuntime {
         }
         body.consumed = true;
         body.disturbed = true;
+        body.locked = true;
         Ok(body.empty())
     }
 
