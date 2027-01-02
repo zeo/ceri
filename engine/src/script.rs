@@ -7619,9 +7619,9 @@ impl ScriptRuntime {
             return Ok(false);
         }
         let mut heard = self.dispatch_window_event("resize")?;
-        if let Some(viewport) = self.visual_viewport.clone()
-            && let ObjectClass::EventTarget(id) = viewport.borrow().class
-        {
+        let viewport =
+            (self.visual_viewport.as_ref()).map(|viewport| viewport.borrow().class.clone());
+        if let Some(ObjectClass::EventTarget(id)) = viewport {
             heard |= self
                 .fire(
                     ListenerTarget::Object(id),

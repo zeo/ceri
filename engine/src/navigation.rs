@@ -12333,6 +12333,7 @@ mod tests {
               addEventListener("resize", () => seen.push("window:" + innerWidth));
               visualViewport.addEventListener("resize", () => {
                 seen.push("visual:" + visualViewport.width + "x" + visualViewport.height);
+                visualViewport.onresize = null;
                 document.getElementById("status").textContent = seen.join("|");
               });
               seen.push(visualViewport instanceof VisualViewport, visualViewport instanceof EventTarget, visualViewport.scale);
