@@ -15350,17 +15350,20 @@ fn layout_element_with_clamp(
         };
     let mut bottom_collapse = MarginCollapse::of(margin.bottom);
     if let Some(pending) = pending_margin.take() {
-        // the last child's margin goes through a bottom edge that nothing holds in place
+        // the last child's margin goes through a bottom edge that nothing holds in place, and is
+        // gone where the least or the greatest height moves that edge
         if in_block_flow
             && margins_pass_through(node, style)
             && border.bottom == 0.0
             && padding.bottom == 0.0
             && unclamped_height.is_none()
-            && min_height == 0.0
             && !ends_cleared
         {
-            bottom_collapse = bottom_collapse.join(pending);
-            margin.bottom = bottom_collapse.total();
+            let height = line.y - content_y;
+            if (min_height - 0.01..=max_height + 0.01).contains(&height) {
+                bottom_collapse = bottom_collapse.join(pending);
+                margin.bottom = bottom_collapse.total();
+            }
         } else {
             line.y += pending.total();
         }

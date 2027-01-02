@@ -18500,6 +18500,35 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
     }
 
     #[test]
+    fn a_last_margin_leaves_a_box_as_tall_as_its_content_and_is_gone_from_one_that_is_not() {
+        let boxes = [
+            ("min-height: 10px", "30 12"),
+            ("min-height: 30px", "30 12"),
+            ("min-height: 36px", "36 0"),
+            ("min-height: 50px", "50 0"),
+            ("max-height: 10px", "10 0"),
+            ("min-height: 10px; margin-bottom: 15px", "30 15"),
+            ("min-height: 10px; padding-bottom: 1px", "43 0"),
+        ];
+        let inner = "<p style='height: 30px; margin: 0 0 12px'></p>";
+        let page: String = (boxes.iter())
+            .map(|(style, _)| format!("<div style='{style}'>{inner}</div><hr>"))
+            .collect();
+        let mut browser = Browser::new(bundle(&format!(
+            "<!doctype html><style>hr {{ margin: 0; border: 0 }}</style>{page}"
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let read = browser.evaluate_script(
+            "[...document.querySelectorAll('div')].map((e) => { const at = e.getBoundingClientRect();
+            return at.height + ' ' + (e.nextSibling.getBoundingClientRect().y - at.bottom) }).join()",
+        );
+        let expected: Vec<&str> = boxes.iter().map(|(_, expected)| *expected).collect();
+        assert_eq!(read.as_deref(), Ok(expected.join(",").as_str()));
+    }
+
+    #[test]
     fn a_frame_without_a_height_to_go_by_is_150_tall() {
         assert_eq!(
             sizes_of(
