@@ -152,7 +152,50 @@ impl Changed {
             crate::host::between::pause();
             joined.append(text, 0);
         }
-        let rules = joined.rules;
+        let rules = std::mem::take(&mut joined.rules);
+        let scope_chains = std::mem::take(&mut joined.scope_chains);
+        let (old, new) = (before.tree_styles.as_ref(), now.tree_styles.as_ref());
+        let roots = old.into_iter().chain(new).flat_map(HashMap::keys);
+        let sheets = |of: Option<&HashMap<NodeId, Vec<SheetString>>>, root| of?.get(root).cloned();
+        let trees = roots.filter(|root| sheets(old, root) != sheets(new, root));
+        let of_rules = Self::of(rules, scope_chains);
+        Some(Self {
+            trees: trees.copied().collect(),
+            keyframes: !joined.keyframes.is_empty(),
+            reaches_others: of_rules.reaches_others
+                || !joined.position_tries.is_empty()
+                || !joined.counter_styles.is_empty()
+                || !joined.registered_properties.is_empty(),
+            ..of_rules
+        })
+    }
+
+    // the rules under media queries that now answer otherwise, none where those are most
+    fn by_media(sheet: &Stylesheet, before: &[bool], now: &[bool]) -> Option<Self> {
+        let moved = before.iter().zip(now).map(|(before, now)| before != now);
+        let moved: Vec<bool> = moved.collect();
+        let (own, of_browser) = moved.split_at_checked(sheet.media.len())?;
+        if sheet.has_style_container_queries || of_browser.contains(&true) {
+            return None;
+        }
+        let lists = sheet.media.iter().zip(own).filter(|(_, moved)| **moved);
+        let lists: crate::hashing::HashSet<_> = lists.map(|(list, _)| Rc::as_ptr(list)).collect();
+        let asks = |condition: &RuleCondition| match condition {
+            RuleCondition::Media(list) => lists.contains(&Rc::as_ptr(list)),
+            RuleCondition::TypedMedia { screen, print } => [screen, print]
+                .iter()
+                .any(|list| lists.contains(&Rc::as_ptr(list))),
+            RuleCondition::Container(_) => false,
+        };
+        let rules = sheet
+            .rules
+            .iter()
+            .filter(|rule| rule.conditions.iter().any(asks));
+        let rules: Vec<Rule> = rules.cloned().collect();
+        (rules.len() * 2 <= sheet.rules.len()).then(|| Self::of(rules, sheet.scope_chains.clone()))
+    }
+
+    fn of(rules: Vec<Rule>, scope_chains: Vec<Box<[Rc<ScopeBlock>]>>) -> Self {
         let mut declared = rules.iter().flat_map(|rule| rule.declarations.iter());
         let runs_on = declared.any(|declaration| {
             matches!(
@@ -178,25 +221,16 @@ impl Changed {
             .collect();
         pseudos.sort_unstable_by_key(|pseudo| pseudo.packed_key());
         pseudos.dedup();
-        let (old, new) = (before.tree_styles.as_ref(), now.tree_styles.as_ref());
-        let roots = old.into_iter().chain(new).flat_map(HashMap::keys);
-        let sheets = |of: Option<&HashMap<NodeId, Vec<SheetString>>>, root| of?.get(root).cloned();
-        let trees = roots.filter(|root| sheets(old, root) != sheets(new, root));
-        Some(Self {
+        Self {
             index: RuleIndex::build(&rules, 0..rules.len()),
-            trees: trees.copied().collect(),
+            trees: Vec::new(),
             pseudos,
-            keyframes: !joined.keyframes.is_empty(),
+            keyframes: false,
             concerns_all,
-            reaches_others: runs_on
-                || !slotted.is_empty()
-                || !parts.is_empty()
-                || !joined.position_tries.is_empty()
-                || !joined.counter_styles.is_empty()
-                || !joined.registered_properties.is_empty(),
-            scope_chains: joined.scope_chains,
+            reaches_others: runs_on || !slotted.is_empty() || !parts.is_empty(),
+            scope_chains,
             rules,
-        })
+        }
     }
 
     // whether a selector among these matches the element, whatever the conditions around its
@@ -312,28 +346,15 @@ impl Stylesheet {
         }
     }
 
-    pub(super) fn carry_over(
+    // drops the cascades of the elements that rules which came, went or changed their mind name
+    fn drop_named(
         &self,
-        cascades: &mut Cascades,
+        changed: &Changed,
+        kept: &mut Cascades,
         dropped: &mut Dropped,
         document: &Document,
         state: &StyleState,
-        pass: u64,
-    ) -> bool {
-        let Some(succession) = self.before.take() else {
-            return false;
-        };
-        let Succession { before, changed } = &*succession;
-        // what it kept stays with it while a page is drawn from it still
-        let mut kept = before.cascades.borrow().clone();
-        let Some(matching) = &mut kept.matching else {
-            return false;
-        };
-        if matching.beside_sheets_version == document.beside_sheets_version() {
-            // it moved for sheets, which are compared here text by text
-            matching.rules_version = document.rules_version();
-        }
-        before.check_cascades(&mut kept, dropped, document, state, pass);
+    ) {
         let mut pseudos = vec![(pseudo_cache_key(None), None)];
         pseudos.extend(kept.seen_pseudos.iter().map(|&p| (p.packed_key(), Some(p))));
         let names = |node, element, pseudo| {
@@ -412,6 +433,49 @@ impl Stylesheet {
             }
             dropped.cascades.extend(kept.shadows.entries.drain());
         }
+    }
+
+    // the same for the rules whose media queries answer otherwise than they did. says whether
+    // it could tell which
+    pub(super) fn drop_by_media(
+        &self,
+        (before, now): (&[bool], &[bool]),
+        cascades: &mut Cascades,
+        dropped: &mut Dropped,
+        document: &Document,
+        state: &StyleState,
+    ) -> bool {
+        let Some(changed) = Changed::by_media(self, before, now) else {
+            return false;
+        };
+        crate::profile::count("kept: cascades dropped by a media query");
+        self.drop_named(&changed, cascades, dropped, document, state);
+        true
+    }
+
+    pub(super) fn carry_over(
+        &self,
+        cascades: &mut Cascades,
+        dropped: &mut Dropped,
+        document: &Document,
+        state: &StyleState,
+        pass: u64,
+    ) -> bool {
+        let Some(succession) = self.before.take() else {
+            return false;
+        };
+        let Succession { before, changed } = &*succession;
+        // what it kept stays with it while a page is drawn from it still
+        let mut kept = before.cascades.borrow().clone();
+        let Some(matching) = &mut kept.matching else {
+            return false;
+        };
+        if matching.beside_sheets_version == document.beside_sheets_version() {
+            // it moved for sheets, which are compared here text by text
+            matching.rules_version = document.rules_version();
+        }
+        before.check_cascades(&mut kept, dropped, document, state, pass);
+        self.drop_named(changed, &mut kept, dropped, document, state);
         let trees = changed.trees.iter().copied();
         let hosted = |root| Some([root, document.shadow_host(root)?.0]);
         let whole = trees.filter_map(hosted).flatten().collect();

@@ -2913,11 +2913,21 @@ fn kept_block_style(el: Subject<'_>, parent: &ParentStyle) -> Option<Rc<Style>> 
             || inputs.weight != parent.weight
             || inputs.text != parent.text
             || inputs.zero_font != crate::css::zero_font()
-            || inputs.environment != crate::css::layout_environment()
             || inputs.container_env != crate::css::container_environment_id()
             || !kept.writes.spare(el.document, node, entry.stamp)
         {
             return None;
+        }
+        let environment = crate::css::layout_environment();
+        let stands = match entry.answer.style.reads_viewport {
+            true => inputs.environment == environment,
+            false => inputs.environment.anywhere() == environment.anywhere(),
+        };
+        if !stands {
+            return None;
+        }
+        if entry.answer.style.reads_viewport {
+            crate::css::note_viewport_read();
         }
         crate::profile::count("kept: block style taken");
         Some(entry.answer.style.clone())
@@ -11963,7 +11973,8 @@ impl BoxInputs {
         (self.heights.0 == query.heights.0 || self.heights.0 == Some(ANY_DIM))
             && self.heights.2 == query.heights.2
             && self.open_height == query.open_height
-            && self.numbers[3..7] == query.numbers[3..7]
+            && self.numbers[3..5] == query.numbers[3..5]
+            && (self.numbers[5] == ANY_DIM || self.numbers[5..7] == query.numbers[5..7])
             && (self.numbers[9] == ANY_DIM
                 || self.numbers[9..] == query.numbers[9..] && self.fixed_block == query.fixed_block)
             && self.list_ordinal == query.list_ordinal
@@ -11972,7 +11983,7 @@ impl BoxInputs {
             && self.text == query.text
             && self.mode == query.mode
             && self.zero_font == query.zero_font
-            && self.environment == query.environment
+            && self.environment.stands_under(query.environment)
             && self.among_floats == query.among_floats
             && self.shared_border == query.shared_border
     }
@@ -12114,6 +12125,8 @@ struct Kept<Inputs, Answer> {
     momentary: bool,
     // it drew an element it looked up by id, which can lie anywhere in the document
     refers: bool,
+    // it holds for one size of the viewport, as the rows of a table always do
+    views: bool,
     // the query containers inside it, which taking it writes down as laying it out would
     sized: Option<Rc<[(NodeId, ContainerSize)]>>,
 }
@@ -12128,8 +12141,10 @@ struct KeptUnder {
 
     fonts: (*const crate::font::FontSet, u64),
     scale: u32,
-    // without the clock, which only motion reads, the custom properties, which follow from
-    // the rest, and the hovered element and container sizes, which are followed apart
+    // without the clock, which only motion reads, the size of the viewport, which each answer
+    // that read it says, that of the screen, which only media queries ask for, the custom
+    // properties, which follow from the rest, and the hovered element and container sizes,
+    // which are followed apart
     state: StyleState,
 }
 
@@ -12318,9 +12333,12 @@ struct KeptAnswers {
     image_sizes: Shared<BTreeMap<NodeId, crate::image::Natural>>,
     text_selections: Shared<BTreeMap<NodeId, (usize, usize, bool)>>,
     pictures: Shared<BTreeMap<NodeId, crate::image::Picture>>,
+    marker_images: Shared<BTreeMap<crate::image::ImageSource, Option<Natural>>>,
     script_animations: Shared<BTreeMap<NodeId, Vec<crate::keyframes::Effect>>>,
     scroll_offsets: Shared<BTreeMap<NodeId, (f32, f32)>>,
     marks: crate::css::Marks,
+    viewport: [f32; 2],
+    custom_properties: Shared<HashMap<NodeId, crate::css::CustomMap>>,
     // the last check of the styles
     checked: u64,
     passes: u64,
@@ -12478,22 +12496,25 @@ impl<Inputs, Answer> Kept<Inputs, Answer> {
         if self.refers {
             crate::svg::note_reference_read();
         }
+        if self.views {
+            crate::css::note_viewport_read();
+        }
         for &(node, size) in self.sized.iter().flat_map(|sized| sized.iter()) {
             note_container(node, size);
         }
     }
 }
 
-fn kept_answer<Key: Eq + std::hash::Hash, Inputs: PartialEq, Answer: Clone>(
+fn kept_answer<Key: Eq + std::hash::Hash, Inputs, Answer: Clone>(
     map: &mut KeptMap<Key, Inputs, Answer>,
-    (key, inputs): (&Key, &Inputs),
+    (key, answers): (&Key, impl Fn(&Inputs) -> bool),
     (pass, works): (u64, u64),
     stands: impl FnOnce(u64) -> bool,
 ) -> Option<(Answer, bool)> {
     let kept = map
         .get_mut(key)?
         .iter_mut()
-        .find(|kept| kept.inputs == *inputs)?;
+        .find(|kept| answers(&kept.inputs))?;
     // an answer for one moment only is dropped when its pass ends, so none comes from earlier
     let earlier = kept.pass != pass;
     if earlier && !stands(kept.stamp) {
@@ -12622,19 +12643,29 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                 container_sizes: Shared::default(),
                 image_sizes: Shared::default(),
                 pictures: Shared::default(),
+                marker_images: Shared::default(),
                 script_animations: Shared::default(),
                 scroll_offsets: Shared::default(),
                 text_selections: Shared::default(),
+                viewport_width: 0.0,
+                viewport_height: 0.0,
+                screen: (0.0, 0.0),
                 ..crate::css::Marks::default().put(state.clone())
             },
         });
         let checked = stylesheet.check_styles(document, state);
+        let viewport = [state.viewport_width, state.viewport_height];
         let now = crate::css::Marks::of(document, state);
         let found = stylesheet.restyled_since(kept.checked);
         // what an attribute of these changes below them, their styles tell
         let mut alone = document.written_alone_since(kept.since);
+        // no answer that wanted a picture not known yet was kept
+        let resized = kept.marker_images.id() != state.marker_images.id()
+            && (kept.marker_images.iter())
+                .any(|(source, size)| state.marker_images.get(source) != Some(size));
         if under.is_none()
             || found.everything
+            || resized
             || kept.under.as_ref().map(|(under, _)| under) != under.as_ref()
         {
             crate::profile::count("kept: all answers dropped");
@@ -12685,6 +12716,16 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
                     &state.script_animations,
                 ));
             roots.extend(moved);
+            if kept.viewport != viewport {
+                // a registered property is worked out to a length
+                let (last, next) = (&kept.custom_properties, &state.custom_properties);
+                if last.id() != next.id() {
+                    let differs =
+                        |(node, map): (&NodeId, _)| (last.get(node) != Some(map)).then_some(*node);
+                    roots.extend(next.iter().filter_map(differs));
+                    roots.extend(last.keys().filter(|node| !next.contains_key(node)));
+                }
+            }
             roots.retain(|&node| document.contains(node));
             alone.retain(|node| !roots.contains(node));
             if !roots.is_empty() || !apart.is_empty() {
@@ -12733,9 +12774,12 @@ fn keep_answers(document: &Document, stylesheet: &Stylesheet, state: &StyleState
         kept.image_sizes = state.image_sizes.clone();
         kept.text_selections = state.text_selections.clone();
         kept.pictures = state.pictures.clone();
+        kept.marker_images = state.marker_images.clone();
         kept.script_animations = state.script_animations.clone();
         kept.scroll_offsets = state.scroll_offsets.clone();
         kept.marks = now;
+        kept.viewport = viewport;
+        kept.custom_properties = state.custom_properties.clone();
         kept.checked = checked;
         kept.passes += 1;
         let stamp = document.change_stamp();
@@ -13130,6 +13174,7 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
         return layout;
     }
     let (reported, looked_up) = (crate::css::moment_reports(), crate::svg::reference_reads());
+    let viewed = crate::css::viewport_reads();
     let sized = sized_mark();
     let waiting = deferred_abspos_mark();
     let (style, style_momentary) = input.pre_style.take().unwrap_or_else(|| {
@@ -13244,11 +13289,19 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
     {
         return layout;
     }
-    // the size of the block around matters only to a box that is placed in it
-    if inputs.mode == LayoutMode::Flow
-        && (layout.as_ref()).is_some_and(|layout| !holds_escaping_box(layout, true))
-    {
+    // the size of the block around matters only to a box that is placed in it, and that of the
+    // viewport to one placed in that
+    let escapes = (layout.as_ref()).is_none_or(|layout| holds_escaping_box(layout, true));
+    if inputs.mode == LayoutMode::Flow && !escapes {
         inputs.numbers[9..].fill(ANY_DIM);
+    }
+    let views = escapes
+        || inputs.mode == LayoutMode::Fixed
+        || style.reads_viewport
+        || crate::css::viewport_reads() != viewed;
+    if !views {
+        inputs.numbers[5..7].fill(ANY_DIM);
+        inputs.environment = inputs.environment.anywhere();
     }
     let origin = layout.clone().map(|layout| Origin {
         layout,
@@ -13274,6 +13327,7 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
                 stamp,
                 momentary,
                 refers,
+                views,
                 sized: sized_since(sized),
             },
         );
@@ -20075,9 +20129,10 @@ fn layout_vertical_block_element(
     // as tall as its lines, which wrap at that height or the viewport's
     let along = parent_text.writing_mode.is_vertical();
     let definite_inline = explicit_height.or(available.filter(|_| along));
-    let inline_limit = definite_inline
-        .or(available)
-        .unwrap_or_else(|| room(viewport.height));
+    let inline_limit = definite_inline.or(available).unwrap_or_else(|| {
+        crate::css::note_viewport_read();
+        room(viewport.height)
+    });
     let line_height = used_line_height(style, font_size);
     let child_text = parent_text.child(style);
     let child_parent = ParentStyle {
@@ -20418,7 +20473,10 @@ fn layout_vertical_block_element(
                         node: sub,
                         containing_x: 0.0,
                         containing_y: content_y,
-                        containing_width: viewport.width,
+                        containing_width: {
+                            crate::css::note_viewport_read();
+                            viewport.width
+                        },
                         containing_height: Some(inline_limit),
                         percent_width: None,
                         size_override: (None, None),
@@ -22098,6 +22156,17 @@ struct CounterWalk<'a> {
     kept: KeptCounters,
 }
 
+impl CounterInputs {
+    fn stands_for(&self, asked: &Self) -> bool {
+        self.environment.stands_under(asked.environment)
+            && *self
+                == Self {
+                    environment: self.environment,
+                    ..asked.clone()
+                }
+    }
+}
+
 impl<'a> CounterWalk<'a> {
     fn run(&mut self, root_font: f32) {
         let root_parent = ParentStyle {
@@ -22117,7 +22186,7 @@ impl<'a> CounterWalk<'a> {
             self.walk(node, depth, parent, lang);
             return;
         };
-        let inputs = CounterInputs {
+        let mut inputs = CounterInputs {
             scopes: self.scopes.clone(),
             quote_depth: self.quote_depth,
             depth,
@@ -22129,18 +22198,25 @@ impl<'a> CounterWalk<'a> {
             environment: crate::css::layout_environment(),
         };
         if let Some(walked) = self.kept.walked.get(&node)
-            && walked.inputs == inputs
+            && walked.inputs.stands_for(&inputs)
             && KEPT.with(|kept| (kept.borrow().writes).spare(self.document, node, walked.stamp))
         {
+            if walked.inputs.environment == inputs.environment {
+                crate::css::note_viewport_read();
+            }
             self.scopes = walked.scopes.clone();
             self.quote_depth = walked.quote_depth;
             return;
         }
         let reported = crate::css::content_moments();
+        let viewed = crate::css::viewport_reads();
         self.walk(node, depth, parent, lang);
         if crate::css::content_moments() != reported {
             self.kept.walked.remove(&node);
             return;
+        }
+        if crate::css::viewport_reads() == viewed {
+            inputs.environment = inputs.environment.anywhere();
         }
         let walked = WalkedCounters {
             inputs,
@@ -27985,8 +28061,8 @@ fn collect_table_cells<'a>(
             let cached_auto = KEPT.with(|kept| {
                 let map = &mut kept.borrow_mut().table_auto_rows;
                 let stands = |since| row_node.document.unwritten_since(row_node.node, since);
-                kept_answer(map, (&row_node.node, inputs), (pass, works), stands)
-                    .or_else(|| kept_answer(map, (&row_node.node, anywhere), (pass, works), stands))
+                let answers = |kept: &TableAutoRowInputs| kept == inputs || kept == anywhere;
+                kept_answer(map, (&row_node.node, answers), (pass, works), stands)
             });
             if let Some((auto_meta, earlier)) = cached_auto {
                 let meta = auto_meta.meta.clone();
@@ -28830,6 +28906,7 @@ fn table_column_limits(
                         stamp,
                         momentary,
                         refers,
+                        views: true,
                         sized: sized_since(sized),
                     },
                 );
@@ -29602,7 +29679,7 @@ fn layout_cached_table_row<'a>(
                 }
                 kept_answer(
                     &mut kept.borrow_mut().table_rows,
-                    (&row_node.node, &row_inputs),
+                    (&row_node.node, |kept: &TableRowInputs| *kept == row_inputs),
                     (pass, works),
                     |since| row_node.document.unwritten_since(row_node.node, since),
                 )
@@ -29663,6 +29740,7 @@ fn layout_cached_table_row<'a>(
                         stamp,
                         momentary,
                         refers,
+                        views: true,
                         sized: sized_since(sized),
                     },
                 );
@@ -31046,6 +31124,22 @@ struct IntrinsicInputs {
     shared_border: SharedBorder,
 }
 
+impl IntrinsicInputs {
+    fn stands_for(&self, asked: &Self) -> bool {
+        (self.containing_width == ANY_DIM
+            || self.containing_width == asked.containing_width
+                && self.containing_height == asked.containing_height
+                && self.definite == asked.definite)
+            && self.font_size == asked.font_size
+            && self.weight == asked.weight
+            && self.text == asked.text
+            && self.zero_font == asked.zero_font
+            && self.environment.stands_under(asked.environment)
+            && self.container_env == asked.container_env
+            && self.shared_border == asked.shared_border
+    }
+}
+
 // the widths of a cell's halves of the collapsed borders around it, which its own style lacks
 type SharedBorder = Option<[u32; 4]>;
 
@@ -31065,7 +31159,7 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         minimum,
         input.own_width,
     );
-    let inputs = IntrinsicInputs {
+    let mut inputs = IntrinsicInputs {
         containing_width: input.containing_width.to_bits(),
         containing_height: input.containing_height.map_or(u32::MAX, f32::to_bits),
         definite: input.definite,
@@ -31084,19 +31178,11 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         return measure_intrinsic_width(input, minimum);
     };
     let (document, node) = (input.node.document, input.node.node);
-    // a subtree with no percentage in it measures the same within any width, so its answer
-    // is kept for every width at once
-    let anywhere = IntrinsicInputs {
-        containing_width: u32::MAX,
-        containing_height: u32::MAX,
-        definite: false,
-        ..inputs.clone()
-    };
     let known = KEPT.with(|kept| {
         let KeptAnswers { widths, writes, .. } = &mut *kept.borrow_mut();
         let stands = |since| writes.spare(document, node, since);
-        kept_answer(widths, (&key, &inputs), (pass, works), stands)
-            .or_else(|| kept_answer(widths, (&key, &anywhere), (pass, works), stands))
+        let answers = |kept: &IntrinsicInputs| kept.stands_for(&inputs);
+        kept_answer(widths, (&key, answers), (pass, works), stands)
     });
     if let Some(((width, reads), earlier)) = known {
         if reads {
@@ -31122,10 +31208,23 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     let sized = sized_mark();
     let style_momentary = input.pre_style.as_ref().is_some_and(|(_, m)| *m);
     let percents = PERCENT_READS.with(std::cell::Cell::get);
+    let viewed = crate::css::viewport_reads();
+    let style_views = (input.pre_style.as_ref()).is_some_and(|(style, _)| style.reads_viewport);
     let width = measure_intrinsic_width(input, minimum);
+    let views = style_views || crate::css::viewport_reads() != viewed;
     let momentary = style_momentary || crate::css::moment_reports() != reported;
     let refers = crate::svg::reference_reads() != looked_up;
     let reads = PERCENT_READS.with(std::cell::Cell::get) != percents;
+    // a subtree with no percentage in it measures the same within any width, so its answer
+    // is kept for every width at once
+    if !reads {
+        inputs.containing_width = ANY_DIM;
+        inputs.containing_height = ANY_DIM;
+        inputs.definite = false;
+    }
+    if !views {
+        inputs.environment = inputs.environment.anywhere();
+    }
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
         kept.worked = true;
@@ -31133,13 +31232,14 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             &mut kept.widths,
             key,
             Kept {
-                inputs: if reads { inputs } else { anywhere },
+                inputs,
                 answer: (width, reads),
                 pass,
                 used: works,
                 stamp,
                 momentary,
                 refers,
+                views,
                 sized: sized_since(sized),
             },
         );
@@ -40991,6 +41091,7 @@ struct CachedSvgScene {
     container: u32,
     scene: Rc<crate::svg::Scene>,
     had_ref_reads: bool,
+    views: bool,
 }
 
 type SvgSceneEpoch = (u64, u64, u64, usize, usize);
@@ -41195,6 +41296,8 @@ impl crate::svg::Reuse for Reused<'_> {
                 else {
                     return false;
                 };
+                // its own sheet can ask for the size of the page's viewport
+                crate::css::note_viewport_read();
                 drawing = found;
                 let mut state = StyleState {
                     viewport_width: style_state.viewport_width,
@@ -41316,6 +41419,9 @@ fn build_svg_scene_cached(
         if entry.text != *root_style.1 || !sized_alike {
             return None;
         }
+        if entry.views {
+            crate::css::note_viewport_read();
+        }
         Some((Rc::clone(&entry.scene), entry.had_ref_reads))
     }) {
         if had_ref_reads {
@@ -41325,6 +41431,7 @@ fn build_svg_scene_cached(
     }
     let moment_before = crate::css::moment_reports();
     let reads_before = crate::svg::reference_reads();
+    let viewed = crate::css::viewport_reads();
     // whatever moves in it, drawing it again is all that takes
     let around = crate::css::push_motion();
     let scene = Rc::new(crate::svg::build_with_foreign(
@@ -41346,6 +41453,7 @@ fn build_svg_scene_cached(
                     container,
                     scene: Rc::clone(&scene),
                     had_ref_reads,
+                    views: crate::css::viewport_reads() != viewed,
                 },
             );
         });
@@ -41526,6 +41634,47 @@ mod tests {
             <div id="root"><div class="row"><span>one</span><div class="tall"><p>two words</p></div><div class="abs"></div></div><div class="grid"><p>three</p><div class="spin"></div><div><span>four five six</span></div></div><ol><li>a</li><li>b</li></ol><p>tail <b>bold</b> text</p></div>"#,
             600,
         );
+    }
+
+    // the same while the viewport takes other sizes, which lengths and media queries read
+    #[test]
+    fn a_layout_that_keeps_answers_matches_one_from_nothing_in_a_viewport_that_is_resized() {
+        const RULES: [&str; 8] = [
+            ".wide { width: 30vw } .tall { height: 10vmin } .hot { font-size: max(12px, 2vw) }
+                .side { margin-left: calc(4px + 1vmax) } li::before { content: '-'; padding: 1vw }",
+            "@media (min-width: 600px) { .row { gap: 9px } #root { padding: 7px } .hot { color: red }
+                .grid { grid-template-columns: 1fr 1fr 1fr } .tall { display: none } }
+            @media (max-height: 400px) { .wide { margin: 5px } li::before { content: '--' } }",
+            "@media (min-width: 405px) { .row { display: grid; grid-template-columns: 2fr 1fr }
+                .tall { font-size: 19px } .side { grid-column: 1 / 3; padding-left: 3px } }
+            .row > * { gap: inherit; grid-column: inherit } .tall { line-height: 4vh }",
+            "#root { text-indent: 2vw; letter-spacing: 1vmin } .wide { position: fixed; right: 3px;
+                width: 20% } .tall { transform: translate(1px) } .side { padding: inherit }",
+            "@media (min-width: 600px) { #root { container-type: inline-size } }
+                .wide { container-type: inline-size } .tall { width: 40cqw; height: 5cqmin }
+                .side { writing-mode: vertical-rl } td { padding: 1vw }",
+            "html { font-size: 3vw } .hot { padding: 1rem } .grid { overflow: auto; height: 20vh }
+                .grid > * { display: grid; grid-template-columns: subgrid; grid-column: span 2 }",
+            "@property --gap { syntax: '<length>'; inherits: true; initial-value: 2px }
+                .hot { --gap: 2vw } .wide { --gap: 1vmin } p { padding-left: var(--gap) }",
+            "@media (min-width: 600px) { .hot { --gap: 15px } .wide { float: right } b { all: unset }
+                .tall::before { content: 'x' } .side { animation: grow 1s infinite } }
+            @media (min-width: 700px) { table { border-collapse: collapse } td { border: 3px solid } }",
+        ];
+        for rules in RULES {
+            check_kept_layouts_after_writes(
+                &format!(
+                    r#"<style>/* resized */
+                    #root {{ --gap: 4px; font-size: 14px }} .row {{ display: flex; gap: var(--gap) }}
+                    .grid {{ display: grid; grid-template-columns: 1fr 2fr }} .abs {{ position: absolute }}
+                    .spin {{ animation: grow 1s infinite }} .box {{ width: 200px }}
+                    @keyframes grow {{ from {{ width: 10px }} to {{ width: 90px }} }} {rules}
+                    </style>
+                    <div id="root"><div class="row"><span class="wide">one <i>in</i></span><div class="tall"><p>two <b>bold</b> words</p></div></div><div class="box"><div class="grid"><p class="hot">three</p><div class="side"><span>four <b>five</b> six</span></div></div></div><ol><li>a</li><li class="hot">b <svg width="5vw" height="9"><rect width="50%" height="2vw"/></svg></li></ol><table><tr><td>a</td><td><div class="wide">b</div></td></tr><tr><td>c</td></tr></table><p>tail <b>bold</b> text</p></div>"#
+                ),
+                400,
+            );
+        }
     }
 
     // rules that only paint an element or what is below it
@@ -42124,7 +42273,7 @@ mod tests {
         }
         let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
         let root = document.find_element_by_id("root").expect("root");
-        let viewport = Size {
+        let mut viewport = Size {
             width: 400.0,
             height: 300.0,
         };
@@ -42260,6 +42409,13 @@ mod tests {
                     document.remove_attribute(element, "hidden");
                 }
             }
+            if markup.contains("/* resized */") && pick(3) > 0 {
+                viewport = Size {
+                    width: [400.0, 410.0, 660.0, 900.0][pick(4)],
+                    height: [300.0, 300.0, 640.0][pick(3)],
+                };
+                (state.viewport_width, state.viewport_height) = (viewport.width, viewport.height);
+            }
             if markup.contains("scroll(") && pick(3) == 0 {
                 let offset = pick(40) as f32;
                 state
@@ -42387,7 +42543,15 @@ mod tests {
             for _ in 0..2 {
                 let kept = layout_with_state(&document, &stylesheet, viewport, &state);
                 let sized = take_layout_containers();
-                let fresh = layout_afresh(&document, &stylesheet, viewport, &state);
+                let unused = markup
+                    .contains("/* resized */")
+                    .then(|| Stylesheet::parse(&document.style_text()).expect("css should parse"));
+                let fresh = layout_afresh(
+                    &document,
+                    unused.as_ref().unwrap_or(&stylesheet),
+                    viewport,
+                    &state,
+                );
                 assert!(
                     same_after_move(&fresh.root, &kept.root),
                     "after write {write} of step {step}"

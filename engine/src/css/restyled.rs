@@ -9,7 +9,7 @@ use super::*;
 pub(crate) enum Extent {
     // how its own box is painted
     Paint,
-    // and how large that is
+    // and how large that is, where it stands and where its contents go
     Size,
     // and what is in it
     Contents,
@@ -169,6 +169,14 @@ fn restyled(node: NodeId, old: &Cascade, new: &Cascade) -> Option<Restyled> {
             "box-shadow" => Extent::Paint,
             name if name.starts_with("background") || name.starts_with("outline") => Extent::Paint,
             "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" => {
+                Extent::Size
+            }
+            // where the contents go, each of which is laid out for the place it gets
+            "gap" | "row-gap" | "column-gap" => Extent::Size,
+            name if ["margin", "padding", "grid-"]
+                .iter()
+                .any(|part| name.starts_with(part)) =>
+            {
                 Extent::Size
             }
             _ => Extent::Contents,

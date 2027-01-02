@@ -2293,6 +2293,9 @@ impl LengthTerms {
     fn resolve_env(self, containing: f32, font_size: f32) -> f32 {
         let base = self.px + self.em * font_size + self.percent * containing / 100.0;
         let environment = layout_environment();
+        if self.viewport_width != 0.0 || self.viewport_height != 0.0 {
+            note_viewport_read();
+        }
         base + self.rem * environment.root_font_size
             + self.viewport_width * environment.viewport.width / 100.0
             + self.viewport_height * environment.viewport.height / 100.0
@@ -2532,8 +2535,8 @@ impl Length {
         match self {
             Self::Auto | Self::Px(_) | Self::Percent(_) | Self::Em(_) => unreachable!(),
             Self::Rem(rem) => Some(rem * layout_environment().root_font_size),
-            Self::Vw(vw) => Some(vw * layout_environment().viewport.width / 100.0),
-            Self::Vh(vh) => Some(vh * layout_environment().viewport.height / 100.0),
+            Self::Vw(vw) => Some(vw * read_viewport().width / 100.0),
+            Self::Vh(vh) => Some(vh * read_viewport().height / 100.0),
             Self::Ch(ch) => Some(ch * zero_advance(font_size)),
             Self::Cqw(v) => {
                 let (w, _, _, _) = active_container_axes(layout_environment());
@@ -2695,9 +2698,13 @@ fn active_container_axes(environment: LayoutEnvironment) -> (f32, f32, f32, f32)
     let vh = environment.viewport.height;
     let env_id = container_environment_id();
     if env_id == 0 {
+        note_viewport_read();
         return (vw, vh, vw, vh);
     }
     let cenv = get_container_env(env_id, true);
+    if [cenv.width, cenv.height, cenv.inline, cenv.block].contains(&None) {
+        note_viewport_read();
+    }
     (
         cenv.width.unwrap_or(vw),
         cenv.height.unwrap_or(vh),
@@ -2775,6 +2782,26 @@ pub(crate) struct LayoutEnvironment {
     pub(crate) zoom: Option<f32>,
 }
 
+impl LayoutEnvironment {
+    const ANY_VIEWPORT: crate::layout::Size = crate::layout::Size {
+        width: -1.0,
+        height: -1.0,
+    };
+
+    // what stands for this one in the key of an answer that read nothing of the viewport
+    pub(crate) fn anywhere(self) -> Self {
+        Self {
+            viewport: Self::ANY_VIEWPORT,
+            ..self
+        }
+    }
+
+    // whether an answer kept under this one holds under the other
+    pub(crate) fn stands_under(self, other: Self) -> bool {
+        self == other || self.viewport == Self::ANY_VIEWPORT && self == other.anywhere()
+    }
+}
+
 impl Default for LayoutEnvironment {
     fn default() -> Self {
         Self {
@@ -2787,6 +2814,24 @@ impl Default for LayoutEnvironment {
             zoom: None,
         }
     }
+}
+
+thread_local! {
+    // how many times the size of the viewport was read, through a length in it
+    static VIEWPORT_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn viewport_reads() -> u64 {
+    VIEWPORT_READS.get()
+}
+
+pub(crate) fn note_viewport_read() {
+    VIEWPORT_READS.set(VIEWPORT_READS.get() + 1);
+}
+
+fn read_viewport() -> crate::layout::Size {
+    note_viewport_read();
+    layout_environment().viewport
 }
 
 thread_local! {
@@ -2834,7 +2879,6 @@ struct CascadeStyleKey {
     font_sizes: FontSizes,
     reduced_motion: bool,
     parent: (f32, Color, FontWeight, SharedText),
-    environment: LayoutEnvironment,
     zero_font: UnitFont,
     // the query container whose size container units read
     container: u32,
@@ -2993,6 +3037,7 @@ type MemoizedStyle = (StyleInputs, Rc<Style>, Option<u64>, Moves, Option<Noted>)
 // properties are held so that their addresses in the key stay theirs
 struct CascadeStyle {
     key: CascadeStyleKey,
+    environment: LayoutEnvironment,
     style: Rc<Style>,
     _cascade: Rc<Cascade>,
     _inherited: Option<Rc<Style>>,
@@ -3049,7 +3094,10 @@ impl KeptCascadeStyles {
 
     fn find(&mut self, hash: u64, key: &CascadeStyleKey) -> Option<Rc<Style>> {
         self.check();
-        let find = |styles: &Vec<CascadeStyle>| styles.iter().position(|kept| kept.key == *key);
+        let environment = layout_environment();
+        let holds =
+            |kept: &CascadeStyle| kept.key == *key && kept.environment.stands_under(environment);
+        let find = |styles: &Vec<CascadeStyle>| styles.iter().position(holds);
         if let Some(styles) = self.young.get(&hash)
             && let Some(index) = find(styles)
         {
@@ -8698,6 +8746,8 @@ impl OldBox {
 pub(crate) struct Style {
     // every length here is already multiplied by it
     pub(crate) zoom: f32,
+    // working it out took the size of the viewport, other than in a length that still says so
+    pub(crate) reads_viewport: bool,
     pub display: Display,
     pub position: Position,
     pub z_index: Option<i32>,
@@ -9247,6 +9297,7 @@ impl Style {
         };
         let mut style = Self {
             zoom: parent_text.zoom,
+            reads_viewport: false,
             display: default_display(name),
             position: Position::Static,
             z_index: None,
@@ -14787,6 +14838,9 @@ impl Stylesheet {
             return Rc::new(self.compute_style(context));
         };
         if let Some((style, wake, moving, noted)) = known {
+            if style.reads_viewport {
+                note_viewport_read();
+            }
             if let Some(delay) = wake {
                 note_animation_wake(delay);
             }
@@ -14882,7 +14936,6 @@ impl Stylesheet {
                     context.parent_weight,
                     context.parent_text.clone(),
                 ),
-                environment,
                 zero_font,
                 container: container_environment_id(),
             };
@@ -14892,6 +14945,9 @@ impl Stylesheet {
         if let Some((hash, ref ckey)) = cascade_key {
             let known = KEPT_CASCADE_STYLES.with(|kept| kept.borrow_mut().find(hash, ckey));
             if let Some(shared) = known {
+                if shared.reads_viewport {
+                    note_viewport_read();
+                }
                 if cfg!(feature = "recheck") {
                     let mut ignored = true;
                     let fresh = self.compute_style_with(
@@ -14986,6 +15042,10 @@ impl Stylesheet {
                 {
                     let kept = CascadeStyle {
                         key: ckey,
+                        environment: match shared.reads_viewport {
+                            true => environment,
+                            false => environment.anywhere(),
+                        },
                         style: shared.clone(),
                         _cascade: cascaded,
                         _inherited: inherited,
@@ -15189,6 +15249,7 @@ impl Stylesheet {
         shareable: &mut bool,
     ) -> Style {
         let _profile = crate::profile::scope("style: compute");
+        let viewed = viewport_reads();
         let zoom = effective_zoom(context, cascaded, custom_properties, shareable);
         let rezoomed = (zoom != context.parent_text.zoom).then(|| StyleContext {
             parent_font_size: context.parent_font_size * (zoom / context.parent_text.zoom),
@@ -15878,6 +15939,7 @@ impl Stylesheet {
             }
         }
         style.cached_text = CachedTextId(parent_text.child_uncached(&style).0.id);
+        style.reads_viewport = viewport_reads() != viewed;
         style
     }
 
@@ -18055,6 +18117,19 @@ impl Stylesheet {
                 dropped.cascades.extend(sized);
             }
             kept.container_sizes = next.container_sizes.clone();
+        }
+        if kept.document == next.document
+            && kept.print_media == next.print_media
+            && kept.media != next.media
+            && self.drop_by_media(
+                (&kept.media, &next.media),
+                cascades,
+                dropped,
+                document,
+                state,
+            )
+        {
+            kept.media = next.media.clone();
         }
         cascades.matching = Some(kept);
     }
@@ -28894,9 +28969,11 @@ pub(crate) fn sizes_inherited() -> bool {
 
 fn names_a_size(property: &str) -> bool {
     property != "font-size"
-        && ["width", "height", "size", "margin", "padding", "inset"]
-            .iter()
-            .any(|part| property.contains(part))
+        && [
+            "width", "height", "size", "margin", "padding", "inset", "grid", "gap",
+        ]
+        .iter()
+        .any(|part| property.contains(part))
         || matches!(property, "all" | "top" | "right" | "bottom" | "left")
 }
 
@@ -33023,8 +33100,8 @@ pub(crate) fn parse_length(value: &str) -> Option<Length> {
             if number == 0.0 {
                 Length::Px(0.0)
             } else {
-                let environment = layout_environment();
-                let smaller_is_width = environment.viewport.width <= environment.viewport.height;
+                let viewport = read_viewport();
+                let smaller_is_width = viewport.width <= viewport.height;
                 if (unit == "vmin") == smaller_is_width {
                     Length::Vw(number)
                 } else {
@@ -33116,8 +33193,8 @@ fn parse_length_unit(value: &str) -> Option<LengthTerms> {
         "vw" => terms.viewport_width = number,
         "vh" => terms.viewport_height = number,
         "vmin" | "vmax" => {
-            let environment = layout_environment();
-            let smaller_is_width = environment.viewport.width <= environment.viewport.height;
+            let viewport = read_viewport();
+            let smaller_is_width = viewport.width <= viewport.height;
             if (unit == "vmin") == smaller_is_width {
                 terms.viewport_width = number;
             } else {
@@ -38907,7 +38984,7 @@ fn unshift_rules(rules: &mut [Rule], shifts: &[(usize, usize)]) {
 pub(crate) mod math {
     use super::{
         Length, MOST_LENGTH, active_container_axes, font_height, grammar, layout_environment,
-        line_height, zero_advance,
+        line_height, read_viewport, zero_advance,
     };
     use crate::hashing::HashMap;
     use std::cell::RefCell;
@@ -39211,14 +39288,14 @@ pub(crate) mod math {
             UnitVal::Em(v) => v * font_size,
             UnitVal::Percent(v) => v * containing / 100.0,
             UnitVal::Rem(v) => v * f64::from(layout_environment().root_font_size),
-            UnitVal::Vw(v) => v * f64::from(layout_environment().viewport.width) / 100.0,
-            UnitVal::Vh(v) => v * f64::from(layout_environment().viewport.height) / 100.0,
+            UnitVal::Vw(v) => v * f64::from(read_viewport().width) / 100.0,
+            UnitVal::Vh(v) => v * f64::from(read_viewport().height) / 100.0,
             UnitVal::Vmin(v) => {
-                let vp = layout_environment().viewport;
+                let vp = read_viewport();
                 v * f64::from(vp.width.min(vp.height)) / 100.0
             }
             UnitVal::Vmax(v) => {
-                let vp = layout_environment().viewport;
+                let vp = read_viewport();
                 v * f64::from(vp.width.max(vp.height)) / 100.0
             }
             UnitVal::Ch(v) => v * f64::from(zero_advance(font_size as f32)),
@@ -45630,7 +45707,7 @@ mod tests {
     #[test]
     fn a_style_is_kept_between_passes_until_something_it_reads_changes() {
         let sheet = Stylesheet::parse(
-            "div { width: 10vw; color: var(--tone, red) } svg { width: 20px } \
+            "div { width: 10vmin; color: var(--tone, red) } svg { width: 20vw } \
              p::before { content: attr(title) }",
         )
         .unwrap();
@@ -45653,6 +45730,7 @@ mod tests {
         document.set_attribute(a, "style", "height: 5px".to_string());
         assert_eq!(style(&document, a).height, Length::px(5.0));
         assert!(Rc::ptr_eq(&first, &style(&document, b)));
+        let drawing = style(&document, c);
         let _wider = use_layout_environment(LayoutEnvironment {
             viewport: crate::layout::Size {
                 width: 400.0,
@@ -45661,6 +45739,7 @@ mod tests {
             ..layout_environment()
         });
         assert!(!Rc::ptr_eq(&first, &style(&document, b)));
+        assert!(Rc::ptr_eq(&drawing, &style(&document, c)));
     }
 
     #[test]
