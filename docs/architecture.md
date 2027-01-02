@@ -22,7 +22,7 @@ An app window runs in a single process:
 - the main thread owns the native window, input translation, the display scale factor and the desktop theme
 - one engine thread owns the browser state, navigation, layout, paint and the page script runtime, reached through a bounded command queue
 - frames cross back as device-pixel surfaces that the window presents through a CPU surface
-- worker threads carry page-visible `Worker` objects, with provider requests serviced through an explicit host pump
+- worker threads carry page-visible `Worker` and `SharedWorker` objects, with provider requests serviced through an explicit host pump
 
 The runtime verifies the entry route before the engine starts. The profile lives in a per-user Ceri directory, so storage and window geometry do not collide with another application.
 

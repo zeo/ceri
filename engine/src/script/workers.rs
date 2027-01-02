@@ -2,12 +2,16 @@
 // by a pair of channels and to the page's resource provider by calls the page's thread answers
 
 use super::debugger::Place;
-use super::messaging::Message;
-use super::object::{JsObject, ObjectClass, ObjectHandle, Property, new_object};
+use super::messaging::{Message, PortEnd};
+use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
 use super::realm::{Builder, Native};
+use super::service_worker::HostLine;
+use super::shared_workers::{Joined, Listed, Membership, Sharers, Terms, Wanted};
 use super::*;
 use crate::bridge::Waker;
-use crate::navigation::{ExternalReport, ExternalRequest, SocketConnector};
+use crate::navigation::{
+    ExternalReport, ExternalRequest, SocketConnector, is_javascript_type, runs_as_classic,
+};
 use crate::{Capabilities, CommandRouter, Grant};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
@@ -283,8 +287,10 @@ impl ExtensionWorker {
     }
 }
 
-enum WorkerCommand {
+pub(super) enum WorkerCommand {
     Message(Message),
+    // a document has come to a shared worker, with this port for it
+    Connect(PortEnd),
     Terminate,
     // something the worker waits on is ready
     Wake,
@@ -314,29 +320,56 @@ impl ParentLink {
 
     pub(super) fn send(&self, event: WorkerEvent) {
         // a parent that is gone hears nothing more
-        if self.sender.send(event).is_ok()
-            && let Some(wake) = &self.waker
-        {
+        if self.sender.send(event).is_ok() {
+            self.wake();
+        }
+    }
+
+    pub(super) fn wake(&self) {
+        if let Some(wake) = &self.waker {
             wake();
         }
     }
 }
 
-pub(super) struct WorkerState {
+// ends the worker when it is let go of
+pub(super) struct WorkerHold {
     commands: Sender<WorkerCommand>,
-    events: Receiver<WorkerEvent>,
     stop: Arc<AtomicBool>,
 }
 
-impl Drop for WorkerState {
-    // a worker asleep in Atomics.wait or in a long loop hears nothing but its flag
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = self.commands.send(WorkerCommand::Terminate);
+impl WorkerHold {
+    pub(super) fn tell(&self, command: WorkerCommand) {
+        // a worker that ended hears nothing
+        let _ = self.commands.send(command);
     }
 }
 
-type ProviderCall = Box<dyn FnOnce(&dyn ResourceProvider, &dyn ResourceProvider) + Send>;
+impl Drop for WorkerHold {
+    // a worker asleep in Atomics.wait or in a long loop hears nothing but its flag
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.tell(WorkerCommand::Terminate);
+    }
+}
+
+pub(super) struct WorkerState {
+    // what ends a worker of the document's own, and its place among those of a shared one. one
+    // that was refused has neither
+    hold: Option<WorkerHold>,
+    membership: Option<Membership>,
+    events: Receiver<WorkerEvent>,
+    // that of the document, which it does not outlast
+    realm: u16,
+}
+
+pub(super) type ProviderCall = Box<dyn FnOnce(&dyn ResourceProvider, &dyn ResourceProvider) + Send>;
+
+struct WorkerOptions {
+    name: String,
+    same_site_cookies: &'static str,
+    terms: Terms,
+}
 
 // what this runtime's workers ask of its resource provider, which stays on this thread
 pub(super) struct ProviderCalls {
@@ -344,10 +377,18 @@ pub(super) struct ProviderCalls {
     receiver: Receiver<ProviderCall>,
 }
 
+enum Asked {
+    // the thread of the page that started it
+    Page(Sender<ProviderCall>, Option<Waker>),
+    // the thread of any page that shares it
+    Sharers(Sharers),
+    // the page's provider and the one under it, where other threads may use them
+    Own([Arc<dyn ResourceProvider + Send + Sync>; 2]),
+}
+
 struct WorkerResourceProvider {
     loading_entry: bool,
-    sender: Sender<ProviderCall>,
-    waker: Option<Waker>,
+    asked: Asked,
 }
 
 impl WorkerResourceProvider {
@@ -360,13 +401,20 @@ impl WorkerResourceProvider {
         };
         let (reply, answer) = sync_channel(1);
         let entry = self.loading_entry;
-        self.sender
-            .send(Box::new(move |creator, inner| {
-                let _ = reply.send(question(if entry { creator } else { inner }));
-            }))
-            .map_err(|_| gone())?;
-        if let Some(wake) = &self.waker {
-            wake();
+        let call: ProviderCall = Box::new(move |creator, inner| {
+            let _ = reply.send(question(if entry { creator } else { inner }));
+        });
+        match &self.asked {
+            Asked::Page(calls, waker) => {
+                calls.send(call).map_err(|_| gone())?;
+                if let Some(wake) = waker {
+                    wake();
+                }
+            }
+            Asked::Sharers(sharers) => {
+                sharers.ask(call).then_some(()).ok_or_else(gone)?;
+            }
+            Asked::Own([creator, inner]) => call(&**creator, &**inner),
         }
         answer.recv().map_err(|_| gone())
     }
@@ -393,6 +441,9 @@ impl ResourceProvider for WorkerResourceProvider {
     }
 
     fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
+        if let Asked::Own([creator, inner]) = &self.asked {
+            return Some(if self.loading_entry { creator } else { inner }.clone());
+        }
         self.ask(|provider| provider.shared()).ok().flatten()
     }
 
@@ -431,25 +482,34 @@ impl ResourceProvider for WorkerResourceProvider {
     }
 }
 
-pub(super) struct WorkerInterfaces {
-    prototype: ObjectHandle,
-}
+pub(super) type Prototypes = BTreeMap<&'static str, ObjectHandle>;
 
 pub(super) fn create(
     build: &Builder,
     event_target: &ObjectHandle,
     globals: &mut Vec<(&'static str, Value)>,
-) -> WorkerInterfaces {
-    let prototype = new_object(JsObject::with_prototype(
-        Some(event_target.clone()),
-        ObjectClass::Ordinary,
-    ));
+) -> Prototypes {
+    let mut prototypes = Prototypes::new();
+    for interface in ["Worker", "SharedWorker"] {
+        let prototype = new_object(JsObject::with_prototype(
+            Some(event_target.clone()),
+            ObjectClass::Ordinary,
+        ));
+        prototype.borrow_mut().define(
+            symbol_key!(toStringTag).to_string(),
+            Property::hidden(Value::String(interface.into())),
+        );
+        let native = Native::WorkerConstructor(interface);
+        let constructor = build.constructor(native, interface, 1, &prototype);
+        globals.push((interface, Value::Object(constructor)));
+        prototypes.insert(interface, prototype);
+    }
     for (name, member, length) in [
         ("postMessage", WorkerMember::PostMessage, 1),
         ("terminate", WorkerMember::Terminate, 0),
     ] {
         let method = build.function(Native::Worker(member), name, length);
-        prototype.borrow_mut().define(
+        prototypes["Worker"].borrow_mut().define(
             name.to_string(),
             Property {
                 enumerable: true,
@@ -457,25 +517,24 @@ pub(super) fn create(
             },
         );
     }
-    prototype.borrow_mut().define(
-        symbol_key!(toStringTag).to_string(),
-        Property::hidden(Value::String("Worker".into())),
+    let port = build.function(Native::KeptGetter("port"), "get port", 0);
+    prototypes["SharedWorker"].borrow_mut().define(
+        "port".to_string(),
+        Property {
+            slot: Slot::accessor(Some(Value::Object(port)), None),
+            enumerable: true,
+            writable: false,
+            configurable: true,
+        },
     );
-    let constructor = build.constructor(Native::WorkerConstructor, "Worker", 1, &prototype);
-    globals.push(("Worker", Value::Object(constructor)));
-    WorkerInterfaces { prototype }
+    prototypes
 }
 
-// the event handlers a worker's global object has
-pub(super) fn is_dedicated_handler(name: &str) -> bool {
+// the event handlers every worker's global object has
+fn is_common_handler(name: &str) -> bool {
     matches!(
         name,
-        "onmessage"
-            | "onmessageerror"
-            | "onerror"
-            | "onlanguagechange"
-            | "onrejectionhandled"
-            | "onunhandledrejection"
+        "onerror" | "onlanguagechange" | "onrejectionhandled" | "onunhandledrejection"
     )
 }
 
@@ -524,7 +583,7 @@ const WINDOW_INTERFACES: &str = "\
     WheelEvent Window XMLDocument XMLSerializer XPathEvaluator XPathExpression XPathResult";
 
 // what a window answers by name and a worker does not have
-pub(super) fn is_window_member(name: &str) -> bool {
+fn is_window_member(name: &str) -> bool {
     matches!(
         name,
         "document"
@@ -570,10 +629,36 @@ pub(super) fn is_window_member(name: &str) -> bool {
             | "localStorage"
             | "sessionStorage"
             | "print"
+            | "SharedWorker"
     )
 }
 
-pub(super) fn hidden_in_extension(name: &str) -> bool {
+// the members of a worker's global that nothing can be written to
+pub(super) fn is_read_only_member(name: &str) -> bool {
+    matches!(
+        name,
+        "self"
+            | "location"
+            | "navigator"
+            | "isSecureContext"
+            | "crossOriginIsolated"
+            | "crypto"
+            | "indexedDB"
+            | "fonts"
+            | "trustedTypes"
+            | "caches"
+    )
+}
+
+// what a dedicated worker has and a shared one does not
+fn is_dedicated_member(name: &str) -> bool {
+    matches!(
+        name,
+        "Worker" | "cancelAnimationFrame" | "postMessage" | "requestAnimationFrame"
+    )
+}
+
+fn hidden_in_extension(name: &str) -> bool {
     filesystem::is_picker(name)
         || matches!(
             name,
@@ -647,8 +732,9 @@ struct WorkerStart {
     languages: Vec<String>,
     privacy_signal: bool,
     url: AppUrl,
-    // the script when the page already held it, in a blob: or data: URL
-    body: Option<Vec<u8>>,
+    // the script when the page already held it, in a blob: or data: URL, or none where it did not
+    // after all
+    body: Option<Option<Vec<u8>>>,
     // the script's own address, for errors
     address: String,
     name: String,
@@ -664,8 +750,8 @@ struct WorkerStart {
     guard: Option<crate::csp::Guard>,
     // the service worker of the page hears of the worker's requests too
     client: Option<Arc<str>>,
-    // what the host knows it by among the others of the origin, and where those have databases
-    neighbor: Option<String>,
+    // how it talks to the others of the origin, and where those have databases
+    line: Option<HostLine>,
     databases: Option<PathBuf>,
     resources: ResourceBundle,
     provider: Option<WorkerResourceProvider>,
@@ -673,7 +759,9 @@ struct WorkerStart {
     caches: Arc<caches::CacheStore>,
     object_urls: Arc<urls::ObjectUrls>,
     media: media::Codecs,
-    parent: ParentLink,
+    // the page or worker that started it, or the documents of a shared one
+    parent: Option<ParentLink>,
+    sharers: Option<Sharers>,
     stop: Arc<AtomicBool>,
     waker: Waker,
 }
@@ -685,7 +773,10 @@ impl WorkerStart {
     ) -> Result<(AppUrl, Vec<u8>), ScriptError> {
         let request = ResourceRequest::get(self.url.clone())
             .with_destination(ResourceDestination::Script)
-            .meant_for("worker")
+            .meant_for(match self.sharers {
+                Some(_) => "sharedworker",
+                None => "worker",
+            })
             .referred_by(self.referral.clone())
             .guarded(self.guard.take());
         let mut route = Route::new(self.page.as_deref());
@@ -713,7 +804,10 @@ impl WorkerStart {
             .ok_or_else(missing)?;
             let embedder =
                 crate::navigation::isolation::Embedder::from_headers(reply.response.headers());
-            if self.policy.embedder != Default::default() && embedder == Default::default() {
+            if self.sharers.is_none()
+                && self.policy.embedder != Default::default()
+                && embedder == Default::default()
+            {
                 return Err(runtime_error(
                     "worker response needs a cross-origin embedder policy",
                 ));
@@ -730,7 +824,11 @@ impl WorkerStart {
             resolve_runtime_request(&self.resources, provider, &request, None, &mut route)?
                 .ok_or_else(missing)?
         };
-        if !is_javascript(&resource) {
+        let runs = match self.script_type {
+            WorkerScriptType::Classic => runs_as_classic(&resource),
+            WorkerScriptType::Module => is_javascript(&resource),
+        };
+        if !runs {
             return Err(runtime_error(format!(
                 "worker script {} has unsupported MIME type {}",
                 url.path(),
@@ -747,7 +845,9 @@ impl WorkerStart {
         let key =
             matches!(self.script_type, WorkerScriptType::Module).then(|| self.address.clone());
         let body = match self.body.take() {
-            Some(body) => body,
+            Some(body) => body.ok_or_else(|| {
+                runtime_error(format!("worker script {} was not found", self.address))
+            })?,
             None => {
                 let (url, body) =
                     self.load(provider.as_ref().map(|p| p as &dyn ResourceProvider))?;
@@ -765,7 +865,7 @@ impl WorkerStart {
             .map_err(|error| runtime_error(error.to_string()))?;
         document.set_content_security_policy(Rc::new(self.policies));
         let mut storage = StorageData::new();
-        if let Some(directory) = self.databases.filter(|_| self.neighbor.is_some()) {
+        if let Some(directory) = self.databases.filter(|_| self.line.is_some()) {
             storage.databases.keep_in(&directory);
         }
         let mut runtime = ScriptRuntime::with_context(
@@ -777,8 +877,11 @@ impl WorkerStart {
             None,
             None,
         );
-        runtime.worker_sender = Some(self.parent);
+        let (sender, errors) = channel();
+        let parent = self.parent.unwrap_or_else(|| ParentLink::new(sender));
+        runtime.worker_sender = Some(parent);
         runtime.worker_script_type = Some(self.script_type);
+        runtime.sharers = self.sharers;
         *runtime.service_worker.client.borrow_mut() = self.client;
         runtime.user_agent = self.user_agent;
         if let Some(zone) = self.time_zone {
@@ -793,7 +896,7 @@ impl WorkerStart {
         } else {
             runtime.install_policy(self.policy);
         }
-        if runtime.secure_context {
+        if runtime.secure_context && !runtime.has_opaque_origin() {
             runtime.enter_worker_files(self.files);
             runtime.expose_caches(self.caches);
         }
@@ -803,8 +906,8 @@ impl WorkerStart {
         runtime.set_media_decoder(decoder, Some(self.waker.clone()));
         runtime.set_media_encoder(encoder);
         runtime.set_socket_waker(Some(self.waker));
-        if let Some(neighbor) = self.neighbor {
-            runtime.open_line(&neighbor);
+        if let Some(line) = self.line {
+            runtime.take_line(line);
         }
         runtime.follow_real_time();
         runtime.enter_worker_globals(self.name);
@@ -812,6 +915,10 @@ impl WorkerStart {
         let started = match self.script_type {
             WorkerScriptType::Classic => {
                 runtime.set_script_origin(self.address, 0, 0);
+                if let Err(error) = compiler::compile_script_cached(&source) {
+                    runtime.note_unparsed(&source, error.offset);
+                    return Err(runtime.never_ran(error));
+                }
                 runtime.execute_reporting(&source)
             }
             WorkerScriptType::Module => {
@@ -822,15 +929,35 @@ impl WorkerStart {
                     resources: &resources,
                     provider: provider.as_deref(),
                     policies: &policies,
-                    page: runtime.cors_page(),
+                    // what the script imports to begin with is fetched in the name of the page
+                    page: self.page,
                     failed: false,
                 };
-                runtime.execute_module_reporting(&source, self.url, key, &mut loader)
+                let graph = {
+                    let _heap = heap::enter(runtime.heap_id);
+                    runtime.load_and_start_module_graph(&source, self.url, key, &mut loader, false)
+                };
+                match graph {
+                    Ok(graph) => runtime.finish_module_reporting(graph),
+                    Err(error) => return Err(runtime.never_ran(error)),
+                }
             }
         };
         if let Err(error) = started {
             runtime.report_exception(error);
         }
+        // the documents of a shared worker hear of the errors up to here and of no later one
+        for event in errors.try_iter() {
+            if let (Some(sharers), WorkerEvent::Error { message, place }) =
+                (&runtime.sharers, event)
+            {
+                for link in sharers.links() {
+                    let (message, place) = (message.clone(), place.clone());
+                    link.send(WorkerEvent::Error { message, place });
+                }
+            }
+        }
+        drop(errors);
         runtime.run_worker_loop(commands, &self.stop, last);
         runtime.object_urls.forget_thread();
         Ok(())
@@ -847,8 +974,21 @@ pub(super) fn worker_source(body: Vec<u8>, address: &str) -> Result<String, Scri
 }
 
 impl ScriptRuntime {
+    // why a worker's script did not run at all, for the one who asked for it
+    fn never_ran(&mut self, error: ScriptError) -> ScriptError {
+        let _heap = heap::enter(self.heap_id);
+        let value = self.take_thrown(error);
+        let text = self.inspect(&value, 0, &mut Vec::new());
+        let place = match self.thrown_place(&[]) {
+            Place { url, line: 0, .. } => url,
+            Place { url, line, column } => format!("{url}:{line}:{column}"),
+        };
+        runtime_error(format!("Uncaught {text} ({place})"))
+    }
+
     pub(super) fn construct_worker(
         &mut self,
+        interface: &'static str,
         arguments: Vec<Value>,
         new_target: Value,
     ) -> Result<Value, ScriptError> {
@@ -856,202 +996,299 @@ impl ScriptRuntime {
             return Err(self.type_error("Extension scripts cannot create workers"));
         }
         let Some(reference) = arguments.first() else {
-            return Err(self.type_error(
-                "Failed to construct 'Worker': 1 argument required, but only 0 present.",
-            ));
+            return Err(self.type_error(format!(
+                "Failed to construct '{interface}': 1 argument required, but only 0 present."
+            )));
         };
         let reference = self.coerce_string(reference.clone())?;
-        let (name, script_type, credentials) = self.worker_options(arguments.get(1))?;
-        let base_url = self
-            .script_base()
-            .unwrap_or_else(|| self.location.borrow().clone());
-        // a blob or data URL holds the script itself, and the worker's address is the page's
-        let body = self.held_script(&reference);
-        let url = match body {
-            Some(_) => base_url,
-            None => match base_url.resolve(&reference) {
-                Ok(url) => url,
-                Err(_) => {
+        let options = self.worker_options(interface, arguments.get(1))?;
+        // the address is read in the encoding of the document
+        let base_url = (match self.script_frame() {
+            Some(owner) => self.frame_base(owner),
+            None => self.document_base(),
+        })
+        .unwrap_or_else(|| self.location.borrow().clone());
+        let page = self.cors_page();
+        let outside = |url: &dyn std::fmt::Display, page: &str| {
+            format!("Script at '{url}' cannot be accessed from origin '{page}'.")
+        };
+        // a blob or data URL holds the script itself, and the worker of an app goes by the address
+        // of the page then
+        let module = matches!(options.terms.script_type, WorkerScriptType::Module);
+        let body = self.held_script(&reference, module);
+        let parsed = {
+            let base = crate::weburl::Url::parse(&base_url.to_string(), None);
+            crate::weburl::Url::parse(&reference, base.as_ref())
+        };
+        let (url, address) = match (&body, parsed) {
+            (Some(_), _) if page.is_none() => (base_url, reference),
+            (Some(_), Some(parsed)) if let Some(url) = AppUrl::held(parsed.clone()) => {
+                let address = url.to_string();
+                (url, address)
+            }
+            (_, parsed) => match (base_url.resolve(&reference), parsed, &page) {
+                (Ok(url), ..) => {
+                    let address = url.to_string();
+                    (url, address)
+                }
+                (Err(_), Some(parsed), Some(page)) => {
+                    return Err(self.worker_refusal(interface, outside(&parsed, page)));
+                }
+                _ => {
                     return Err(self.throw_value(dom_exception(
                         "SyntaxError",
-                        &format!("Failed to construct 'Worker': '{reference}' is not a valid URL."),
+                        &format!(
+                            "Failed to construct '{interface}': '{reference}' is not a valid URL."
+                        ),
                     )));
                 }
             },
         };
-        let address = match body {
-            Some(_) => reference,
-            None => url.to_string(),
-        };
         // a worker runs with the page's own powers, so only the app's scripts may start one
         if url.is_files() {
-            return Err(self.worker_refusal(format!(
-                "a worker script must come from the app origin, not {url}"
-            )));
+            return Err(self.worker_refusal(
+                interface,
+                format!("a worker script must come from the app origin, not {url}"),
+            ));
         }
-        // with another origin's address the worker would read that origin as its own
-        let page = self.cors_page();
-        if let Some(page) = page.as_ref().filter(|page| url.origin() != **page) {
-            return Err(self.worker_refusal(format!(
-                "Script at '{url}' cannot be accessed from origin '{page}'."
-            )));
-        }
-        let policies = self.content_security_policy();
-        let check = policies.url(Directive::Worker, &address, Initiator::default());
-        if !self.permits(check) {
-            return Err(self.worker_refusal(format!(
-                "Access to the script at '{address}' is denied by the document's Content \
-                 Security Policy."
-            )));
+        // with another origin's address the worker would read that origin as its own. one from a
+        // data URL has none that anything else is of
+        let opaque = url.scheme() == "data";
+        if let Some(page) = page
+            .as_ref()
+            .filter(|page| !opaque && url.origin() != **page)
+        {
+            return Err(self.worker_refusal(interface, outside(&url, page)));
         }
         let prototype = match new_target {
             Value::Object(_) => self.prototype_from_constructor(&new_target)?,
-            _ => self.intrinsics.workers.prototype.clone(),
+            _ => self.intrinsics.workers[interface].clone(),
         };
         let (commands, command_receiver) = channel();
         let (sender, events) = channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let hold = WorkerHold {
+            commands: commands.clone(),
+            stop: stop.clone(),
+        };
         let parent = ParentLink {
             sender,
             waker: self.socket_waker(),
         };
-        let provider = self.resource_provider.is_some().then(|| {
+        let calls = self.resource_provider.is_some().then(|| {
             let calls = self.worker_calls.get_or_insert_with(|| {
                 let (sender, receiver) = channel();
                 ProviderCalls { sender, receiver }
             });
-            WorkerResourceProvider {
-                loading_entry: true,
-                sender: calls.sender.clone(),
-                waker: parent.waker.clone(),
-            }
+            calls.sender.clone()
         });
-        let waker = {
-            let commands = commands.clone();
-            Arc::new(move || {
-                let _ = commands.send(WorkerCommand::Wake);
-            })
+        let mut state = WorkerState {
+            hold: None,
+            membership: None,
+            events,
+            realm: self.active_realm,
         };
-        match body {
-            Some(None) => parent.send(WorkerEvent::Unavailable(format!(
-                "worker script {address} was not found"
-            ))),
-            body => {
-                let ask = self.service_worker.next_ask();
-                let neighbor =
-                    (self.service_worker.name.as_ref()).map(|page| format!("{page}/{ask}"));
-                let start = WorkerStart {
-                    user_agent: self.user_agent.clone(),
-                    time_zone: self.time_zone.worker_copy(),
-                    locale: self.locale.clone(),
-                    languages: self.spoken.clone(),
-                    privacy_signal: self.privacy_signal,
-                    url,
-                    body: body.flatten(),
-                    address,
-                    name,
-                    script_type,
-                    credentials,
-                    page,
-                    referral: self.fetch_referral(&cors::RequestPolicy::default()),
-                    web_mode: self.web_mode,
-                    secure_context: self.secure_context,
-                    policy: self.worker_policy(),
-                    guard: policies.guard(Directive::Worker, Initiator::default()),
-                    policies: Rc::unwrap_or_clone(policies),
-                    client: self.service_worker.client.borrow().clone(),
-                    neighbor,
-                    databases: (self.storage_handles.0.borrow().databases.directory())
-                        .map(Path::to_path_buf),
-                    resources: self
-                        .resources
-                        .clone()
-                        .map(crate::navigation::ResourceBundle::with_new_loads)
-                        .unwrap_or_default(),
-                    provider,
-                    files: self.files.clone(),
-                    caches: self.caches.clone(),
-                    object_urls: self.object_urls.clone(),
-                    media: self.media_codecs(),
-                    parent: parent.clone(),
-                    stop: stop.clone(),
-                    waker,
-                };
-                thread::spawn(move || {
-                    if let Err(error) = start.run(&command_receiver) {
-                        parent.send(WorkerEvent::Unavailable(error.message));
-                    }
-                });
+        let (near, far) = (interface == "SharedWorker")
+            .then(PortEnd::pair)
+            .map_or((None, None), |[near, far]| (Some(near), Some(far)));
+        let policies = self.content_security_policy();
+        let allowed = policies.url(Directive::Worker, &address, Initiator::default());
+        // what the worker is started with, unless it was refused or is there already
+        let started = if let Err(refusal) = allowed {
+            parent.send(WorkerEvent::Unavailable(refusal));
+            None
+        } else if let Some(far) = far {
+            let wanted = Wanted {
+                address: address.clone(),
+                name: options.name.clone(),
+                same_site_cookies: options.same_site_cookies,
+                terms: options.terms,
+            };
+            let workers = self.storage_handles.0.borrow().shared_workers.clone();
+            match workers.join(wanted, parent.clone(), calls.clone(), far, hold) {
+                Joined::Started(membership) => {
+                    let sharers = membership.sharers();
+                    state.membership = Some(membership);
+                    let own =
+                        |provider: &Option<Rc<dyn ResourceProvider>>| provider.as_ref()?.shared();
+                    let asked = match own(&self.resource_provider).zip(own(&self.worker_provider)) {
+                        Some((creator, inner)) => Some(Asked::Own([creator, inner])),
+                        None => calls.map(|_| Asked::Sharers(sharers.clone())),
+                    };
+                    Some((asked, None, Some(sharers)))
+                }
+                Joined::Found(membership) => {
+                    state.membership = Some(membership);
+                    None
+                }
+                Joined::Refused(differs) => {
+                    parent.send(WorkerEvent::Unavailable(format!(
+                        "Failed to connect an existing shared worker because the {differs} given \
+                         on the SharedWorker constructor doesn't match the existing shared \
+                         worker's {differs}."
+                    )));
+                    None
+                }
             }
+        } else {
+            state.hold = Some(hold);
+            let asked = calls.map(|calls| Asked::Page(calls, parent.waker.clone()));
+            Some((asked, Some(parent), None))
+        };
+        if let Some((asked, parent, sharers)) = started {
+            let waker: Waker = Arc::new(move || {
+                let _ = commands.send(WorkerCommand::Wake);
+            });
+            let ask = self.service_worker.next_ask();
+            let name = self.service_worker.name.as_ref().filter(|_| !opaque);
+            let line = name.and_then(|page| {
+                let provider = self.resource_provider.as_deref()?;
+                HostLine::open(provider, &format!("{page}/{ask}"), Some(waker.clone()))
+            });
+            let mut policy = self.worker_policy();
+            if sharers.is_some() {
+                // it shares no memory with any of its documents
+                policy.cluster = Arc::default();
+            }
+            let start = WorkerStart {
+                user_agent: self.user_agent.clone(),
+                time_zone: self.time_zone.worker_copy(),
+                locale: self.locale.clone(),
+                languages: self.spoken.clone(),
+                privacy_signal: self.privacy_signal,
+                url,
+                body,
+                address,
+                name: options.name,
+                script_type: options.terms.script_type,
+                // only a module script is fetched with the credentials mode it was given
+                credentials: match options.terms.script_type {
+                    WorkerScriptType::Classic => "same-origin",
+                    WorkerScriptType::Module => options.terms.credentials,
+                },
+                page,
+                referral: self.fetch_referral(&cors::RequestPolicy::default()),
+                web_mode: self.web_mode,
+                secure_context: self.secure_context,
+                policy,
+                guard: policies.guard(Directive::Worker, Initiator::default()),
+                policies: Rc::unwrap_or_clone(policies),
+                client: self.service_worker.client.borrow().clone(),
+                line,
+                databases: (self.storage_handles.0.borrow().databases.directory())
+                    .map(Path::to_path_buf),
+                resources: self
+                    .resources
+                    .clone()
+                    .map(crate::navigation::ResourceBundle::with_new_loads)
+                    .unwrap_or_default(),
+                provider: asked.map(|asked| WorkerResourceProvider {
+                    loading_entry: true,
+                    asked,
+                }),
+                files: self.files.clone(),
+                caches: self.caches.clone(),
+                object_urls: self.object_urls.clone(),
+                media: self.media_codecs(),
+                parent: parent.clone(),
+                sharers: sharers.clone(),
+                stop,
+                waker,
+            };
+            thread::spawn(move || {
+                let listed = sharers.map(Listed);
+                if let Err(error) = start.run(&command_receiver) {
+                    let heard = listed.map_or_else(Vec::new, |listed| listed.0.end());
+                    for link in parent.into_iter().chain(heard) {
+                        link.send(WorkerEvent::Unavailable(error.message.clone()));
+                    }
+                }
+            });
         }
         let object = self.new_event_target(prototype);
         let ObjectClass::EventTarget(id) = object.borrow().class else {
             unreachable!("a new event target has its own class");
         };
+        if let Some(near) = near {
+            let port = Value::Object(self.adopt_port(near));
+            object
+                .borrow_mut()
+                .define(records::kept_key("port"), Property::hidden(port));
+        }
         self.held_targets.insert(id, object.clone());
-        self.workers.insert(
-            id,
-            WorkerState {
-                commands,
-                events,
-                stop,
-            },
-        );
+        self.workers.insert(id, state);
         Ok(Value::Object(object))
     }
 
-    fn worker_refusal(&mut self, reason: String) -> ScriptError {
+    fn worker_refusal(&mut self, interface: &str, reason: String) -> ScriptError {
         self.throw_value(dom_exception(
             "SecurityError",
-            &format!("Failed to construct 'Worker': {reason}"),
+            &format!("Failed to construct '{interface}': {reason}"),
         ))
     }
 
     fn worker_options(
         &mut self,
+        interface: &'static str,
         options: Option<&Value>,
-    ) -> Result<(String, WorkerScriptType, &'static str), ScriptError> {
+    ) -> Result<WorkerOptions, ScriptError> {
         let options = options.map(Value::resolve).unwrap_or(Value::Undefined);
-        let mut read = |key: &str| -> Result<Option<String>, ScriptError> {
-            match self.get_property(&options, key)? {
-                Value::Undefined => Ok(None),
-                value => self.coerce_string(value).map(Some),
-            }
+        let shared = interface == "SharedWorker";
+        let mut read = WorkerOptions {
+            name: String::new(),
+            same_site_cookies: "all",
+            terms: Terms {
+                script_type: WorkerScriptType::Classic,
+                credentials: "same-origin",
+                extended: false,
+            },
         };
-        let (credentials, name, script_type) = match &options {
-            Value::Undefined | Value::Null => (None, None, None),
-            options if operations::is_primitive(options) => {
+        if matches!(options, Value::Undefined | Value::Null) {
+            return Ok(read);
+        }
+        if operations::is_primitive(&options) {
+            if !shared {
                 return Err(self.type_error(
                     "Failed to construct 'Worker': The provided value is not of type 'WorkerOptions'.",
                 ));
             }
-            _ => (read("credentials")?, read("name")?, read("type")?),
-        };
-        let credentials = match credentials.as_deref() {
-            None | Some("same-origin") => "same-origin",
-            Some("omit") => "omit",
-            Some("include") => "include",
-            Some(value) => {
-                return Err(self.type_error(format!(
-                    "Failed to construct 'Worker': Failed to read the 'credentials' property from 'WorkerOptions': The provided value '{value}' is not a valid enum value of type RequestCredentials."
-                )));
+            read.name = self.coerce_string(options)?;
+            return Ok(read);
+        }
+        let choose = |runtime: &mut Self,
+                      (dictionary, key, kind): (&str, &str, &str),
+                      values: &[&'static str]|
+         -> Result<Option<&'static str>, ScriptError> {
+            let value = match runtime.get_property(&options, key)? {
+                Value::Undefined => return Ok(None),
+                value => runtime.coerce_string(value)?,
+            };
+            match values.iter().find(|known| **known == value) {
+                Some(known) => Ok(Some(known)),
+                None => Err(runtime.type_error(format!(
+                    "Failed to construct '{interface}': Failed to read the '{key}' property from '{dictionary}': The provided value '{value}' is not a valid enum value of type {kind}."
+                ))),
             }
         };
-        let script_type = match script_type.as_deref() {
-            None | Some("classic") => WorkerScriptType::Classic,
-            Some("module") => WorkerScriptType::Module,
-            Some(value) => {
-                return Err(self.type_error(format!(
-                    "Failed to construct 'Worker': Failed to read the 'type' property from 'WorkerOptions': The provided value '{value}' is not a valid enum value of type WorkerType."
-                )));
-            }
-        };
-        // only a module script is fetched with the credentials mode it was given
-        let credentials = match script_type {
-            WorkerScriptType::Classic => "same-origin",
-            WorkerScriptType::Module => credentials,
-        };
-        Ok((name.unwrap_or_default(), script_type, credentials))
+        let credentials = ("WorkerOptions", "credentials", "RequestCredentials");
+        let chosen = choose(self, credentials, &["same-origin", "omit", "include"])?;
+        read.terms.credentials = chosen.unwrap_or("same-origin");
+        match self.get_property(&options, "name")? {
+            Value::Undefined => {}
+            name => read.name = self.coerce_string(name)?,
+        }
+        let script_type = ("WorkerOptions", "type", "WorkerType");
+        if choose(self, script_type, &["classic", "module"])? == Some("module") {
+            read.terms.script_type = WorkerScriptType::Module;
+        }
+        if shared {
+            let extended = self.get_property(&options, "extendedLifetime")?;
+            read.terms.extended = extended.truthy();
+            let kind = "SharedWorkerSameSiteCookies";
+            let cookies = ("SharedWorkerOptions", "sameSiteCookies", kind);
+            read.same_site_cookies = choose(self, cookies, &["all", "none"])?.unwrap_or("all");
+        }
+        Ok(read)
     }
 
     pub(super) fn call_worker(
@@ -1081,9 +1318,8 @@ impl ScriptRuntime {
                     arguments.get(1),
                     super::messaging::Posting::Other,
                 )?;
-                // a worker that ended hears nothing
-                if let Some(worker) = self.workers.get(&id) {
-                    let _ = worker.commands.send(WorkerCommand::Message(message));
+                if let Some(hold) = self.workers.get(&id).and_then(|it| it.hold.as_ref()) {
+                    hold.tell(WorkerCommand::Message(message));
                 }
             }
             WorkerMember::Terminate => self.forget_worker(id),
@@ -1094,6 +1330,14 @@ impl ScriptRuntime {
     fn forget_worker(&mut self, id: u32) {
         self.workers.remove(&id);
         self.held_targets.remove(&id);
+    }
+
+    // ends what the document of a realm started, and leaves what it shares to the others
+    pub(super) fn forget_workers_of(&mut self, realm: u16) {
+        let of_it = |(&id, worker): (&u32, &WorkerState)| (worker.realm == realm).then_some(id);
+        for id in self.workers.iter().filter_map(of_it).collect::<Vec<_>>() {
+            self.forget_worker(id);
+        }
     }
 
     pub(super) fn post_to_parent(&mut self, arguments: &[Value]) -> Result<Value, ScriptError> {
@@ -1114,124 +1358,183 @@ impl ScriptRuntime {
     }
 
     pub(super) fn import_scripts(&mut self, arguments: &[Value]) -> Result<Value, ScriptError> {
+        const FAILED: &str = "Failed to execute 'importScripts' on 'WorkerGlobalScope'";
         if self.worker_script_type != Some(WorkerScriptType::Classic) {
-            return Err(self.type_error(
-                "Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().",
-            ));
+            return Err(self.type_error(format!(
+                "{FAILED}: Module scripts don't support importScripts()."
+            )));
         }
         let base_url = self
             .base_url
             .clone()
             .unwrap_or_else(|| self.location.borrow().clone());
+        let mut references = Vec::new();
         for argument in arguments {
-            let reference = self.coerce_string(argument.clone())?;
-            if let Some(scripts) = self.extension_scripts.clone() {
+            references.push(self.coerce_string(argument.clone())?);
+        }
+        if let Some(scripts) = self.extension_scripts.clone() {
+            for reference in references {
                 let (url, source) = scripts.resolve(&base_url, &reference)?;
-                self.run_imported(source, &url.to_string())?;
-                continue;
+                self.run_imported(source, &url.to_string(), FAILED)?;
             }
-            let policies = self.content_security_policy();
-            let admit = |runtime: &mut Self, address: &str| {
-                let check = policies.url(Directive::ScriptElem, address, Initiator::default());
-                match runtime.permits(check) {
-                    true => Ok(()),
-                    false => Err(runtime.throw_value(dom_exception(
-                        "NetworkError",
-                        &format!(
-                            "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '{address}' failed to load."
-                        ),
-                    ))),
-                }
-            };
-            if let Some(body) = self.held_script(&reference) {
-                admit(self, &reference)?;
-                let body = body.ok_or_else(|| {
-                    self.throw_value(dom_exception(
-                        "NetworkError",
-                        &format!(
-                            "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '{reference}' failed to load."
-                        ),
-                    ))
-                })?;
-                let source = worker_source(body, &reference)?;
-                self.run_imported(&source, &reference)?;
-                continue;
-            }
-            let url = base_url
-                .resolve(&reference)
-                .map_err(|error| runtime_error(error.to_string()))?;
-            admit(self, &url.to_string())?;
-            let resources = self.resources.clone().unwrap_or_default();
-            let provider = self.resource_provider.clone();
-            let started = Instant::now();
-            let request = ResourceRequest::get(url.clone())
-                .with_destination(ResourceDestination::Script)
-                .guarded(policies.guard(Directive::ScriptElem, Initiator::default()));
-            let mut route = Route::new(self.cors_page().as_deref());
-            let found = resolve_runtime_request(
-                &resources,
-                provider.as_deref(),
-                &request,
-                None,
-                &mut route,
-            )
-            .map(|found| found.map(|(_, resource)| resource));
-            let seen = found.as_ref().map(Option::as_ref);
-            resources.note_found(started, (&route, false), &url, "script", seen);
-            let resource = found?.ok_or_else(|| {
-                runtime_error(format!(
-                    "imported worker script {} was not found",
-                    url.path()
-                ))
-            })?;
-            if !is_javascript(&resource) {
-                return Err(runtime_error(format!(
-                    "imported worker script {} has unsupported MIME type {}",
-                    url.path(),
-                    resource.mime_type()
+            return Ok(Value::Undefined);
+        }
+        // no script is sent for where one of the addresses makes no sense
+        let base = crate::weburl::Url::parse(&base_url.to_string(), None);
+        for reference in &references {
+            if crate::weburl::Url::parse(reference, base.as_ref()).is_none() {
+                return Err(self.throw_value(dom_exception(
+                    "SyntaxError",
+                    &format!("{FAILED}: The URL '{reference}' is invalid."),
                 )));
             }
-            let source = worker_source(resource.body().to_vec(), url.path())?;
-            self.run_imported(&source, &url.to_string())?;
+        }
+        for reference in references {
+            let (address, found) = match self.held_script(&reference, false) {
+                Some(body) => {
+                    let check = self.permits_import(&reference);
+                    let missing = || runtime_error(format!("there is no script at {reference}"));
+                    let body = check.and_then(|()| body.ok_or_else(missing));
+                    (reference, body.map(|body| (body, false)))
+                }
+                None => match base_url.resolve(&reference) {
+                    Ok(url) => (url.to_string(), self.fetch_import(&url)),
+                    Err(error) => (reference, Err(runtime_error(error.to_string()))),
+                },
+            };
+            let unavailable = format!("{FAILED}: The script at '{address}' failed to load.");
+            let (body, foreign) = match found {
+                Ok(found) => found,
+                Err(error) => {
+                    self.report(error.message);
+                    return Err(self.throw_value(dom_exception("NetworkError", &unavailable)));
+                }
+            };
+            let source = worker_source(body, &address)?;
+            if let Err(error) = self.run_imported(&source, &address, FAILED) {
+                if !foreign || self.interrupted {
+                    return Err(error);
+                }
+                // what goes wrong in another origin's script is not for this one to know
+                self.take_thrown(error);
+                self.note_caught();
+                return Err(self.throw_value(dom_exception("NetworkError", &unavailable)));
+            }
         }
         Ok(Value::Undefined)
     }
 
-    fn run_imported(&mut self, source: &str, address: &str) -> Result<(), ScriptError> {
+    fn permits_import(&self, address: &str) -> Result<(), ScriptError> {
+        (self.content_security_policy())
+            .url(Directive::ScriptElem, address, Initiator::default())
+            .map_err(runtime_error)
+    }
+
+    // a script and whether it is of another origin
+    fn fetch_import(&self, url: &AppUrl) -> Result<(Vec<u8>, bool), ScriptError> {
+        self.permits_import(&url.to_string())?;
+        let resources = self.resources.clone().unwrap_or_default();
+        let provider = self.resource_provider.clone();
+        let started = Instant::now();
+        let policies = self.content_security_policy();
+        let request = ResourceRequest::get(url.clone())
+            .with_destination(ResourceDestination::Script)
+            .guarded(policies.guard(Directive::ScriptElem, Initiator::default()));
+        let mut route = Route::new(self.cors_page().as_deref());
+        let found =
+            resolve_runtime_request(&resources, provider.as_deref(), &request, None, &mut route)
+                .map(|found| found.map(|(_, resource)| resource));
+        let seen = found.as_ref().map(Option::as_ref);
+        resources.note_found(started, (&route, false), url, "script", seen);
+        let resource = found?.ok_or_else(|| {
+            runtime_error(format!(
+                "imported worker script {} was not found",
+                url.path()
+            ))
+        })?;
+        if !is_javascript(&resource) {
+            return Err(runtime_error(format!(
+                "imported worker script {} has unsupported MIME type {}",
+                url.path(),
+                resource.mime_type()
+            )));
+        }
+        Ok((resource.body().to_vec(), route.crossed()))
+    }
+
+    // runs a script in the middle of the one that asked for it, so that microtasks still wait
+    fn run_imported(
+        &mut self,
+        source: &str,
+        address: &str,
+        failed: &str,
+    ) -> Result<(), ScriptError> {
         self.set_script_origin(address.to_string(), 0, 0);
-        let outcome = self.execute(source);
+        let outcome = match compiler::compile_script_cached(source) {
+            Ok(code) => {
+                self.register_script(&code, "", false);
+                self.run_script_code(code).map(drop)
+            }
+            Err(error) => {
+                let message = format!("{failed}: {}", error.message);
+                let thrown = self.make_error("SyntaxError", &message);
+                self.note_unparsed_import(source, error.offset, &thrown);
+                Err(self.throw_value(thrown))
+            }
+        };
         self.clear_script_origin();
         outcome
     }
 
-    // the script a blob or data URL holds, or none where the URL holds nothing
-    fn held_script(&self, reference: &str) -> Option<Option<Vec<u8>>> {
+    // the script a blob or data URL holds, or none where the URL holds nothing. only a module
+    // has to come with the type of one
+    fn held_script(&self, reference: &str, module: bool) -> Option<Option<Vec<u8>>> {
         let scheme = reference.split(':').next().unwrap_or_default();
-        if scheme.eq_ignore_ascii_case("blob") {
-            Some(self.object_url(reference).map(|(_, body)| body))
+        let held = if scheme.eq_ignore_ascii_case("blob") {
+            self.object_url(reference.split('#').next().unwrap_or_default())
         } else if scheme.eq_ignore_ascii_case("data") {
-            Some(crate::image::decode_data_url(reference.trim()).map(|(_, body)| body))
+            crate::image::decode_data_url(reference.trim())
         } else {
-            None
-        }
+            return None;
+        };
+        let fits = |(mime_type, _): &(String, _)| !module || is_javascript_type(mime_type);
+        Some(held.filter(fits).map(|(_, body)| body))
+    }
+
+    // whether nothing else is of the same origin, as for a worker from a data URL
+    pub(super) fn has_opaque_origin(&self) -> bool {
+        self.worker_sender.is_some() && self.location.borrow().origin() == "null"
     }
 
     // whether a worker's global has this as an event handler
     pub(super) fn is_worker_handler(&self, name: &str) -> bool {
-        match &self.service_worker.scope {
-            Some(_) => is_dedicated_handler(name) || super::service_worker_scope::is_handler(name),
-            None => self.worker_sender.is_some() && is_dedicated_handler(name),
-        }
+        self.worker_sender.is_some()
+            && (is_common_handler(name)
+                || match &self.service_worker.scope {
+                    Some(_) => super::service_worker_scope::is_handler(name),
+                    None if self.sharers.is_some() => name == "onconnect",
+                    None => matches!(name, "onmessage" | "onmessageerror"),
+                })
+    }
+
+    // whether a worker's global goes without something that a page or another worker has
+    pub(super) fn is_missing_in_worker(&self, name: &str) -> bool {
+        is_window_member(name)
+            || self.extension_scripts.is_some() && hidden_in_extension(name)
+            || self.sharers.is_some() && is_dedicated_member(name)
     }
 
     pub(super) fn enter_worker_globals(&mut self, name: String) {
         let interfaces = self.create_worker_scope();
         let fonts = self.font_set();
+        (self.intrinsics.xhr.request.borrow_mut()).remove("responseXML");
         let mut global = self.global.borrow_mut();
         let global = &mut *global;
         let values = &mut global.values;
         values.retain(|name, _| {
-            !is_window_member(name) && !name.starts_with("HTML") && !name.starts_with("SVG")
+            !self.is_missing_in_worker(name)
+                && !name.starts_with("HTML")
+                && !name.starts_with("SVG")
         });
         for name in WINDOW_INTERFACES.split_ascii_whitespace() {
             values.remove(name);
@@ -1248,19 +1551,17 @@ impl ScriptRuntime {
             values.retain(|name, _| self.exposes_global(name) && !hidden_in_extension(name));
         } else {
             values.insert("name".to_string(), Value::String(name.into()));
-            for (name, builtin) in [
-                ("postMessage", Builtin::WorkerGlobalPostMessage),
-                ("close", Builtin::WorkerGlobalClose),
-            ] {
-                values.insert(name.to_string(), Value::builtin(builtin));
+            let close = Value::builtin(Builtin::WorkerGlobalClose);
+            values.insert("close".to_string(), close);
+            if self.sharers.is_none() {
+                let post = Value::builtin(Builtin::WorkerGlobalPostMessage);
+                values.insert("postMessage".to_string(), post);
             }
         }
-        if self.worker_script_type == Some(WorkerScriptType::Classic) {
-            values.insert(
-                "importScripts".to_string(),
-                Value::builtin(Builtin::WorkerGlobalImportScripts),
-            );
-        }
+        values.insert(
+            "importScripts".to_string(),
+            Value::builtin(Builtin::WorkerGlobalImportScripts),
+        );
     }
 
     // the interfaces of the worker's own global objects, which no page needs
@@ -1290,6 +1591,8 @@ impl ScriptRuntime {
         );
         let scope = if self.extension_scripts.is_some() || self.service_worker.scope.is_some() {
             "ServiceWorkerGlobalScope"
+        } else if self.sharers.is_some() {
+            "SharedWorkerGlobalScope"
         } else {
             "DedicatedWorkerGlobalScope"
         };
@@ -1322,10 +1625,13 @@ impl ScriptRuntime {
     // how long the worker may sleep, none when only a command can bring it work
     pub(super) fn worker_wait(&self) -> Option<Duration> {
         let polled = (!self.async_waits.is_empty()).then_some(ASYNC_WAIT_POLL);
+        // what has loaded is listed by the next tick, and observers may wait for that
+        let unlisted = (self.resources.as_ref()).is_some_and(|it| !it.loads().is_empty());
         [
             self.next_task_delay(),
             self.media_wake(FRAME_INTERVAL),
             polled,
+            unlisted.then_some(0),
         ]
         .into_iter()
         .flatten()
@@ -1352,20 +1658,21 @@ impl ScriptRuntime {
                 Some(wait) => commands.recv_timeout(wait),
                 None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
-            worked = false;
-            match command {
+            let heard = match command {
                 Ok(WorkerCommand::Terminate) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(WorkerCommand::Message(message)) => {
-                    if let Err(error) = self.receive_parent_message(message) {
-                        self.report_exception(error);
-                    }
-                    worked = true;
-                    // a run of short messages shares one tick
-                    if last.elapsed() < Duration::from_millis(1) {
-                        continue;
-                    }
+                Ok(WorkerCommand::Message(message)) => Some(self.receive_parent_message(message)),
+                Ok(WorkerCommand::Connect(port)) => Some(self.receive_document(port)),
+                Ok(WorkerCommand::Wake) | Err(RecvTimeoutError::Timeout) => None,
+            };
+            worked = heard.is_some();
+            if let Some(outcome) = heard {
+                if let Err(error) = outcome {
+                    self.report_exception(error);
                 }
-                Ok(WorkerCommand::Wake) | Err(RecvTimeoutError::Timeout) => {}
+                // a run of short messages shares one tick
+                if last.elapsed() < Duration::from_millis(1) {
+                    continue;
+                }
             }
             let elapsed = last.elapsed().as_millis() as u64;
             last += Duration::from_millis(elapsed);
@@ -1386,6 +1693,19 @@ impl ScriptRuntime {
     fn receive_parent_message(&mut self, message: Message) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
         self.receive_message(ListenerTarget::Window, message, None, None)?;
+        self.drain_microtasks()
+    }
+
+    fn receive_document(&mut self, port: PortEnd) -> Result<(), ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        let port = Value::Object(self.adopt_port(port));
+        let fields = HostEventFields {
+            value: Some(Value::Null),
+            ports: vec![port.clone()],
+            source: Some(port),
+            ..HostEventFields::default()
+        };
+        self.fire(ListenerTarget::Window, "connect", fields)?;
         self.drain_microtasks()
     }
 
@@ -1441,14 +1761,23 @@ impl ScriptRuntime {
                 self.receive_message(target, message, None, None)?;
             }
             WorkerEvent::Error { message, place } => {
+                let shared = (self.workers.get(&id)).is_some_and(|it| it.membership.is_some());
                 let fields = HostEventFields {
                     message: Some(message.clone()),
                     error: Some(Value::Null),
                     place: Some(place.clone()),
                     ..HostEventFields::default()
                 };
-                if self.fire(target, "error", fields)?.default_prevented
-                    || self.report_error_event(message.clone(), Value::Null, place.clone())
+                // chromium tells a shared worker's syntax errors at run time as it does one of
+                // the script itself
+                let prevented = match shared && message.contains("SyntaxError") {
+                    true => self.fire_plain_error(target)?,
+                    false => self.fire(target, "error", fields)?.default_prevented,
+                };
+                // no window hears of what goes wrong in a shared worker
+                if prevented
+                    || !shared
+                        && self.report_error_event(message.clone(), Value::Null, place.clone())
                 {
                     return Ok(());
                 }
@@ -1461,11 +1790,17 @@ impl ScriptRuntime {
             WorkerEvent::Unavailable(reason) => {
                 self.push_console_entry("error", reason.clone());
                 self.push_log(reason);
-                let event = self.new_event("Event", "error".to_string(), false, true, false, true);
-                self.dispatch(&event, target)?;
+                self.fire_plain_error(target)?;
             }
         }
         self.drain_microtasks()
+    }
+
+    // whether it was called off
+    fn fire_plain_error(&mut self, target: ListenerTarget) -> Result<bool, ScriptError> {
+        let event = self.new_event("Event", "error".to_string(), false, true, false, true);
+        self.dispatch(&event, target)?;
+        Ok(event.canceled())
     }
 }
 
@@ -1716,7 +2051,9 @@ mod tests {
             location.href = "/elsewhere";
             location = "/elsewhere";
             self.window = self;
-            postMessage([location.href === before, window === self, typeof window.document].join());
+            postMessage([location.href === before, window === self, typeof window.document,
+                probe(() => { "use strict"; location = 1; }), probe(() => { "use strict"; self = 1; }),
+            ].join());
         "#;
         let page = format!(
             "{LISTEN}
@@ -1730,7 +2067,7 @@ mod tests {
                 "[object DedicatedWorkerGlobalScope]|[object WorkerNavigator]|[object WorkerLocation]|true|WorkerNavigator|WorkerLocation|true",
                 "undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,false,ReferenceError,,string,object,undefined,function,function,function,loaded",
                 "h\u{e9}|h\u{c3}\u{a9}|data:text/x;base64,aMOp|h\u{c3}\u{a9}|3|TypeError|TypeError|TypeError|TypeError",
-                "true,true,undefined",
+                "true,true,undefined,TypeError,TypeError",
             ]
         );
     }
@@ -1798,9 +2135,107 @@ mod tests {
             logs,
             ["[object ErrorEvent]|Uncaught 5|https://app.ceri.invalid/w.js|2|5|"]
         );
-        let (_, logs) = run(LISTEN, &[("/w.js", "postMessage(1);\nlet 5;")], 1);
+        // one that does not parse never runs, and only the console hears why
+        let (_, logs) = run(LISTEN, &[("/w.js", "postMessage(1);\nlet 5;")], 2);
         assert!(logs[0].contains("Uncaught SyntaxError: "), "{logs:?}");
-        assert!(logs[0].contains("/w.js|2|"), "{logs:?}");
+        assert!(logs[0].contains("/w.js:2:5"), "{logs:?}");
+        assert_eq!(logs[1], "[object Event]|||||");
+    }
+
+    #[test]
+    fn an_imported_script_throws_at_the_one_that_asked_for_it() {
+        let source = r#"
+            const seen = [];
+            const attempt = (...urls) => {
+                try { importScripts(...urls); seen.push("ran"); }
+                catch (e) { seen.push(e === self.thrown ? "its own" : [Object.prototype.toString.call(e), e.name, e.message].join(" ")); }
+            };
+            const broken = { toString() { throw new RangeError("no address"); } };
+            Promise.resolve().then(() => seen.push("microtask"));
+            attempt("/missing.js");
+            attempt("/fine.js", "http://[");
+            attempt("/fine.js", broken);
+            attempt("/fine.js", "/throws.js", "/fine.js");
+            setTimeout(() => {
+                seen.push(fine);
+                seen.forEach((line) => postMessage(line));
+                importScripts("/broken.js");
+            });
+        "#;
+        let scripts = [
+            ("/w.js", source),
+            ("/fine.js", "var fine = (self.fine ?? 0) + 1;"),
+            ("/throws.js", "throw self.thrown = {};"),
+            ("/broken.js", "fine;\nlet 5;"),
+        ];
+        let (_, logs) = run(LISTEN, &scripts, 7);
+        assert_eq!(
+            logs,
+            [
+                "[object DOMException] NetworkError Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at 'https://app.ceri.invalid/missing.js' failed to load.",
+                "[object DOMException] SyntaxError Failed to execute 'importScripts' on 'WorkerGlobalScope': The URL 'http://[' is invalid.",
+                "[object Error] RangeError no address",
+                "its own",
+                "microtask",
+                "1",
+                "[object ErrorEvent]|Uncaught SyntaxError: Failed to execute 'importScripts' on 'WorkerGlobalScope': expected ; but found 5|https://app.ceri.invalid/broken.js|2|5|",
+            ]
+        );
+    }
+
+    #[test]
+    fn on_the_web_a_worker_goes_by_the_blob_or_data_address_it_came_from() {
+        let document = Rc::new(RefCell::new(Document::parse("<p></p>").unwrap()));
+        let url = AppUrl::parse_web("https://site.test/page.html").unwrap();
+        let mut runtime = ScriptRuntime::with_resources(document, ResourceBundle::default(), url);
+        runtime.set_web_policy(PagePolicy::default(), true);
+        runtime.follow_real_time();
+        runtime
+            .execute(
+                r#"
+                const source = `
+                    const attempt = (run) => { try { return String(run()); } catch (e) { return e.name; } };
+                    postMessage([location.protocol, location.host, location.origin, origin, isSecureContext,
+                        attempt(() => new Request("x.js").url), attempt(() => importScripts("x.js")),
+                        attempt(() => new Worker("x.js")), attempt(() => indexedDB.open("x")),
+                        URL.createObjectURL(new Blob([])).slice(0, 10), location.href].join("|"));
+                    if (origin === "null") {
+                        const inner = ["postMessage([location.protocol, origin, isSecureContext].join('|'))"];
+                        const worker = new Worker(URL.createObjectURL(new Blob(inner)));
+                        worker.onmessage = ({ data }) => postMessage(data + "|" + location.href);
+                    }`;
+                const start = (address, next) => {
+                    const worker = new Worker(address);
+                    worker.onmessage = ({ data }) => {
+                        console.log(data.endsWith(address), data.slice(0, data.lastIndexOf("|")));
+                        next?.();
+                    };
+                };
+                const blob = URL.createObjectURL(new Blob([source]));
+                start(blob, () => start("data:text/javascript;base64," + btoa(source)));
+                for (const address of ["blob:null/x", "blob:https://other.test/x", "https://other.test/w.js", "about:blank"])
+                    try { new Worker(address); } catch (e) { console.log(e.name + " " + e.message); }
+                "#,
+            )
+            .unwrap();
+        step(&mut runtime, |runtime| runtime.logs().len() >= 7);
+        let outside = |address: &str| {
+            format!(
+                "SecurityError Failed to construct 'Worker': Script at '{address}' cannot be accessed from origin 'https://site.test'."
+            )
+        };
+        assert_eq!(
+            runtime.logs(),
+            [
+                outside("blob:null/x"),
+                outside("blob:https://other.test/x"),
+                outside("https://other.test/w.js"),
+                outside("about:blank"),
+                "true blob:||https://site.test|https://site.test|true|TypeError|SyntaxError|SyntaxError|[object IDBOpenDBRequest]|blob:https".into(),
+                "true data:||null|null|true|TypeError|SyntaxError|SyntaxError|SecurityError|blob:null/".into(),
+                "true blob:|null|false".into(),
+            ]
+        );
     }
 
     #[test]

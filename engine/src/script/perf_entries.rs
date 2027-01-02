@@ -197,6 +197,10 @@ impl LoadLog {
     fn take(&self) -> Vec<Load> {
         std::mem::take(&mut *self.0.lock().unwrap())
     }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
 }
 
 pub(super) struct EntryData {

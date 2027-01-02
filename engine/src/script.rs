@@ -181,6 +181,7 @@ mod segmenter;
 mod select;
 mod service_worker;
 pub(crate) mod service_worker_scope;
+mod shared_workers;
 mod slots;
 mod smil;
 mod sockets;
@@ -2436,6 +2437,8 @@ pub struct ScriptRuntime {
     worker_calls: Option<workers::ProviderCalls>,
     // set in a worker's own runtime
     worker_sender: Option<workers::ParentLink>,
+    // and that of a shared one
+    sharers: Option<shared_workers::Sharers>,
     extension_scripts: Option<workers::ExtensionScripts>,
     worker_scope: Option<workers::WorkerScope>,
     worker_script_type: Option<workers::WorkerScriptType>,
@@ -2915,6 +2918,7 @@ pub(crate) struct StorageData {
     cookies: Rc<RefCell<cookies::CookieJar>>,
     databases: indexeddb::Databases,
     files: Arc<filesystem::OriginFiles>,
+    shared_workers: Arc<shared_workers::SharedWorkers>,
     persistence_path: Option<PathBuf>,
     // the bytes last read from or written to the file, and the changes that it does not have yet
     persisted: RefCell<Vec<u8>>,
@@ -2944,6 +2948,7 @@ impl StorageData {
             cookies: Rc::default(),
             databases: indexeddb::Databases::default(),
             files: Arc::new(filesystem::OriginFiles::temporary()),
+            shared_workers: Arc::default(),
             persistence_path: None,
             persisted: RefCell::new(Vec::new()),
             changes: RefCell::default(),
@@ -2984,6 +2989,7 @@ impl StorageData {
         storage.caches = caches;
         storage.cookies = Rc::new(RefCell::new(cookies::CookieJar::under(&directory)));
         storage.files = Arc::new(filesystem::OriginFiles::under(&directory));
+        storage.shared_workers = shared_workers::SharedWorkers::under(&directory);
         storage.persistence_path = Some(path);
         Ok(storage)
     }
@@ -4213,6 +4219,7 @@ impl ScriptRuntime {
             workers: HashMap::default(),
             worker_calls: None,
             worker_sender: None,
+            sharers: None,
             extension_scripts: None,
             worker_scope: None,
             worker_script_type: None,
@@ -5697,6 +5704,15 @@ impl ScriptRuntime {
     ) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let outcome = self.execute_module_graph(source, url, key, loader);
+        self.report_module_result(outcome)
+    }
+
+    fn finish_module_reporting(
+        &mut self,
+        (namespace, promises): (ModuleNamespace, Vec<PromiseHandle>),
+    ) -> Result<(), ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        let outcome = self.finish_module_graph(namespace, promises);
         self.report_module_result(outcome)
     }
 
@@ -8280,11 +8296,7 @@ impl ScriptRuntime {
             {
                 Err(runtime_error(format!("window has no property {property}")))
             }
-            _ if self.worker_sender.is_some()
-                && (workers::is_window_member(property)
-                    || self.extension_scripts.is_some()
-                        && workers::hidden_in_extension(property)) =>
-            {
+            _ if self.worker_sender.is_some() && self.is_missing_in_worker(property) => {
                 Err(runtime_error(format!("window has no property {property}")))
             }
             "document" => Ok(Value::Document),
@@ -8425,10 +8437,7 @@ impl ScriptRuntime {
             "queueMicrotask" => Ok(Value::builtin(Builtin::QueueMicrotask)),
             "requestAnimationFrame" => Ok(Value::builtin(Builtin::RequestAnimationFrame)),
             "cancelAnimationFrame" => Ok(Value::builtin(Builtin::CancelAnimationFrame)),
-            "importScripts"
-                if self.worker_sender.is_some()
-                    && self.worker_script_type == Some(workers::WorkerScriptType::Classic) =>
-            {
+            "importScripts" if self.worker_sender.is_some() => {
                 Ok(Value::builtin(Builtin::WorkerGlobalImportScripts))
             }
             "postMessage"
@@ -9589,9 +9598,9 @@ impl ScriptRuntime {
         property: &str,
         value: Value,
     ) -> Result<(), ScriptError> {
-        let callback = match value.resolve() {
-            resolved if is_callable(&resolved) => value,
-            _ => Value::Null,
+        let callback = match operations::is_primitive(&value.resolve()) {
+            true => Value::Null,
+            false => value,
         };
         self.global
             .borrow_mut()
@@ -13308,6 +13317,9 @@ impl ScriptRuntime {
             Builtin::WorkerGlobalPostMessage => self.post_to_parent(&arguments),
             Builtin::WorkerGlobalClose => {
                 self.worker_closing = true;
+                if let Some(sharers) = &self.sharers {
+                    sharers.close();
+                }
                 Ok(Value::Undefined)
             }
             Builtin::WindowScrollTo => {
@@ -17062,6 +17074,9 @@ impl ScriptRuntime {
         let mut items: Vec<TransferItem> = Vec::new();
         for (index, item) in self.iterate_to_vec(list)?.into_iter().enumerate() {
             let item = item.resolve();
+            if operations::is_primitive(&item) {
+                return Err(self.type_error(format!("Value at index {index} is not an object")));
+            }
             if let Some(id) = self.port_id(&item) {
                 if !self.ports.is_open(id) {
                     return Err(data_clone_error(format!(
@@ -21589,6 +21604,7 @@ impl ScriptRuntime {
             workers: _,
             worker_calls: _,
             worker_sender: _,
+            sharers: _,
             extension_scripts: _,
             worker_scope: _,
             worker_script_type: _,

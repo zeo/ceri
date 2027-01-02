@@ -144,6 +144,9 @@ impl ScriptRuntime {
                 self.report_exception(error);
             }
             self.leave_document(window, root);
+            if let Some(realm) = self.frame_windows.get(&owner).and_then(|frame| frame.realm) {
+                self.forget_workers_of(realm);
+            }
         }
     }
 

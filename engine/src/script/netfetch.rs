@@ -971,6 +971,8 @@ mod tests {
         page: String,
         lines: Arc<Mutex<Vec<Line>>>,
         unwanted: Arc<Mutex<Vec<String>>>,
+        // the one for other threads, which has no other to give
+        apart: bool,
     }
 
     impl ResourceProvider for SlowSite {
@@ -979,7 +981,13 @@ mod tests {
         }
 
         fn shared(&self) -> Option<Arc<dyn ResourceProvider + Send + Sync>> {
-            Some(Arc::new(self.clone()))
+            let site = self.clone();
+            (!self.apart).then(|| {
+                Arc::new(Self {
+                    apart: true,
+                    ..site
+                }) as _
+            })
         }
 
         fn provide_response(
@@ -1077,7 +1085,12 @@ mod tests {
 
         // the next request, for one that the page makes when its time has come
         fn line_after(&self, page: &mut crate::Browser) -> Line {
+            let started = Instant::now();
             while self.lines.lock().unwrap().is_empty() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "nothing asked for"
+                );
                 page.pump().expect("the pump should run");
                 page.advance_time(1).expect("tasks should run");
             }
@@ -1147,6 +1160,45 @@ mod tests {
         line.piece("half");
         line.steps.send(Step::Break).unwrap();
         assert_eq!(log_of(&mut page, 3), "200|TypeError|GET /whole");
+    }
+
+    #[test]
+    fn a_worker_reads_a_body_while_it_arrives() {
+        for kind in ["Worker", "SharedWorker"] {
+            let (site, mut page) = SlowSite::open(&format!(
+                r#"const source = `
+                    const read = async (tell) => {{
+                        const reader = (await fetch("https://site.test/slow")).body.getReader();
+                        for (let step; !(step = await reader.read()).done;)
+                            tell(new TextDecoder().decode(step.value));
+                        tell("end");
+                    }};
+                    if (self.postMessage) read(postMessage);
+                    onconnect = (event) => read((text) => event.source.postMessage(text));`;
+                const worker = new {kind}(URL.createObjectURL(new Blob([source])));
+                (worker.port ?? worker).onmessage = (event) => log.push(event.data);"#
+            ));
+            let line = site.line_after(&mut page);
+            line.head(200, &[]);
+            line.piece("one");
+            assert_eq!(log_of(&mut page, 1), "one");
+            line.piece("two");
+            line.steps.send(Step::End).unwrap();
+            assert_eq!(log_of(&mut page, 2), "two|end");
+        }
+    }
+
+    #[test]
+    fn a_worker_with_nothing_else_to_do_hears_of_its_loads() {
+        let (_, mut page) = SlowSite::open(
+            r#"const source = `
+                const tell = (list) => postMessage(list.getEntries().map(({ name }) => name));
+                new PerformanceObserver(tell).observe({ type: "resource" });
+                fetch("https://site.test/whole");`;
+            const worker = new Worker(URL.createObjectURL(new Blob([source])));
+            worker.onmessage = (event) => log.push(event.data);"#,
+        );
+        assert_eq!(log_of(&mut page, 1), "https://site.test/whole");
     }
 
     #[test]

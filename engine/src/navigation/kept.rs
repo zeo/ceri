@@ -418,6 +418,11 @@ mod tests {
                 false,
             ),
             (
+                "<script>new SharedWorker('data:text/javascript,1');</script>",
+                None,
+                false,
+            ),
+            (
                 "<script>navigator.locks.request('a', () => new Promise(() => {}));</script>",
                 None,
                 false,

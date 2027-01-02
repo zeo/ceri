@@ -262,6 +262,37 @@ fn answers_later(name: &str) -> bool {
     )
 }
 
+// what a page or a worker says to the host and hears of it, and what it is called there
+pub(super) struct HostLine {
+    line: ServiceWorkerLine,
+    news: Receiver<WorkerPacket>,
+    name: String,
+}
+
+impl HostLine {
+    // joins the other pages and workers of the origin under the name the host gave the document,
+    // or under one made from it for a worker of the page
+    pub(super) fn open(
+        provider: &dyn ResourceProvider,
+        name: &str,
+        waker: Option<crate::bridge::Waker>,
+    ) -> Option<Self> {
+        let (sender, news) = channel();
+        let sink: PacketSink = Arc::new(move |packet| {
+            if sender.send(packet).is_ok()
+                && let Some(wake) = &waker
+            {
+                wake();
+            }
+        });
+        Some(Self {
+            line: provider.service_worker_line(name, sink)?,
+            news,
+            name: name.to_string(),
+        })
+    }
+}
+
 impl ScriptRuntime {
     // the name the host knows this document by, and the registration that controls it
     pub(crate) fn name_client(&mut self, ticket: Option<Box<str>>) {
@@ -269,10 +300,13 @@ impl ScriptRuntime {
         else {
             return;
         };
-        let named = ticket["client"].as_str();
-        if !named.is_some_and(|name| self.open_line(name)) {
+        let provider = self.resource_provider.as_deref();
+        let Some(line) = (provider.zip(ticket["client"].as_str()))
+            .and_then(|(provider, name)| HostLine::open(provider, name, self.socket_waker()))
+        else {
             return;
-        }
+        };
+        self.take_line(line);
         self.take_stored_values(&ticket["values"]);
         if !ticket["controller"].is_null() {
             let _heap = heap::enter(self.heap_id);
@@ -281,29 +315,11 @@ impl ScriptRuntime {
         self.tell_visibility();
     }
 
-    // joins the other pages and workers of the origin under the name the host gave the document,
-    // or under one made from it for a worker of the page
-    pub(super) fn open_line(&mut self, name: &str) -> bool {
-        let Some(provider) = &self.resource_provider else {
-            return false;
-        };
-        let (sender, news) = channel();
-        let waker = self.socket_waker();
-        let sink: PacketSink = Arc::new(move |packet| {
-            if sender.send(packet).is_ok()
-                && let Some(wake) = &waker
-            {
-                wake();
-            }
-        });
-        let Some(line) = provider.service_worker_line(name, sink) else {
-            return false;
-        };
-        self.service_worker.line = Some(line);
-        self.service_worker.news = Some(news);
-        self.service_worker.name = Some(name.to_string());
+    pub(super) fn take_line(&mut self, line: HostLine) {
+        self.service_worker.line = Some(line.line);
+        self.service_worker.news = Some(line.news);
+        self.service_worker.name = Some(line.name);
         self.share_databases();
-        true
     }
 
     pub(super) fn tell_host(&self, head: Json) {

@@ -194,7 +194,7 @@ pub(super) struct PortEnd {
 }
 
 impl PortEnd {
-    fn pair() -> [Self; 2] {
+    pub(super) fn pair() -> [Self; 2] {
         let sides = Arc::new([Mutex::default(), Mutex::default()]);
         [0, 1].map(|side| Self {
             sides: sides.clone(),
@@ -422,7 +422,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    fn adopt_port(&mut self, end: PortEnd) -> ObjectHandle {
+    pub(super) fn adopt_port(&mut self, end: PortEnd) -> ObjectHandle {
         let object = self.new_event_target(self.intrinsics.ports.prototype.clone());
         let ObjectClass::EventTarget(id) = object.borrow().class else {
             unreachable!("new_event_target makes event targets")

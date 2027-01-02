@@ -1029,7 +1029,7 @@ fn event_defaults(event_type: &str) -> (&'static str, bool, bool) {
         "toggle" => ("ToggleEvent", false, false),
         "hashchange" => ("HashChangeEvent", false, false),
         "gamepadconnected" | "gamepaddisconnected" => ("GamepadEvent", false, true),
-        "message" | "messageerror" => ("MessageEvent", false, false),
+        "message" | "messageerror" | "connect" => ("MessageEvent", false, false),
         "error" => ("ErrorEvent", false, true),
         "unhandledrejection" | "rejectionhandled" => ("PromiseRejectionEvent", false, true),
         "resize" => ("UIEvent", false, false),

@@ -91,6 +91,7 @@ const HANDLERS: &[(&str, &[&str])] = &[
         &["oncontrollerchange", "onmessage", "onmessageerror"],
     ),
     ("ServiceWorkerRegistration", &["onupdatefound"]),
+    ("SharedWorker", &["onerror"]),
     (
         "SourceBuffer",
         &[

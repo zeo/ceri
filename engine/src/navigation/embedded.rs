@@ -194,6 +194,28 @@ impl ResourceProvider for SharedFramed {
             .storage_access(around, self.context_of(context), ask)
     }
 
+    fn connect_socket(&self, url: &str) -> Option<SocketConnector> {
+        self.connect_socket_from(url, &[], 0)
+    }
+
+    fn connect_framed_socket(&self, url: &str, framing: &[String]) -> Option<SocketConnector> {
+        self.connect_socket_from(url, framing, 0)
+    }
+
+    fn connect_socket_from(
+        &self,
+        url: &str,
+        framing: &[String],
+        context: u64,
+    ) -> Option<SocketConnector> {
+        let around = match framing {
+            [] => &self.around,
+            _ => framing,
+        };
+        self.inner
+            .connect_socket_from(url, around, self.context_of(context))
+    }
+
     fn provide_request(
         &self,
         request: &ResourceRequest,

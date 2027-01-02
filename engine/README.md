@@ -112,7 +112,7 @@ This binary is for trying the engine. Apps use the runtime in the repository roo
 
 **WebAssembly.** WebAssembly 2.0 with SIMD, shared memory and atomics.
 
-**Networking, storage and workers.** `fetch`, `XMLHttpRequest`, WebSocket and EventSource; streams, including byte streams and compression; cookies, `localStorage`, `sessionStorage`, IndexedDB and `caches`; Web Crypto; dedicated workers.
+**Networking, storage and workers.** `fetch`, `XMLHttpRequest`, WebSocket and EventSource; streams, including byte streams and compression; cookies, `localStorage`, `sessionStorage`, IndexedDB and `caches`; Web Crypto; dedicated and shared workers.
 
 **Accessibility, printing and devtools.** An accessibility tree, which the runtime passes to UI Automation, AT-SPI2 or NSAccessibility, `window.print()` with tagged PDF output, and a Chrome DevTools Protocol server.
 
@@ -161,4 +161,4 @@ cargo test --release -p ceri-engine --test test262 -- --ignored
 - `@font-face` rules that a script adds after navigation are not fetched.
 - Arithmetic-coded, lossless and 12-bit JPEG files are refused, as are images over 16,384 pixels on a side or 40 million pixels in all.
 - `Temporal` has the ISO and Gregorian calendars only.
-- Stored data is not shared between processes.
+- Stored data is not shared between processes, and neither are shared workers.

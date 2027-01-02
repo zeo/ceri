@@ -459,6 +459,12 @@ impl ScriptRuntime {
         });
     }
 
+    // the same for a script a running one imports, where what is thrown at that one comes from
+    pub(super) fn note_unparsed_import(&mut self, source: &str, offset: usize, thrown: &Value) {
+        self.note_unparsed(source, offset);
+        self.debugger.thrown = Some((thrown.clone(), Vec::new()));
+    }
+
     // where an uncaught value came from, given the frames it was thrown in
     pub(super) fn thrown_place(&mut self, frames: &[Site]) -> Place {
         let unparsed = self.debugger.unparsed.take();
@@ -535,6 +541,7 @@ impl ScriptRuntime {
 
     pub(super) fn note_caught(&mut self) {
         self.debugger.thrown = None;
+        self.debugger.unparsed = None;
     }
 
     // the frames an uncaught value was thrown in, innermost first; none when it was not

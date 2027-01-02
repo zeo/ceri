@@ -85,6 +85,24 @@ impl ResourceProvider for Given<Arc<dyn ResourceProvider + Send + Sync>> {
         };
         self.inner.storage_access(framing, context, ask)
     }
+
+    fn connect_socket(&self, url: &str) -> Option<SocketConnector> {
+        self.connect_socket_from(url, &[], 0)
+    }
+
+    fn connect_framed_socket(&self, url: &str, framing: &[String]) -> Option<SocketConnector> {
+        self.connect_socket_from(url, framing, 0)
+    }
+
+    fn connect_socket_from(
+        &self,
+        url: &str,
+        framing: &[String],
+        context: u64,
+    ) -> Option<SocketConnector> {
+        let context = if context == 0 { self.context } else { context };
+        self.inner.connect_socket_from(url, framing, context)
+    }
 }
 
 impl ResourceProvider for Given<Rc<dyn ResourceProvider>> {

@@ -177,7 +177,7 @@ pub(super) enum Native {
     Source(super::eventsource::SourceMember),
     SourceConstructor,
     Worker(super::workers::WorkerMember),
-    WorkerConstructor,
+    WorkerConstructor(&'static str),
     // an event source that lost its connection tries again
     SourceReconnect(u32),
     Notice(super::notifications::NoticeMember),
@@ -409,7 +409,7 @@ impl Native {
                 | Native::XhrConstructor
                 | Native::SocketConstructor
                 | Native::SourceConstructor
-                | Native::WorkerConstructor
+                | Native::WorkerConstructor(_)
                 | Native::NoticeConstructor
                 | Native::ChannelConstructor
                 | Native::ServiceEventConstructor(_)
@@ -1151,7 +1151,7 @@ pub(super) struct Intrinsics {
     pub(super) xhr: super::xhr::XhrInterfaces,
     pub(super) sockets: super::sockets::SocketInterfaces,
     pub(super) event_sources: super::eventsource::SourceInterfaces,
-    pub(super) workers: super::workers::WorkerInterfaces,
+    pub(super) workers: super::workers::Prototypes,
     pub(super) notices: super::notifications::NoticeInterfaces,
     pub(super) channels: super::broadcast::ChannelInterfaces,
     pub(super) watchers: super::close_watchers::WatcherInterfaces,
@@ -1619,7 +1619,7 @@ struct DomWebApiIntrinsics {
     observers: super::observers::ObserverInterfaces,
     xhr: super::xhr::XhrInterfaces,
     sockets: super::sockets::SocketInterfaces,
-    workers: super::workers::WorkerInterfaces,
+    workers: super::workers::Prototypes,
     event_sources: super::eventsource::SourceInterfaces,
     notices: super::notifications::NoticeInterfaces,
     channels: super::broadcast::ChannelInterfaces,
@@ -7488,7 +7488,7 @@ impl ScriptRuntime {
             | Native::EffectConstructor
             | Native::ClipboardItemConstructor
             | Native::SourceConstructor
-            | Native::WorkerConstructor
+            | Native::WorkerConstructor(_)
             | Native::ReportError
             | Native::DomExceptionConstructor
             | Native::RectConstructor(_)
@@ -7770,10 +7770,20 @@ impl ScriptRuntime {
             Native::SourceConstructor => Err(self.type_error(
                 "Failed to construct 'EventSource': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
             )),
-            Native::WorkerConstructor => Err(self.type_error(
-                "Failed to construct 'Worker': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
-            )),
+            Native::WorkerConstructor(name) => Err(self.type_error(format!(
+                "Failed to construct '{name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+            ))),
             Native::ReportError => {
+                if arguments.is_empty() {
+                    let global = match self.worker_sender.is_some() {
+                        true => "WorkerGlobalScope",
+                        false => "Window",
+                    };
+                    let failed = format!("Failed to execute 'reportError' on '{global}'");
+                    return Err(self.too_few_arguments(&failed, 1, 0));
+                }
+                // it comes from the call
+                self.note_thrown(&first);
                 let error = self.throw_value(first);
                 self.report_exception(error);
                 Ok(Value::Undefined)
@@ -8289,7 +8299,7 @@ impl ScriptRuntime {
             Native::XhrConstructor => self.construct_xhr(new_target),
             Native::SocketConstructor => self.construct_socket(arguments, new_target),
             Native::SourceConstructor => self.construct_source(arguments, new_target),
-            Native::WorkerConstructor => self.construct_worker(arguments, new_target),
+            Native::WorkerConstructor(name) => self.construct_worker(name, arguments, new_target),
             Native::NoticeConstructor => self.construct_notice(arguments, new_target),
             Native::ChannelConstructor => self.construct_channel(arguments, new_target),
             Native::ServiceEventConstructor(name) => self.construct_service_event(name, &arguments),

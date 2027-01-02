@@ -73,7 +73,7 @@ const STATES: &[(&str, f64)] = &[
 ];
 
 pub(super) struct XhrInterfaces {
-    request: ObjectHandle,
+    pub(super) request: ObjectHandle,
     upload: ObjectHandle,
 }
 
@@ -1001,21 +1001,25 @@ impl ScriptRuntime {
             XhrMember::ResponseType => Value::String(self.xhr[&id].response_type.clone().into()),
             XhrMember::SetResponseType => {
                 let kind = self.coerce_string(first)?;
+                // a worker has no documents, and goes on with the type it had
+                let known = match kind.as_str() {
+                    "document" => self.worker_sender.is_none(),
+                    "" | "text" | "json" | "arraybuffer" | "blob" => true,
+                    _ => false,
+                };
+                if !known {
+                    return Ok(Value::Undefined);
+                }
                 if matches!(state(self), 3 | 4) {
                     return Err(self.xhr_failure(
                         "InvalidStateError",
                         "The response type cannot be set if the object's state is LOADING or DONE.",
                     ));
                 }
-                if matches!(
-                    kind.as_str(),
-                    "" | "text" | "json" | "arraybuffer" | "blob" | "document"
-                ) {
-                    self.xhr
-                        .get_mut(&id)
-                        .expect("checked by this_xhr")
-                        .response_type = kind;
-                }
+                self.xhr
+                    .get_mut(&id)
+                    .expect("checked by this_xhr")
+                    .response_type = kind;
                 Value::Undefined
             }
             XhrMember::Timeout => Value::Number(self.xhr[&id].timeout),

@@ -98,9 +98,17 @@ pub const FILES_ORIGIN: &str = "https://files.ceri.invalid";
 // what a page opened from disk has for an origin
 const LOCAL_ORIGIN: &str = "file://";
 
+// an address of something a page holds itself, whose path is all that follows the scheme
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    Blob,
+    Data,
+}
+
 #[derive(Clone, Debug)]
 pub struct AppUrl {
     files: bool,
+    held: Option<Held>,
     // the encoding of the page this is the base address of, for the queries it writes
     encoding: Encoding,
     custom_origin: Option<String>,
@@ -150,6 +158,7 @@ impl AppUrl {
 
         Ok(Self {
             files,
+            held: None,
             encoding: Encoding::Utf8,
             custom_origin: None,
             path: decode_path(raw_path, files)?,
@@ -165,12 +174,27 @@ impl AppUrl {
         let (query, fragment) = url.into_query_fragment();
         Self {
             files: false,
+            held: None,
             encoding: Encoding::Utf8,
             custom_origin: Some(origin),
             path,
             query,
             fragment,
         }
+    }
+
+    // the address of a worker whose script a page holds itself: of the origin a blob URL names,
+    // or for a data URL of one that nothing else is of. nothing is relative to it
+    pub(crate) fn held(url: crate::weburl::Url) -> Option<Self> {
+        let held = match url.scheme() {
+            "blob" => Held::Blob,
+            "data" => Held::Data,
+            _ => return None,
+        };
+        Some(Self {
+            held: Some(held),
+            ..Self::from_url(url)
+        })
     }
 
     fn extension_id(id: &str) -> bool {
@@ -236,6 +260,7 @@ impl AppUrl {
         let (query, fragment) = parsed.into_query_fragment();
         Ok(Self {
             files: false,
+            held: None,
             encoding: Encoding::Utf8,
             custom_origin: Some(LOCAL_ORIGIN.to_string()),
             path,
@@ -246,9 +271,10 @@ impl AppUrl {
 
     // an http or https address, whose path is held still escaped
     pub(crate) fn is_web(&self) -> bool {
-        self.custom_origin
-            .as_ref()
-            .is_some_and(|origin| origin.starts_with("https://") || origin.starts_with("http://"))
+        self.held.is_none()
+            && self.custom_origin.as_ref().is_some_and(|origin| {
+                origin.starts_with("https://") || origin.starts_with("http://")
+            })
     }
 
     pub(crate) fn hostname(&self) -> &str {
@@ -267,7 +293,8 @@ impl AppUrl {
 
     pub(crate) fn potentially_trustworthy(&self) -> bool {
         match self.scheme() {
-            "https" | "file" | "chrome-extension" => return true,
+            "https" | "file" | "chrome-extension" | "data" => return true,
+            "blob" => return self.origin() != "null",
             "http" => {}
             _ => return false,
         }
@@ -317,12 +344,17 @@ impl AppUrl {
 
     pub fn scheme(&self) -> &str {
         match &self.custom_origin {
+            _ if self.held == Some(Held::Blob) => "blob",
+            _ if self.held == Some(Held::Data) => "data",
             Some(origin) => origin.split("://").next().unwrap_or("https"),
             None => "https",
         }
     }
 
     pub fn host(&self) -> &str {
+        if self.held.is_some() {
+            return "";
+        }
         self.origin()
             .split_once("://")
             .map_or(self.origin(), |(_, host)| host)
@@ -350,6 +382,7 @@ impl AppUrl {
 
     pub(crate) fn same_resource(&self, other: &Self) -> bool {
         self.files == other.files
+            && self.held == other.held
             && self.custom_origin == other.custom_origin
             && self.path == other.path
             && self.query == other.query
@@ -372,12 +405,9 @@ impl AppUrl {
         fragment: impl Into<String>,
     ) -> Self {
         Self {
-            files: self.files,
-            encoding: self.encoding,
-            custom_origin: self.custom_origin.clone(),
-            path: self.path.clone(),
             query: Some(query.into()).filter(|s| !s.is_empty()),
             fragment: Some(fragment.into()).filter(|s| !s.is_empty()),
+            ..self.clone()
         }
     }
 
@@ -465,6 +495,7 @@ impl AppUrl {
         };
         Ok(Self {
             files: self.files,
+            held: None,
             encoding: Encoding::Utf8,
             custom_origin: None,
             path: resolve_reference_path(&path, self.files)?,
@@ -499,7 +530,10 @@ impl fmt::Display for AppUrl {
             true => self.path.as_str().into(),
             false => encode_path(&self.path, self.files),
         };
-        write!(formatter, "{}{path}", self.origin())?;
+        match self.held {
+            Some(_) => write!(formatter, "{}:{path}", self.scheme())?,
+            None => write!(formatter, "{}{path}", self.origin())?,
+        }
         if let Some(query) = &self.query {
             write!(formatter, "?{query}")?;
         }
@@ -11219,7 +11253,7 @@ pub(crate) fn is_javascript(resource: &Resource) -> bool {
     is_javascript_type(&resource.mime_type)
 }
 
-fn is_javascript_type(mime_type: &str) -> bool {
+pub(crate) fn is_javascript_type(mime_type: &str) -> bool {
     mime_type.split(';').next().is_some_and(|mime| {
         matches!(
             mime.trim().to_ascii_lowercase().as_str(),

@@ -441,6 +441,7 @@ impl ScriptRuntime {
     fn retire_realm(&mut self, realm: u16) {
         self.content_connections.remove(&realm);
         self.close_sources_of(realm);
+        self.forget_workers_of(realm);
         self.apart.retain(|fetch| !fetch.goes_with(realm));
         if let Some(extra) = &mut self.extra_realms[realm as usize - 1] {
             extra.retired = true;

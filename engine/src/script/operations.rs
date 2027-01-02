@@ -2139,7 +2139,8 @@ impl ScriptRuntime {
         if key.starts_with(GLOBAL_LEXICAL_PREFIX) {
             return Ok(());
         }
-        let host_property = key == "location" || self.is_worker_handler(key);
+        let in_window = self.worker_sender.is_none();
+        let host_property = key == "location" && in_window || self.is_worker_handler(key);
         if host_property {
             return self.assign_member(Value::Window, key, value);
         }
@@ -4383,14 +4384,15 @@ impl ScriptRuntime {
             }
             return self.set_property(&target, name, value, strict);
         }
-        if name == "location" {
+        let in_window = self.worker_sender.is_none();
+        if name == "location" && in_window {
             return self.request_location_navigation(value.string_value(), false);
         }
         if self.is_worker_handler(name) {
             return self.assign_member(Value::Window, name, value);
         }
         // an event handler holds a callable object or nothing
-        let value = if self.worker_sender.is_none()
+        let value = if in_window
             && let Some(event) = name.strip_prefix("on")
             && super::interfaces::is_window_handler(name)
         {
@@ -4426,11 +4428,17 @@ impl ScriptRuntime {
                 _ => Ok(()),
             };
         }
-        let in_window = self.worker_sender.is_none();
-        if in_window && super::realm::is_read_only_window_member(name) {
+        let (read_only, global) = match in_window {
+            true => (super::realm::is_read_only_window_member(name), "Window"),
+            false => (
+                super::workers::is_read_only_member(name),
+                "WorkerGlobalScope",
+            ),
+        };
+        if read_only {
             return match strict {
                 true => Err(self.type_error(format!(
-                    "Cannot set property {name} of #<Window> which has only a getter"
+                    "Cannot set property {name} of #<{global}> which has only a getter"
                 ))),
                 false => Ok(()),
             };

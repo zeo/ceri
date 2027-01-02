@@ -783,6 +783,18 @@ impl ScriptRuntime {
                 let other = self.idb_key(&argument(arguments, 1))?;
                 Ok(Value::Number(f64::from(one.cmp(&other) as i8)))
             }
+            _ if self.has_opaque_origin() => {
+                let denied = dom_exception(
+                    "SecurityError",
+                    &format!(
+                        "Failed to execute '{name}' on 'IDBFactory': access to the Indexed Database API is denied in this context."
+                    ),
+                );
+                match name {
+                    "databases" => Ok(Value::Promise(self.rejected_promise_value(denied))),
+                    _ => Err(self.throw_value(denied)),
+                }
+            }
             "databases" => {
                 if let Some(remote) = &mut self.indexed_db.remote {
                     let promise = Self::pending_promise();

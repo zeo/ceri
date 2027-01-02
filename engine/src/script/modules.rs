@@ -318,7 +318,7 @@ impl ScriptRuntime {
         self.finish_module_graph(namespace, promises)
     }
 
-    fn finish_module_graph(
+    pub(super) fn finish_module_graph(
         &mut self,
         namespace: ModuleNamespace,
         promises: Vec<PromiseHandle>,
