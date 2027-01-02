@@ -14767,7 +14767,9 @@ impl Stylesheet {
                 ..context
             });
             let boxed = alt_text_keeps_size(&image, document, node);
-            style_alt_part(&mut style, part, boxed.then_some(&image));
+            let sourced =
+                (document.attribute(node, "src")).is_some_and(|source| !source.is_empty());
+            style_alt_part(&mut style, part, boxed.then_some((&image, sourced)));
             return Rc::new(style);
         }
         // a remembered style has no record of the animated values that made it, which a script
@@ -15697,10 +15699,10 @@ impl Stylesheet {
                 .size
                 .or(default)
                 .map(|(width, height)| (width * zoom, height * zoom));
-            if natural.failed && alt_text(document, node).is_some() {
+            let keeps_size = natural.failed && alt_text_keeps_size(&style, document, node);
+            if keeps_size || natural.failed && alt_text(document, node).is_some() {
                 style.natural = None;
                 style.alt_box = Some(style.display);
-                let keeps_size = alt_text_keeps_size(&style, document, node);
                 if style.display == Display::Inline {
                     style.display = Display::InlineBlock;
                     if !keeps_size {
@@ -24982,7 +24984,8 @@ pub(crate) fn alt_text(document: &Document, node: NodeId) -> Option<&str> {
     shown.then(|| text.unwrap_or(""))
 }
 
-// an image of a known size with no alternative text of its own keeps that size
+// an image of a known size with no alternative text of its own keeps that size, even where it
+// stands for nothing
 fn alt_text_keeps_size(style: &Style, document: &Document, node: NodeId) -> bool {
     let set = [style.width, style.height].map(|length| length != Length::Auto);
     let sized = (set[0] && set[1]) || ((set[0] || set[1]) && style.aspect_ratio.is_some());
@@ -24993,8 +24996,9 @@ fn alt_text_keeps_size(style: &Style, document: &Document, node: NodeId) -> bool
 }
 
 // the block around an image's alternative text, or the broken picture before it. an image that
-// keeps its size is outlined, unless it is too small to hold the picture
-fn style_alt_part(style: &mut Style, part: PseudoElement, sized: Option<&Style>) {
+// keeps its size is outlined, unless it is too small to hold the picture, which one that names
+// no picture goes without
+fn style_alt_part(style: &mut Style, part: PseudoElement, sized: Option<(&Style, bool)>) {
     const OUTLINE: [(&str, &str); 6] = [
         ("height", "100%"),
         ("box-sizing", "border-box"),
@@ -25019,7 +25023,7 @@ fn style_alt_part(style: &mut Style, part: PseudoElement, sized: Option<&Style>)
         ("background-position", "0 0, 0 100%, 100% 100%"),
         ("background-repeat", "no-repeat"),
     ];
-    let small = sized.is_some_and(|image| {
+    let small = sized.is_some_and(|(image, _)| {
         [image.width, image.height]
             .iter()
             .any(|length| matches!(length, Length::Px(size) if *size < 18.0 * image.zoom))
@@ -25027,8 +25031,12 @@ fn style_alt_part(style: &mut Style, part: PseudoElement, sized: Option<&Style>)
     style.display = Display::Block;
     let declarations: &[(&str, &str)] = match part {
         PseudoElement::AltText if sized.is_some() && !small => &OUTLINE,
-        PseudoElement::AltText => &[("height", "100%"), ("overflow", "clip")],
-        _ if small => &[("display", "none")],
+        PseudoElement::AltText => &[
+            ("display", "flow-root"),
+            ("height", "100%"),
+            ("overflow", "clip"),
+        ],
+        _ if small || sized.is_some_and(|(_, sourced)| !sourced) => &[("display", "none")],
         _ => &ICON,
     };
     for (property, value) in declarations {
@@ -45134,7 +45142,8 @@ mod tests {
         assert_eq!(style(a, ratio(0.5)).aspect_ratio, Some(0.5));
         assert_eq!(style(b, ratio(3.0)).aspect_ratio, Some(3.0));
         assert!(style(a, Natural::FAILED).alt_box.is_some());
-        assert!(style(b, Natural::FAILED).alt_box.is_none());
+        let framed = style(b, Natural::FAILED);
+        assert!(framed.alt_box.is_some() && framed.width == Length::px(32.0));
         assert!(Rc::ptr_eq(&first, &style(a, wide)));
     }
 

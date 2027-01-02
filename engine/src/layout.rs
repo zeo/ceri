@@ -2706,7 +2706,8 @@ impl<'a> Subject<'a> {
         if self.name() != "img" || !state.image_sizes.get(&self.node)?.failed {
             return None;
         }
-        let text = crate::css::alt_text(self.document, self.node)?;
+        // one that stands for nothing has no box for this to go in, unless it keeps its size
+        let text = crate::css::alt_text(self.document, self.node).unwrap_or_default();
         Some(Child::Element(Subject {
             generated: Some((PseudoElement::AltText, text)),
             ..self
