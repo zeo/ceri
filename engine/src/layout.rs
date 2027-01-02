@@ -995,7 +995,7 @@ impl BoxBorder {
         Self {
             widths,
             styles: style.border.map(|side| side.style.plain()),
-            colors: style.border.map(|side| side.color.unwrap_or(style.color)),
+            colors: style.border.map(|side| side.drawn_color(style.color)),
         }
     }
 
@@ -2076,6 +2076,7 @@ fn establishes_formatting_context(style: &Style) -> bool {
         || style.contain.separates_flow()
         || style.writing_mode.is_vertical()
         || style.is_multicol()
+        || style.container_type.is_some()
         || !matches!(
             style.display,
             Display::Block | Display::Inline | Display::ListItem
@@ -6014,7 +6015,7 @@ fn patch_scroll_target_box(
     layout.outline = box_outline(next_style);
     layout.shadows = resolve_shadows(next_style.shadows, width, font_size);
     layout.creates_stacking_context = creates_stacking_context(next_style) || layout.opacity < 1.0;
-    layout.preserve_3d = preserves_3d(next_style, layout.opacity);
+    layout.preserve_3d = preserves_3d(&layout.tag, next_style, layout.opacity);
     if next_style.has_motion_path() {
         layout.has_motion_path = true;
     }
@@ -10921,8 +10922,23 @@ fn hit_test_flow<'a>(
     let child_clip = stacking_child_clip(layout, clip, visual_offset);
     let inside = layout.inside(visual_offset);
     for &pass in passes.iter().rev() {
-        for child in layout.children.iter().rev() {
-            if child.creates_stacking_context || child.paints_positioned() {
+        // the boxes on a line lie over the inline elements that hold them, which come after them
+        let on_line = pass == Pass::Lines;
+        let turns = [false, true]
+            .into_iter()
+            .take(1 + usize::from(on_line))
+            .flat_map(|inline| {
+                layout
+                    .children
+                    .iter()
+                    .rev()
+                    .map(move |child| (child, inline))
+            });
+        for (child, inline) in turns {
+            if on_line && child.inline != inline
+                || child.creates_stacking_context
+                || child.paints_positioned()
+            {
                 continue;
             }
             let passes = child.passes_in(layout, pass);
@@ -15706,9 +15722,11 @@ fn text_box_cut(style: &Style, line_height: f32, font_size: f32) -> [f32; 2] {
     let (above, below) = line_extent(line_height, &metrics);
     let (over, under) = style.text_box_edge.unwrap_or_default();
     let ascent = metrics.ascent();
+    let grid = crate::font::device_scale() * 64.0;
+    let near = |height: f32| (height * grid).round() / grid;
     let over = match over {
-        TextEdge::Cap => metrics.cap_height(),
-        TextEdge::Ex => metrics.x_height(),
+        TextEdge::Cap => near(metrics.cap_height()),
+        TextEdge::Ex => near(metrics.x_height()),
         TextEdge::Text | TextEdge::Alphabetic => ascent,
     };
     let under = match under {
@@ -16224,7 +16242,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         transform: None,
         backface_hidden: style.backface_hidden,
         text_layer: style.text_layer(),
-        preserve_3d: preserves_3d(style, style.opacity * parent_opacity),
+        preserve_3d: preserves_3d(node.name(), style, style.opacity * parent_opacity),
         clip_path: None,
         radii: box_radii(style, rect, font_size),
         opacity: style.opacity * parent_opacity,
@@ -18555,7 +18573,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         transform: None,
         backface_hidden: style.backface_hidden,
         text_layer: style.text_layer(),
-        preserve_3d: preserves_3d(style, box_opacity),
+        preserve_3d: preserves_3d(node.name(), style, box_opacity),
         clip_path: None,
         radii: box_radii(style, rect, font_size),
         opacity: box_opacity,
@@ -19783,7 +19801,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         transform: None,
         backface_hidden: style.backface_hidden,
         text_layer: style.text_layer(),
-        preserve_3d: preserves_3d(style, box_opacity),
+        preserve_3d: preserves_3d(node.name(), style, box_opacity),
         clip_path: None,
         radii: box_radii(style, rect, font_size),
         opacity: box_opacity,
@@ -21103,7 +21121,7 @@ fn layout_vertical_block_element(
         transform: None,
         backface_hidden: style.backface_hidden,
         text_layer: style.text_layer(),
-        preserve_3d: preserves_3d(style, box_opacity),
+        preserve_3d: preserves_3d(node.name(), style, box_opacity),
         clip_path: None,
         radii: box_radii(style, rect, font_size),
         opacity: box_opacity,
@@ -22188,7 +22206,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         transform: None,
         backface_hidden: style.backface_hidden,
         text_layer: style.text_layer(),
-        preserve_3d: preserves_3d(style, box_opacity),
+        preserve_3d: preserves_3d(node.name(), style, box_opacity),
         clip_path: None,
         radii: resolve_corner_radii(
             style.border_radius,
@@ -24274,7 +24292,7 @@ fn layout_multicol_element(
         transform: None,
         backface_hidden: style.backface_hidden,
         text_layer: style.text_layer(),
-        preserve_3d: preserves_3d(style, box_opacity),
+        preserve_3d: preserves_3d(node.name(), style, box_opacity),
         clip_path: None,
         radii: box_radii(style, rect, font_size),
         opacity: box_opacity,
@@ -24967,7 +24985,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         transform: None,
         backface_hidden: style.backface_hidden,
         text_layer: style.text_layer(),
-        preserve_3d: preserves_3d(style, box_opacity),
+        preserve_3d: preserves_3d(node.name(), style, box_opacity),
         clip_path: None,
         radii: box_radii(style, rect, font_size),
         opacity: box_opacity,
@@ -26876,7 +26894,7 @@ fn finalize_subgrid(
         transform: None,
         backface_hidden: sub.style.backface_hidden,
         text_layer: sub.style.text_layer(),
-        preserve_3d: preserves_3d(&sub.style, box_opacity),
+        preserve_3d: preserves_3d(sub.node.name(), &sub.style, box_opacity),
         clip_path: None,
         radii: resolve_corner_radii(
             sub.style.border_radius,
@@ -27345,7 +27363,7 @@ impl CollapsedEdge {
         Self {
             width,
             style: side.style,
-            color: side.color.unwrap_or(fallback_color),
+            color: side.drawn_color(fallback_color),
             element_rank,
         }
     }
@@ -30566,7 +30584,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         transform: None,
         backface_hidden: style.backface_hidden,
         text_layer: style.text_layer(),
-        preserve_3d: preserves_3d(style, box_opacity),
+        preserve_3d: preserves_3d(node.name(), style, box_opacity),
         clip_path: None,
         radii: box_radii(style, border_rect, font_size),
         opacity: box_opacity,
@@ -33906,9 +33924,11 @@ fn passes_fixed(style: &Style) -> bool {
         && !style.creates_motion_or_individual_cb()
 }
 
-// grouping properties force used transform-style back to flat
-fn preserves_3d(style: &Style, box_opacity: f32) -> bool {
+// grouping properties force used transform-style back to flat, and a picture holds nothing that
+// could stand out of it
+fn preserves_3d(tag: &str, style: &Style, box_opacity: f32) -> bool {
     style.transform_style_3d
+        && !matches!(tag, "img" | "canvas" | "video")
         && box_opacity >= 1.0
         && style.filter.is_none()
         && style.backdrop_filter.is_none()
@@ -40690,6 +40710,7 @@ fn flow_top_info(
     above: MarginCollapse,
 ) -> FlowTopInfo {
     let (stylesheet, style_state) = styles;
+    let _unit_font = use_unit_font(style, font_size);
     let own_top = style.margin.top.resolve(width, font_size).unwrap_or(0.0);
     let own_top_collapse = MarginCollapse::beside(node, style, own_top, false);
     let border = used_border(style);
@@ -51210,8 +51231,10 @@ mod tests {
             );
             let logo = tree.box_index()[&doc.find_element_by_id("logo").unwrap()][0].rect;
             assert_eq!(logo.width, width, "{room} {sizing}");
-            assert!(
-                (logo.height - width * 2.0 / 3.0).abs() < 0.01,
+            // down to the last whole 64th
+            assert_eq!(
+                logo.height,
+                (width * 2.0 / 3.0 * 64.0).floor() / 64.0,
                 "{room} {sizing}"
             );
         }

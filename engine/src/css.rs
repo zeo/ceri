@@ -9040,6 +9040,13 @@ pub(crate) struct Style {
     pub(crate) cached_text: CachedTextId,
 }
 
+// a side that follows from the other by a ratio ends on a 64th of a pixel, as chromium counts in
+// those, and one a little before the next by the rounding of a float counts as on it
+fn cut_to_grid(side: f32) -> f32 {
+    let grid = crate::font::device_scale() * 64.0;
+    (side * grid + 0.02).floor() / grid
+}
+
 impl Style {
     // what a ratio leaves out of the box it is the ratio of, in width and height: nothing, or
     // the padding and border of a border-box, where the ratio is not one with auto in it
@@ -9056,13 +9063,13 @@ impl Style {
     pub(crate) fn ratio_height(&self, width: f32, inner: (f32, f32)) -> Option<f32> {
         let (across, down) = self.ratio_inner(inner);
         self.aspect_ratio
-            .map(|ratio| ((width + across) / ratio - down).max(0.0))
+            .map(|ratio| cut_to_grid((width + across) / ratio - down).max(0.0))
     }
 
     pub(crate) fn ratio_width(&self, height: f32, inner: (f32, f32)) -> Option<f32> {
         let (across, down) = self.ratio_inner(inner);
         self.aspect_ratio
-            .map(|ratio| ((height + down) * ratio - across).max(0.0))
+            .map(|ratio| cut_to_grid((height + down) * ratio - across).max(0.0))
     }
 
     // whether lines start at the right, and with them what a box holds

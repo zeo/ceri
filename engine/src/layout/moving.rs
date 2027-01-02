@@ -376,7 +376,7 @@ fn patch_box(layout: &mut LayoutBox, (last, next, font_size): &Styles) -> bool {
     } else if !layout.inline
         && layout.opacity == last.opacity
         // the perspective around it reaches what it holds only while it is not flattened
-        && layout.preserve_3d == preserves_3d(next, next.opacity)
+        && layout.preserve_3d == preserves_3d(&layout.tag, next, next.opacity)
         && layout.tag != "table"
         && !layout.anchoring.under_cells()
         && !layout.children.iter().any(|child| child.tag == "::text")

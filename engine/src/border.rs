@@ -99,6 +99,19 @@ impl BorderSide {
         }
     }
 
+    // the color it is drawn in, given the element's own. one cut in or out that names none is
+    // shaded from a light gray, as in chromium
+    pub(crate) fn drawn_color(self, own: Color) -> Color {
+        let carved = matches!(
+            self.style,
+            BorderStyle::Inset | BorderStyle::Outset | BorderStyle::Groove | BorderStyle::Ridge
+        );
+        self.color.unwrap_or(match carved {
+            true => Color::opaque(238, 238, 238),
+            false => own,
+        })
+    }
+
     // a side with no style takes no space, and a width snaps to whole device pixels, never
     // under one, as css values 4 snaps a border width
     pub(crate) fn used_width(self) -> f32 {
