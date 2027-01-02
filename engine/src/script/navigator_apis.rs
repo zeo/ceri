@@ -83,6 +83,8 @@ pub(super) struct LockRequest {
     callback: Value,
     result: PromiseHandle,
     granted: Cell<bool>,
+    // its callback has been called, until when it can be given up
+    taken: Cell<bool>,
     // what the host knows it by, where others of the origin take locks as well
     id: u64,
 }
@@ -929,6 +931,7 @@ impl ScriptRuntime {
             callback,
             result: Self::pending_promise(),
             granted: Cell::new(false),
+            taken: Cell::new(false),
             id: if asks_host {
                 self.service_worker.next_ask()
             } else {
@@ -1123,7 +1126,10 @@ impl ScriptRuntime {
             NavFunction::StoragePersisted => {
                 Ok(Value::Promise(self.fulfilled_promise(Value::Bool(true))))
             }
-            NavFunction::LocksRequest => self.request_lock(arguments),
+            NavFunction::LocksRequest => {
+                let outcome = self.request_lock(arguments);
+                self.promised(outcome)
+            }
             NavFunction::EnumerateDevices => {
                 let listed = self.list_devices();
                 Ok(Value::Promise(listed.unwrap_or_else(|| {
@@ -1188,6 +1194,10 @@ impl ScriptRuntime {
                 Ok(Value::Promise(self.fulfilled_promise(snapshot)))
             }
             NavFunction::GrantLock(request) => {
+                if !request.granted.get() {
+                    return Ok(Value::Undefined);
+                }
+                request.taken.set(true);
                 let lock = self.host_record(
                     "Lock",
                     [
@@ -1225,7 +1235,8 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             NavFunction::LockGivenUp(request, signal) => {
-                if !request.granted.get() && self.release_lock(&request) {
+                if !request.taken.get() && self.release_lock(&request) {
+                    request.granted.set(false);
                     let reason = signal
                         .borrow()
                         .reason
@@ -1441,6 +1452,12 @@ mod tests {
                     const snapshot = await navigator.locks.query();
                     seen.push(skipped, snapshot.held.length + "/" + snapshot.pending.length);
                     seen.push(await first, await second, order.join(","));
+                    const giver = new AbortController();
+                    const given = navigator.locks.request("doc", { signal: giver.signal }, () => order.push("c"));
+                    const next = navigator.locks.request("doc", () => "next");
+                    giver.abort("given up");
+                    seen.push(await given.catch((reason) => reason), await next, order.length);
+                    await navigator.locks.request("doc", { mode: "x" }, () => {}).catch((error) => seen.push(error.name));
                     seen.push(navigator.userActivation.hasBeenActive, navigator.userActivation.isActive);
                     const steps = [];
                     const later = scheduler.postTask(() => { steps.push("task"); return 7; }, { delay: 2 });
@@ -1464,7 +1481,7 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some(
-                "granted|denied|true|TypeError|number|true|true|skipped|1/1|first|second|a:exclusive,a-done,b|false|false|yielded,task,7,AbortError|function"
+                "granted|denied|true|TypeError|number|true|true|skipped|1/1|first|second|a:exclusive,a-done,b|given up|next|3|TypeError|false|false|yielded,task,7,AbortError|function"
             )
         );
         runtime.set_pointer_button(0, true);
