@@ -126,6 +126,19 @@ impl Matrix {
         rest.is_identity().then_some((self.0[12], self.0[13]))
     }
 
+    // the factor and the offset when all the matrix does is scale the plane evenly and move it
+    pub(crate) fn even_scale(&self) -> Option<(f32, (f32, f32))> {
+        let [factor, skew_y, _, back_x, skew_x, other, _, back_y, ..] = self.0;
+        let near = |one: f32, other: f32| (one - other).abs() < 1e-6;
+        let even = factor > 0.0
+            && near(factor, other)
+            && [skew_x, skew_y, back_x, back_y]
+                .iter()
+                .all(|&it| near(it, 0.0))
+            && near(self.0[15], 1.0);
+        even.then_some((factor, (self.0[12], self.0[13])))
+    }
+
     // maps a point on the z = 0 plane; None when it lands behind the viewer
     pub(crate) fn map_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
         self.map_point_z(x, y).map(|(px, py, _)| (px, py))

@@ -1650,6 +1650,13 @@ pub(crate) enum TextLayer {
 pub(crate) struct Containment(u16);
 
 impl Containment {
+    // one whose transform is in motion is shown as one that says it will be
+    fn note_moving(&mut self, property: &str) {
+        if TRANSFORMS.contains(&property) {
+            self.0 |= Self::MOVING;
+        }
+    }
+
     const SIZE: u16 = 1;
     const INLINE_SIZE: u16 = 2;
     const LAYOUT: u16 = 4;
@@ -15597,6 +15604,7 @@ impl Stylesheet {
             let range = (node, AnimatableProperty::FIRST)..=(node, AnimatableProperty::LAST);
             for ((_, property), active) in state.transitions.range(range) {
                 note_motion(node, None, std::iter::once(property.name()));
+                style.will_change.note_moving(property.name());
                 let Some(value) = active.value(self, document, *property, state.clock) else {
                     continue;
                 };
@@ -15647,11 +15655,9 @@ impl Stylesheet {
             // an effect that is over holds its values whatever the time, so the style stops
             // reading the clock and a layout of it can stand from one frame to the next
             if let Some(wake) = effect.next_change(state.clock) {
-                note_motion(
-                    node,
-                    pseudo,
-                    effect.tracks.iter().map(|track| track.property.as_str()),
-                );
+                let properties = effect.tracks.iter().map(|track| track.property.as_str());
+                note_motion(node, pseudo, properties.clone());
+                properties.for_each(|property| style.will_change.note_moving(property));
                 note_animation_wake(wake);
             }
         }

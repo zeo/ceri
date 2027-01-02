@@ -43,6 +43,9 @@ pub struct Canvas {
     // device pixels vector content moves by after it snaps, the fraction of a translate that
     // paints without a layer
     nudge: (f32, f32),
+    // the scale and the point that the edges of boxes go to whole pixels by, where those are not
+    // the canvas' own, as in a box that is drawn scaled
+    grid: Option<(f32, (f32, f32))>,
     // rounded overflow clips and clip-paths in device space; every write is scaled by their
     // coverage
     masks: Vec<Mask>,
@@ -375,6 +378,7 @@ impl Canvas {
             shift: (0.0, 0.0),
             page_scrollbars: (0.0, 0.0),
             nudge: (0.0, 0.0),
+            grid: None,
             masks: Vec::new(),
             revision: Revision {
                 id: next_revision(),
@@ -592,7 +596,11 @@ impl Canvas {
         let (top, bottom) = snap_span(y, height, self.height);
         let (left, right) = (left.max(within[0]), right.min(within[1]));
         let (top, bottom) = (top.max(within[2]), bottom.min(within[3]));
-        let [left, top, right, bottom] = self.within_masks([left, top, right, bottom]);
+        self.fill_pixels([left, top, right, bottom], color);
+    }
+
+    fn fill_pixels(&mut self, bounds: [u32; 4], color: Color) {
+        let [left, top, right, bottom] = self.within_masks(bounds);
         if right <= left || bottom <= top {
             return;
         }
@@ -643,6 +651,46 @@ impl Canvas {
             edge(clip.y + clip.height, self.shift.1, self.height),
         ];
         self.fill_snapped(x, y, width, height, color, within);
+    }
+
+    // a rectangle in a box that is drawn scaled, which covers the pixels along its edges in part
+    fn fill_rect_between_pixels(&mut self, shape: Shape, color: Color, clip: Option<Rect>) {
+        let device = self.device_shape(shape);
+        let clip = clip.map(|clip| self.device_shape(Shape::square(clip)));
+        let (end_x, end_y) = (device.x + device.width, device.y + device.height);
+        let pixel = |at: f32, limit: u32| at.clamp(0.0, limit as f32) as u32;
+        let touched = [
+            pixel(device.x.floor(), self.width),
+            pixel(device.y.floor(), self.height),
+            pixel(end_x.ceil(), self.width),
+            pixel(end_y.ceil(), self.height),
+        ];
+        let [left, top, right, bottom] = narrow(touched, clip);
+        let whole = |start: f32, end: f32, within: std::ops::Range<u32>| {
+            let start =
+                (start.ceil().max(0.0) as u32).clamp(within.start, within.end.max(within.start));
+            start..(end.floor().max(0.0) as u32).clamp(start, within.end.max(start))
+        };
+        let columns = whole(device.x, end_x, left..right);
+        let rows = whole(device.y, end_y, top..bottom);
+        self.fill_pixels([columns.start, rows.start, columns.end, rows.end], color);
+        let share = |at: u32, start: f32, end: f32| {
+            ((at as f32 + 1.0).min(end) - (at as f32).max(start)).clamp(0.0, 1.0)
+        };
+        for pixel_y in top..bottom {
+            let down = share(pixel_y, device.y, end_y);
+            let filled = if rows.contains(&pixel_y) {
+                columns.clone()
+            } else {
+                left..left
+            };
+            for pixel_x in (left..filled.start).chain(filled.end..right) {
+                let coverage = down * share(pixel_x, device.x, end_x);
+                if coverage > 0.0 {
+                    self.blend_pixel(pixel_x, pixel_y, color.scale_alpha(coverage));
+                }
+            }
+        }
     }
 
     // fast per-run glyph blit with clip bounds and gamma table hoisted outside the glyph loop
@@ -1031,6 +1079,9 @@ impl Canvas {
         if shape.is_square()
             && let Paint::Solid(color) = paint
         {
+            if self.grid.is_some() {
+                return self.fill_rect_between_pixels(shape, *color, clip);
+            }
             match clip {
                 Some(clip) => self.fill_rect_clipped(
                     shape.x,
@@ -1862,11 +1913,9 @@ impl Canvas {
             self.fill_shape(shape, paint, Some(clips[0]));
             return;
         }
-        if shape.is_square()
-            && let Paint::Solid(color) = paint
-        {
+        if shape.is_square() && matches!(paint, Paint::Solid(_)) {
             for &clip in clips {
-                self.fill_rect_clipped(shape.x, shape.y, shape.width, shape.height, *color, clip);
+                self.fill_shape(shape, paint, Some(clip));
             }
             return;
         }
@@ -2611,15 +2660,14 @@ impl Canvas {
     // chromium snaps a box's border box to device pixels before rounding its corners, so a
     // rounded box at a fractional offset lands on the same pixels a square one would
     fn snap_rect(&self, rect: Rect) -> Rect {
-        let edge = |at: f32, shift: f32| {
-            layout_units((at - shift) * self.scale).round() / self.scale + shift
-        };
-        let (left, top) = (edge(rect.x, self.shift.0), edge(rect.y, self.shift.1));
+        let (scale, from) = self.grid.unwrap_or((self.scale, self.shift));
+        let edge = |at: f32, from: f32| layout_units((at - from) * scale).round() / scale + from;
+        let (left, top) = (edge(rect.x, from.0), edge(rect.y, from.1));
         Rect {
             x: left,
             y: top,
-            width: edge(rect.x + rect.width, self.shift.0) - left,
-            height: edge(rect.y + rect.height, self.shift.1) - top,
+            width: edge(rect.x + rect.width, from.0) - left,
+            height: edge(rect.y + rect.height, from.1) - top,
         }
     }
 
@@ -2630,6 +2678,41 @@ impl Canvas {
             ..shape
         }
         .to_device(self.scale)
+    }
+
+    // paints a box with the space it is in scaled about its corner and then moved
+    fn within(
+        &mut self,
+        corner: Rect,
+        (factor, (x, y)): (f32, (f32, f32)),
+        clip: Option<Rect>,
+        paint: impl FnOnce(&mut Self, Option<Rect>),
+    ) {
+        let grid = (self.grid.is_some() || factor != 1.0).then(|| {
+            let scale = self.grid.map_or(self.scale, |(scale, _)| scale);
+            (scale, (corner.x, corner.y))
+        });
+        // what is only moved goes by whole pixels, so nothing in it moves against the rest
+        let whole = |at: f32| (at * self.scale).round() / self.scale;
+        let moved = if grid.is_none() {
+            (whole(x), whole(y))
+        } else {
+            let at = self.snap_rect(corner);
+            (at.x + x - corner.x * factor, at.y + y - corner.y * factor)
+        };
+        let clip = clip.map(|clip| Rect {
+            x: (clip.x - moved.0) / factor,
+            y: (clip.y - moved.1) / factor,
+            width: clip.width / factor,
+            height: clip.height / factor,
+        });
+        let outside = (self.scale, self.shift, self.grid, self.planes.take());
+        self.scale *= factor;
+        self.shift.0 = (self.shift.0 - moved.0) / factor;
+        self.shift.1 = (self.shift.1 - moved.1) / factor;
+        self.grid = grid;
+        paint(self, clip);
+        (self.scale, self.shift, self.grid, self.planes) = outside;
     }
 
     // a transparent surface covering `bounds` in layout space at its own resolution
@@ -2647,6 +2730,7 @@ impl Canvas {
             shift: (bounds.x, bounds.y),
             page_scrollbars: (0.0, 0.0),
             nudge: (0.0, 0.0),
+            grid: None,
             masks: Vec::new(),
             revision: Revision::default(),
             planes: None,
@@ -3833,6 +3917,7 @@ impl Canvas {
             ),
             page_scrollbars: self.page_scrollbars,
             nudge: self.nudge,
+            grid: self.grid,
             masks: Vec::new(),
             revision: Revision::default(),
             planes: None,
@@ -3864,6 +3949,7 @@ impl Canvas {
             ),
             page_scrollbars: self.page_scrollbars,
             nudge: self.nudge,
+            grid: self.grid,
             masks: Vec::new(),
             revision: Revision::default(),
             planes: None,
@@ -8247,7 +8333,7 @@ fn paint_border(
     let color = sides.colors[first];
     let plain =
         drawn.all(|side| sides.styles[side] == BorderStyle::Solid && sides.colors[side] == color);
-    if plain && outer.is_square() {
+    if plain && outer.is_square() && canvas.grid.is_none() {
         // square solid borders paint as four edges, so the interior is never touched
         let paint = Paint::Solid(color);
         for edge in [
@@ -12199,6 +12285,24 @@ fn paint_context(
             (canvas.shift, canvas.nudge) = saved;
             return;
         }
+        // what is only scaled and moved is drawn where it shows at the size it shows at, as a layer
+        // of it would be blurred between two pixels. one in motion has that, so it moves evenly
+        if layout_box.text_layer != TextLayer::Moving
+            && let Some(change) = transform.even_scale()
+        {
+            canvas.within(rect, change, clip, |canvas, clip| {
+                paint_context_in_place(
+                    canvas,
+                    layout_box,
+                    images,
+                    prose_selections,
+                    clip,
+                    ancestor_offset,
+                    &mut None,
+                );
+            });
+            return;
+        }
         let bounds = subtree_bounds(layout_box, ancestor_offset);
         let spread = crate::filter::reach(layout_box.filters.own());
         let Some(mut layer) = canvas.transformed_layer(bounds, &full, clip, spread) else {
@@ -12235,6 +12339,28 @@ fn paint_context(
         }
         return;
     }
+    paint_context_in_place(
+        canvas,
+        layout_box,
+        images,
+        prose_selections,
+        clip,
+        ancestor_offset,
+        skip,
+    );
+}
+
+// the same once the canvas measures as the box does, whatever its transform
+fn paint_context_in_place(
+    canvas: &mut Canvas,
+    layout_box: &LayoutBox,
+    images: &[ImageLayer],
+    prose_selections: &[ProseSpan],
+    clip: Option<Rect>,
+    ancestor_offset: Around,
+    skip: &mut Option<OcclusionSkip<'_>>,
+) {
+    let opacity = layout_box.opacity;
     let has_backdrop = !layout_box.filters.backdrop().is_empty();
     let needs_own_filter = !layout_box.filters.own().is_empty();
     let needs_blend = layout_box.mix_blend_mode != BlendMode::Normal;
@@ -17280,6 +17406,7 @@ fn paint_text_shadow(
         shift: layer_shift,
         page_scrollbars: canvas.page_scrollbars,
         nudge: canvas.nudge,
+        grid: canvas.grid,
         masks: Vec::new(),
         revision: Revision::default(),
         planes: None,
@@ -21315,6 +21442,29 @@ mod tests {
             [[0, 0, 0], [255, 255, 255], [0, 0, 0], [255, 255, 255]],
             "the stripes repeat each half turn"
         );
+    }
+
+    #[test]
+    fn what_is_only_moved_or_scaled_is_as_sharp_as_what_is_not() {
+        let drawn = |style: &str| {
+            let html = format!("<html><body><p style='{style}'>Ag</p></body></html>");
+            let document = Document::parse_markup(&html).expect("document should parse");
+            let stylesheet = Stylesheet::parse(
+                "html, body { background: #ffffff } body, p { margin: 0 } p { width: 2em; \
+                 background: #004488; color: #ffffff; line-height: 1.25; transform-origin: 0 0 }",
+            )
+            .expect("stylesheet should parse");
+            let size = Size {
+                width: 90.0,
+                height: 60.0,
+            };
+            paint(&crate::layout::layout(&document, &stylesheet, size))
+                .rgba_pixels()
+                .to_vec()
+        };
+        let still = drawn("font-size: 16px");
+        assert!(drawn("font-size: 16px; transform: translate(.4px, -.3px)") == still);
+        assert!(drawn("font-size: 8px; transform: scale(2)") == still);
     }
 
     #[test]
