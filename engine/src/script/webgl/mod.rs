@@ -503,6 +503,7 @@ pub(super) const EXTENSIONS: &[Extension] = &[
             ("UNMASKED_RENDERER_WEBGL", UNMASKED_RENDERER_WEBGL),
         ],
     ),
+    ("WEBGL_debug_shaders", true, true, &[]),
     (
         "WEBGL_depth_texture",
         true,
@@ -543,6 +544,7 @@ pub(super) const EXTENSION_METHODS: &[(&str, &str, u8)] = &[
     ("OES_vertex_array_object", "deleteVertexArrayOES", 1),
     ("OES_vertex_array_object", "isVertexArrayOES", 1),
     ("OES_vertex_array_object", "bindVertexArrayOES", 1),
+    ("WEBGL_debug_shaders", "getTranslatedShaderSource", 1),
     ("WEBGL_draw_buffers", "drawBuffersWEBGL", 1),
     ("WEBGL_lose_context", "loseContext", 0),
     ("WEBGL_lose_context", "restoreContext", 0),
@@ -1099,6 +1101,8 @@ impl ScriptRuntime {
             "isVertexArrayOES" => "isVertexArray",
             "bindVertexArrayOES" => "bindVertexArray",
             "drawBuffersWEBGL" => "drawBuffers",
+            // shaders go into no other language that could be shown
+            "getTranslatedShaderSource" => "getShaderSource",
             "loseContext" => return self.lose_webgl(context, true),
             _ => return self.lose_webgl(context, false),
         };
