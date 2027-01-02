@@ -1565,6 +1565,9 @@ impl PendingFrame {
     }
 }
 
+// a window's place on the desktop, in physical pixels
+type Place = (Option<PhysicalPosition<i32>>, PhysicalSize<u32>);
+
 struct AppWindow {
     config: WindowConfig,
     // starts this window's engine, showing the recovery document with a reason
@@ -1607,6 +1610,8 @@ struct AppWindow {
     // the resize edge under the pointer of a window without decorations
     edge: Option<ResizeDirection>,
     normal: Option<WindowGeometry>,
+    // the outer frame on macos and whether the window was maximized in it
+    zoomed: std::cell::Cell<Option<(Place, bool)>>,
     modifiers: ModifiersState,
     preferences: UserPreferences,
     // files are being held over the window, and the ones let go since the page last heard
@@ -1730,6 +1735,7 @@ where
             pressed: Vec::new(),
             edge: None,
             normal: None,
+            zoomed: std::cell::Cell::new(None),
             modifiers: ModifiersState::empty(),
             preferences: UserPreferences::default(),
             hovering: false,
@@ -2211,7 +2217,7 @@ impl AppWindow {
         // a minimized window reports what it returns to
         let maximized = match minimized {
             true => self.published_state().is_some_and(|state| state.maximized),
-            false => window.is_maximized(),
+            false => self.maximized(window),
         };
         let state = WindowState {
             position: (position.x, position.y),
@@ -2244,12 +2250,30 @@ impl AppWindow {
             .insert(self.config.label.clone(), state);
     }
 
+    // winit can only ask appkit about a window without decorations by giving it some for a moment.
+    // that is reported as a new size, and asking again on every report would never end, so the
+    // answer is kept for as long as the frame stays the same
+    fn maximized(&self, window: &Window) -> bool {
+        if !cfg!(target_os = "macos") || self.config.decorations {
+            return window.is_maximized();
+        }
+        let frame = (window.outer_position().ok(), window.outer_size());
+        if let Some((known, answer)) = self.zoomed.get()
+            && known == frame
+        {
+            return answer;
+        }
+        let answer = window.is_maximized();
+        self.zoomed.set(Some((frame, answer)));
+        answer
+    }
+
     // a window without decorations is resized from a thin band inside its edges
     fn resize_edge(&self, x: f64, y: f64) -> Option<ResizeDirection> {
         let window = self.window.as_ref()?;
         if self.config.decorations
             || !self.config.resizable
-            || window.is_maximized()
+            || self.maximized(window)
             || window.fullscreen().is_some()
         {
             return None;
@@ -2345,7 +2369,7 @@ impl AppWindow {
                     && self
                         .window
                         .as_ref()
-                        .is_some_and(|w| w.is_maximized() || w.fullscreen().is_some())
+                        .is_some_and(|w| self.maximized(w) || w.fullscreen().is_some())
                 {
                     self.edge = None;
                     self.show_cursor();
