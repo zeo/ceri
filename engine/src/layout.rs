@@ -206,17 +206,19 @@ fn clone_vec_fast<T: Clone>(vec: &[T]) -> Vec<T> {
 // lazily cached subtree extent at zero ancestor offset, whether a box in it stands in the
 // viewport, and whether one shows something else once it moves, cleared on clone or mutation
 #[derive(Default)]
-pub(crate) struct CachedExtent(std::cell::Cell<(Rect, u8)>);
+pub(crate) struct CachedExtent(std::cell::Cell<(Rect, u16)>);
 
 impl CachedExtent {
-    const MEASURED: u8 = 1;
-    const FINITE: u8 = 2;
-    const LOOKED: u8 = 4;
-    const STANDING: u8 = 8;
-    const COMPARED: u8 = 16;
-    const SHIFTING: u8 = 32;
-    const FOLLOWED: u8 = 64;
-    const ESCAPING: u8 = 128;
+    const MEASURED: u16 = 1;
+    const FINITE: u16 = 2;
+    const LOOKED: u16 = 4;
+    const STANDING: u16 = 8;
+    const COMPARED: u16 = 16;
+    const SHIFTING: u16 = 32;
+    const FOLLOWED: u16 = 64;
+    const ESCAPING: u16 = 128;
+    const SEARCHED: u16 = 256;
+    const FLOATING: u16 = 512;
 
     #[inline]
     pub(crate) fn get(&self) -> Option<(Rect, bool)> {
@@ -232,7 +234,7 @@ impl CachedExtent {
     }
 
     // a fact about the subtree, which is looked for once
-    fn fact(&self, looked: u8, fact: u8, look: impl FnOnce() -> bool) -> bool {
+    fn fact(&self, looked: u16, fact: u16, look: impl FnOnce() -> bool) -> bool {
         if self.0.get().1 & looked == 0 {
             let holds = if look() { fact } else { 0 };
             let (reach, known) = self.0.get();
@@ -675,6 +677,9 @@ impl Anchoring {
     const CARRIES_ABSOLUTE: u16 = 1024;
     // the margin below the box is one that quirks mode leaves out at the edge of the page or a cell
     const QUIRKY_MARGIN: u16 = 2048;
+    // a box that is on a line as one, and one whose children are items of a flex box or a grid
+    const ON_LINE: u16 = 4096;
+    const HOLDS_ITEMS: u16 = 8192;
 
     fn with_pins(self, pins: Self) -> Self {
         Self((self.0 & !(Self::PINNED_X | Self::PINNED_Y)) | pins.0 | Self::CONTAINS_ABSOLUTE)
@@ -702,6 +707,16 @@ impl Anchoring {
 
     fn has_quirky_margin(self) -> bool {
         self.0 & Self::QUIRKY_MARGIN != 0
+    }
+
+    fn shown_as(self, display: Display) -> Self {
+        use Display::{InlineBlock, InlineFlex, InlineGrid, InlineTable};
+        let on_line = matches!(display, InlineBlock | InlineFlex | InlineGrid | InlineTable);
+        Self(
+            self.0
+                | (u16::from(on_line) * Self::ON_LINE)
+                | (u16::from(display.holds_items()) * Self::HOLDS_ITEMS),
+        )
     }
 
     fn carrying_absolute(self) -> Self {
@@ -10576,7 +10591,8 @@ fn hit_test_context_in_local(
             let hit = if entry.layout.creates_stacking_context {
                 hit_test_context(entry.layout, x, y, entry.clip, entry.ancestor_offset, bars)
             } else {
-                hit_test_non_context(entry.layout, x, y, entry.clip, entry.ancestor_offset, bars)
+                let (layout, around) = (entry.layout, entry.ancestor_offset);
+                hit_test_non_context(layout, &Pass::ALL, (x, y), entry.clip, around, bars)
             };
             if let Some(path) = hit {
                 if bars.opacity > 0 {
@@ -10597,7 +10613,8 @@ fn hit_test_context_in_local(
                 return Some(path);
             }
         }
-        if let Some(path) = hit_test_non_context_children(layout, x, y, clip, visual_offset, bars) {
+        let flow = hit_test_flow(layout, &Pass::ALL, (x, y), clip, visual_offset, bars);
+        if let Some(path) = flow {
             return Some(path);
         }
         for entry in contexts.iter().rev().filter(|entry| entry.z_index < 0) {
@@ -10881,39 +10898,60 @@ fn entry_inside_clippers(entry: &StackingContextEntry<'_>, x: f32, y: f32) -> bo
     })
 }
 
-fn hit_test_non_context_children(
-    layout: &LayoutBox,
-    x: f32,
-    y: f32,
+// what is painted last is found first
+fn hit_test_flow<'a>(
+    layout: &'a LayoutBox,
+    passes: &[Pass],
+    (x, y): (f32, f32),
     clip: Option<Rect>,
     visual_offset: (f32, f32),
     bars: OverlayBars,
-) -> Option<Hit<'_>> {
+) -> Option<Hit<'a>> {
     let child_clip = stacking_child_clip(layout, clip, visual_offset);
     let inside = layout.inside(visual_offset);
-    for index in paint_order(&layout.children).into_iter().rev() {
-        let child = &layout.children[index];
-        if child.creates_stacking_context || child.paints_positioned() {
-            continue;
+    for &pass in passes.iter().rev() {
+        for child in layout.children.iter().rev() {
+            if child.creates_stacking_context || child.paints_positioned() {
+                continue;
+            }
+            let passes = child.passes_in(layout, pass);
+            let hit = hit_test_non_context(child, passes, (x, y), child_clip, inside, bars);
+            if hit.is_some() {
+                return hit;
+            }
         }
-        if let Some(path) = hit_test_non_context(child, x, y, child_clip, inside, bars) {
-            return Some(path);
+        let on_text = |run: &TextRun| {
+            let fonts = crate::font::active_fonts();
+            let metrics = fonts.metrics(run.font_stack, run.font_size, run.font);
+            let area = Rect {
+                x: run.x + inside.0,
+                y: run.y + inside.1,
+                width: run.width,
+                height: metrics.content_height(),
+            };
+            contains_point(area, x, y)
+        };
+        if pass == Pass::Lines
+            && child_clip.is_none_or(|clip| contains_point(clip, x, y))
+            && layout.text.iter().any(on_text)
+            && hit_target(layout, translate_rect(layout.rect, visual_offset), x, y)
+        {
+            return Some(Hit::on(layout, visual_offset, (x, y)));
         }
     }
     None
 }
 
-fn hit_test_non_context(
-    layout: &LayoutBox,
-    x: f32,
-    y: f32,
+fn hit_test_non_context<'a>(
+    layout: &'a LayoutBox,
+    passes: &[Pass],
+    (x, y): (f32, f32),
     clip: Option<Rect>,
     ancestor_offset: Around,
     bars: OverlayBars,
-) -> Option<Hit<'_>> {
-    if let Some(clip) = clip
-        && !contains_point(clip, x, y)
-    {
+) -> Option<Hit<'a>> {
+    let reach = crate::paint::ink(layout, ancestor_offset);
+    if passes.is_empty() || (clip.iter().chain(&reach)).any(|area| !contains_point(*area, x, y)) {
         return None;
     }
     let visual_offset = visual_offset_for(layout, ancestor_offset);
@@ -10921,20 +10959,21 @@ fn hit_test_non_context(
     if !inside_clip_path(layout, rect, x, y) {
         return None;
     }
-    if let Some(hit) = overlay_hit(layout, rect, visual_offset, x, y, bars) {
+    if passes.contains(&Pass::Lines)
+        && let Some(hit) = overlay_hit(layout, rect, visual_offset, x, y, bars)
+    {
         return Some(hit);
     }
     if inside_overflow_corners(layout, rect, x, y)
         && let Some(path) = hit_test_drawing(layout, rect, x, y)
-            .or_else(|| hit_test_non_context_children(layout, x, y, clip, visual_offset, bars))
+            .or_else(|| hit_test_flow(layout, passes, (x, y), clip, visual_offset, bars))
     {
         return Some(path);
     }
-    (contains_point(rect, x, y) && hit_target(layout, rect, x, y)).then_some(Hit::on(
-        layout,
-        visual_offset,
-        (x, y),
-    ))
+    let on_surface = passes.contains(&Pass::Blocks)
+        && contains_point(rect, x, y)
+        && hit_target(layout, rect, x, y);
+    on_surface.then_some(Hit::on(layout, visual_offset, (x, y)))
 }
 
 pub(crate) struct StackingContextEntry<'a> {
@@ -11142,10 +11181,51 @@ impl LayoutBox {
         self.position != Position::Static && !self.creates_stacking_context && !self.inline
     }
 
+    // the passes to paint a box in while the one around it is in the pass given. a float and what
+    // is on a line, or an item, go through all of theirs at once, and a block through one at a time
+    pub(crate) fn passes_in(&self, around: &Self, pass: Pass) -> &'static [Pass] {
+        let on_line = self.inline
+            || self.anchoring.0 & Anchoring::ON_LINE != 0
+            || around.anchoring.0 & Anchoring::HOLDS_ITEMS != 0
+            || self.svg.is_some()
+            || matches!(
+                self.tag.as_str(),
+                "img" | "canvas" | "video" | "frame" | "iframe"
+            );
+        match pass {
+            Pass::Floats if self.floated => &Pass::ALL,
+            Pass::Lines if on_line && !self.floated => &Pass::ALL,
+            _ if self.floated || on_line => &[],
+            Pass::Blocks => &[Pass::Blocks],
+            Pass::Floats if !self.holds_floats() => &[],
+            Pass::Floats => &[Pass::Floats],
+            Pass::Lines => &[Pass::Lines],
+        }
+    }
+
+    fn holds_floats(&self) -> bool {
+        let known = &self.cached_extent;
+        known.fact(CachedExtent::SEARCHED, CachedExtent::FLOATING, || {
+            (self.children.iter()).any(|child| child.floated || child.holds_floats())
+        })
+    }
+
     // whether the box, or one in it, paints apart from the content in flow
     fn paints_in_layers(&self) -> bool {
         self.creates_stacking_context || self.paints_positioned() || self.has_stacking_descendant
     }
+}
+
+// what is in flow in a stacking context is painted in three passes, each over the one before
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pass {
+    Blocks,
+    Floats,
+    Lines,
+}
+
+impl Pass {
+    pub(crate) const ALL: [Self; 3] = [Self::Blocks, Self::Floats, Self::Lines];
 }
 
 #[derive(Clone, Copy, Default)]
@@ -11183,23 +11263,6 @@ pub(crate) fn paint_order(children: &[Rc<LayoutBox>]) -> Vec<usize> {
     let mut order = (0..children.len()).collect::<Vec<_>>();
     order.sort_by_key(|index| (children[*index].z_index, children[*index].floated, *index));
     order
-}
-
-#[inline]
-pub(crate) fn for_each_paint_order(children: &[Rc<LayoutBox>], mut visit: impl FnMut(usize)) {
-    if children.len() <= 1
-        || children
-            .windows(2)
-            .all(|pair| (pair[0].z_index, pair[0].floated) <= (pair[1].z_index, pair[1].floated))
-    {
-        for index in 0..children.len() {
-            visit(index);
-        }
-        return;
-    }
-    for index in paint_order(children) {
-        visit(index);
-    }
 }
 
 // maps a point into a transformed box's untransformed space; None when the point misses
@@ -13520,7 +13583,8 @@ fn layout_element_fresh_with_style(
     if style.margin.has_percent() || style.padding.has_percent() {
         layout.placement.get_or_insert_default().edge_base = Some(edge_base);
     }
-    layout.anchoring = layout.anchoring.containing(Holds::by(node, style));
+    layout.anchoring =
+        (layout.anchoring.containing(Holds::by(node, style))).shown_as(style.display);
     if let Some(image) = style
         .border_image
         .filter(|image| image.get().image.is_some())

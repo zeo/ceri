@@ -18518,6 +18518,36 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
     }
 
     #[test]
+    fn what_is_on_a_line_is_clicked_through_the_blocks_that_overlap_it() {
+        let over = "<div style='margin-top: -20px; height: 20px'></div>";
+        let page: String = [
+            "<a>link</a>",
+            "<button>x</button>",
+            "<img width=20 height=20>",
+            "<a style='display: block'>link</a>",
+        ]
+        .map(|held| format!("<section><p>{held}</p>{over}</section>"))
+        .concat();
+        let mut browser = Browser::new(bundle(&format!(
+            "<style>body {{ margin: 0 }} section {{ height: 40px }}
+            p {{ margin: 0; height: 20px; line-height: 20px }}</style>{page}"
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let found = |browser: &mut Browser, x: u32| {
+            let script = format!(
+                "[0, 40, 80, 120].map((y) => document.elementFromPoint({x}, y + 10).localName).join()"
+            );
+            browser
+                .evaluate_script(&script)
+                .expect("the script should run")
+        };
+        assert_eq!(found(&mut browser, 5), "a,button,img,a");
+        assert_eq!(found(&mut browser, 300), "div,div,div,div");
+    }
+
+    #[test]
     fn a_fixed_box_is_where_it_belongs_whatever_box_around_it_is_moved() {
         let around = [
             "position: fixed; right: 0; bottom: 0; width: 1px",

@@ -183,6 +183,14 @@ impl Display {
     }
 
     // boxes that sit on a line like a word, rather than stacking as blocks
+    // whether a flex box or a grid, which lay out what is in them as items
+    pub(crate) fn holds_items(self) -> bool {
+        matches!(
+            self,
+            Self::Flex | Self::InlineFlex | Self::Grid | Self::InlineGrid
+        )
+    }
+
     pub(crate) fn is_inline_level(self) -> bool {
         matches!(
             self,

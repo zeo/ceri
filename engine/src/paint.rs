@@ -8,8 +8,8 @@ use crate::hashing::{HashMap, HashSet};
 use crate::image::Image;
 use crate::layout::{
     Around, BoxBorder, ControlPaint, CornerRadii, ImageLayer, LayoutBox, LayoutDocument, PaintDiff,
-    ProseSpan, Rect, ResolvedEdges, SQUARE_CORNERS, ScrollSpan, Scrollbar, StackingContextEntry,
-    TextRun, ThumbPlacement, collect_3d_planes, for_each_paint_order, overflow_clip_rect, part_box,
+    Pass, ProseSpan, Rect, ResolvedEdges, SQUARE_CORNERS, ScrollSpan, Scrollbar,
+    StackingContextEntry, TextRun, ThumbPlacement, collect_3d_planes, overflow_clip_rect, part_box,
     scrollbar_metrics, stacking_context_entries, thumb_placement, top_layer_order, translate_rect,
     user_scroll_span, visual_offset_for, visual_rect_for,
 };
@@ -9756,7 +9756,7 @@ fn has_node(layout_box: &LayoutBox, nodes: &HashSet<crate::dom::NodeId>) -> bool
 
 // everything a box and its subtree can paint where it lands, none when a transform turns it
 // away
-fn ink(layout_box: &LayoutBox, ancestor_offset: Around) -> Option<Rect> {
+pub(crate) fn ink(layout_box: &LayoutBox, ancestor_offset: Around) -> Option<Rect> {
     let (bounds, finite) = placed_extent(layout_box, ancestor_offset);
     finite.then_some(bounds)
 }
@@ -11114,10 +11114,9 @@ fn find_occluder_walk(
             let Some(child_clip) = content_clip else {
                 return;
             };
-            for_each_paint_order(&layout_box.children, |index| {
-                let child = &layout_box.children[index];
+            for child in &layout_box.children {
                 if child.creates_stacking_context || child.inline || child.paints_positioned() {
-                    return;
+                    continue;
                 }
                 find_occluder_walk(
                     canvas,
@@ -11130,7 +11129,7 @@ fn find_occluder_walk(
                     masks,
                     best,
                 );
-            });
+            }
         };
     if is_context {
         let mut contexts = stacking_context_entries(layout_box, Some(clip), ancestor_offset);
@@ -11331,10 +11330,9 @@ fn find_occluders_multi_walk(
             if content_here.is_empty() {
                 return;
             }
-            for_each_paint_order(&layout_box.children, |index| {
-                let child = &layout_box.children[index];
+            for child in &layout_box.children {
                 if child.creates_stacking_context || child.inline || child.paints_positioned() {
-                    return;
+                    continue;
                 }
                 find_occluders_multi_walk(
                     canvas,
@@ -11347,7 +11345,7 @@ fn find_occluders_multi_walk(
                     masks,
                     best,
                 );
-            });
+            }
         };
     if is_context {
         let mut contexts = stacking_context_entries(layout_box, None, ancestor_offset);
@@ -11800,7 +11798,6 @@ fn paint_context_multi(
     }
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
-    let inside = layout_box.inside(offset);
     if skip.is_none() {
         paint_box_surface_multi(
             canvas,
@@ -11839,24 +11836,16 @@ fn paint_context_multi(
             skip,
         );
     }
-    if !content_clips.as_slice().is_empty() {
-        if skip.is_none() {
-            let box_selections = prose_selections_for_box(layout_box, prose_selections);
-            for &clip in content_clips.as_slice() {
-                paint_inline_fragments(canvas, layout_box, images, Some(clip), inside);
-                paint_box_text(canvas, layout_box, Some(clip), offset, &box_selections);
-            }
-        }
-        paint_non_context_children_multi(
-            canvas,
-            layout_box,
-            images,
-            prose_selections,
-            content_clips.as_slice(),
-            inside,
-            skip,
-        );
-    }
+    paint_flow_multi(
+        canvas,
+        layout_box,
+        &Pass::ALL,
+        images,
+        prose_selections,
+        content_clips.as_slice(),
+        offset,
+        skip,
+    );
     for entry in contexts.iter().filter(|entry| entry.z_index >= 0) {
         paint_context_entry_multi(
             canvas,
@@ -11940,6 +11929,7 @@ fn paint_context_entry_multi(
             paint_non_context_subtree(
                 canvas,
                 entry.layout,
+                &Pass::ALL,
                 images,
                 prose_selections,
                 clip,
@@ -11961,6 +11951,7 @@ fn paint_context_entry_multi(
         paint_non_context_subtree_multi(
             canvas,
             entry.layout,
+            &Pass::ALL,
             images,
             prose_selections,
             active,
@@ -11974,35 +11965,63 @@ fn paint_context_entry_multi(
     }
 }
 
-fn paint_non_context_children_multi(
+#[allow(clippy::too_many_arguments)]
+fn paint_flow_multi(
     canvas: &mut Canvas,
     layout_box: &LayoutBox,
+    passes: &[Pass],
     images: &[ImageLayer],
     prose_selections: &[ProseSpan],
     clips: &[Rect],
-    ancestor_offset: Around,
+    offset: (f32, f32),
     skip: &mut Option<OcclusionSkip<'_>>,
 ) {
-    for_each_paint_order(&layout_box.children, |index| {
-        let child = &layout_box.children[index];
-        if child.creates_stacking_context || child.inline || child.paints_positioned() {
-            return;
+    if clips.is_empty() {
+        return;
+    }
+    let inside = layout_box.inside(offset);
+    for &pass in passes {
+        if pass == Pass::Lines && skip.is_none() {
+            let box_selections = prose_selections_for_box(layout_box, prose_selections);
+            for &clip in clips {
+                paint_inline_fragments(canvas, layout_box, images, Some(clip), inside);
+                paint_box_text(canvas, layout_box, Some(clip), offset, &box_selections);
+            }
         }
-        paint_non_context_subtree_multi(
-            canvas,
-            child,
-            images,
-            prose_selections,
-            clips,
-            ancestor_offset,
-            skip,
-        );
-    });
+        for (child, passes) in in_flow(layout_box, pass) {
+            paint_non_context_subtree_multi(
+                canvas,
+                child,
+                passes,
+                images,
+                prose_selections,
+                clips,
+                inside,
+                skip,
+            );
+        }
+    }
 }
 
+// the boxes in flow in another that one of its passes paints, and those of their own it takes
+fn in_flow(
+    layout_box: &LayoutBox,
+    pass: Pass,
+) -> impl Iterator<Item = (&LayoutBox, &'static [Pass])> {
+    layout_box.children.iter().filter_map(move |child| {
+        if child.creates_stacking_context || child.inline || child.paints_positioned() {
+            return None;
+        }
+        let passes = child.passes_in(layout_box, pass);
+        (!passes.is_empty()).then_some((&**child, passes))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_non_context_subtree_multi(
     canvas: &mut Canvas,
     layout_box: &LayoutBox,
+    passes: &[Pass],
     images: &[ImageLayer],
     prose_selections: &[ProseSpan],
     clips: &[Rect],
@@ -12024,6 +12043,7 @@ fn paint_non_context_subtree_multi(
             paint_non_context_subtree(
                 canvas,
                 layout_box,
+                passes,
                 images,
                 prose_selections,
                 Some(*only),
@@ -12036,7 +12056,6 @@ fn paint_non_context_subtree_multi(
     }
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
-    let inside = layout_box.inside(offset);
     let pushed_clip = if skip.is_none()
         && let Some(region) = &layout_box.clip_path
     {
@@ -12048,7 +12067,7 @@ fn paint_non_context_subtree_multi(
     } else {
         false
     };
-    if skip.is_none() {
+    if skip.is_none() && passes.contains(&Pass::Blocks) {
         paint_box_surface_multi(
             canvas,
             layout_box,
@@ -12074,29 +12093,21 @@ fn paint_non_context_subtree_multi(
     let opaque = canvas.opaque;
     canvas.opaque &= !scrolls_in_own_layer(canvas.scale, layout_box)
         && !floats_in_own_layer(canvas.scale, layout_box);
-    if !content_clips.as_slice().is_empty() {
-        if skip.is_none() {
-            let box_selections = prose_selections_for_box(layout_box, prose_selections);
-            for &clip in content_clips.as_slice() {
-                paint_inline_fragments(canvas, layout_box, images, Some(clip), inside);
-                paint_box_text(canvas, layout_box, Some(clip), offset, &box_selections);
-            }
-        }
-        paint_non_context_children_multi(
-            canvas,
-            layout_box,
-            images,
-            prose_selections,
-            content_clips.as_slice(),
-            inside,
-            skip,
-        );
-    }
+    paint_flow_multi(
+        canvas,
+        layout_box,
+        passes,
+        images,
+        prose_selections,
+        content_clips.as_slice(),
+        offset,
+        skip,
+    );
     canvas.opaque = opaque;
     if mask.is_some() {
         canvas.pop_mask();
     }
-    if skip.is_none() {
+    if skip.is_none() && passes.contains(&Pass::Lines) {
         for &clip in active.as_slice() {
             paint_scrollbars(
                 canvas,
@@ -12966,7 +12977,6 @@ fn paint_context_contents(
     } = paint;
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
-    let inside = layout_box.inside(offset);
     let skipping_own = skip.is_some();
     let apply_inline_mask = !skip_mask && !layout_box.masks.is_empty();
     let content_clip = if skipping_own {
@@ -13003,23 +13013,14 @@ fn paint_context_contents(
     for entry in contexts.iter().filter(|entry| entry.z_index < 0) {
         paint_context_entry(canvas, entry, images, prose_selections, skip);
     }
-    if skip.is_none() {
-        paint_inline_fragments(canvas, layout_box, images, content_clip, inside);
-        paint_box_text(
-            canvas,
-            layout_box,
-            content_clip,
-            offset,
-            &prose_selections_for_box(layout_box, prose_selections),
-        );
-    }
-    paint_non_context_children(
+    paint_flow(
         canvas,
         layout_box,
+        &Pass::ALL,
         images,
         prose_selections,
         content_clip,
-        inside,
+        offset,
         skip,
     );
     for entry in contexts.iter().filter(|entry| entry.z_index >= 0) {
@@ -13247,6 +13248,7 @@ fn paint_context_entry(
         paint_non_context_subtree(
             canvas,
             entry.layout,
+            &Pass::ALL,
             images,
             prose_selections,
             entry.clip,
@@ -13260,35 +13262,44 @@ fn paint_context_entry(
     }
 }
 
-fn paint_non_context_children(
+#[allow(clippy::too_many_arguments)]
+fn paint_flow(
     canvas: &mut Canvas,
     layout_box: &LayoutBox,
+    passes: &[Pass],
     images: &[ImageLayer],
     prose_selections: &[ProseSpan],
     clip: Option<Rect>,
-    ancestor_offset: Around,
+    offset: (f32, f32),
     skip: &mut Option<OcclusionSkip<'_>>,
 ) {
-    for_each_paint_order(&layout_box.children, |index| {
-        let child = &layout_box.children[index];
-        if child.creates_stacking_context || child.inline || child.paints_positioned() {
-            return;
+    let inside = layout_box.inside(offset);
+    for &pass in passes {
+        if pass == Pass::Lines && skip.is_none() {
+            paint_inline_fragments(canvas, layout_box, images, clip, inside);
+            let selections = prose_selections_for_box(layout_box, prose_selections);
+            paint_box_text(canvas, layout_box, clip, offset, &selections);
         }
-        paint_non_context_subtree(
-            canvas,
-            child,
-            images,
-            prose_selections,
-            clip,
-            ancestor_offset,
-            skip,
-        );
-    });
+        for (child, passes) in in_flow(layout_box, pass) {
+            paint_non_context_subtree(
+                canvas,
+                child,
+                passes,
+                images,
+                prose_selections,
+                clip,
+                inside,
+                skip,
+            );
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_non_context_subtree(
     canvas: &mut Canvas,
     layout_box: &LayoutBox,
+    passes: &[Pass],
     images: &[ImageLayer],
     prose_selections: &[ProseSpan],
     clip: Option<Rect>,
@@ -13308,7 +13319,6 @@ fn paint_non_context_subtree(
     }
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
-    let inside = layout_box.inside(offset);
     let pushed_clip = if skip.is_none()
         && let Some(region) = &layout_box.clip_path
     {
@@ -13320,7 +13330,7 @@ fn paint_non_context_subtree(
     } else {
         false
     };
-    let content_clip = if skip.is_some() {
+    let content_clip = if skip.is_some() || !passes.contains(&Pass::Blocks) {
         if layout_box.overflow.clips() || layout_box.is_document() {
             Some(
                 intersect_clip(clip, translate_rect(overflow_clip_rect(layout_box), offset))
@@ -13347,30 +13357,21 @@ fn paint_non_context_subtree(
     let opaque = canvas.opaque;
     canvas.opaque &= !scrolls_in_own_layer(canvas.scale, layout_box)
         && !floats_in_own_layer(canvas.scale, layout_box);
-    if skip.is_none() {
-        paint_inline_fragments(canvas, layout_box, images, content_clip, inside);
-        paint_box_text(
-            canvas,
-            layout_box,
-            content_clip,
-            offset,
-            &prose_selections_for_box(layout_box, prose_selections),
-        );
-    }
-    paint_non_context_children(
+    paint_flow(
         canvas,
         layout_box,
+        passes,
         images,
         prose_selections,
         content_clip,
-        inside,
+        offset,
         skip,
     );
     canvas.opaque = opaque;
     if mask.is_some() {
         canvas.pop_mask();
     }
-    if skip.is_none() {
+    if skip.is_none() && passes.contains(&Pass::Lines) {
         paint_scrollbars(
             canvas,
             layout_box,
@@ -21540,6 +21541,30 @@ mod tests {
             let index = (y * canvas.width() as usize + x) * 4;
             <[u8; 3]>::try_from(&canvas.rgba_pixels()[index..index + 3]).expect("a pixel")
         }
+    }
+
+    #[test]
+    fn blocks_are_painted_under_floats_and_those_under_lines() {
+        let (red, green, blue) = ([255, 0, 0], [0, 255, 0], [0, 0, 255]);
+        let square =
+            |style: &str| format!("<div style='width: 20px; height: 20px; {style}'></div>");
+        let line = square("background: #ff0000; display: inline-block; vertical-align: top");
+        let float = square("background: #00ff00; float: left");
+        let block = square("background: #0000ff; margin-top: -10px");
+        let over = |first: &str, second: &str| painted(&format!("{first}{second}"))(5, 15);
+        assert_eq!(over(&line, &block), red);
+        assert_eq!(over(&float, &square("background: #0000ff")), green);
+        let apart = format!("<div style='overflow: hidden'>{block}</div>");
+        assert_eq!(
+            over(&format!("<div style='height: 10px'>{line}</div>"), &apart),
+            red
+        );
+        // an item is painted with all it holds, as if it were on a line
+        let item = format!(
+            "<div style='display: flex; margin-top: -20px'>{}</div>",
+            square("background: #0000ff")
+        );
+        assert_eq!(over(&line, &item), blue);
     }
 
     #[test]
