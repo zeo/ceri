@@ -536,6 +536,9 @@ fn nearest_distance(wanted: u16, weight: u16, slant: u32) -> (u32, bool) {
 
 // by the css matching rules: up to 500 look lighter first, then heavier; past 500 the reverse
 fn css_distance(wanted: u16, weight: u16) -> (u8, u16) {
+    if weight == wanted {
+        return (0, 0);
+    }
     let wanted = i32::from(wanted);
     let weight = i32::from(weight);
     let heavier = weight >= wanted;
@@ -1357,6 +1360,7 @@ mod tests {
         assert_eq!(nearest(400, &[300, 700]), 300);
         assert_eq!(nearest(700, &[400, 600, 900]), 900);
         assert_eq!(nearest(300, &[200, 400]), 200);
+        assert_eq!(nearest(300, &[100, 200, 300, 400]), 300);
         assert_eq!(nearest(600, &[400, 500]), 500);
     }
 

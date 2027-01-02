@@ -8666,6 +8666,7 @@ impl Browser {
         planes: bool,
     ) -> Result<(Arc<Canvas>, Vec<crate::paint::PlaneFrame>), NavigationError> {
         let _profile = crate::profile::scope("frame: paint");
+        crate::font::note_frame_drawn();
         #[cfg(feature = "media")]
         let layout = match &self.page {
             Some(page) => {

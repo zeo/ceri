@@ -2166,7 +2166,8 @@ impl FontDisplay {
             Self::Block => (long, Duration::MAX),
             Self::Swap => (Duration::ZERO, Duration::MAX),
             Self::Fallback => (moment, moment + long),
-            Self::Optional => (Duration::ZERO, moment),
+            // that goes by the frames drawn
+            Self::Optional => (Duration::ZERO, Duration::MAX),
         }
     }
 }
@@ -2174,6 +2175,12 @@ impl FontDisplay {
 thread_local! {
     // until when some text may wait for its font unseen, so drawing asks only then
     static UNSEEN_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+    static FRAMES_DRAWN: Cell<u64> = const { Cell::new(0) };
+}
+
+// text that has been drawn without a font that is optional stays without it
+pub(crate) fn note_frame_drawn() {
+    FRAMES_DRAWN.set(FRAMES_DRAWN.get() + 1);
 }
 
 // where the bytes of an @font-face rule come from
@@ -2197,8 +2204,9 @@ pub(crate) struct LazyWebFace {
     source: WebFontSource,
     // text is set without the face until its bytes are here
     waiting: Cell<bool>,
-    // when text first asked for it, and whether that text is not to be seen for now
-    asked: OnceCell<Instant>,
+    // when text first asked for it, by the clock and by the frames drawn until then, and whether
+    // that text is not to be seen for now
+    asked: OnceCell<(Instant, u64)>,
     unseen: Cell<bool>,
     // it took longer than text that is set in another face waits for it
     late: Cell<bool>,
@@ -2212,7 +2220,8 @@ impl LazyWebFace {
         let (unseen, patience) = self.source.display.patience();
         match (self.source.loader)(sender) {
             Poll::Pending => {
-                let asked = *self.asked.get_or_init(Instant::now);
+                let now = || (Instant::now(), FRAMES_DRAWN.get());
+                let (asked, _) = *self.asked.get_or_init(now);
                 if !self.waiting.replace(true) {
                     self.unseen.set(!unseen.is_zero());
                     if self.unseen.get() {
@@ -2224,9 +2233,12 @@ impl LazyWebFace {
                 self.unseen.get() && asked.elapsed() >= unseen && self.unseen.replace(false)
             }
             Poll::Ready(face) => {
-                let took = self.asked.get().map(Instant::elapsed);
-                self.late
-                    .set(!wait && took.is_some_and(|took| took > patience));
+                let late = self.asked.get().is_some_and(|(asked, frame)| {
+                    let drawn_without = FRAMES_DRAWN.get() > *frame;
+                    asked.elapsed() > patience
+                        || self.source.display == FontDisplay::Optional && drawn_without
+                });
+                self.late.set(!wait && late);
                 self.waiting.set(false);
                 self.unseen.set(false);
                 self.loaded.get_or_init(|| face);
@@ -2782,7 +2794,7 @@ impl FontSet {
         let waits = faces.iter().filter_map(|web| match &web.source {
             FaceSource::Lazy { file, .. } if file.unseen.get() => {
                 let (unseen, _) = file.source.display.patience();
-                Some(unseen.saturating_sub(file.asked.get()?.elapsed()))
+                Some(unseen.saturating_sub(file.asked.get()?.0.elapsed()))
             }
             _ => None,
         });
