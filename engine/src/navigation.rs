@@ -24582,7 +24582,7 @@ b</code></pre>
         run("for (const row of document.querySelectorAll('.row')) row.offsetHeight");
         assert_eq!(run(boxes), few);
         assert_eq!(
-            run("document.querySelector('page-app').getClientRects().length > 1200"),
+            run("document.querySelector('page-app').getClientRects().length < 10"),
             "true"
         );
     }
@@ -30081,6 +30081,44 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn an_inline_element_has_a_box_around_its_blocks_and_holds_what_is_placed_in_it() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>
+                body { margin: 0; line-height: 20px } section { width: 300px; margin-bottom: 10px }
+                p { margin: 0; height: 30px } a { position: relative } i { position: absolute }
+            </style>
+            <section><a><p></p><i style="inset: 0"></i></a></section>
+            <section><a><p></p><p></p><i style="left: 5px; top: 6px; width: 7px; height: 8px"></i></a></section>
+            <section><a><p><i style="top: 2px; right: 4px; width: 10px; height: 10px"></i></p></a></section>
+            <section><a style="left: 3px; top: 4px"><p style="width: 50px"></p></a></section>
+            <section><a style="padding-left: 9px"><p></p></a></section>
+            <section><a><b><p style="margin: 10px 0"></p></b></a></section>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let read = browser
+            .evaluate_script(
+                r#"const sections = [...document.querySelectorAll("section")];
+                const boxes = sections.map((section) => {
+                    const at = section.getBoundingClientRect();
+                    return [...section.querySelectorAll(section === sections[4] ? "p" : "a, i")].map((element) => {
+                        const box = element.getBoundingClientRect();
+                        return [element.localName, box.left - at.left, box.top - at.top, box.width, box.height].join(" ");
+                    }).join(", ");
+                });
+                const beside = document.elementFromPoint(200, sections[3].getBoundingClientRect().top + 20);
+                [...boxes, beside.localName].join(" | ")"#,
+            )
+            .expect("script should run");
+        assert_eq!(
+            read,
+            "a 0 0 300 30, i 0 0 0 0 | a 0 0 300 60, i 5 6 7 8 | a 0 0 300 30, i -14 2 10 10 | \
+             a 3 4 300 30 | p 0 20 300 30 | a 0 0 300 30 | a"
+        );
+    }
+
+    #[test]
     fn inline_elements_get_a_box_per_line_that_paints_and_takes_hits() {
         let mut browser = Browser::new(bundle(
             r##"<style>
@@ -33114,7 +33152,7 @@ rustup</i></span></p>
         let out = document.find_element_by_id("out").unwrap();
         assert_eq!(
             document.element_text_content(out).as_deref(),
-            Some("800x40 800x0")
+            Some("800x40 0x0")
         );
     }
 

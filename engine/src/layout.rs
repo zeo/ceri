@@ -769,7 +769,7 @@ impl Holds {
     fn of(layout: &LayoutBox) -> Self {
         Self {
             absolute: layout.position != Position::Static
-                || layout.anchoring.contains_absolute()
+                || layout.anchoring.carries_absolute()
                 || layout.is_document(),
             fixed: layout.anchoring.contains_fixed(),
         }
@@ -777,7 +777,7 @@ impl Holds {
 
     fn within(self, layout: &LayoutBox) -> Self {
         Self {
-            absolute: self.absolute || layout.anchoring.contains_absolute(),
+            absolute: self.absolute || layout.anchoring.carries_absolute(),
             fixed: self.fixed || layout.anchoring.contains_fixed(),
         }
     }
@@ -1317,6 +1317,33 @@ struct InlineDecoration {
     // how far relative positioning, its own and that of the inline elements around it, moves
     // its boxes and what they hold
     carried: (f32, f32),
+    around: Option<AroundBlocks>,
+    // what the absolute boxes in its blocks are placed in, when it is positioned
+    holds: Option<ContainingBlock>,
+}
+
+// where the box stands that an inline element has around the blocks in it, and how many boxes and
+// text runs there were after the last of them, as a block that comes right after that joins them
+struct AroundBlocks {
+    at: usize,
+    seen: (usize, usize),
+}
+
+impl InlineDecoration {
+    fn is_positioned(&self) -> bool {
+        matches!(self.style.position, Position::Relative | Position::Sticky)
+    }
+
+    // whether the edge the element begins or ends at takes room on its line
+    fn has_edge(&self, opening: bool) -> bool {
+        let pick = |edges: &ResolvedEdges| match opening != self.style.rtl {
+            true => edges.left,
+            false => edges.right,
+        };
+        [&self.margin, &self.border, &self.padding]
+            .into_iter()
+            .any(|edges| pick(edges) != 0.0)
+    }
 }
 
 fn line_slack() -> f32 {
@@ -1340,22 +1367,16 @@ impl InlineLine {
     }
 
     // the nearest positioned inline element around what comes next
+    fn positioned(&self) -> Option<usize> {
+        (self.nesting.iter().rev().copied()).find(|&open| self.decorations[open].is_positioned())
+    }
+
     fn anchor(&self) -> Option<InlineAnchor> {
-        self.nesting
-            .iter()
-            .rev()
-            .map(|&decoration| &self.decorations[decoration])
-            .find(|decoration| {
-                matches!(
-                    decoration.style.position,
-                    Position::Relative | Position::Sticky
-                )
-            })
-            .map(|decoration| InlineAnchor {
-                node: decoration.node,
-                content_height: style_metrics(&decoration.style, decoration.font_size)
-                    .content_height(),
-            })
+        let inline = &self.decorations[self.positioned()?];
+        Some(InlineAnchor {
+            node: inline.node,
+            content_height: style_metrics(&inline.style, inline.font_size).content_height(),
+        })
     }
 
     // how far a line with so much room left over starts from its start edge
@@ -1443,14 +1464,10 @@ impl InlineLine {
             None => true,
             Some((_, true)) => false,
             Some((i, false)) => {
-                let d = &self.decorations[i];
-                fragment.width != 0.0
-                    || d.padding.left != 0.0
-                    || d.padding.right != 0.0
-                    || d.border.left != 0.0
-                    || d.border.right != 0.0
-                    || d.margin.left != 0.0
-                    || d.margin.right != 0.0
+                let opened_here =
+                    || (self.fragments.iter()).any(|fragment| fragment.edge == Some((i, true)));
+                let decoration = &self.decorations[i];
+                decoration.has_edge(false) || decoration.has_edge(true) && opened_here()
             }
         }) || self
             .balance
@@ -1538,30 +1555,20 @@ impl InlineLine {
 
     // the start or end of an inline element: a fragment as wide as its margin, border and
     // padding on that side
+    // a line that holds nothing but the first edges of elements a block interrupts is one where
+    // these take room
+    fn keep_for_edges(&mut self) {
+        let takes_room = |fragment: &InlineFragment| {
+            (fragment.edge).is_some_and(|(at, opening)| self.decorations[at].has_edge(opening))
+        };
+        if !self.has_content() && self.fragments.iter().any(takes_room) {
+            self.fragments.push(InlineFragment::empty(None, 0.0, 0));
+        }
+    }
+
     fn push_edge(&mut self, decoration: usize, opening: bool, width: f32) {
         let level = self.take_edge_level();
-        let frag = InlineFragment {
-            text: String::new(),
-            width,
-            font_size: 0.0,
-            letter_spacing: 0.0,
-            font_stack: FontStack::default(),
-            color: Color::transparent(),
-            font: FontStyle::NORMAL,
-            node: None,
-            node_offset: 0,
-            source_len: 0,
-            rtl: false,
-            decoration: Default::default(),
-            line_height: 0.0,
-            atomic: None,
-            edge: Some((decoration, opening)),
-            level,
-            leading: 0.0,
-            baseline: 0.0,
-            shift: LineShift::Raise(0.0),
-            carried: (0.0, 0.0),
-        };
+        let frag = InlineFragment::empty(Some((decoration, opening)), width, level);
         if let Some(ref mut buf) = self.balance {
             if opening {
                 buf.pending_opening_edges.push(frag);
@@ -2415,6 +2422,31 @@ struct InlineFragment {
 }
 
 impl InlineFragment {
+    fn empty(edge: Option<(usize, bool)>, width: f32, level: u8) -> Self {
+        Self {
+            text: String::new(),
+            width,
+            font_size: 0.0,
+            letter_spacing: 0.0,
+            font_stack: FontStack::default(),
+            color: Color::transparent(),
+            font: FontStyle::NORMAL,
+            node: None,
+            node_offset: 0,
+            source_len: 0,
+            rtl: false,
+            decoration: Default::default(),
+            line_height: 0.0,
+            atomic: None,
+            edge,
+            level,
+            leading: 0.0,
+            baseline: 0.0,
+            shift: LineShift::Raise(0.0),
+            carried: (0.0, 0.0),
+        }
+    }
+
     // opens or closes the inline element whose edge this is
     fn toggle(&self, open: &mut Vec<usize>) {
         match self.edge {
@@ -9750,7 +9782,7 @@ fn deferred_matches_box(layout: &LayoutBox, item: &DeferredAbspos) -> bool {
 fn hold_pinned(layout: &mut LayoutBox, dx: f32, dy: f32) {
     if layout.has_stacking_descendant && (dx != 0.0 || dy != 0.0) {
         let held = Holds {
-            absolute: layout.anchoring.contains_absolute(),
+            absolute: layout.anchoring.carries_absolute(),
             fixed: layout.anchoring.contains_fixed(),
         };
         hold_pinned_children(layout, (dx, dy), held);
@@ -9944,7 +9976,8 @@ fn append_positioned_nodes_with_static(
             containing_x: 0.0,
             containing_y: 0.0,
             containing_width: block.width,
-            containing_height: (block.height > 0.0).then_some(block.height),
+            containing_height: (block.height > 0.0 || inline_block.is_some())
+                .then_some(block.height),
             percent_width: None,
             size_override: (None, None),
             open_height: false,
@@ -15068,13 +15101,6 @@ fn layout_element_with_clamp(
                             stylesheet,
                             style_state,
                         );
-                    }
-                    if !is_empty_inline(child, &child_style, (stylesheet, style_state)) {
-                        *flow_host.at_top_edge = false;
-                        *flow_host.has_in_flow_content = true;
-                        if let Some(pending) = flow_host.pending_margin.take() {
-                            line.y += pending.total();
-                        }
                     }
                     let mut split = BlockInlineTarget::Flow(&mut flow_host);
                     append_inline_element(
@@ -35611,7 +35637,22 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
         } else {
             1
         };
+        line.keep_for_edges();
         let holds_content = line.has_content();
+        // the inline elements that begin right before the block, which have no box so far
+        let mut begun = line.nesting.clone();
+        begun.retain(|open| !line.open_inlines.contains(open));
+        let line_end = Rc::new(Cell::new((self.content_x, 0.0)));
+        if holds_content && !begun.is_empty() {
+            line.spots.push(LineSpot {
+                spot: StaticSpot {
+                    at: line_end.clone(),
+                    from_right: line.rtl,
+                },
+                used: Some(line.used),
+                carried: (0.0, 0.0),
+            });
+        }
         if holds_content || !line.placed.is_empty() {
             flush_line(
                 line,
@@ -35622,7 +35663,11 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
                     .text_align
                     .last_line(self.block_style.text_align_last),
             );
-            line.open_inlines.clear();
+            begun.retain(|&open| {
+                let inline = &line.decorations[open];
+                !(line.placed.iter())
+                    .any(|it| it.inline && it.node == inline.node && it.tag == inline.tag)
+            });
             self.children.extend(line.placed.drain(..).map(Rc::new));
             if holds_content {
                 // the inline element the block splits may have begun the box with this line
@@ -35632,6 +35677,8 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
         } else {
             clear_empty_line_edges(line);
         }
+        // the inline elements the block interrupts are open again on the line after it
+        line.open_inlines.clone_from(&line.nesting);
         if let Some(clamp) = line.clamp() {
             clamp.note_content();
         }
@@ -35703,7 +35750,51 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
         } else {
             (self.content_x, self.content_width)
         };
-        if let Some(child_box) = layout_element_rc(ElementLayoutInput {
+        let blank_line = match collapsed_with_top {
+            true => child_y + child_top_total,
+            false => line.y + prev_pending.map_or(0.0, |it| it.total()),
+        };
+        for open in begun {
+            let inline = &line.decorations[open];
+            // on a line of its own it has no height
+            let (y, height) = match line.baselines.filter(|_| holds_content) {
+                Some((_, baseline)) => {
+                    let metrics = style_metrics(&inline.style, inline.font_size);
+                    (
+                        baseline - inline.raise - metrics.ascent(),
+                        metrics.content_height(),
+                    )
+                }
+                None => (blank_line, 0.0),
+            };
+            let rect = Rect {
+                x: line_end.get().0,
+                y,
+                width: 0.0,
+                height,
+            };
+            let mut first = box_around_block(inline, rect);
+            first.inline = true;
+            first.outline = None;
+            if inline.is_positioned() {
+                first.anchoring = Anchoring::positioned_inline();
+            }
+            self.children.push(Rc::new(first));
+        }
+        let held_by = line.positioned();
+        let containing_block = match (held_by, line.anchor()) {
+            (Some(open), Some(anchor)) => {
+                let block = (line.decorations[open].holds)
+                    .get_or_insert_with(|| inline_containing_block(self.children, anchor, None));
+                ContainingBlock {
+                    fixed: self.descendant_block.fixed,
+                    ..*block
+                }
+            }
+            _ => self.descendant_block,
+        };
+        let deferred = held_by.map(|_| DeferredCbGuard::push());
+        let laid_out = layout_element_rc(ElementLayoutInput {
             node: child,
             containing_x: child_x,
             containing_y: child_y,
@@ -35717,14 +35808,36 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
             parent: effective_parent.clone(),
             context: LayoutContext {
                 viewport: self.viewport,
-                containing_block: self.descendant_block,
+                containing_block,
                 mode: LayoutMode::Flow,
                 stylesheet: self.stylesheet,
                 style_state: self.style_state,
                 track_viewport: self.track_viewport,
             },
             pre_style: Some((child_style.clone(), child_momentary)),
-        }) {
+        });
+        let deferred = deferred.map(DeferredCbGuard::take_items);
+        if let Some(mut child_box) = laid_out {
+            if let Some(deferred) = deferred {
+                let (outer, own): (Vec<_>, Vec<_>) =
+                    deferred.into_iter().partition(|item| item.fixed);
+                Vec::into_iter(outer).for_each(push_deferred_abspos);
+                let held = Rc::make_mut(&mut child_box);
+                held.anchoring = held.anchoring.carrying_absolute();
+                if !own.is_empty() {
+                    held.has_child_shift |= resolve_deferred_abspos(
+                        &mut held.children,
+                        held.child_shift,
+                        &own,
+                        containing_block,
+                        self.document,
+                        self.viewport,
+                        self.stylesheet,
+                        self.style_state,
+                        self.track_viewport,
+                    );
+                }
+            }
             if child_box.is_self_collapsing()
                 && !had_clearance
                 && (collapsed_with_top || !beside_cleared)
@@ -35753,8 +35866,62 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
             line.fragments.clear();
             line.first_indent = 0.0;
             line.fit_to_floats(self.content_x, self.content_width);
-            self.children.push(child_box);
+            self.place_in_inlines(child_box, text.len(), line);
         }
+    }
+
+    // puts a block among the boxes, with one around it for each inline element it is in: that is
+    // as wide as the room the block has, shows nothing but an outline and lies beneath the block
+    fn place_in_inlines(&mut self, mut block: Rc<LayoutBox>, runs: usize, line: &mut InlineLine) {
+        let (x, y) = line.carried();
+        if (x, y) != (0.0, 0.0) {
+            let block = Rc::make_mut(&mut block);
+            block.visual_offset.0 += x;
+            block.visual_offset.1 += y;
+        }
+        let before = (self.children.len(), runs);
+        for &open in &line.nesting {
+            let inline = &mut line.decorations[open];
+            match inline.around.as_ref().filter(|it| it.seen == before) {
+                Some(it) => {
+                    let around = Rc::make_mut(&mut self.children[it.at]);
+                    around.rect.height = block.rect.bottom() - around.rect.y;
+                }
+                None => {
+                    inline.around = Some(AroundBlocks {
+                        at: self.children.len(),
+                        seen: before,
+                    });
+                    let rect = Rect {
+                        x: self.content_x,
+                        width: self.content_width,
+                        ..block.rect
+                    };
+                    self.children.push(Rc::new(box_around_block(inline, rect)));
+                }
+            }
+        }
+        self.children.push(block);
+        for &open in &line.nesting {
+            if let Some(around) = &mut line.decorations[open].around {
+                around.seen = (self.children.len(), runs);
+            }
+        }
+    }
+}
+
+fn box_around_block(inline: &InlineDecoration, rect: Rect) -> LayoutBox {
+    let style = &inline.style;
+    let look = (inline.font_size, style.cursor);
+    LayoutBox {
+        tag: inline.tag.clone(),
+        zoom: style.zoom,
+        visible: style.visibility == Visibility::Visible,
+        pointer_events: style.pointer_events.any(),
+        selectable: style.selectable,
+        outline: box_outline(style),
+        visual_offset: inline.carried,
+        ..anonymous_box(inline.node, rect, Vec::new(), look, inline.opacity)
     }
 }
 
@@ -35797,7 +35964,6 @@ impl<'r, 'doc> ColumnsBlockHost<'r, 'doc> {
                     .text_align
                     .last_line(self.block_style.text_align_last),
             );
-            inline_line.open_inlines.clear();
             let placed: Vec<Rc<LayoutBox>> = inline_line.placed.drain(..).map(Rc::new).collect();
             if !inline_text.is_empty() || !placed.is_empty() {
                 let bands =
@@ -35831,6 +35997,7 @@ impl<'r, 'doc> ColumnsBlockHost<'r, 'doc> {
         } else {
             clear_empty_line_edges(inline_line);
         }
+        inline_line.open_inlines.clone_from(&inline_line.nesting);
         inline_line.y = 0.0;
         inline_line.used = 0.0;
         inline_line.height = self.line_height;
@@ -35875,11 +36042,15 @@ enum BlockInlineTarget<'b, 'r, 'doc> {
 }
 
 impl<'b, 'r, 'doc> BlockInlineTarget<'b, 'r, 'doc> {
-    // what follows a block inside an inline element starts below the block's margin
+    // what goes on a line starts below the margin of the block before it and keeps the margins on
+    // either side of it apart
     fn settle_margin(&mut self, line: &mut InlineLine) {
-        if let Self::Flow(host) = self
-            && let Some(pending) = host.pending_margin.take()
-        {
+        let Self::Flow(host) = self else {
+            return;
+        };
+        *host.at_top_edge = false;
+        *host.has_in_flow_content = true;
+        if let Some(pending) = host.pending_margin.take() {
             line.y += pending.total();
             line.fit_to_floats(host.content_x, host.content_width);
         }
@@ -36004,6 +36175,8 @@ fn place_break(node: NodeId, style: Rc<Style>, context: &InlineContext, line: &m
         margin: ResolvedEdges::default(),
         opacity: context.opacity,
         carried: line.carried(),
+        around: None,
+        holds: None,
     };
     if line.has_content() {
         let decoration = line.decorations.len();
@@ -36048,6 +36221,9 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         });
     }
     if input.node.name() == "br" {
+        if let Some(target) = split {
+            target.settle_margin(line);
+        }
         let clear = style.clear;
         place_break(input.node.node, style, &input.context, line);
         break_line(line, text, &input.context);
@@ -36217,7 +36393,14 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         margin,
         opacity: inline_opacity,
         carried: (carried.0 + own.0, carried.1 + own.1),
+        around: None,
+        holds: None,
     });
+    if line.decorations[decoration].has_edge(true)
+        && let Some(target) = split.as_deref_mut()
+    {
+        target.settle_margin(line);
+    }
     line.push_edge(decoration, true, side_widths.0);
     line.nesting.push(decoration);
     let generated = node.generated_content(stylesheet, style_state);
@@ -36255,6 +36438,11 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         },
     );
     line.nesting.pop();
+    if line.decorations[decoration].has_edge(false)
+        && let Some(target) = split
+    {
+        target.settle_margin(line);
+    }
     line.push_edge(decoration, false, side_widths.1);
     // the padding and border after an element's last word go with that word
     if side_widths.1 > 0.0
@@ -38756,6 +38944,9 @@ fn flush_line_inner(
             x += fragment.width;
             continue;
         }
+        if fragment.text.is_empty() && fragment.font_size == 0.0 {
+            continue;
+        }
         text.push(TextRun {
             y: top + fragment.leading + carried.1,
             text: fragment.text,
@@ -38927,7 +39118,7 @@ fn inline_fragment_box(
             });
         }
     }
-    if matches!(style.position, Position::Relative | Position::Sticky) {
+    if decoration.is_positioned() {
         fragment.anchoring = Anchoring::positioned_inline();
     }
     fragment
@@ -39924,45 +40115,28 @@ fn margin_scan_parent(style: &Style, font_size: f32) -> ParentStyle {
     }
 }
 
-// an inline element that leaves its line empty, which holds no margins apart
-fn is_empty_inline(node: Subject<'_>, style: &Style, styles: (&Stylesheet, &StyleState)) -> bool {
-    let (stylesheet, style_state) = styles;
-    let zero = |length: Length| length.resolve(1.0, 1.0).unwrap_or(0.0) == 0.0;
+// whether an element is a run of inline content that is broken into lines, and not one box on them
+fn is_broken_into_lines(node: Subject<'_>, style: &Style) -> bool {
+    style.display == Display::Inline
+        && !node.replaced(style)
+        && !matches!(
+            node.name(),
+            "br" | "input" | "select" | "textarea" | "button" | "meter" | "progress"
+        )
+}
+
+// whether the first and the last edge of an inline element take room on a line
+fn inline_edges(style: &Style, width: f32, font_size: f32) -> [bool; 2] {
     let border = used_border(style);
     let (padding, margin) = (style.used_padding(), style.margin);
-    style.display == Display::Inline
-        && matches!(node.name(), "a" | "b" | "em" | "i" | "span" | "strong")
-        && border.left == 0.0
-        && border.right == 0.0
-        && [padding.left, padding.right, margin.left, margin.right]
-            .into_iter()
-            .all(zero)
-        && node.document.shadow_root(node.node).is_none()
-        && node
-            .document
-            .children(node.node)
-            .iter()
-            .all(|&child| match node.document.kind(child) {
-                Some(crate::dom::NodeKind::Text(text)) => {
-                    text.is_empty()
-                        || style.space_collapse == SpaceCollapse::Collapse
-                            && text.trim_ascii().is_empty()
-                }
-                Some(crate::dom::NodeKind::Element(_)) => {
-                    let font_size = style.font_size.resolve(16.0, 16.0).unwrap_or(16.0);
-                    let child = Subject::new(node.document, child);
-                    let child_style = stylesheet.style_for_rc(
-                        child.style_context(&margin_scan_parent(style, font_size), style_state),
-                    );
-                    child_style.display == Display::None
-                        || is_empty_inline(child, &child_style, styles)
-                }
-                _ => true,
-            })
-        && node
-            .generated_content(stylesheet, style_state)
-            .iter()
-            .all(Option::is_none)
+    let takes_room = |length: Length| length.resolve(width, font_size).unwrap_or(0.0) != 0.0;
+    let left = border.left != 0.0 || takes_room(padding.left) || takes_room(margin.left);
+    let right = border.right != 0.0 || takes_room(padding.right) || takes_room(margin.right);
+    if style.rtl {
+        [right, left]
+    } else {
+        [left, right]
+    }
 }
 
 // walks leading in-flow block children whose top margins reach this block's top edge,
@@ -40036,17 +40210,28 @@ fn scan_leading_children(
             floats.pass(child_style.float);
             continue;
         }
-        // a child without a box of its own lends the scan its children
-        if child_style.display == Display::Contents {
+        // a child without a box of its own lends the scan its children, and so does an inline
+        // element as long as nothing of it is on a line
+        let inline = is_broken_into_lines(child, &child_style);
+        if inline || child_style.display == Display::Contents {
+            let child_font_size = child_style
+                .font_size
+                .resolve(font_size, font_size)
+                .unwrap_or(font_size)
+                .max(0.0);
+            let [opens, closes] = match inline {
+                true => inline_edges(&child_style, width, child_font_size),
+                false => [false; 2],
+            };
+            if opens {
+                all_self_collapsing = false;
+                break;
+            }
             let inner = scan_leading_children(
                 child,
                 &child.generated_content(stylesheet, style_state),
                 &child_style,
-                child_style
-                    .font_size
-                    .resolve(font_size, font_size)
-                    .unwrap_or(font_size)
-                    .max(0.0),
+                child_font_size,
                 width,
                 containing_height,
                 styles,
@@ -40062,13 +40247,10 @@ fn scan_leading_children(
                 any = true;
             }
             had_in_flow_block |= inner.had_in_flow_block;
-            if !inner.all_self_collapsing {
+            if !inner.all_self_collapsing || closes {
                 all_self_collapsing = false;
                 break;
             }
-            continue;
-        }
-        if is_empty_inline(child, &child_style, styles) {
             continue;
         }
         if child_style.display.is_inline_level() {

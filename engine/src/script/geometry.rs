@@ -3864,6 +3864,7 @@ impl ScriptRuntime {
                     .node_boxes(node)
                     .iter()
                     .map(|geometry| geometry.unzoomed().rect)
+                    .filter(|rect| (rect.width, rect.height) != (0.0, 0.0))
                     .reduce(rect_around)
                     .unwrap_or_default();
                 number(if name == "offsetWidth" {
