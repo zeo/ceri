@@ -19776,7 +19776,7 @@ impl SystemColors {
 
     const LIGHT: Self = Self::palette(
         [
-            0xffffff, 0x000000, 0x0000ee, 0x551a8b, 0xefefef, 0x767676, 0xffffff,
+            0xffffff, 0x000000, 0x0000ee, 0x551a8b, 0xefefef, 0x000000, 0xffffff,
         ],
         0xff0000,
         0x808080,
@@ -19786,7 +19786,7 @@ impl SystemColors {
 
     const DARK: Self = Self::palette(
         [
-            0x121212, 0xffffff, 0x9e9eff, 0xd0adf0, 0x6b6b6b, 0x6b6b6b, 0x3b3b3b,
+            0x121212, 0xffffff, 0x9e9eff, 0xd0adf0, 0x6b6b6b, 0xffffff, 0x3b3b3b,
         ],
         0xff0000,
         0x808080,
@@ -34388,6 +34388,9 @@ fn parse_box_shadow(value: &str, current: Color) -> Option<BoxShadow> {
         }
     }
     if lengths.len() < 2 || lengths.len() > 4 {
+        return None;
+    }
+    if matches!(lengths.get(2), Some(Length::Px(blur)) if *blur < 0.0) {
         return None;
     }
     Some(BoxShadow {
