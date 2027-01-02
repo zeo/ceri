@@ -5962,7 +5962,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         .to_string(),
         "-webkit-box-flex" => css_number(f64::from(style.old_box.flex)),
         "-webkit-box-ordinal-group" => style.old_box.group.to_string(),
-        "display" => match style.alt_box.unwrap_or(style.display) {
+        "display" => match (style.alt_box.or(style.told_display)).unwrap_or(style.display) {
             display if blockified => display.blockified(),
             display => display,
         }

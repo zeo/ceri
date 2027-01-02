@@ -28640,7 +28640,7 @@ fn collect_table_cells<'a>(
             }
             cells.push(TableCellSlot {
                 node: cell,
-                style: cell_style.clone(),
+                style: without_parts_as_limits(cell_style.clone()),
                 style_momentary,
                 row: row_index,
                 column,
@@ -28821,6 +28821,38 @@ fn table_percent(length: Length, font_size: f32) -> Option<f32> {
         }
         _ => None,
     }
+}
+
+// a part of the table is no limit to a cell, save for a greatest width next to a width that is one
+// too. nor is what it holds, and a length with a part added to it is no width
+fn without_parts_as_limits(style: Rc<Style>) -> Rc<Style> {
+    let (width, least, most) = (style.width, style.min_width, style.max_width);
+    let part = |length: Length| match length {
+        Length::Percent(part) => Some(part),
+        _ => None,
+    };
+    let by_content = [style.min_content_size[0], style.max_content_size[0]];
+    if !least.has_percent()
+        && !most.has_percent()
+        && width.has_percent() == part(width).is_some()
+        && by_content == [ContentSize::None; 2]
+    {
+        return style;
+    }
+    let mut settled = *style;
+    settled.width = match (part(width), part(most)) {
+        (Some(width), Some(most)) => Length::Percent(width.min(most)),
+        (None, _) if width.has_percent() => Length::Auto,
+        _ => width,
+    };
+    for limit in [&mut settled.min_width, &mut settled.max_width] {
+        if limit.has_percent() {
+            *limit = Length::Auto;
+        }
+    }
+    settled.min_content_size[0] = ContentSize::None;
+    settled.max_content_size[0] = ContentSize::None;
+    Rc::new(settled)
 }
 
 struct TableColumnSizes {
@@ -29598,7 +29630,7 @@ fn plain_row_cells<'a>(
             };
             cells.push(TableCellSlot {
                 node,
-                style,
+                style: without_parts_as_limits(style),
                 style_momentary,
                 row,
                 column,

@@ -9182,6 +9182,9 @@ pub(crate) struct Style {
     // the display an image without a picture was given, once it is laid out as a box around
     // its alternative text
     pub(crate) alt_box: Option<Display>,
+    // the display a control or a picture has for scripts where it says it is a part of a table,
+    // which it never is
+    pub(crate) told_display: Option<Display>,
     pub object_fit: ObjectFit,
     // where object-fit places the picture, when not centred
     pub object_position: Option<(Length, Length)>,
@@ -9709,6 +9712,7 @@ impl Style {
             natural: None,
             replaced_by: None,
             alt_box: None,
+            told_display: None,
             object_fit: ObjectFit::Fill,
             object_position: None,
             transform: None,
@@ -15992,6 +15996,30 @@ impl Stylesheet {
                     Display::InlineBlock
                 }
                 display => display,
+            };
+        }
+        if style.display.is_table_part()
+            && matches!(
+                name,
+                "input"
+                    | "select"
+                    | "textarea"
+                    | "button"
+                    | "meter"
+                    | "progress"
+                    | "img"
+                    | "svg"
+                    | "video"
+                    | "canvas"
+                    | "iframe"
+                    | "embed"
+            )
+        {
+            style.told_display = Some(style.display);
+            // no line stands around a picture
+            style.display = match name {
+                "img" | "svg" | "video" | "canvas" | "iframe" | "embed" => Display::Block,
+                _ => Display::InlineBlock,
             };
         }
         // an element without a box draws no lines itself, and those drawn through it go on
