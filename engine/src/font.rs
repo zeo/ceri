@@ -128,10 +128,14 @@ impl FontFace {
         let (loca, glyf, cff) = match (tables.get(b"loca"), tables.get(b"glyf")) {
             (Some(loca), Some(glyf)) => (*loca, *glyf, None),
             _ => {
-                let table = tables
-                    .get(b"CFF ")
-                    .ok_or("font has neither glyf nor CFF outlines")?;
-                ((0, 0), (0, 0), Some(crate::cff::parse(&data, table.0)?))
+                let pictures = [b"CBDT", b"sbix"];
+                let cff = match tables.get(b"CFF ") {
+                    Some(table) => Some(crate::cff::parse(&data, table.0)?),
+                    // the glyphs of a color font can be pictures alone
+                    None if pictures.iter().any(|tag| tables.contains_key(*tag)) => None,
+                    None => return Err("font has neither glyf nor CFF outlines".to_string()),
+                };
+                ((0, 0), (0, 0), cff)
             }
         };
         let cmap = *tables.get(b"cmap").ok_or("font has no cmap table")?;
@@ -3311,11 +3315,10 @@ impl FontSet {
         };
         let mut faces: Vec<Option<ChosenFace>> = Vec::with_capacity(characters.len());
         for (index, &character) in characters.iter().enumerate() {
-            // a selector or joiner stays in its base character's run, so the face sees the sequence
-            let face = if (crate::color_glyph::is_variation_selector(character)
-                || character == '\u{200D}')
-                && index > 0
-            {
+            // what goes on with a sequence stays in the run of the character it follows, so the
+            // face sees all of it
+            let before = index.checked_sub(1).map(|index| characters[index]);
+            let face = if before.is_some_and(|it| crate::color_glyph::goes_on(it, character)) {
                 faces[index - 1].clone()
             } else {
                 let presentation = characters.get(index + 1).copied();

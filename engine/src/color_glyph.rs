@@ -94,6 +94,14 @@ pub(crate) fn prefers_emoji(character: char) -> bool {
     )
 }
 
+// whether a character is one more part of the sequence the one before it is in: a variation
+// selector, a joiner, the keycap around an emoji or a tag that names the region of a flag
+pub(crate) fn goes_on(before: char, character: char) -> bool {
+    is_variation_selector(character)
+        || matches!(character, '\u{200D}' | '\u{E0020}'..='\u{E007F}')
+        || (before, character) == ('\u{FE0F}', '\u{20E3}')
+}
+
 pub(crate) fn is_variation_selector(character: char) -> bool {
     matches!(character, '\u{FE00}'..='\u{FE0F}')
 }
@@ -292,15 +300,42 @@ fn scaled(image: &Image, scale: f32, left: f32, top: f32) -> Option<ColorGlyph> 
     let width = ((image.width as f32 * scale).round() as u32).max(1);
     let height = ((image.height as f32 * scale).round() as u32).max(1);
     check_dimensions(width, height).ok()?;
+    // the pixels of the image under one of the glyph, and under no less than a whole one of its own,
+    // with how much of each
+    let under = |at: u32, length: u32| {
+        let middle = (at as f32 + 0.5) / scale;
+        let half = (0.5 / scale).max(0.5);
+        let (start, end) = ((middle - half).max(0.0), (middle + half).min(length as f32));
+        (start as u32..(end.ceil() as u32).min(length)).map(move |pixel| {
+            let near = start.max(pixel as f32);
+            (pixel, (end.min(pixel as f32 + 1.0) - near).max(0.0))
+        })
+    };
     let mut pixels = Vec::with_capacity(width as usize * height as usize);
     for row in 0..height {
         for column in 0..width {
-            let source_x = ((column as f32 + 0.5) / scale) as u32;
-            let source_y = ((row as f32 + 0.5) / scale) as u32;
-            pixels.push(image.pixel(
-                source_x.min(image.width - 1),
-                source_y.min(image.height - 1),
-            ));
+            let (mut colors, mut alpha, mut area) = ([0.0_f32; 3], 0.0_f32, 0.0_f32);
+            for (y, down) in under(row, image.height) {
+                for (x, across) in under(column, image.width) {
+                    let pixel = image.pixel(x, y);
+                    let weight = f32::from(pixel.alpha) * down * across;
+                    let channels = [pixel.red, pixel.green, pixel.blue];
+                    for (color, channel) in colors.iter_mut().zip(channels) {
+                        *color += f32::from(channel) * weight;
+                    }
+                    alpha += weight;
+                    area += down * across;
+                }
+            }
+            let mean = |sum: f32, of: f32| {
+                if of > 0.0 {
+                    (sum / of).round() as u8
+                } else {
+                    0
+                }
+            };
+            let [red, green, blue] = colors.map(|color| mean(color, alpha));
+            pixels.push(Color::rgba(red, green, blue, mean(alpha, area)));
         }
     }
     Some(ColorGlyph {
@@ -356,6 +391,28 @@ mod tests {
                 .iter()
                 .all(|pixel| *pixel == Color::rgba(0, 255, 0, 255))
         );
+    }
+
+    #[test]
+    fn bitmaps_shrink_to_the_mean_of_what_a_pixel_covers() {
+        let red = Color::rgba(200, 0, 0, 255);
+        let clear = Color::rgba(0, 90, 0, 0);
+        let checks = (0..16).map(|at| [red, clear][(at + at / 4) % 2]);
+        let image = Image::from_pixels(4, 4, checks.collect());
+        let glyph = scaled(&image, 0.5, 0.0, 0.0).expect("a glyph");
+        assert_eq!(glyph.pixels, [Color::rgba(200, 0, 0, 128); 4]);
+    }
+
+    #[test]
+    fn a_font_of_bitmaps_alone_needs_no_outlines() {
+        let mut data = fixture().data().to_vec();
+        for tag in [b"glyf", b"loca"] {
+            let at = data.windows(4).position(|four| four == tag);
+            data[at.expect("the fixture should have outlines")] = b'_';
+        }
+        let face = FontFace::parse(data).expect("the font should parse");
+        let glyph = face.glyph_for('\u{25CF}');
+        assert!(render(&face, glyph, 40.0, 0.0, Color::BLACK).is_some());
     }
 
     #[test]
@@ -428,5 +485,7 @@ mod tests {
         assert!(!prefers_emoji('\u{2714}'));
         assert!(is_variation_selector('\u{FE0F}'));
         assert!(!is_variation_selector('a'));
+        assert!(goes_on('\u{1F44D}', '\u{FE0F}') && goes_on('\u{1F3F4}', '\u{E0067}'));
+        assert!(goes_on('\u{FE0F}', '\u{20E3}') && !goes_on('2', '\u{20E3}'));
     }
 }
