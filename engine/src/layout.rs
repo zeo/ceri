@@ -2406,15 +2406,90 @@ fn should_skip_contents(
                 border_rect.height,
                 font_size,
             );
-            let screen = Rect {
-                x: border_rect.x + offset.0 - window.scroll.0,
-                y: border_rect.y + offset.1 - window.scroll.1,
-                width: border_rect.width,
-                height: border_rect.height,
+            let key = (node.document.identity(), node.node);
+            let asked = AskedVisibility {
+                node: key,
+                laid_out_at: (border_rect.x, border_rect.y),
+                moved: (offset.0 - window.scroll.0, offset.1 - window.scroll.1),
+                clip: window.clip,
+                skipped: false,
             };
-            !intersects_viewport(screen, window.clip)
+            let at = PLACES.with(|places| places.borrow().get(&key).copied());
+            let skipped = !asked.sees(Rect {
+                x: at.map_or(border_rect.x, |at| at.0),
+                y: at.map_or(border_rect.y, |at| at.1),
+                ..border_rect
+            });
+            if node.generated.is_none() {
+                ASKED.with(|all| all.borrow_mut().push(AskedVisibility { skipped, ..asked }));
+            }
+            skipped
         }
     }
+}
+
+// whether a box with content-visibility: auto was in view, asked before it had its place: items,
+// floats and columns are laid out first and put where they belong then
+struct AskedVisibility {
+    node: (u64, NodeId),
+    laid_out_at: (f32, f32),
+    // what scrolling and its own offsets move it by
+    moved: (f32, f32),
+    clip: Rect,
+    skipped: bool,
+}
+
+impl AskedVisibility {
+    fn sees(&self, rect: Rect) -> bool {
+        let screen = Rect {
+            x: rect.x + self.moved.0,
+            y: rect.y + self.moved.1,
+            ..rect
+        };
+        intersects_viewport(screen, self.clip)
+    }
+}
+
+thread_local! {
+    static ASKED: std::cell::RefCell<Vec<AskedVisibility>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+    // where such boxes ended up that were not laid out there
+    static PLACES: std::cell::RefCell<HashMap<(u64, NodeId), (f32, f32)>> =
+        std::cell::RefCell::default();
+}
+
+// whether every box that was asked about is where that leads to the same answer. the others are
+// known by their places for the next time
+fn visibility_stands(root: &LayoutBox) -> bool {
+    fn find(layout: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
+        if layout.node == node && !layout.tag.starts_with("::") {
+            return Some(layout);
+        }
+        let held = layout
+            .children
+            .iter()
+            .filter(|child| child.has_auto_visibility);
+        held.into_iter().find_map(|child| find(child, node))
+    }
+    let asked = ASKED.with(std::cell::RefCell::take);
+    PLACES.with(|places| {
+        let mut places = places.borrow_mut();
+        let mut stands = true;
+        for asked in asked {
+            let Some(layout) = find(root, asked.node.1) else {
+                continue;
+            };
+            let at = (layout.rect.x, layout.rect.y);
+            if at == asked.laid_out_at {
+                places.remove(&asked.node);
+            } else {
+                places.insert(asked.node, at);
+            }
+            stands &= asked.skipped != asked.sees(layout.rect);
+        }
+        stands
+    })
 }
 
 fn child_viewport_window(
@@ -3971,6 +4046,7 @@ fn lay_out_document(
             })
         });
         CONTAINERS.with(|containers| containers.borrow_mut().clear());
+        ASKED.with(|asked| asked.borrow_mut().clear());
         let flow = Rc::new(FloatArea::default());
         let gutter = root.scrollbar.reserved_width().min(viewport.width);
         if bars == ScrollbarRoom::default()
@@ -4051,7 +4127,8 @@ fn lay_out_document(
     for _ in 0..3 {
         if wanted.width <= bars.width
             && wanted.height <= bars.height
-            && (!root.has_auto_visibility || root.scroll_offset == scroll)
+            && (!root.has_auto_visibility
+                || root.scroll_offset == scroll && visibility_stands(&root))
         {
             break;
         }
@@ -13084,6 +13161,7 @@ pub(crate) fn forget_kept_answers() {
         }
     });
     REMEMBERED_SIZES.with(|sizes| sizes.borrow_mut().clear());
+    PLACES.with(std::cell::RefCell::take);
     SCROLLBARS.with(|rooms| {
         let mut rooms = rooms.borrow_mut();
         rooms.clear();
