@@ -1,7 +1,11 @@
 // the text of css rules: what kind of rule it is, the parts script edits it by, and how
 // browsers write it back
 
-use crate::css::{CssItem, next_css_item, parses_complex_selector, split_selector_list};
+use crate::css::{
+    CssItem, closed, next_css_item, next_sheet_item, parses_complex_selector, quote_css_string,
+    split_selector_list, without_comments,
+};
+use crate::font::unescaped;
 use crate::script::declarations::DeclarationBlock;
 
 pub(super) struct RuleKind {
@@ -71,8 +75,8 @@ pub(super) enum Context {
 impl RuleKind {
     pub(super) fn of(source: &str, context: Context) -> &'static Self {
         if !source.starts_with('@') {
-            return match next_css_item(source, &mut 0) {
-                Some(Ok(CssItem::Block { header, .. })) if !names_custom_property(header) => {
+            return match first_item(source, context) {
+                Some(CssItem::Block { header, .. }) if !names_custom_property(header) => {
                     if context == Context::Keyframes {
                         &KEYFRAME
                     } else {
@@ -141,6 +145,14 @@ impl RuleKind {
             DeclarationBlock::parse(text)
         }
     }
+}
+
+fn first_item(text: &str, context: Context) -> Option<CssItem<'_>> {
+    match context {
+        Context::Top => next_sheet_item(text, &mut 0),
+        _ => next_css_item(text, &mut 0),
+    }?
+    .ok()
 }
 
 fn names_custom_property(header: &str) -> bool {
@@ -229,83 +241,43 @@ pub(super) fn scope_limits(prelude: &str) -> (Option<String>, Option<String>) {
 // the top-level rules of a sheet's text: comments dropped, each rule through its closing
 // brace, or through its semicolon for a statement such as @import
 pub(super) fn split_rules(text: &str) -> Vec<String> {
+    let text = without_comments(text);
+    let text = closed(&text);
     let mut rules = Vec::new();
-    let mut current = String::new();
-    let mut depth = 0_i32;
-    let mut chars = text.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut previous = ' ';
-                for next in chars.by_ref() {
-                    if previous == '*' && next == '/' {
-                        break;
-                    }
-                    previous = next;
-                }
-                current.push(' ');
-            }
-            '\\' => {
-                current.push(character);
-                current.extend(chars.next());
-            }
-            '"' | '\'' => {
-                current.push(character);
-                while let Some(next) = chars.next() {
-                    current.push(next);
-                    if next == '\\' {
-                        if let Some(escaped) = chars.next() {
-                            current.push(escaped);
-                        }
-                    } else if next == character {
-                        break;
-                    }
-                }
-            }
-            '{' => {
-                depth += 1;
-                current.push(character);
-            }
-            '}' => {
-                depth -= 1;
-                current.push(character);
-                if depth <= 0 {
-                    depth = 0;
-                    let rule = current.trim().to_string();
-                    if !rule.is_empty() && rule != "}" {
-                        rules.push(rule);
-                    }
-                    current.clear();
-                }
-            }
-            ';' if depth == 0 => {
-                let rule = current.trim().to_string();
-                if rule.starts_with('@') {
-                    rules.push(format!("{rule};"));
-                }
-                current.clear();
-            }
-            _ => current.push(character),
-        }
+    let mut cursor = 0;
+    while let Some(rule) = next_rule(&text, &mut cursor) {
+        rules.push(rule);
     }
-    let rest = current.trim();
-    if depth > 0 {
-        rules.push(format!("{rest}{}", "}".repeat(depth as usize)));
-    } else if rest.starts_with('@') {
-        rules.push(format!("{rest};"));
-    }
-    rules.retain(|rule| is_known(rule));
+    rules.retain(|rule| is_known(rule, Context::Top));
     rules
+}
+
+fn next_rule(text: &str, cursor: &mut usize) -> Option<String> {
+    Some(match next_sheet_item(text, cursor)?.ok()? {
+        CssItem::Statement(statement) => format!("{statement};"),
+        CssItem::Block { header, .. } => {
+            let start = header.as_ptr() as usize - text.as_ptr() as usize;
+            text[start..*cursor].to_string()
+        }
+    })
+}
+
+// the one rule in a text given to insertRule of a sheet, if that is all there is in it
+pub(super) fn single_rule(text: &str) -> Option<String> {
+    let text = without_comments(text);
+    let text = closed(&text);
+    let mut cursor = 0;
+    let rule = next_rule(&text, &mut cursor)?;
+    (text[cursor..].trim().is_empty() && is_known(&rule, Context::Top)).then_some(rule)
 }
 
 // whether a rule is one browsers keep, which one with a selector or a name they do not know is
 // not
-fn is_known(rule: &str) -> bool {
-    let kind = RuleKind::of(rule, Context::Top);
+fn is_known(rule: &str, context: Context) -> bool {
+    let kind = RuleKind::of(rule, context);
     match kind.interface {
-        "CSSStyleRule" => match next_css_item(rule, &mut 0) {
-            Some(Ok(CssItem::Block { header, .. })) => is_selector(header, false),
+        "CSSStyleRule" => match first_item(rule, context) {
+            Some(CssItem::Block { header, .. }) => is_selector(header, context == Context::Nested),
             _ => false,
         },
         "CSSRule" | "CSSCharsetRule" => false,
@@ -361,7 +333,9 @@ impl Parts {
                 CssItem::Block { header, body } => format!("{header} {{{body}}}"),
             };
             parts.take_run(&mut run, kind, inner);
-            parts.children.push(child);
+            if inner.is_none_or(|inner| is_known(&child, inner)) {
+                parts.children.push(child);
+            }
         }
         parts.take_run(&mut run, kind, inner);
         parts
@@ -581,27 +555,25 @@ fn attribute_text(source: &str) -> String {
         return format!("[{}]", inside.trim());
     };
     let name: String = name.split_whitespace().collect();
-    let value = value.trim();
-    let quoted = value.starts_with(['"', '\'']);
-    if value.contains('\\') || value.starts_with('\'') && value.contains('"') {
-        return format!("[{name}={value}]");
+    let mut letters = value.trim().chars().peekable();
+    let quote = letters.next_if(|letter| matches!(letter, '"' | '\''));
+    let mut value = String::new();
+    while let Some(letter) = letters.next()
+        && quote.map_or(!letter.is_whitespace(), |quote| letter != quote)
+    {
+        value.extend(unescaped(letter, &mut letters));
     }
-    let (value, flag) = if quoted {
-        value[1..]
-            .split_once(&value[..1])
-            .unwrap_or((&value[1..], ""))
-    } else {
-        value.split_once(char::is_whitespace).unwrap_or((value, ""))
-    };
+    let value = quote_css_string(&value);
+    let flag: String = letters.collect();
     match flag.trim() {
-        "" => format!("[{name}=\"{value}\"]"),
-        flag => format!("[{name}=\"{value}\" {flag}]"),
+        "" => format!("[{name}={value}]"),
+        flag => format!("[{name}={value} {flag}]"),
     }
 }
 
 // the one keyframe in a text given to appendRule
 pub(super) fn keyframe_rule(text: &str) -> Option<String> {
-    let clean = crate::css::without_comments(text);
+    let clean = without_comments(text);
     let mut cursor = 0;
     let Some(Ok(CssItem::Block { header, body })) = next_css_item(&clean, &mut cursor) else {
         return None;
@@ -617,7 +589,7 @@ pub(super) fn insertable(text: &str, inner: Context) -> Result<String, (&'static
         let message = format!("the rule '{text}' is invalid and cannot be parsed.");
         Err(("SyntaxError", message))
     };
-    let clean = crate::css::without_comments(text);
+    let clean = without_comments(text);
     let clean = clean.trim();
     let nested = inner == Context::Nested;
     let mut cursor = 0;
@@ -633,7 +605,7 @@ pub(super) fn insertable(text: &str, inner: Context) -> Result<String, (&'static
         }
         _ => return invalid(),
     };
-    if next_css_item(clean, &mut cursor).is_some() {
+    if !clean[cursor..].trim().is_empty() {
         return invalid();
     }
     let kind = RuleKind::of(&source, inner);
@@ -685,6 +657,48 @@ mod tests {
                 ".y{color:red}"
             ]
         );
+        // what is broken takes no more with it than in other browsers
+        for (source, rules) in [
+            (
+                ".a{top:0} .x ({ b }) => if (c){return `d:0;} .b{top:0}",
+                &[".a{top:0}", ".b{top:0}"][..],
+            ),
+            (".x [y {top:0} .a{top:0}] {top:0} .b{top:0}", &[".b{top:0}"]),
+            (".x } .a{top:0} .b{top:0}", &[".b{top:0}"]),
+            (
+                ".a{top:0;;};.x{top:0}.b{top:0}",
+                &[".a{top:0;;}", ".b{top:0}"],
+            ),
+            (
+                ".a{width:calc(1px} .x{top:0} ) ;} .b{top:0}",
+                &[".a{width:calc(1px} .x{top:0} ) ;}", ".b{top:0}"],
+            ),
+            (
+                ".a{content:'x\n} .b{top:0}",
+                &[".a{content:'x\n}", ".b{top:0}"],
+            ),
+            (
+                ".a{background:url(x'y;)} .b{top:0}",
+                &[".a{background:url(x'y;)}", ".b{top:0}"],
+            ),
+            ("<!-- .a{top:0} --> .b{top:0}", &[".a{top:0}", ".b{top:0}"]),
+            (".a{top:0;.b{", &[".a{top:0;.b{}}"]),
+        ] {
+            assert_eq!(split_rules(source), rules, "{source}");
+        }
+        for (source, rule) in [
+            (" .a{top:0} /* x */ ", Some(".a{top:0}")),
+            (".a{top:0", Some(".a{top:0}")),
+            ("@layer a;", Some("@layer a;")),
+            (".a{top:0};", None),
+            (".a{top:0}}", None),
+            (".a{top:0} .b{top:0}", None),
+            (".x ({ b }) => if (c){return `d:0;}", None),
+            ("top:0", None),
+            ("", None),
+        ] {
+            assert_eq!(single_rule(source).as_deref(), rule, "{source}");
+        }
         for (source, text) in [
             (
                 ".x{color:red;margin : 0  auto}",
@@ -714,6 +728,10 @@ mod tests {
                 ".a{color:red;&:hover{color:blue}.b{top:1px}left:1px;@media print{top:2px}}",
                 ".a {\n  color: red;\n  &:hover { color: blue; }\n  & .b { top: 1px; }\n  left: 1px;\n  @media print {\n  top: 2px;\n}\n}",
             ),
+            (
+                ".a{top:0;{left:0}..x{left:0}@foo{left:0}& b{left:0}}",
+                ".a {\n  top: 0px;\n  & b { left: 0px; }\n}",
+            ),
         ] {
             assert_eq!(rule_text(source, Context::Top), text);
             assert_eq!(rule_text(text, Context::Top), text);
@@ -725,6 +743,7 @@ mod tests {
         for (source, text) in [
             ("a>b , .c  +  d", "a > b, .c + d"),
             ("[a=b][c = 'd e' i][f]", "[a=\"b\"][c=\"d e\" i][f]"),
+            (r#"[a=\ b][c='"' s]"#, r#"[a=" b"][c="\"" s]"#),
             ("p:before,p::AFTER", "p::before, p::after"),
             (
                 ":not( .a,.b>i ):nth-child( 2n+1 )",

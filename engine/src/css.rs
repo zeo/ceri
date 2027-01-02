@@ -23906,7 +23906,7 @@ fn parse_keyframes(name: &str, body: &str) -> Option<Keyframes> {
     while let Some(relative_open) = body[cursor..].find('{') {
         let open = cursor + relative_open;
         let selector = body[cursor..open].trim().to_ascii_lowercase();
-        let close = matching_brace(body, open)?;
+        let close = block_end(body.as_bytes(), open)?;
         let mut declarations =
             parse_declarations(&body[open + 1..close], Some(&mut Vec::new())).ok()?;
         cursor = close + 1;
@@ -24203,56 +24203,66 @@ pub(crate) fn next_css_item<'a>(
     source: &'a str,
     cursor: &mut usize,
 ) -> Option<Result<CssItem<'a>, String>> {
+    css_item(source, cursor, false)
+}
+
+// the next rule at the top of a style sheet, where only at-rules end at a semicolon: one before
+// a selector is a part of it, and has the rule dropped
+pub(crate) fn next_sheet_item<'a>(
+    source: &'a str,
+    cursor: &mut usize,
+) -> Option<Result<CssItem<'a>, String>> {
+    css_item(source, cursor, true)
+}
+
+fn css_item<'a>(
+    source: &'a str,
+    cursor: &mut usize,
+    top: bool,
+) -> Option<Result<CssItem<'a>, String>> {
     let bytes = source.as_bytes();
-    while *cursor < bytes.len() && (bytes[*cursor].is_ascii_whitespace() || bytes[*cursor] == b';')
-    {
-        *cursor += 1;
-    }
-    if *cursor >= bytes.len() {
-        return None;
+    loop {
+        let rest = bytes.get(*cursor..)?;
+        match rest.first()? {
+            byte if byte.is_ascii_whitespace() => *cursor += 1,
+            b';' if !top => *cursor += 1,
+            // the marks that hid a sheet from browsers without css
+            b'<' if top && rest.starts_with(b"<!--") => *cursor += 4,
+            b'-' if top && rest.starts_with(b"-->") => *cursor += 3,
+            _ => break,
+        }
     }
     let start = *cursor;
-    let mut depth = 0_usize;
-    let mut quote = None;
+    let at_rule = bytes[start] == b'@';
     let mut index = start;
     while index < bytes.len() {
-        let byte = bytes[index];
-        if let Some(expected) = quote {
-            if byte == b'\\' {
-                index += 1;
-            } else if byte == expected {
-                quote = None;
+        match bytes[index] {
+            b'\\' => index += 1,
+            b'"' | b'\'' => index = string_end(bytes, index),
+            b'(' | b'[' => index = block_end(bytes, index).unwrap_or(bytes.len()),
+            b';' if at_rule || !top => {
+                *cursor = index + 1;
+                return Some(Ok(CssItem::Statement(source[start..index].trim())));
             }
-        } else {
-            match byte {
-                b'\\' => index += 1,
-                b'"' | b'\'' => quote = Some(byte),
-                b'(' | b'[' => depth += 1,
-                b')' | b']' => depth = depth.saturating_sub(1),
-                b';' if depth == 0 => {
-                    *cursor = index + 1;
-                    return Some(Ok(CssItem::Statement(source[start..index].trim())));
-                }
-                // the braces in the value of a custom property are part of it
-                b'{' if depth == 0 && declares_custom_property(&source[start..index]) => {
-                    index = matching_brace(source, index).unwrap_or(bytes.len());
-                }
-                b'{' if depth == 0 => {
-                    // the end of the sheet closes what is still open
-                    let close = matching_brace(source, index).unwrap_or(bytes.len());
-                    *cursor = (close + 1).min(bytes.len());
-                    return Some(Ok(CssItem::Block {
-                        header: source[start..index].trim(),
-                        body: &source[index + 1..close],
-                    }));
-                }
-                _ => {}
+            // the braces in the value of a custom property are part of it
+            b'{' if !top && declares_custom_property(&source[start..index]) => {
+                index = block_end(bytes, index).unwrap_or(bytes.len());
             }
+            b'{' => {
+                // the end of the sheet closes what is still open
+                let close = block_end(bytes, index).unwrap_or(bytes.len());
+                *cursor = (close + 1).min(bytes.len());
+                return Some(Ok(CssItem::Block {
+                    header: source[start..index].trim(),
+                    body: &source[index + 1..close],
+                }));
+            }
+            _ => {}
         }
         index += 1;
     }
     *cursor = bytes.len();
-    Some(Ok(CssItem::Statement(source[start..].trim())))
+    (at_rule || !top).then(|| Ok(CssItem::Statement(source[start..].trim())))
 }
 
 fn declares_custom_property(head: &str) -> bool {
@@ -24264,34 +24274,73 @@ fn declares_custom_property(head: &str) -> bool {
         })
 }
 
-fn matching_brace(source: &str, open: usize) -> Option<usize> {
-    let bytes = source.as_bytes();
-    let mut depth = 0_usize;
-    let mut quote = None;
-    let mut index = open;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if let Some(expected) = quote {
-            if byte == b'\\' {
-                index += 1;
-            } else if byte == expected {
-                quote = None;
-            }
-        } else {
-            match byte {
-                b'\\' => index += 1,
-                b'"' | b'\'' => quote = Some(byte),
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(index);
-                    }
-                }
-                _ => {}
-            }
+// where the string that begins at a quote ends: at the next one like it, or else with its line
+fn string_end(bytes: &[u8], open: usize) -> usize {
+    let mut at = open + 1;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if bytes[at + 1..].starts_with(b"\r\n") => at += 2,
+            b'\\' => at += 1,
+            b'\n' | b'\r' | 0x0c => return at - 1,
+            byte if byte == bytes[open] => return at,
+            _ => {}
         }
-        index += 1;
+        at += 1;
+    }
+    bytes.len()
+}
+
+// where the url without quotes ends whose bracket this is, as nothing in one but the closing
+// bracket means anything
+fn bare_url_end(bytes: &[u8], open: usize) -> Option<usize> {
+    let name = open.checked_sub(3)?;
+    let in_name = |byte: u8| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'\\') || byte >= 128
+    };
+    if !bytes[name..open].eq_ignore_ascii_case(b"url") || name > 0 && in_name(bytes[name - 1]) {
+        return None;
+    }
+    let text = &bytes[open + 1..];
+    let first = text.iter().find(|byte| !byte.is_ascii_whitespace());
+    if matches!(first, Some(b'"' | b'\'')) {
+        return None;
+    }
+    let mut at = open + 1;
+    while at < bytes.len() && bytes[at] != b')' {
+        at += 1 + usize::from(bytes[at] == b'\\');
+    }
+    Some(at.min(bytes.len()))
+}
+
+// where the block that begins at a bracket ends: at the one that closes it, past the blocks in
+// it, while closing brackets that match none of these mean nothing
+fn block_end(bytes: &[u8], open: usize) -> Option<usize> {
+    let closing = |bracket: u8| match bracket {
+        b'(' => b')',
+        b'[' => b']',
+        _ => b'}',
+    };
+    let mut around = Vec::new();
+    let mut until = closing(bytes[open]);
+    let mut at = match bare_url_end(bytes, open) {
+        Some(end) => end,
+        None => open + 1,
+    };
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 1,
+            b'"' | b'\'' => at = string_end(bytes, at),
+            byte if byte == until => match around.pop() {
+                Some(outer) => until = outer,
+                None => return Some(at),
+            },
+            bracket @ (b'(' | b'[' | b'{') => match bare_url_end(bytes, at) {
+                Some(end) => at = end,
+                None => around.push(std::mem::replace(&mut until, closing(bracket))),
+            },
+            _ => {}
+        }
+        at += 1;
     }
     None
 }
@@ -26055,7 +26104,7 @@ fn parse_stylesheet(
         dropped,
         base: source.as_ptr() as usize,
     };
-    parse_rules(&source, &RuleScope::default(), &mut sink)?;
+    parse_rules(&source, next_sheet_item, &RuleScope::default(), &mut sink)?;
     let mut sheet = sink.sheet;
     unshift_rules(&mut sheet.rules, &shifts);
     Ok(sheet)
@@ -26092,12 +26141,19 @@ impl Drop for Nesting {
     }
 }
 
-fn parse_rules(source: &str, scope: &RuleScope, sink: &mut RuleSink<'_>) -> Result<(), String> {
+type NextItem = for<'a> fn(&'a str, &mut usize) -> Option<Result<CssItem<'a>, String>>;
+
+fn parse_rules(
+    source: &str,
+    next_item: NextItem,
+    scope: &RuleScope,
+    sink: &mut RuleSink<'_>,
+) -> Result<(), String> {
     let Some(_nesting) = Nesting::enter(&RULE_NESTING) else {
         return Ok(());
     };
     let mut cursor = 0;
-    while let Some(item) = next_css_item(source, &mut cursor) {
+    while let Some(item) = next_item(source, &mut cursor) {
         crate::host::between::pause();
         match item {
             Err(error) => {
@@ -26266,7 +26322,7 @@ fn parse_at_rule(
     match inner.parent.clone() {
         Some(parent) => parse_rule_body(&parent, inner.parent_header.clone(), body, &inner, sink),
         None if inner.scopes != 0 => parse_scope_body(sink.span(header), body, &inner, sink),
-        None => parse_rules(body, &inner, sink),
+        None => parse_rules(body, next_css_item, &inner, sink),
     }
 }
 
@@ -28491,6 +28547,10 @@ fn parse_rule_body(
                 body: nested_body,
             }) => {
                 flush_decls(&mut declarations, sink);
+                if nested_header.is_empty() {
+                    sink.drop_or_fail("nested rule has no selector".to_string())?;
+                    continue;
+                }
                 let nested_scope = child_scope.get_or_insert_with(|| RuleScope {
                     parent: Some(selector.to_string()),
                     parent_header: header.clone(),
@@ -37449,7 +37509,7 @@ pub(crate) fn computed_content(value: &str, element: Option<&Element>) -> String
     tokens.join(" ")
 }
 
-fn quote_css_string(value: &str) -> String {
+pub(crate) fn quote_css_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {

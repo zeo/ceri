@@ -40,7 +40,7 @@ pub(crate) fn rule_runs(text: &str) -> Vec<&str> {
     let (mut start, mut cursor) = (0, 0);
     loop {
         let from = cursor;
-        let Some(Ok(_)) = next_css_item(text, &mut cursor) else {
+        let Some(Ok(_)) = next_sheet_item(text, &mut cursor) else {
             break;
         };
         let length = cursor - start;

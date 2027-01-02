@@ -1332,14 +1332,14 @@ impl ScriptRuntime {
         rule: &str,
         index: usize,
     ) -> Result<usize, ScriptError> {
-        let parsed = split_rules(&crate::css::closed(rule));
-        let [single] = parsed.as_slice() else {
+        let Some(single) = rules::single_rule(rule) else {
             return Err(self.throw_value(dom_exception(
                 "SyntaxError",
                 &format!("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '{rule}'."),
             )));
         };
-        if single.starts_with("@import") && state.owner.is_none() {
+        let imports = |rule: &String| rule.starts_with("@import");
+        if imports(&single) && state.owner.is_none() {
             return Err(self.throw_value(dom_exception(
                 "SyntaxError",
                 "Failed to execute 'insertRule' on 'CSSStyleSheet': Can't insert @import rules into a constructed stylesheet.",
@@ -1354,14 +1354,41 @@ impl ScriptRuntime {
                 ),
             )));
         }
+        // a sheet has its imports first, then its namespaces, while names of layers stand anywhere
+        let rank = |rule: &String| match rule.split([' ', '"', '\'', '(', ';']).next() {
+            Some("@import") => Some(0),
+            Some("@namespace") => Some(1),
+            Some("@layer") if !rule.contains('{') => None,
+            _ => Some(2),
+        };
+        let own = rank(&single);
+        let fits = self.with_sheet_rules(state, |rules| {
+            let (before, after) = rules.split_at(index);
+            let last = |rules: &[String]| rules.iter().rev().find_map(rank);
+            let first = after.iter().find_map(rank);
+            own.is_none_or(|own| {
+                last(before).is_none_or(|it| it <= own)
+                    && first.is_none_or(|it| it >= own)
+                    && (own != 1 || last(rules) != Some(2))
+            })
+        });
+        if !fits {
+            return Err(self.throw_value(dom_exception(
+                match own {
+                    Some(1) => "InvalidStateError",
+                    _ => "HierarchyRequestError",
+                },
+                "Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.",
+            )));
+        }
         if let Some(node) = state.owner
-            && (self.document.borrow_mut()).insert_cssom_rule(node, index, single)
+            && (self.document.borrow_mut()).insert_cssom_rule(node, index, &single)
         {
             self.refresh_read_rules(state, sheet);
             return Ok(index);
         }
         let mut rules = self.sheet_rule_list(state);
-        rules.insert(index, single.clone());
+        rules.insert(index, single);
         self.store_rules(state, sheet, rules);
         Ok(index)
     }
@@ -1502,7 +1529,7 @@ impl ScriptRuntime {
                 }
                 let text = self.coerce_string(first)?;
                 // a constructed sheet drops the @import rules it is given
-                let rules = split_rules(&crate::css::closed(&text))
+                let rules = split_rules(&text)
                     .into_iter()
                     .filter(|rule| !rule.starts_with("@import"))
                     .collect();
@@ -1632,7 +1659,8 @@ mod tests {
                 sheet.deleteRule(0);
                 seen.push(sheet.cssRules[0].cssText);
                 try { sheet.insertRule("not a rule", 0); } catch (error) { seen.push(error.name); }
-                try { sheet.insertRule(".c{}", 9); } catch (error) { seen.push(error.name); }
+                for (const [rule, index] of [[".c{}", 9], ["@import 'x.css'", 1], ["@namespace x 'y'", 0]])
+                    try { sheet.insertRule(rule, index); } catch (error) { seen.push(error.name); }
                 const made = new CSSStyleSheet();
                 made.replaceSync(".a { color: blue } @import url(x.css);");
                 document.adoptedStyleSheets = [made];
@@ -1648,7 +1676,7 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some(
-                "true|true|true|1|1|.a { color: red; }|.a|true|1|2|1|.b { font-weight: bold; }|SyntaxError|IndexSizeError|1|true||NotAllowedError|"
+                "true|true|true|1|1|.a { color: red; }|.a|true|1|2|1|.b { font-weight: bold; }|SyntaxError|IndexSizeError|HierarchyRequestError|InvalidStateError|1|true||NotAllowedError|"
             )
         );
         let sheets = document.borrow().stylesheet_sources();
