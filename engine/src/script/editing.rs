@@ -801,6 +801,7 @@ impl ScriptRuntime {
             return Ok(true);
         }
         self.note_key_press(key);
+        self.drop_lost_focus()?;
         let Some(focused) = self.key_target() else {
             return Ok(false);
         };

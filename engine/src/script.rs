@@ -5967,6 +5967,37 @@ impl ScriptRuntime {
         Ok(self.change_focus(frame, None)? || composition_changed)
     }
 
+    fn focus_to_check(&self) -> Option<(NodeId, u64, u64)> {
+        let node = self.focused_element?;
+        let document = self.document.borrow();
+        let now = (node, document.version(), document.sheets_version());
+        (self.focus_fits != Some(now)).then_some(now)
+    }
+
+    // takes the focus from an element that was disabled, hidden or the like since it got it
+    pub(super) fn drop_lost_focus(&mut self) -> Result<bool, ScriptError> {
+        let Some(now) = self.focus_to_check() else {
+            return Ok(false);
+        };
+        let node = now.0;
+        // an open dialog can have the focus itself, and a frame that is not rendered keeps its own
+        let stays = {
+            let document = self.document.borrow();
+            let dialog =
+                |it: &crate::dom::Element| it.name == "dialog" && it.attr("open").is_some();
+            document.element(node).is_some_and(dialog)
+        };
+        let owner = self.frame_of_node(node).filter(|&owner| owner != node);
+        if stays
+            || owner.is_some_and(|owner| !self.is_shown(owner))
+            || self.is_focusable(node) && self.is_shown(node)
+        {
+            self.focus_fits = Some(now);
+            return Ok(false);
+        }
+        self.blur_focused()
+    }
+
     // the page's window got the focus, or lost it, which its focused element hears too
     pub(crate) fn set_window_focused(&mut self, focused: bool) -> Result<bool, ScriptError> {
         let _heap = heap::enter(self.heap_id);
@@ -7446,6 +7477,13 @@ impl ScriptRuntime {
                     .filter(|_| self.visible)
                     .map(|due| due.saturating_sub(self.clock)),
             )
+            // the frame after a write looks whether the focus can stay where it is
+            .chain(self.focus_to_check().filter(|_| self.visible).map(|_| {
+                let looked = self.observed_at.unwrap_or_default();
+                looked
+                    .saturating_add(self.frame_interval)
+                    .saturating_sub(self.clock)
+            }))
             .chain(
                 self.content_worlds
                     .iter()
@@ -8161,6 +8199,7 @@ impl ScriptRuntime {
                 }
             } else {
                 self.observed_at = Some(self.clock);
+                self.drop_lost_focus()?;
                 self.run_frame_resize_steps()?;
                 self.run_layout_observers()?;
             }

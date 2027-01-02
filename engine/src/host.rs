@@ -8454,11 +8454,11 @@ b
             choose(&mut host, "s.blur()"),
             "keydown:cat blur:cat input:dog change:dog"
         );
-        // the menu is gone by the last key, which the select itself gets
+        // the menu is gone by the last key, and the focus with it
         for gone in ["s.disabled = true", "s.style.display = 'none'"] {
             assert_eq!(
                 choose(&mut host, gone),
-                "keydown:cat input:dog change:dog keydown:dog",
+                "keydown:cat input:dog change:dog blur:dog",
                 "{gone}"
             );
             said(&mut host, "s.disabled = false; said()");

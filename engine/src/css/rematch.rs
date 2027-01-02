@@ -1494,6 +1494,8 @@ mod tests {
                         .map(|look| page.evaluate_script(look).unwrap())
                         .join("\n")
                 };
+                // one that was disabled gives up the focus with the next frame
+                live.advance_time(20).unwrap();
                 let known = live
                     .evaluate_script(
                         "JSON.stringify([markup(), focused(), inputs().map((box) => box.checked)])",

@@ -29794,6 +29794,55 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn an_element_loses_the_focus_in_the_frame_after_it_can_no_longer_have_it() {
+        let mut browser = Browser::new(bundle(
+            r#"<body><p><button>x</button></p><script>
+            const log = [], [button] = document.getElementsByTagName("button");
+            const at = () => document.activeElement.localName;
+            for (const type of ["keydown", "blur", "focusout"])
+                addEventListener(type, (event) => log.push(event.type + "@" + event.target.localName), true);
+            </script>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        for (change, back) in [
+            ("button.disabled = true", "button.disabled = false"),
+            (
+                "button.parentNode.style.display = 'none'",
+                "button.parentNode.style = ''",
+            ),
+            ("button.style.visibility = 'hidden'", "button.style = ''"),
+            (
+                "button.parentNode.inert = true",
+                "button.parentNode.inert = false",
+            ),
+        ] {
+            let read = browser
+                .evaluate_script(&format!("log.length = 0; button.focus(); {change}; at()"))
+                .expect("script should run");
+            assert_eq!(read, "button", "{change}");
+            browser.advance_time(40).expect("a frame");
+            let read = browser.evaluate_script(&format!("{back}; [at(), ...log].join(' ')"));
+            assert_eq!(
+                read.as_deref(),
+                Ok("body blur@button focusout@button"),
+                "{change}"
+            );
+        }
+        // a key that comes before that frame does not go there either
+        browser
+            .evaluate_script("log.length = 0; button.focus(); button.disabled = true")
+            .expect("script should run");
+        browser.key_down("a").expect("a key");
+        let read = browser.evaluate_script("log.join(' ')");
+        assert_eq!(
+            read.as_deref(),
+            Ok("blur@button focusout@button keydown@body")
+        );
+    }
+
+    #[test]
     fn focus_shows_as_a_ring_around_the_edge_of_a_box() {
         let mut browser = Browser::new(bundle(
             r#"<style>
