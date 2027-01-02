@@ -18518,6 +18518,39 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
     }
 
     #[test]
+    fn a_fixed_box_is_where_it_belongs_whatever_box_around_it_is_moved() {
+        let around = [
+            "position: fixed; right: 0; bottom: 0; width: 1px",
+            "position: absolute; right: 30px; bottom: 20px",
+            "float: right; width: 50px",
+            "display: inline-block; margin: 20px",
+            "position: relative; top: 9px",
+            "display: table-cell; height: 90px; vertical-align: bottom",
+        ];
+        let fixed = "<p><em>x<b><i></i></b></em></p>";
+        let page: String = (around.iter())
+            .map(|style| format!("<div style='{style}'>{fixed}</div>"))
+            .chain([
+                format!("<button style='height: 90px'>{fixed}</button>"),
+                format!("<fieldset><legend>{fixed}</legend></fieldset>"),
+                format!("<div style='columns: 2'><p>x</p>{fixed}</div>"),
+                format!("<table align=right><tr><td>{fixed}</table>"),
+            ])
+            .collect();
+        let mut browser = Browser::new(bundle(&format!(
+            "<style>body {{ text-align: right }} b {{ display: block }}
+            i {{ position: fixed; left: 5px; top: 7px; width: 9px; height: 9px }}</style>{page}"
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let read = browser.evaluate_script(
+            "[...document.querySelectorAll('i')].map((e) => { const at = e.getBoundingClientRect(); return at.x + ' ' + at.y }).join()",
+        );
+        assert_eq!(read.as_deref(), Ok(["5 7"; 10].join(",").as_str()));
+    }
+
+    #[test]
     fn a_last_margin_leaves_a_box_as_tall_as_its_content_and_is_gone_from_one_that_is_not() {
         let boxes = [
             ("min-height: 10px", "30 12"),

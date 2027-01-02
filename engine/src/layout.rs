@@ -9660,6 +9660,13 @@ fn position_layout_box(
         let offset_x = x - layout.rect.x;
         let offset_y = y - layout.rect.y;
         translate_layout_box(layout, offset_x, offset_y);
+        // what is fixed to the window, or to a box further out, is where it belongs already
+        let filtered = style.filter.is_some() || style.backdrop_filter.is_some();
+        let held = Holds {
+            absolute: true,
+            fixed: filtered || !passes_fixed(style),
+        };
+        hold_pinned(layout, (offset_x, offset_y), held);
     }
 }
 
@@ -9678,8 +9685,7 @@ fn settle_static(child: &mut Rc<LayoutBox>, style: &Style, (x, y): (f32, f32)) {
     };
     if dx != 0.0 || dy != 0.0 {
         let child = Rc::make_mut(child);
-        translate_layout_box(child, dx, dy);
-        hold_pinned(child, dx, dy);
+        move_layout_box(child, dx, dy);
     }
 }
 
@@ -9828,13 +9834,18 @@ fn deferred_matches_box(layout: &LayoutBox, item: &DeferredAbspos) -> bool {
 // a box moved within its container carries its descendants along, save the out-of-flow ones
 // whose insets fix them to a containing block outside it, which keep their place along those
 // axes
-fn hold_pinned(layout: &mut LayoutBox, dx: f32, dy: f32) {
-    if layout.has_stacking_descendant && (dx != 0.0 || dy != 0.0) {
-        let held = Holds {
-            absolute: layout.anchoring.carries_absolute(),
-            fixed: layout.anchoring.contains_fixed(),
-        };
-        hold_pinned_children(layout, (dx, dy), held);
+fn move_layout_box(layout: &mut LayoutBox, dx: f32, dy: f32) {
+    translate_layout_box(layout, dx, dy);
+    let held = Holds {
+        absolute: layout.anchoring.carries_absolute(),
+        fixed: layout.anchoring.contains_fixed(),
+    };
+    hold_pinned(layout, (dx, dy), held);
+}
+
+fn hold_pinned(layout: &mut LayoutBox, moved: (f32, f32), held: Holds) {
+    if layout.has_stacking_descendant && moved != (0.0, 0.0) {
+        hold_pinned_children(layout, moved, held);
     }
 }
 
@@ -14508,7 +14519,7 @@ fn layout_element_with_clamp(
         let x = content_x + lead + margin.left;
         let y = rect.y + ((border.top - outer_height) / 2.0).max(0.0);
         let shift = (x - legend.rect.x, y - legend.rect.y);
-        translate_layout_box(&mut legend, shift.0, shift.1);
+        move_layout_box(&mut legend, shift.0, shift.1);
         (legend, outer_height)
     });
     let legend_extra = legend.as_ref().map_or(0.0, |(_, outer_height)| {
@@ -15548,7 +15559,7 @@ fn shift_content(
         run.y += offset;
     }
     for child in children {
-        translate_layout_box(Rc::make_mut(child), 0.0, offset);
+        move_layout_box(Rc::make_mut(child), 0.0, offset);
     }
     for spot in positioned.iter().filter_map(|it| it.spot.as_ref()) {
         spot.shift((0.0, offset));
@@ -18317,8 +18328,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             let (offset_x, offset_y) = (desired_x - child.rect.x, desired_y - child.rect.y);
             if offset_x != 0.0 || offset_y != 0.0 {
                 let child = Rc::make_mut(&mut child);
-                translate_layout_box(child, offset_x, offset_y);
-                hold_pinned(child, offset_x, offset_y);
+                move_layout_box(child, offset_x, offset_y);
             }
             // auto margins keep the room flex gave them, as script reads them back
             if item.auto_margins.contains(&true) {
@@ -19487,8 +19497,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             let offset = (desired_x - child.rect.x, desired_y - child.rect.y);
             if offset != (0.0, 0.0) {
                 let child = Rc::make_mut(&mut child);
-                translate_layout_box(child, offset.0, offset.1);
-                hold_pinned(child, offset.0, offset.1);
+                move_layout_box(child, offset.0, offset.1);
             }
             stack_item(&mut child, &item.style);
             grid_order.push((item.area[1].0, item.area[0].0, children.len()));
@@ -19578,8 +19587,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         let offset = (desired_x - child.rect.x, desired_y - child.rect.y);
         if offset != (0.0, 0.0) {
             let child = Rc::make_mut(&mut child);
-            translate_layout_box(child, offset.0, offset.1);
-            hold_pinned(child, offset.0, offset.1);
+            move_layout_box(child, offset.0, offset.1);
         }
         stack_item(&mut child, &item.style);
         grid_order.push((item.area[1].0, item.area[0].0, children.len()));
@@ -20085,7 +20093,7 @@ impl VerticalLineState {
                     };
                     let dy = y - layout.rect.y;
                     if dy != 0.0 {
-                        translate_layout_box(Rc::make_mut(&mut layout), 0.0, dy);
+                        move_layout_box(Rc::make_mut(&mut layout), 0.0, dy);
                     }
                     let pad = vertical_block_offset(
                         vertical_align,
@@ -20655,7 +20663,7 @@ fn layout_vertical_block_element(
                         };
                         let dy = y - float_box.rect.y;
                         if dy != 0.0 {
-                            translate_layout_box(Rc::make_mut(&mut float_box), 0.0, dy);
+                            move_layout_box(Rc::make_mut(&mut float_box), 0.0, dy);
                         }
                         Rc::make_mut(&mut float_box).floated = true;
                         let start = float_block + bs_margin;
@@ -20735,7 +20743,7 @@ fn layout_vertical_block_element(
                         let desired_y = content_y + child_box.margin.top;
                         let dy = desired_y - child_box.rect.y;
                         if dy != 0.0 {
-                            translate_layout_box(Rc::make_mut(&mut child_box), 0.0, dy);
+                            move_layout_box(Rc::make_mut(&mut child_box), 0.0, dy);
                         }
                         state.max_inline_seen = state.max_inline_seen.max(
                             child_box.rect.height + child_box.margin.top + child_box.margin.bottom,
@@ -20874,7 +20882,7 @@ fn layout_vertical_block_element(
                 run.y += shift;
             }
             for (_, _, child) in &mut state.placed_children[flushed.child_range.clone()] {
-                translate_layout_box(Rc::make_mut(child), 0.0, shift);
+                move_layout_box(Rc::make_mut(child), 0.0, shift);
             }
         }
     }
@@ -20888,7 +20896,7 @@ fn layout_vertical_block_element(
                 _ => 0.0,
             };
             if extra_y != 0.0 {
-                translate_layout_box(Rc::make_mut(child), 0.0, extra_y);
+                move_layout_box(Rc::make_mut(child), 0.0, extra_y);
             }
         }
     }
@@ -20909,7 +20917,7 @@ fn layout_vertical_block_element(
     for (block_pos, block_size, mut child) in state.placed_children {
         let dx = physical_x(block_pos, block_size) - child.rect.x;
         if dx != 0.0 {
-            translate_layout_box(Rc::make_mut(&mut child), dx, 0.0);
+            move_layout_box(Rc::make_mut(&mut child), dx, 0.0);
         }
         children.push(child);
     }
@@ -23369,7 +23377,7 @@ fn materialize_fragment_slice(
                 }
                 for child in &band.inline_boxes {
                     let mut placed = (**child).clone();
-                    translate_layout_box(&mut placed, origin_x, dy);
+                    move_layout_box(&mut placed, origin_x, dy);
                     out_children.push(Rc::new(placed));
                 }
                 cur_y += atom.height;
@@ -23380,7 +23388,7 @@ fn materialize_fragment_slice(
                 let mut placed = (**block).clone();
                 let dy = origin_y + cur_y - placed.rect.y;
                 if origin_x != 0.0 || dy != 0.0 {
-                    translate_layout_box(&mut placed, origin_x, dy);
+                    move_layout_box(&mut placed, origin_x, dy);
                 }
                 cur_y += atom.height;
                 pending_margin = Some(atom.margin_bottom);
@@ -23438,7 +23446,7 @@ fn materialize_fragment_slice(
                         }
                         for child in &band.inline_boxes {
                             let mut c = (**child).clone();
-                            translate_layout_box(&mut c, origin_x, dy);
+                            move_layout_box(&mut c, origin_x, dy);
                             merged_inline.push(Rc::new(c));
                         }
                     }
@@ -23511,7 +23519,7 @@ fn materialize_fragment_slice(
                     {
                         for child in children {
                             let mut c = (**child).clone();
-                            translate_layout_box(&mut c, origin_x, dy);
+                            move_layout_box(&mut c, origin_x, dy);
                             merged_children.push(Rc::new(c));
                         }
                     }
@@ -24771,8 +24779,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         let offset = (desired_x - child.rect.x, desired_y - child.rect.y);
         if offset != (0.0, 0.0) {
             let child = Rc::make_mut(&mut child);
-            translate_layout_box(child, offset.0, offset.1);
-            hold_pinned(child, offset.0, offset.1);
+            move_layout_box(child, offset.0, offset.1);
         }
         stack_item(&mut child, &item.style);
         children.push(child);
@@ -26579,8 +26586,7 @@ fn finalize_subgrid(
             let offset = (desired_x - child.rect.x, desired_y - child.rect.y);
             if offset != (0.0, 0.0) {
                 let child = Rc::make_mut(&mut child);
-                translate_layout_box(child, offset.0, offset.1);
-                hold_pinned(child, offset.0, offset.1);
+                move_layout_box(child, offset.0, offset.1);
             }
             grid_order.push((area_row.0, area_col.0, children.len()));
             children.push(child);
@@ -26671,8 +26677,7 @@ fn finalize_subgrid(
         let offset = (desired_x - child.rect.x, desired_y - child.rect.y);
         if offset != (0.0, 0.0) {
             let child = Rc::make_mut(&mut child);
-            translate_layout_box(child, offset.0, offset.1);
-            hold_pinned(child, offset.0, offset.1);
+            move_layout_box(child, offset.0, offset.1);
         }
         grid_order.push((area_row.0, area_col.0, children.len()));
         children.push(child);
@@ -29448,8 +29453,7 @@ impl TableRowLayoutCtx<'_> {
                     run.y += shift;
                 }
             }
-            translate_layout_box(laid, offset.0, offset.1);
-            hold_pinned(laid, offset.0, offset.1);
+            move_layout_box(laid, offset.0, offset.1);
         }
         layout
     }
@@ -39096,7 +39100,7 @@ fn flush_line_inner(
         if let Some(mut atomic) = fragment.atomic {
             let outer_x = atomic.rect.x - atomic.margin.left;
             let outer_y = atomic.rect.y - atomic.margin.top;
-            translate_layout_box(&mut atomic, x - outer_x, top - outer_y);
+            move_layout_box(&mut atomic, x - outer_x, top - outer_y);
             atomic.visual_offset.0 += carried.0;
             atomic.visual_offset.1 += carried.1;
             line.placed.push(*atomic);
@@ -40009,7 +40013,7 @@ fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLi
         x + margin.left - laid_out.rect.x,
         y + margin.top - laid_out.rect.y,
     );
-    translate_layout_box(&mut laid_out, shift.0, shift.1);
+    move_layout_box(&mut laid_out, shift.0, shift.1);
     laid_out.floated = true;
     let margin_rect = Rect {
         x,
