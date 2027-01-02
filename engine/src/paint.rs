@@ -17345,8 +17345,7 @@ struct TextShadowKey {
     color: Color,
     rtl: bool,
     dims: [u32; 2],
-    radius: usize,
-    floats: [u32; 5],
+    floats: [u32; 6],
 }
 
 struct TextShadowEntry {
@@ -17377,14 +17376,12 @@ impl TextShadows {
         color: Color,
         rtl: bool,
         dims: [u32; 2],
-        radius: usize,
-        floats: [u32; 5],
+        floats: [u32; 6],
     ) -> Option<Rc<[u8]>> {
         self.clock += 1;
         let clock = self.clock;
         let entry = self.entries.iter_mut().find(|entry| {
             entry.key.dims == dims
-                && entry.key.radius == radius
                 && entry.key.color == color
                 && entry.key.floats == floats
                 && entry.key.font_stack == font_stack
@@ -17454,7 +17451,7 @@ fn paint_text_shadow(
     let Some(bounds) = DeviceBounds::of(canvas, area, clip) else {
         return;
     };
-    let radius = ((blur / 2.0) * canvas.scale).round().max(1.0) as usize;
+    let sigma = blur / 2.0 * canvas.scale;
     let margin = reach + 2.0;
     let bounds_area = Rect {
         x: canvas.shift.0 + bounds.left as f32 / canvas.scale - margin,
@@ -17474,6 +17471,7 @@ fn paint_text_shadow(
     }
     let width = (right - left) as u32;
     let height = (bottom - top) as u32;
+    let size = (width as usize, height as usize);
     let layer_shift = (
         canvas.shift.0 + left as f32 / canvas.scale,
         canvas.shift.1 + top as f32 / canvas.scale,
@@ -17519,6 +17517,7 @@ fn paint_text_shadow(
             scale.to_bits(),
             pen.to_bits(),
             baseline.to_bits(),
+            sigma.to_bits(),
         ];
         if let Some(cached) = TEXT_SHADOWS.with(|cache| {
             cache.borrow_mut().find(
@@ -17529,7 +17528,6 @@ fn paint_text_shadow(
                 color,
                 run.rtl,
                 [width, height],
-                radius,
                 floats,
             )
         }) {
@@ -17538,7 +17536,7 @@ fn paint_text_shadow(
         }
         let mut layer = make_layer();
         paint_outline_text_colored(&mut layer, run, color, None, at, &fonts, true, 0.0);
-        box_blur_passes(&mut layer, radius, 3);
+        crate::filter::blur_mask(&mut layer.pixels, size, sigma);
         let cached: Rc<[u8]> = Rc::from(&*layer.pixels);
         TEXT_SHADOWS.with(|cache| {
             cache.borrow_mut().insert(
@@ -17550,7 +17548,6 @@ fn paint_text_shadow(
                     color,
                     rtl: run.rtl,
                     dims: [width, height],
-                    radius,
                     floats,
                 },
                 cached,
@@ -17564,248 +17561,8 @@ fn paint_text_shadow(
     if run.decoration.has_lines() {
         paint_decoration_lines_colored(&mut layer, run, color, None, at);
     }
-    box_blur_passes(&mut layer, radius, 3);
+    crate::filter::blur_mask(&mut layer.pixels, size, sigma);
     canvas.composite(layer, bounds, 1.0);
-}
-
-// box blur of a layer's premultiplied pixels, horizontally then vertically, repeated `passes` times
-fn box_blur_passes(layer: &mut Canvas, radius: usize, passes: usize) {
-    let (width, height) = (layer.width as usize, layer.height as usize);
-    if width == 0 || height == 0 || passes == 0 {
-        return;
-    }
-    let window = (radius * 2 + 1) as u32;
-    // exact reciprocal division for sum <= 255 * window when window < 4096
-    let fast_inv = (window < 4096).then(|| (1_u64 << 32).div_ceil(u64::from(window)));
-    let divide = |sum: u32| -> u8 {
-        match fast_inv {
-            Some(inv) => ((u64::from(sum) * inv) >> 32) as u8,
-            None => (sum / window) as u8,
-        }
-    };
-    let initial_h = radius.min(width - 1);
-    let initial_v = radius.min(height - 1);
-    let pixels = layer.pixels.as_chunks_mut::<4>().0;
-    let mut all_white = true;
-    let mut all_black = true;
-    for p in pixels.iter() {
-        let a = p[3];
-        if p[0] != a || p[1] != a || p[2] != a {
-            all_white = false;
-        }
-        if (p[0] | p[1] | p[2]) != 0 {
-            all_black = false;
-        }
-        if !all_white && !all_black {
-            break;
-        }
-    }
-    if all_white || all_black {
-        // monochrome white (r=g=b=a) and black (r=g=b=0) blur identically across one channel
-        let area = width * height;
-        let mut mono = clear_layer_buffer(area);
-        for (dst, src) in mono.iter_mut().zip(pixels.iter()) {
-            *dst = src[3];
-        }
-        let mut temp = clear_layer_buffer(area);
-        let mut col_sums = vec![0_u32; width];
-        for _ in 0..passes {
-            let mut active_min = width;
-            let mut active_max = 0_usize;
-            for row in 0..height {
-                let base = row * width;
-                let src = &mono[base..base + width];
-                let dst = &mut temp[base..base + width];
-                if src.iter().all(|&b| b == 0) {
-                    dst.fill(0);
-                    continue;
-                }
-                let mut sum = 0_u32;
-                for &v in &src[..=initial_h] {
-                    sum += u32::from(v);
-                }
-                for (position, out) in dst.iter_mut().enumerate() {
-                    if sum == 0 {
-                        *out = 0;
-                    } else {
-                        let val = divide(sum);
-                        *out = val;
-                        if val != 0 {
-                            active_min = active_min.min(position);
-                            active_max = active_max.max(position + 1);
-                        }
-                    }
-                    if position + radius + 1 < width {
-                        sum += u32::from(src[position + radius + 1]);
-                    }
-                    if position >= radius {
-                        sum -= u32::from(src[position - radius]);
-                    }
-                }
-            }
-            if active_min >= active_max {
-                mono.fill(0);
-                break;
-            }
-            let active_len = active_max - active_min;
-            let sums = &mut col_sums[..active_len];
-            sums.fill(0);
-            for row in 0..=initial_v {
-                let src = &temp[row * width + active_min..row * width + active_max];
-                for (sum, &v) in sums.iter_mut().zip(src) {
-                    *sum += u32::from(v);
-                }
-            }
-            for position in 0..height {
-                let dst_row = &mut mono[position * width..position * width + width];
-                dst_row[..active_min].fill(0);
-                dst_row[active_max..].fill(0);
-                for (out, &sum) in dst_row[active_min..active_max].iter_mut().zip(sums.iter()) {
-                    *out = if sum == 0 { 0 } else { divide(sum) };
-                }
-                if position + radius + 1 < height {
-                    let add_row = &temp[(position + radius + 1) * width + active_min
-                        ..(position + radius + 1) * width + active_max];
-                    for (sum, &v) in sums.iter_mut().zip(add_row) {
-                        *sum += u32::from(v);
-                    }
-                }
-                if position >= radius {
-                    let sub_row = &temp[(position - radius) * width + active_min
-                        ..(position - radius) * width + active_max];
-                    for (sum, &v) in sums.iter_mut().zip(sub_row) {
-                        *sum -= u32::from(v);
-                    }
-                }
-            }
-        }
-        if all_white {
-            for (dst, &v) in pixels.iter_mut().zip(&mono) {
-                *dst = [v, v, v, v];
-            }
-        } else {
-            for (dst, &v) in pixels.iter_mut().zip(&mono) {
-                *dst = [0, 0, 0, v];
-            }
-        }
-        recycle_layer(temp);
-        recycle_layer(mono);
-        return;
-    }
-    let len = layer.pixels.len();
-    let mut buffer = clear_layer_buffer(len);
-    let mut col_sums = vec![[0_u32; 4]; width];
-    for _ in 0..passes {
-        let mut active_min = width;
-        let mut active_max = 0_usize;
-        {
-            let src_pixels = layer.pixels.as_chunks::<4>().0;
-            let dst_pixels = buffer.as_chunks_mut::<4>().0;
-            for row in 0..height {
-                let base = row * width;
-                let src = &src_pixels[base..base + width];
-                let dst = &mut dst_pixels[base..base + width];
-                if src.iter().all(|&p| p == [0; 4]) {
-                    dst.fill([0; 4]);
-                    continue;
-                }
-                let mut sum = [0_u32; 4];
-                for p in &src[..=initial_h] {
-                    sum[0] += u32::from(p[0]);
-                    sum[1] += u32::from(p[1]);
-                    sum[2] += u32::from(p[2]);
-                    sum[3] += u32::from(p[3]);
-                }
-                for (position, out) in dst.iter_mut().enumerate() {
-                    if (sum[0] | sum[1] | sum[2] | sum[3]) == 0 {
-                        *out = [0; 4];
-                    } else {
-                        let px = [
-                            divide(sum[0]),
-                            divide(sum[1]),
-                            divide(sum[2]),
-                            divide(sum[3]),
-                        ];
-                        *out = px;
-                        if (px[0] | px[1] | px[2] | px[3]) != 0 {
-                            active_min = active_min.min(position);
-                            active_max = active_max.max(position + 1);
-                        }
-                    }
-                    if position + radius + 1 < width {
-                        let p = src[position + radius + 1];
-                        sum[0] += u32::from(p[0]);
-                        sum[1] += u32::from(p[1]);
-                        sum[2] += u32::from(p[2]);
-                        sum[3] += u32::from(p[3]);
-                    }
-                    if position >= radius {
-                        let p = src[position - radius];
-                        sum[0] -= u32::from(p[0]);
-                        sum[1] -= u32::from(p[1]);
-                        sum[2] -= u32::from(p[2]);
-                        sum[3] -= u32::from(p[3]);
-                    }
-                }
-            }
-        }
-        if active_min >= active_max {
-            layer.pixels.fill(0);
-            break;
-        }
-        let src_pixels = buffer.as_chunks::<4>().0;
-        let dst_pixels = layer.pixels.as_chunks_mut::<4>().0;
-        let active_len = active_max - active_min;
-        let sums = &mut col_sums[..active_len];
-        sums.fill([0; 4]);
-        for row in 0..=initial_v {
-            let src = &src_pixels[row * width + active_min..row * width + active_max];
-            for (sum, p) in sums.iter_mut().zip(src) {
-                sum[0] += u32::from(p[0]);
-                sum[1] += u32::from(p[1]);
-                sum[2] += u32::from(p[2]);
-                sum[3] += u32::from(p[3]);
-            }
-        }
-        for position in 0..height {
-            let dst_row = &mut dst_pixels[position * width..position * width + width];
-            dst_row[..active_min].fill([0; 4]);
-            dst_row[active_max..].fill([0; 4]);
-            for (out, sum) in dst_row[active_min..active_max].iter_mut().zip(sums.iter()) {
-                if (sum[0] | sum[1] | sum[2] | sum[3]) == 0 {
-                    *out = [0; 4];
-                } else {
-                    *out = [
-                        divide(sum[0]),
-                        divide(sum[1]),
-                        divide(sum[2]),
-                        divide(sum[3]),
-                    ];
-                }
-            }
-            if position + radius + 1 < height {
-                let add_row = &src_pixels[(position + radius + 1) * width + active_min
-                    ..(position + radius + 1) * width + active_max];
-                for (sum, p) in sums.iter_mut().zip(add_row) {
-                    sum[0] += u32::from(p[0]);
-                    sum[1] += u32::from(p[1]);
-                    sum[2] += u32::from(p[2]);
-                    sum[3] += u32::from(p[3]);
-                }
-            }
-            if position >= radius {
-                let sub_row = &src_pixels[(position - radius) * width + active_min
-                    ..(position - radius) * width + active_max];
-                for (sum, p) in sums.iter_mut().zip(sub_row) {
-                    sum[0] -= u32::from(p[0]);
-                    sum[1] -= u32::from(p[1]);
-                    sum[2] -= u32::from(p[2]);
-                    sum[3] -= u32::from(p[3]);
-                }
-            }
-        }
-    }
-    recycle_layer(buffer);
 }
 
 // underline, overline and line-through, placed from the font's ascent, in the decoration's
@@ -23044,83 +22801,6 @@ mod tests {
                     assert_eq!(fast, exact, "alpha={alpha} src={src} dst={dst}");
                 }
             }
-        }
-    }
-
-    #[test]
-    fn box_blur_monochrome_and_color_paths_match_reference() {
-        fn reference_blur(
-            pixels: &mut [u8],
-            width: usize,
-            height: usize,
-            radius: usize,
-            passes: usize,
-        ) {
-            let window = (radius * 2 + 1) as u32;
-            let mut buf = vec![0_u8; pixels.len()];
-            for _ in 0..passes {
-                for y in 0..height {
-                    for x in 0..width {
-                        let mut sum = [0_u32; 4];
-                        let x0 = x.saturating_sub(radius);
-                        let x1 = (x + radius).min(width - 1);
-                        for sx in x0..=x1 {
-                            let at = (y * width + sx) * 4;
-                            for c in 0..4 {
-                                sum[c] += u32::from(pixels[at + c]);
-                            }
-                        }
-                        let dst = (y * width + x) * 4;
-                        for c in 0..4 {
-                            buf[dst + c] = (sum[c] / window) as u8;
-                        }
-                    }
-                }
-                for y in 0..height {
-                    for x in 0..width {
-                        let mut sum = [0_u32; 4];
-                        let y0 = y.saturating_sub(radius);
-                        let y1 = (y + radius).min(height - 1);
-                        for sy in y0..=y1 {
-                            let at = (sy * width + x) * 4;
-                            for c in 0..4 {
-                                sum[c] += u32::from(buf[at + c]);
-                            }
-                        }
-                        let dst = (y * width + x) * 4;
-                        for c in 0..4 {
-                            pixels[dst + c] = (sum[c] / window) as u8;
-                        }
-                    }
-                }
-            }
-        }
-        let (width, height) = (37_u32, 23_u32);
-        for mode in [0_u8, 1, 2] {
-            let mut layer = Canvas::transparent(
-                Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: width as f32,
-                    height: height as f32,
-                },
-                1.0,
-            );
-            for y in 4..18 {
-                for x in 7..29 {
-                    let v = (((x * 19 + y * 31) % 251) + 1) as u8;
-                    let at = (y * width as usize + x) * 4;
-                    layer.pixels[at..at + 4].copy_from_slice(&match mode {
-                        0 => [v, v, v, v],
-                        1 => [0, 0, 0, v],
-                        _ => [v / 2, v / 3, v, v],
-                    });
-                }
-            }
-            let mut expected = layer.pixels.clone();
-            reference_blur(&mut expected, width as usize, height as usize, 4, 3);
-            box_blur_passes(&mut layer, 4, 3);
-            assert_eq!(layer.pixels, expected, "mode={mode}");
         }
     }
 

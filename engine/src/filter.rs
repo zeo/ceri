@@ -753,6 +753,69 @@ fn blur(pixels: &mut [u8], (width, height): (usize, usize), sigma: f32, mirrored
     }
 }
 
+// blurs what is drawn through a mask, as the shadow of text is. where it is blurred little, skia
+// shares each pixel out by the discrete gaussian in place of three passes of a box
+pub(crate) fn blur_mask(pixels: &mut [u8], (width, height): (usize, usize), sigma: f32) {
+    const MAX_MASK_SIGMA: f32 = 128.0;
+    if sigma >= 2.0 {
+        return blur(pixels, (width, height), sigma.min(MAX_MASK_SIGMA), false);
+    }
+    let weights = discrete_gaussian(sigma);
+    if weights.len() < 2 {
+        return;
+    }
+    let pixels = pixels.as_chunks_mut::<4>().0;
+    let drawn: Vec<_> = pixels.iter().map(|pixel| pixel.map(f32::from)).collect();
+    let across = spread(&drawn, (width, 1), &weights);
+    let blurred = spread(&across, (height, width), &weights);
+    for (pixel, blurred) in pixels.iter_mut().zip(blurred) {
+        *pixel = blurred.map(|value| (value + 0.5) as u8);
+    }
+}
+
+// the share of a pixel itself, and of those one, two and more away from it on each side: bessel
+// functions of the variance over its exponential, as long as they make a hundredth
+fn discrete_gaussian(sigma: f32) -> Vec<f32> {
+    let half = f64::from(sigma * sigma) / 2.0;
+    let mut weights = Vec::new();
+    let mut first = (-2.0 * half).exp();
+    for away in 0_i32.. {
+        let (mut term, mut sum) = (first, first);
+        for step in 1..16 {
+            term *= half * half / f64::from(step * (step + away));
+            sum += term;
+        }
+        if away > 0 && sum <= 0.01 {
+            break;
+        }
+        weights.push(sum as f32);
+        first *= half / f64::from(away + 1);
+    }
+    let all = weights[0] + 2.0 * weights[1..].iter().sum::<f32>();
+    weights.iter().map(|weight| weight / all).collect()
+}
+
+// shares pixels out along lines of that many, which are so many steps apart
+fn spread(from: &[[f32; 4]], (length, step): (usize, usize), weights: &[f32]) -> Vec<[f32; 4]> {
+    let mut to = vec![[0.0; 4]; from.len()];
+    for (at, pixel) in from.iter().enumerate() {
+        if *pixel == [0.0; 4] {
+            continue;
+        }
+        let place = at / step % length;
+        for (away, weight) in weights.iter().enumerate() {
+            let before = (away <= place).then(|| at - away * step);
+            let after = (away > 0 && place + away < length).then(|| at + away * step);
+            for target in before.into_iter().chain(after) {
+                for channel in 0..4 {
+                    to[target][channel] += pixel[channel] * weight;
+                }
+            }
+        }
+    }
+    to
+}
+
 // as skia's mirror tiling, which repeats the edge pixel: ... 1 0 | 0 1 ...
 fn mirror(index: isize, length: usize) -> usize {
     let period = 2 * length as isize;
@@ -1144,6 +1207,25 @@ mod tests {
             ThreeBox::new(0.2).is_none(),
             "a one pixel window is no blur"
         );
+    }
+
+    #[test]
+    fn a_small_blur_of_a_mask_is_a_gaussian() {
+        let blurred = |sigma: f32| {
+            let mut pixels = [[0; 4]; 25];
+            pixels[12] = [0, 0, 0, 255];
+            blur_mask(pixels.as_flattened_mut(), (5, 5), sigma);
+            pixels.map(|pixel| pixel[3])
+        };
+        assert_eq!(blurred(0.1)[12], 255, "too little to see");
+        #[rustfmt::skip]
+        assert_eq!(blurred(0.5), [
+            0,  0,   0,  0, 0,
+            0,  3,  20,  3, 0,
+            0, 20, 164, 20, 0,
+            0,  3,  20,  3, 0,
+            0,  0,   0,  0, 0,
+        ]);
     }
 
     #[test]
