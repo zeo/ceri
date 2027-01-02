@@ -3371,12 +3371,12 @@ impl ScriptRuntime {
         if pipe.done.get() {
             return Ok(());
         }
-        if let WriteState::Errored(reason) | WriteState::Erroring(reason) =
-            pipe.dest.borrow().state.clone()
-        {
+        let to = pipe.dest.borrow().state.clone();
+        if let WriteState::Errored(reason) | WriteState::Erroring(reason) = to {
             return self.pipe_dest_failed(pipe, reason);
         }
-        if let State::Errored(reason) = pipe.source.borrow().state.clone() {
+        let from = pipe.source.borrow().state.clone();
+        if let State::Errored(reason) = from {
             return self.pipe_source_failed(pipe, reason);
         }
         if matches!(pipe.dest.borrow().state, WriteState::Closed)
@@ -4149,6 +4149,16 @@ mod tests {
                 try { await done; return "resolved"; } catch (error) { return error.message; }
             "#),
             "stopped"
+        );
+        assert_eq!(
+            run(r#"
+                const lazy = { highWaterMark: 0 };
+                const fails = new ReadableStream({ pull(c) { c.enqueue(1); c.error(new Error("source")); } }, lazy);
+                const sink = new WritableStream({ write(_, c) { c.error(new Error("sink")); } });
+                const ends = [fails.pipeTo(new WritableStream()), ReadableStream.from([1, 2]).pipeTo(sink)];
+                return (await Promise.allSettled(ends)).map((end) => end.reason.message).join();
+            "#),
+            "source,sink"
         );
     }
     #[test]
