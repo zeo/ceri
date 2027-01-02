@@ -207,6 +207,15 @@ impl Matrix {
         column(0).max(column(1))
     }
 
+    // whether lines along the axes of the plane stay along those of the screen
+    pub(crate) fn keeps_axes(&self) -> bool {
+        let along = [self.at(0, 0), self.at(1, 1)];
+        let across = [self.at(0, 1), self.at(1, 0)];
+        [along, across]
+            .iter()
+            .any(|parts| parts.iter().all(|part| part.abs() < 1e-6))
+    }
+
     // the back face shows when m33 of the 4x4 inverse is negative, which holds under
     // perspective and off-origin transforms while separating a turn about y from a 2d mirror
     pub(crate) fn shows_back(&self) -> bool {

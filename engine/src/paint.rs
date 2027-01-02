@@ -2742,20 +2742,24 @@ impl Canvas {
     // a transparent surface for a box that is drawn here transformed: over all of `bounds`, or
     // where only part of them can show inside the clip, over that part, with its pixels where
     // the whole would have them, and none when nothing shows. `spread` is how far a filter
-    // carries what lies outside
+    // carries what lies outside, and `detail` how much finer than it shows the box is drawn,
+    // where it is small enough for that
     fn transformed_layer(
         &self,
         bounds: Rect,
         transform: &crate::transform::Matrix,
         clip: Option<Rect>,
         spread: f32,
+        detail: f32,
     ) -> Option<TransformedLayer> {
         // moving content keeps its layer for as long as it stays within the same tiles
         const TILE: f32 = 128.0;
         // scaled content renders at the scale it is shown at, up to four times, so it stays sharp
         let mut scale = self.scale * transform.max_scale().clamp(1.0, 4.0);
         let area = bounds.width * bounds.height * scale * scale;
-        if area > MAX_TRANSFORM_LAYER_PIXELS {
+        if area * detail * detail <= MAX_FINE_LAYER_PIXELS {
+            scale *= detail;
+        } else if area > MAX_TRANSFORM_LAYER_PIXELS {
             scale *= (MAX_TRANSFORM_LAYER_PIXELS / area).sqrt();
         }
         let whole = || TransformedLayer {
@@ -4410,6 +4414,7 @@ pub(crate) fn forget_layers() {
 }
 // a transformed subtree larger than this renders at reduced resolution instead of failing
 const MAX_TRANSFORM_LAYER_PIXELS: f32 = 16_000_000.0;
+const MAX_FINE_LAYER_PIXELS: f32 = 4_000_000.0;
 
 thread_local! {
     static LAYER_BUFFERS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -12305,7 +12310,15 @@ fn paint_context(
         }
         let bounds = subtree_bounds(layout_box, ancestor_offset);
         let spread = crate::filter::reach(layout_box.filters.own());
-        let Some(mut layer) = canvas.transformed_layer(bounds, &full, clip, spread) else {
+        // what is turned falls between the pixels, so it is drawn finer first while it stands still
+        let still = layout_box.text_layer != TextLayer::Moving;
+        let detail = if still && !full.keeps_axes() {
+            2.0
+        } else {
+            1.0
+        };
+        let layer = canvas.transformed_layer(bounds, &full, clip, spread, detail);
+        let Some(mut layer) = layer else {
             return;
         };
         if skip.is_none() && !layout_box.filters.backdrop().is_empty() {
@@ -12552,7 +12565,8 @@ fn paint_3d_context(
             continue;
         }
         let spread = crate::filter::reach(plane.layout.filters.own());
-        let Some(mut layer) = canvas.transformed_layer(bounds, &plane.matrix, clip, spread) else {
+        let Some(mut layer) = canvas.transformed_layer(bounds, &plane.matrix, clip, spread, 1.0)
+        else {
             continue;
         };
         if plane.own_surface_only {
@@ -19741,7 +19755,7 @@ mod tests {
                     ),
                     _ => {
                         let turned = crate::transform::Matrix::translate(3.3, 2.6, 0.0);
-                        let layer = canvas.transformed_layer(rect, &turned, None, 0.0);
+                        let layer = canvas.transformed_layer(rect, &turned, None, 0.0, 1.0);
                         if let Some(mut layer) = layer {
                             let whole = layer.canvas.extent();
                             (layer.canvas).fill_shape(shape, &Paint::Solid(color), Some(whole));
@@ -21947,11 +21961,14 @@ mod tests {
             };
             let turned = crate::transform::Matrix::translate(4.0, 3.0, 0.0);
             let layer = part
-                .transformed_layer(bounds, &turned, Some(area), 0.0)
+                .transformed_layer(bounds, &turned, Some(area), 0.0, 1.0)
                 .expect("the area should show some of it");
             assert!(layer.canvas.width <= 384 && layer.canvas.height <= 384);
             let away = crate::transform::Matrix::translate(3000.0, 0.0, 0.0);
-            assert!(part.transformed_layer(bounds, &away, None, 9.0).is_none());
+            assert!(
+                part.transformed_layer(bounds, &away, None, 9.0, 1.0)
+                    .is_none()
+            );
         }
     }
 
