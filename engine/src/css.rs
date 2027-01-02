@@ -15923,6 +15923,11 @@ impl Stylesheet {
             style.overflow_x = Overflow::Visible;
             style.overflow_y = Overflow::Visible;
         }
+        if let Some(anchor) = style.anchor
+            && !style.position.is_out_of_flow()
+        {
+            settle_without_anchors(&mut style, &anchor.data());
+        }
         for axis in 0..2 {
             for most in [false, true] {
                 let by_content = match most {
@@ -28173,6 +28178,42 @@ pub(crate) fn substitute_anchor_functions(
         i += ch.len_utf8();
     }
     Some(out)
+}
+
+// only a box out of the flow has anchors, and another goes by what its values fall back to
+fn settle_without_anchors(style: &mut Style, data: &AnchorStyleData) {
+    let insets = &mut style.inset;
+    let insets = [
+        &mut insets.top,
+        &mut insets.right,
+        &mut insets.bottom,
+        &mut insets.left,
+    ];
+    let margins = &mut style.margin;
+    let margins = [
+        &mut margins.top,
+        &mut margins.right,
+        &mut margins.bottom,
+        &mut margins.left,
+    ];
+    let sizes = [
+        &mut style.width,
+        &mut style.height,
+        &mut style.min_width,
+        &mut style.max_width,
+        &mut style.min_height,
+        &mut style.max_height,
+    ];
+    let lengths = insets.into_iter().chain(sizes).chain(margins);
+    let texts = (data.inset_exprs.iter().chain(&data.size_exprs)).chain(&data.margin_exprs);
+    for (length, text) in lengths.zip(texts) {
+        if let Some(text) = text
+            && let Some(fallback) = substitute_anchor_functions(text, true, &mut |_| None)
+            && let Some(fallback) = parse_length(&fallback)
+        {
+            *length = fallback;
+        }
+    }
 }
 
 fn is_valid_anchor_expr(value: &str, allow_anchor: bool) -> bool {
