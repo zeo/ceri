@@ -84,7 +84,7 @@ windows = { version = "=0.62.2", features = [
 windows-core = "=0.62.2"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "=3.7.0", default-features = false, features = ["image-data", "wayland-data-control"] }
 x11rb = { version = "=0.13.2", features = ["screensaver"] }
 
 # windows reaches the network through the platform stack, other targets use the engine client

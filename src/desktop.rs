@@ -31,6 +31,11 @@ impl ClipboardProvider for DesktopClipboard {
         platform::read_clipboard_image().map_err(NavigationError::Clipboard)
     }
 
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn read_image(&self) -> Result<Option<(String, Vec<u8>)>, NavigationError> {
+        platform::read_clipboard_image(self).map_err(NavigationError::Clipboard)
+    }
+
     #[cfg(target_os = "windows")]
     fn write_image(&self, _mime_type: &str, bytes: &[u8]) -> Result<(), NavigationError> {
         let (width, height, rgba) = ceri_engine::decode_rgba(bytes).ok_or_else(|| {
@@ -869,11 +874,92 @@ mod platform {
     pub(super) fn read_clipboard_text(
         clipboard: &super::DesktopClipboard,
     ) -> Result<String, String> {
+        // xclip answers a request for text with the picture it holds, and a large one holds up the
+        // reader for seconds on each kind of text it asks for
+        if matches!(only_pictures(), Ok(true)) {
+            return Ok(String::new());
+        }
         with_connection(clipboard, |connection| match connection.get_text() {
             // an empty or non-text clipboard reads as empty text, as on windows
             Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
             result => result,
         })
+    }
+
+    // whether an x11 clipboard has pictures on offer and nothing that could be text
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn only_pictures() -> Result<bool, Box<dyn std::error::Error>> {
+        use x11rb::CURRENT_TIME;
+        use x11rb::connection::Connection;
+        use x11rb::protocol::Event;
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, CreateWindowAux, WindowClass};
+
+        const PATIENCE: std::time::Duration = std::time::Duration::from_millis(500);
+        // the clipboard is read through wayland there, which says what it has
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return Ok(false);
+        }
+        let (connection, screen) = x11rb::connect(None)?;
+        let window = connection.generate_id()?;
+        let root = connection.setup().roots[screen].root;
+        connection.create_window(
+            0,
+            window,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new(),
+        )?;
+        let atom = |name: &[u8]| -> Result<u32, Box<dyn std::error::Error>> {
+            Ok(connection.intern_atom(false, name)?.reply()?.atom)
+        };
+        let (clipboard, targets) = (atom(b"CLIPBOARD")?, atom(b"TARGETS")?);
+        connection.convert_selection(window, clipboard, targets, targets, CURRENT_TIME)?;
+        connection.flush()?;
+        let end = std::time::Instant::now() + PATIENCE;
+        let answered = loop {
+            match connection.poll_for_event()? {
+                Some(Event::SelectionNotify(event)) => break event.property == targets,
+                Some(_) => {}
+                None if std::time::Instant::now() > end => break false,
+                None => std::thread::sleep(std::time::Duration::from_millis(1)),
+            }
+        };
+        if !answered {
+            return Ok(false);
+        }
+        let offered = connection
+            .get_property(true, window, targets, AtomEnum::ATOM, 0, 1024)?
+            .reply()?;
+        let (mut pictures, mut others) = (false, false);
+        for kind in offered.value32().into_iter().flatten() {
+            let name = connection.get_atom_name(kind)?.reply()?.name;
+            pictures |= name.starts_with(b"image/");
+            others |= name.starts_with(b"text/")
+                || [&b"UTF8_STRING"[..], b"STRING", b"TEXT", b"COMPOUND_TEXT"]
+                    .contains(&name.as_slice());
+        }
+        Ok(pictures && !others)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub(super) fn read_clipboard_image(
+        clipboard: &super::DesktopClipboard,
+    ) -> Result<Option<(String, Vec<u8>)>, String> {
+        let image = with_connection(clipboard, |connection| match connection.get_image() {
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            result => result.map(Some),
+        })?;
+        Ok(image.map(|image| {
+            let (width, height) = (image.width as u32, image.height as u32);
+            let png = ceri_engine::png_from_rgba(width, height, &image.bytes);
+            ("image/png".to_string(), png)
+        }))
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
