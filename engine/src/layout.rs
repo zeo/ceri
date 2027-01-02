@@ -2616,6 +2616,8 @@ struct InlineFragment {
     shift: LineShift,
     // how far relatively positioned inline elements around it move it from that place
     carried: (f32, f32),
+    // drawn where what follows it is as well
+    over: bool,
 }
 
 impl InlineFragment {
@@ -2663,6 +2665,7 @@ impl InlineFragment {
             baseline: 0.0,
             shift: LineShift::Raise(0.0),
             carried: (0.0, 0.0),
+            over: false,
         }
     }
 
@@ -15314,6 +15317,7 @@ fn layout_element_with_clamp(
                     baseline: *height,
                     shift: LineShift::Raise(0.0),
                     carried: (0.0, 0.0),
+                    over: false,
                 });
             }
             Some(MarkerRender::Bullet(kind)) => {
@@ -15358,6 +15362,7 @@ fn layout_element_with_clamp(
                     baseline: 0.0,
                     shift: LineShift::Top,
                     carried: (0.0, 0.0),
+                    over: false,
                 });
             }
             None => {}
@@ -37634,6 +37639,7 @@ impl TextPlacer {
             baseline: self.baseline,
             shift: LineShift::Raise(self.context.raise),
             carried: (0.0, 0.0),
+            over: false,
         }
     }
 
@@ -38343,6 +38349,7 @@ impl TextPlacer {
                         baseline,
                         shift,
                         carried: (0.0, 0.0),
+                        over: false,
                     },
                 );
                 space_width = 0.0;
@@ -38632,6 +38639,7 @@ impl TextPlacer {
             baseline: self.baseline,
             shift: LineShift::Raise(self.context.raise),
             carried: (0.0, 0.0),
+            over: false,
         });
     }
 }
@@ -38812,6 +38820,7 @@ fn append_atomic(
         baseline,
         shift,
         carried: (0.0, 0.0),
+        over: false,
     };
     if line.balance.is_some() {
         let space_before = if line.trailing_space && line.has_content() {
@@ -38846,6 +38855,7 @@ fn append_atomic(
                 baseline: line_extent(context.line_height, &context.metrics()).0,
                 shift: LineShift::Raise(context.raise),
                 carried: (0.0, 0.0),
+                over: false,
             })
         } else {
             None
@@ -39555,7 +39565,8 @@ fn flush_line_inner(
     let mut advance = 0.0;
     for fragment in fragments {
         let line_advance = advance;
-        advance += fragment.width;
+        let taken = if fragment.over { 0.0 } else { fragment.width };
+        advance += taken;
         if reordered {
             places.push(x);
         }
@@ -39610,7 +39621,7 @@ fn flush_line_inner(
             line_advance,
             relative_y: carried.1,
         });
-        x += fragment.width;
+        x += taken;
     }
     places.push(x);
     // an element is made before those in it and paints beneath them
@@ -40288,7 +40299,7 @@ fn is_spaced_ideograph(character: char) -> bool {
 }
 
 // cuts a line that overflows its clipping block where an ellipsis still fits, and ends it
-// with one
+// with one. what is cut off is not drawn, and has its place for scripts and for scrolling
 fn truncate_with_ellipsis(line: &mut InlineLine, available: f32) {
     let measure = |text: &str, fragment: &InlineFragment| {
         measure_text(
@@ -40299,16 +40310,20 @@ fn truncate_with_ellipsis(line: &mut InlineLine, available: f32) {
             fragment.letter_spacing,
         )
     };
-    let Some(mark) = line.mark.as_deref().map(clone_text_fragment) else {
+    let Some(mut mark) = line.mark.as_deref().map(clone_text_fragment) else {
         return;
     };
     let limit = (available - mark.width).max(0.0);
     let mut used = 0.0;
     let mut kept = Vec::new();
+    let mut off = Vec::new();
     // the line keeps its first character or atomic box even where that overflows, as chromium
     // keeps it
     let mut has_content = false;
-    for mut fragment in std::mem::take(&mut line.fragments) {
+    let mut fragments = std::mem::take(&mut line.fragments).into_iter();
+    // a line with text from right to left is put in order only after this
+    let in_order = !line.rtl && fragments.as_slice().iter().all(|it| it.level == 0);
+    for mut fragment in fragments.by_ref() {
         if used + fragment.width <= limit {
             has_content |= fragment.edge.is_none();
             used += fragment.width;
@@ -40330,19 +40345,61 @@ fn truncate_with_ellipsis(line: &mut InlineLine, available: f32) {
                     break;
                 }
             }
-            if !cut.is_empty() {
-                fragment.width = measure(&cut, &fragment);
-                fragment.source_len = cut.encode_utf16().count().min(fragment.source_len);
-                fragment.text = cut;
-                used += fragment.width;
-                kept.push(fragment);
+            if cut.is_empty() {
+                off.push(fragment);
+                break;
             }
+            let mut rest = clone_text_fragment(&fragment);
+            rest.text = fragment.text[cut.len()..].to_string();
+            fragment.width = measure(&cut, &fragment);
+            rest.width = (rest.width - fragment.width).max(0.0);
+            // a space before the word is not among the units of its source
+            let units = |text: &str| text.encode_utf16().count();
+            let before = units(&fragment.text).saturating_sub(fragment.source_len);
+            let own = units(&cut).saturating_sub(before).min(fragment.source_len);
+            rest.node_offset += own;
+            rest.source_len -= own;
+            fragment.source_len = own;
+            fragment.text = cut;
+            used += fragment.width;
+            kept.push(fragment);
+            if !rest.text.is_empty() {
+                off.push(rest);
+            }
+        } else {
+            off.push(fragment);
         }
         break;
     }
-    line.used = used + mark.width;
+    if !in_order {
+        line.used = used + mark.width;
+        kept.push(mark);
+        line.fragments = kept;
+        return;
+    }
+    mark.over = true;
     kept.push(mark);
+    off.extend(fragments);
+    for fragment in &mut off {
+        fragment.color = Color::transparent();
+        fragment.decoration = Default::default();
+        if let Some(atomic) = &mut fragment.atomic {
+            leave_undrawn(atomic);
+        }
+    }
+    kept.extend(off);
     line.fragments = kept;
+}
+
+fn leave_undrawn(layout_box: &mut LayoutBox) {
+    layout_box.visible = false;
+    for run in &mut layout_box.text {
+        run.color = Color::transparent();
+        run.decoration = Default::default();
+    }
+    for child in &mut layout_box.children {
+        leave_undrawn(Rc::make_mut(child));
+    }
 }
 
 fn clone_text_fragment(fragment: &InlineFragment) -> InlineFragment {
@@ -40368,6 +40425,7 @@ fn clone_text_fragment(fragment: &InlineFragment) -> InlineFragment {
         baseline: fragment.baseline,
         shift: fragment.shift,
         carried: fragment.carried,
+        over: fragment.over,
     }
 }
 
@@ -49760,6 +49818,7 @@ mod tests {
         assert_eq!(
             text.text
                 .iter()
+                .filter(|run| run.color.alpha > 0)
                 .map(|run| run.text.as_str())
                 .collect::<Vec<_>>(),
             ["B", "\u{2026}"]
@@ -49770,6 +49829,7 @@ mod tests {
         assert_eq!(
             atom.text
                 .iter()
+                .filter(|run| run.color.alpha > 0)
                 .map(|run| run.text.as_str())
                 .collect::<Vec<_>>(),
             ["\u{2026}"]
