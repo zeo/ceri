@@ -30166,6 +30166,16 @@ fn stretched_size(style: &Style, axis: usize) -> Option<Length> {
         taken = taken.plus(terms(padding_start)?).plus(terms(padding_end)?);
         taken.px += border_start.used_width() + border_end.used_width();
     }
+    // an absolute box has the room that its insets leave
+    if style.position.is_out_of_flow() {
+        let inset = style.inset;
+        let (inset_start, inset_end) = if axis == 0 {
+            (inset.left, inset.right)
+        } else {
+            (inset.top, inset.bottom)
+        };
+        taken = taken.plus(terms(inset_start)?).plus(terms(inset_end)?);
+    }
     Some(Length::from_terms(
         LengthTerms {
             percent: 100.0,

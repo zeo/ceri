@@ -700,6 +700,8 @@ impl Anchoring {
     // a box that is on a line as one, and one whose children are items of a flex box or a grid
     const ON_LINE: u16 = 4096;
     const HOLDS_ITEMS: u16 = 8192;
+    // the height is a part of one that was not known
+    const OPEN_HEIGHT: u16 = 16384;
 
     fn with_pins(self, pins: Self) -> Self {
         Self((self.0 & !(Self::PINNED_X | Self::PINNED_Y)) | pins.0 | Self::CONTAINS_ABSOLUTE)
@@ -737,6 +739,14 @@ impl Anchoring {
                 | (u16::from(on_line) * Self::ON_LINE)
                 | (u16::from(display.holds_items()) * Self::HOLDS_ITEMS),
         )
+    }
+
+    fn with_open_height(self) -> Self {
+        Self(self.0 | Self::OPEN_HEIGHT)
+    }
+
+    fn has_open_height(self) -> bool {
+        self.0 & Self::OPEN_HEIGHT != 0
     }
 
     fn carrying_absolute(self) -> Self {
@@ -13681,6 +13691,22 @@ fn layout_element_fresh_with_style(
     style: &Style,
     fit: Option<&mut LineFit>,
 ) -> Option<LayoutBox> {
+    let open = input.containing_height.is_none()
+        && [style.height, style.min_height, style.max_height]
+            .iter()
+            .any(|length| length.has_percent());
+    let mut layout = layout_styled_element(input, style, fit)?;
+    if open {
+        layout.anchoring = layout.anchoring.with_open_height();
+    }
+    Some(layout)
+}
+
+fn layout_styled_element(
+    input: ElementLayoutInput<'_, '_>,
+    style: &Style,
+    fit: Option<&mut LineFit>,
+) -> Option<LayoutBox> {
     if crate::stack::is_low() {
         return None;
     }
@@ -14036,27 +14062,34 @@ fn layout_element_with_clamp(
     fit: Option<&mut LineFit>,
 ) -> Option<LayoutBox> {
     let in_row = row_alignment(&input, style);
-    // how tall the content makes the box, where a limit of its height goes by that
+    // how tall the content makes the box, where a limit of its height goes by that, and whether the
+    // content takes all of the height the box has
     let limits = [style.min_content_size[1], style.max_content_size[1]];
     let has_height = style.height != Length::Auto || input.size_override.1.is_some();
-    let natural_height = if has_height && limits != [ContentSize::None; 2] {
+    let natural_height = if has_height && limits != [ContentSize::None; 2]
+        || limits[0] != ContentSize::None && style.max_height != Length::Auto
+    {
         let mut free = *style;
-        free.content_size[1] = ContentSize::None;
+        // one held at its top and its bottom would be as tall as the room between them
+        free.content_size[1] = ContentSize::Fit;
         free.min_content_size[1] = ContentSize::None;
         free.max_content_size[1] = ContentSize::None;
         (free.height, free.min_height, free.max_height) =
             (Length::Auto, Length::Auto, Length::Auto);
+        // in a flow the margins at its edges and its floats add nothing to it
         let alone = ElementLayoutInput {
             size_override: (input.size_override.0, None),
-            floats: None,
+            floats: input.floats.as_ref().map(|_| Rc::default()),
             ..input.clone()
         };
         let clamp = own_clamp.clone();
-        Some(
-            layout_element_with_clamp(alone, &free, bars, scroll_override, clamp, None)?
-                .rect
-                .height,
-        )
+        let natural = layout_element_with_clamp(alone, &free, bars, scroll_override, clamp, None)?;
+        let filled = match style.display {
+            Display::Flex | Display::InlineFlex => style.flex_direction.is_row(),
+            Display::Grid | Display::InlineGrid => true,
+            _ => (natural.children.iter()).any(|child| child.anchoring.has_open_height()),
+        };
+        Some((natural.rect.height, filled))
     } else {
         None
     };
@@ -14223,8 +14256,9 @@ fn layout_element_with_clamp(
         .or_else(|| width_by(style.max_content_size[0]))
         .unwrap_or(f32::INFINITY);
     let height_by = |content: ContentSize| {
-        (natural_height.filter(|_| content != ContentSize::None))
-            .map(|height| height - vertical_inner)
+        let (height, filled) = natural_height.filter(|_| content != ContentSize::None)?;
+        let own = size_override.1.or(explicit_height).filter(|_| filled);
+        Some((height - vertical_inner).max(own.unwrap_or(0.0)))
     };
     let min_height = resolve_height(style.min_height, containing_height, font_size)
         .map(inner_height)
@@ -17215,8 +17249,11 @@ fn flex_cross_offset(align: Alignment, free: f32, reverse: bool) -> f32 {
     if reverse { free - start } else { start }
 }
 
-fn has_least_height(style: &Style) -> bool {
+// whether what a stretched item holds may come out otherwise once its height is known, also where
+// that is the one it has
+fn asks_for_height(style: &Style, layout: &LayoutBox) -> bool {
     !matches!(style.min_height, Length::Auto) && style.min_height != Length::px(0.0)
+        || (layout.children.iter()).any(|child| child.anchoring.has_open_height())
 }
 
 // how far below its border-box top a box's first baseline sits; a box with no line of text
@@ -17923,7 +17960,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                         } else if row && item.style.writing_mode.is_vertical() {
                             available_cross
                         } else {
-                            percent_height.filter(|_| item.style.aspect_ratio.is_some())
+                            percent_height.filter(|_| {
+                                item.style.aspect_ratio.is_some() || item.style.height.has_percent()
+                            })
                         };
                         (intrinsic_width(
                             MaxContentInput {
@@ -18447,8 +18486,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                         layout.rect.width
                     };
                     (current - inner - cross).abs() <= 0.01
+                        && !(row && asks_for_height(&item.style, layout))
                 });
-                if !already || row && has_least_height(&item.style) {
+                if !already {
                     item.layout = lay_out(item, Some(item.target), Some(cross));
                 }
             }
@@ -19176,8 +19216,9 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             raw.normal_as_stretch()
         }
     };
-    let ortho_height_for = |item: &GridItem<'_>| -> Option<f32> {
-        item.style.writing_mode.is_vertical().then(|| {
+    let height_around = |item: &GridItem<'_>| -> Option<f32> {
+        let vertical = item.style.writing_mode.is_vertical();
+        let rows = || {
             definite_track_span_size(
                 &row_tracks,
                 &row_collapsed,
@@ -19186,8 +19227,12 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 content_height,
                 font_size,
             )
-            .or(content_height)
-        })?
+        };
+        // a part of rows that are as high as what they hold is no height yet
+        match vertical || item.style.height.has_percent() {
+            true => rows().or(content_height.filter(|_| vertical)),
+            false => None,
+        }
     };
     let mut cached_intrinsic: Vec<(Option<f32>, Option<f32>)> = vec![(None, None); items.len()];
     let measure_grid_intrinsic = |item: &GridItem<'_>, minimum: bool, cell_width: f32| -> f32 {
@@ -19200,7 +19245,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     style_state,
                     parent: item.parent(&child_parent).clone(),
                     containing_width: cell_width,
-                    containing_height: ortho_height_for(item),
+                    containing_height: height_around(item),
                     own_width: true,
                     definite: false,
                     pre_style: Some((item.style.clone(), item.style_momentary)),
@@ -19231,7 +19276,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     text_context,
                     &child_parent,
                     None,
-                    ortho_height_for(&items[index]),
+                    height_around(&items[index]),
                     font_size,
                     (stylesheet, style_state),
                     need,
@@ -19283,7 +19328,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     text_context,
                     &child_parent,
                     None,
-                    ortho_height_for(&items[*index]),
+                    height_around(&items[*index]),
                     font_size,
                     (stylesheet, style_state),
                     need,
@@ -19524,7 +19569,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             content_x + column_offsets[item.area[0].0],
             content_y + approx_y,
         );
-        let ortho_height = ortho_height_for(item);
+        let ortho_height = height_around(item);
         item.layout = lay_out(item, origin, cell_width, ortho_height, None);
         if item.area[1].1 == 1
             && row_idx < est_row_h.len()
@@ -19798,13 +19843,15 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             let inner =
                 item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
             let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
-            if (child.rect.height - inner - target).abs() > 0.01 || has_least_height(&item.style) {
+            if (child.rect.height - inner - target).abs() > 0.01
+                || asks_for_height(&item.style, &child)
+            {
                 child = lay_out(item, origin, cell_width, Some(cell_height), Some(target))
                     .unwrap_or(child);
             }
         } else if item.style.writing_mode.is_vertical()
             && item.style.height == Length::Auto
-            && ortho_height_for(item).is_none_or(|h| (h - cell_height).abs() > 0.01)
+            && height_around(item).is_none_or(|h| (h - cell_height).abs() > 0.01)
             && child.rect.height + item.margin.top + item.margin.bottom > cell_height + 0.01
         {
             child = lay_out(item, origin, cell_width, Some(cell_height), None).unwrap_or(child);
@@ -25495,7 +25542,9 @@ fn grid_item_width_contribution(
             item.style.overflow_axes()[0],
             Overflow::Visible | Overflow::Clip
         );
-        let own = item.style.min_width.box_length(content_width, font_size);
+        // nor can a part of that width be the least of it
+        let known = area_width.unwrap_or(0.0);
+        let own = item.style.min_width.box_length(known, font_size);
         match own {
             _ if preferred => get_min(cache),
             None if !scrolls && need.content_floor => get_min(cache),
@@ -26692,14 +26741,16 @@ fn finalize_subgrid(
             .collect::<Vec<_>>();
         let vertical_inner =
             sub.padding.top + sub.padding.bottom + sub.border.top + sub.border.bottom;
-        let own_height = explicit_height_override.or_else(|| {
-            resolve_height(sub.style.height, None, sub.font_size).map(|height| {
-                match sub.style.box_sizing {
-                    crate::css::BoxSizing::BorderBox => (height - vertical_inner).max(0.0),
-                    crate::css::BoxSizing::ContentBox => height.max(0.0),
-                }
+        let inner_height = |length: Length| {
+            resolve_height(length, None, sub.font_size).map(|height| match sub.style.box_sizing {
+                crate::css::BoxSizing::BorderBox => (height - vertical_inner).max(0.0),
+                crate::css::BoxSizing::ContentBox => height.max(0.0),
             })
-        });
+        };
+        let least = inner_height(sub.style.min_height).unwrap_or(0.0);
+        let most = inner_height(sub.style.max_height).unwrap_or(f32::INFINITY);
+        let own_height = explicit_height_override
+            .or_else(|| Some(inner_height(sub.style.height)?.min(most).max(least)));
         let own_row_baselines = compute_grid_row_baselines(
             &sub.items,
             &sub.nested,
@@ -26707,50 +26758,56 @@ fn finalize_subgrid(
             sub.gaps[1],
             sub.style.align_items,
         );
-        let row_sizes = size_grid_tracks(
-            GridAxis {
-                tracks: &row_tracks,
-                collapsed: &row_collapsed,
-                available: own_height,
-                gap: sub.gaps[1],
-                font_size: sub.font_size,
-                stretch: sub.style.align_content.stretches(),
-            },
-            &spans,
-            &mut |contrib_index, need| match &contributors[contrib_index] {
-                TrackContributor::Direct(index, _) => grid_item_row_with_shim(
-                    &sub.items[*index],
-                    sub.style.align_items,
-                    sub.font_size,
-                    &own_row_baselines,
-                    need,
-                ),
-                TrackContributor::SubgridEdge(_, size) => [*size, *size, *size],
-                TrackContributor::SubgridLeaf {
-                    path,
-                    extra,
-                    span: (start, span),
-                } => {
-                    let (owner, leaf) = lookup_subgrid_leaf(&sub.nested, path);
-                    let shim = if *span == 1 && !own_row_baselines.is_empty() {
-                        subgrid_leaf_baseline_shim(
-                            &sub.nested,
-                            path,
-                            sub.gaps[1],
-                            owner.style.align_items,
-                            leaf,
-                            own_row_baselines.get(*start).copied().unwrap_or(0.0),
-                        )
-                    } else {
-                        0.0
-                    };
-                    grid_item_row_contribution(leaf, owner.font_size, need)
-                        .map(|value| (value + *extra + shim).max(0.0))
-                }
-            },
-        );
+        let size_rows = |available: Option<f32>| {
+            size_grid_tracks(
+                GridAxis {
+                    tracks: &row_tracks,
+                    collapsed: &row_collapsed,
+                    available,
+                    gap: sub.gaps[1],
+                    font_size: sub.font_size,
+                    stretch: sub.style.align_content.stretches(),
+                },
+                &spans,
+                &mut |contrib_index, need| match &contributors[contrib_index] {
+                    TrackContributor::Direct(index, _) => grid_item_row_with_shim(
+                        &sub.items[*index],
+                        sub.style.align_items,
+                        sub.font_size,
+                        &own_row_baselines,
+                        need,
+                    ),
+                    TrackContributor::SubgridEdge(_, size) => [*size, *size, *size],
+                    TrackContributor::SubgridLeaf {
+                        path,
+                        extra,
+                        span: (start, span),
+                    } => {
+                        let (owner, leaf) = lookup_subgrid_leaf(&sub.nested, path);
+                        let shim = if *span == 1 && !own_row_baselines.is_empty() {
+                            subgrid_leaf_baseline_shim(
+                                &sub.nested,
+                                path,
+                                sub.gaps[1],
+                                owner.style.align_items,
+                                leaf,
+                                own_row_baselines.get(*start).copied().unwrap_or(0.0),
+                            )
+                        } else {
+                            0.0
+                        };
+                        grid_item_row_contribution(leaf, owner.font_size, need)
+                            .map(|value| (value + *extra + shim).max(0.0))
+                    }
+                },
+            )
+        };
+        let mut row_sizes = size_rows(own_height);
         let rows_total = grid_tracks_total(&row_sizes, &row_collapsed, sub.gaps[1]);
-        let content_height = own_height.unwrap_or(rows_total);
+        let content_height = own_height.unwrap_or(rows_total.min(most).max(least));
+        if own_height.is_none() && content_height != rows_total {
+            row_sizes = size_rows(Some(content_height));
+        }
         let row_offsets = grid_track_offsets(
             &row_sizes,
             &row_collapsed,
@@ -26924,7 +26981,9 @@ fn finalize_subgrid(
             let inner =
                 item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
             let target = (cell_height - item.margin.top - item.margin.bottom - inner).max(0.0);
-            if (child.rect.height - inner - target).abs() > 0.01 || has_least_height(&item.style) {
+            if (child.rect.height - inner - target).abs() > 0.01
+                || asks_for_height(&item.style, &child)
+            {
                 child = re_lay_out(item, Some(target)).unwrap_or(child);
             }
         } else if [
@@ -38455,13 +38514,12 @@ fn has_out_of_flow_descendant(layout_box: &LayoutBox) -> bool {
         .any(|child| child.position.is_out_of_flow() || has_out_of_flow_descendant(child))
 }
 
-// lays out an inline-block or replaced element as a block, then places it on the line
 // the outer width of a box as wide as its content, unless that is more than the room it has
 fn shrink_to_fit(
     node: Subject<'_>,
     (stylesheet, style_state): (&Stylesheet, &StyleState),
     parent: &ParentStyle,
-    available: f32,
+    (available, containing_height): (f32, Option<f32>),
 ) -> f32 {
     let measure = |minimum: bool| {
         intrinsic_width(
@@ -38471,7 +38529,7 @@ fn shrink_to_fit(
                 style_state,
                 parent: parent.clone(),
                 containing_width: available,
-                containing_height: None,
+                containing_height,
                 own_width: true,
                 definite: true,
                 pre_style: None,
@@ -38487,6 +38545,7 @@ fn shrink_to_fit(
     }
 }
 
+// lays out an inline-block or replaced element as a block, then places it on the line
 fn append_atomic(
     input: InlineElementInput<'_>,
     style: &Style,
@@ -38517,7 +38576,7 @@ fn append_atomic(
             node,
             (stylesheet, style_state),
             &parent,
-            context.content_width,
+            (context.content_width, context.content_height),
         )
     } else {
         context.content_width
@@ -40207,7 +40266,12 @@ fn rendered_legend(
         .then_some((child, style))
     })?;
     let width = if style.width == Length::Auto {
-        shrink_to_fit(legend, (stylesheet, style_state), parent, content_width)
+        shrink_to_fit(
+            legend,
+            (stylesheet, style_state),
+            parent,
+            (content_width, None),
+        )
     } else {
         content_width
     };
@@ -40262,7 +40326,8 @@ fn place_float(
     let containing_width = if style.width == Length::Auto
         && (style.aspect_ratio.is_none() || style.size_containment()[0])
     {
-        shrink_to_fit(node, (stylesheet, style_state), &parent, content_width)
+        let room = (content_width, context.content_height);
+        shrink_to_fit(node, (stylesheet, style_state), &parent, room)
     } else {
         content_width
     };
