@@ -2574,32 +2574,54 @@ impl Canvas {
                     outer.y + outer.height - center.1,
                     center.0 - outer.x,
                 ];
-                let Some(side) =
+                let share = |side: usize| distances[side] / widths[side];
+                let nearest_but = |left_out: Option<usize>| {
                     (0..4)
-                        .filter(|side| widths[*side] > 0.0)
-                        .min_by(|first, second| {
-                            (distances[*first] / widths[*first])
-                                .total_cmp(&(distances[*second] / widths[*second]))
-                        })
-                else {
+                        .filter(|&side| widths[side] > 0.0 && Some(side) != left_out)
+                        .min_by(|&one, &other| share(one).total_cmp(&share(other)))
+                };
+                let look = |side: usize| {
+                    let (along, length) = if side.is_multiple_of(2) {
+                        (center.0 - outer.x, outer.width)
+                    } else {
+                        (center.1 - outer.y, outer.height)
+                    };
+                    border_pixel(
+                        sides.styles[side],
+                        sides.colors[side],
+                        side,
+                        BorderSpot {
+                            along,
+                            across: distances[side],
+                            width: widths[side],
+                            length,
+                        },
+                    )
+                };
+                let Some(side) = nearest_but(None) else {
                     continue;
                 };
-                let (along, length) = if side % 2 == 0 {
-                    (center.0 - outer.x, outer.width)
-                } else {
-                    (center.1 - outer.y, outer.height)
+                // a pixel that the line between two sides runs through is part of both
+                let meeting = nearest_but(Some(side)).and_then(|other| {
+                    let (one, another) = (widths[side].recip(), widths[other].recip());
+                    let steep = match (side + other) % 2 {
+                        0 => one + another,
+                        _ => one.hypot(another),
+                    };
+                    let part = 0.5 + (share(other) - share(side)) / steep;
+                    (part < 1.0).then_some((other, part))
+                });
+                let (color, pattern) = match meeting {
+                    None => look(side),
+                    Some((other, part)) => {
+                        let (one, pattern) = look(side);
+                        let one = premultiplied(one, pattern * part);
+                        let (another, pattern) = look(other);
+                        let another = premultiplied(another, pattern * (1.0 - part));
+                        let both = std::array::from_fn(|channel| one[channel] + another[channel]);
+                        (premul_to_color(both), 1.0)
+                    }
                 };
-                let (color, pattern) = border_pixel(
-                    sides.styles[side],
-                    sides.colors[side],
-                    side,
-                    BorderSpot {
-                        along,
-                        across: distances[side],
-                        width: widths[side],
-                        length,
-                    },
-                );
                 let coverage = coverage * pattern;
                 if coverage <= 0.0 || color.alpha == 0 {
                     continue;
@@ -6592,7 +6614,9 @@ impl Shape {
                 && radii.0 != radii.1
                 && (if index % 2 == 0 { offset.1 } else { offset.0 }) >= 0.0
             {
-                edge = distance;
+                // the curve can be wider than what is left between the sides
+                let (across, down) = offsets[(index + 2) % 4];
+                edge = distance.max(-across.min(down));
             } else {
                 edge = edge.max(distance);
             }
@@ -21331,6 +21355,20 @@ mod tests {
         let gray = |x: usize| pixel(x, 50)[0];
         assert!((120..=136).contains(&gray(20)), "{}", gray(20));
         assert!(gray(10) > 80 && gray(60) < 220, "{} {}", gray(10), gray(60));
+    }
+
+    #[test]
+    fn borders_meet_in_a_smooth_line_and_reach_past_a_wide_corner() {
+        let triangle = "width: 0; border: 10px solid transparent; border-bottom-color: #000000";
+        let pixel = painted(&format!("<div style='{triangle}'></div>"));
+        assert_eq!(pixel(10, 15), [0, 0, 0]);
+        assert_eq!(pixel(2, 12), [255, 255, 255]);
+        assert!((120..=136).contains(&pixel(4, 15)[0]), "{:?}", pixel(4, 15));
+        let leaf =
+            "width: 92px; height: 52px; border: 4px solid #000000; border-top-right-radius: 100%";
+        let pixel = painted(&format!("<div style='{leaf}'></div>"));
+        assert_eq!([pixel(1, 30), pixel(3, 30)], [[0, 0, 0]; 2]);
+        assert_eq!([pixel(5, 30), pixel(95, 2)], [[255, 255, 255]; 2]);
     }
 
     #[test]
