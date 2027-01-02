@@ -191,12 +191,10 @@ impl Way {
     fn about(&self) -> Option<[Place; 2]> {
         let (step, down) = (self.step, self.down);
         let fine = (step.0 as f64).hypot(step.1 as f64) > FINE * PARTS;
-        fine.then(|| {
-            [
-                ((step.0 + down.0) / 4, (step.1 + down.1) / 4),
-                ((step.0 - down.0) / 4, (step.1 - down.1) / 4),
-            ]
-        })
+        fine.then_some([
+            ((step.0 + down.0) / 4, (step.1 + down.1) / 4),
+            ((step.0 - down.0) / 4, (step.1 - down.1) / 4),
+        ])
     }
 }
 

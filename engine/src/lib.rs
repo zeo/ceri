@@ -393,6 +393,7 @@ mod properties;
 mod range;
 #[cfg(test)]
 mod replay;
+mod scaled;
 // the jit, which is x86-64 only, is all that uses some of these
 #[cfg_attr(
     not(all(
@@ -401,7 +402,6 @@ mod replay;
     )),
     allow(dead_code)
 )]
-mod scaled;
 mod script;
 mod segment;
 mod selection;
