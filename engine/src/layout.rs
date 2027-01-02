@@ -710,6 +710,16 @@ impl Anchoring {
     const HOLDS_ITEMS: u16 = 8192;
     // the height is a part of one that was not known
     const OPEN_HEIGHT: u16 = 16384;
+    // the style names the box as an anchor, or places it by one
+    const CONCERNS_ANCHORS: u16 = 32768;
+
+    fn of(style: &Style) -> Self {
+        Self(u16::from(style.anchor.is_some()) * Self::CONCERNS_ANCHORS)
+    }
+
+    fn concerns_anchors(self) -> bool {
+        self.0 & Self::CONCERNS_ANCHORS != 0
+    }
 
     fn with_pins(self, pins: Self) -> Self {
         Self((self.0 & !(Self::PINNED_X | Self::PINNED_Y)) | pins.0 | Self::CONTAINS_ABSOLUTE)
@@ -723,8 +733,8 @@ impl Anchoring {
         self.0 & Self::NO_BASELINE != 0
     }
 
-    fn under_cells_box() -> Self {
-        Self(Self::UNDER_CELLS)
+    fn beneath_cells(self) -> Self {
+        Self(self.0 | Self::UNDER_CELLS)
     }
 
     pub(crate) fn under_cells(self) -> bool {
@@ -773,8 +783,8 @@ impl Anchoring {
         self.0 & Self::LENDS_BACKGROUND != 0
     }
 
-    fn positioned_inline() -> Self {
-        Self(Self::CONTAINS_ABSOLUTE | Self::POSITIONED_INLINE)
+    fn of_positioned_inline(self) -> Self {
+        Self(self.0 | Self::CONTAINS_ABSOLUTE | Self::POSITIONED_INLINE)
     }
 
     fn is_positioned_inline(self) -> bool {
@@ -4326,7 +4336,6 @@ struct AnchorPassContext<'a> {
     style_state: &'a StyleState,
     viewport: Size,
     root_font: f32,
-    dom_order: HashMap<NodeId, usize>,
     scopes: HashMap<NodeId, crate::css::AnchorScope>,
     anchors: Vec<AnchorRecord>,
     targets: Vec<AnchoredTarget>,
@@ -4543,7 +4552,7 @@ fn collect_anchors_and_targets(
     let vis_offset = visual_offset_for(layout, ancestor_offset);
     let vis_rect = visual_rect_for(layout, ancestor_offset);
     let generated = pseudo_from_tag(&layout.tag);
-    if !layout.is_document()
+    if layout.anchoring.concerns_anchors()
         && (generated.is_some()
             || (!layout.tag.starts_with("::") && ctx.document.element(layout.node).is_some()))
         && let Some((style, _)) = style_of_box(
@@ -4571,10 +4580,9 @@ fn collect_anchors_and_targets(
                 existing.rect = union_rect(existing.rect, vis_rect);
                 existing.visible_in_scroll |= visible_in_scroll;
             } else {
-                let dom_order = ctx.dom_order.get(&layout.node).copied().unwrap_or(0);
                 ctx.anchors.push(AnchorRecord {
                     node: layout.node,
-                    dom_order,
+                    dom_order: 0,
                     names: data.anchor_names.clone(),
                     rect: vis_rect,
                     visible_in_scroll,
@@ -4600,12 +4608,11 @@ fn collect_anchors_and_targets(
             };
             let (cb_wm, cb_rtl) =
                 writing_mode_of(ctx.document, ctx.stylesheet, ctx.style_state, eff_cb_node);
-            let dom_order = ctx.dom_order.get(&layout.node).copied().unwrap_or(0);
             ctx.targets.push(AnchoredTarget {
                 path: path.clone(),
                 node: layout.node,
                 generated,
-                dom_order,
+                dom_order: 0,
                 cb_node: eff_cb_node,
                 cb_rect: eff_cb_rect,
                 cb_wm,
@@ -5466,15 +5473,12 @@ fn resolve_anchor_positioning(
     style_state: &StyleState,
     root_font: f32,
 ) {
-    let mut dom_order = HashMap::default();
-    collect_dom_order(document, document.root(), &mut dom_order);
     let mut ctx = AnchorPassContext {
         document,
         stylesheet,
         style_state,
         viewport,
         root_font,
-        dom_order,
         scopes: HashMap::default(),
         anchors: Vec::new(),
         targets: Vec::new(),
@@ -5497,6 +5501,15 @@ fn resolve_anchor_positioning(
     );
     if ctx.targets.is_empty() {
         return;
+    }
+    let mut dom_order = HashMap::default();
+    collect_dom_order(document, document.root(), &mut dom_order);
+    let place = |node: NodeId| dom_order.get(&node).copied().unwrap_or(0);
+    for anchor in &mut ctx.anchors {
+        anchor.dom_order = place(anchor.node);
+    }
+    for target in &mut ctx.targets {
+        target.dom_order = place(target.node);
     }
     ctx.targets.sort_by_key(|target| target.dom_order);
 
@@ -16192,7 +16205,7 @@ fn layout_skipped_element_box(
         has_auto_visibility,
         has_anchor_data: is_anchored(style),
         has_motion_path: style.has_motion_path(),
-        anchoring: Anchoring::default(),
+        anchoring: Anchoring::of(style),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -16600,7 +16613,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         has_auto_visibility: child_has_auto_visibility,
         has_anchor_data: is_anchored(style) || flags.has_anchor_data,
         has_motion_path: style.has_motion_path() || flags.has_motion_path,
-        anchoring: Anchoring::default()
+        anchoring: Anchoring::of(style)
             .with_quirky_margin(bottom_collapse.quirky > bottom_collapse.pos),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
@@ -18914,7 +18927,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
-        anchoring: Anchoring::default(),
+        anchoring: Anchoring::of(style),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -20149,7 +20162,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
-        anchoring: Anchoring::default(),
+        anchoring: Anchoring::of(style),
         cached_extent: CachedExtent::default(),
         grid_tracks: Some(Rc::new(GridTracks {
             sizes: [
@@ -21469,7 +21482,7 @@ fn layout_vertical_block_element(
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
-        anchoring: Anchoring::default(),
+        anchoring: Anchoring::of(style),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -22558,7 +22571,7 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
             || flags.has_auto_visibility,
         has_anchor_data: is_anchored(style) || flags.has_anchor_data,
         has_motion_path: style.has_motion_path() || flags.has_motion_path,
-        anchoring: Anchoring::default(),
+        anchoring: Anchoring::of(style),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -24661,7 +24674,7 @@ fn layout_multicol_element(
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
-        anchoring: Anchoring::default(),
+        anchoring: Anchoring::of(style),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -25354,7 +25367,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
-        anchoring: Anchoring::default(),
+        anchoring: Anchoring::of(style),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -27280,7 +27293,7 @@ fn finalize_subgrid(
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
-        anchoring: Anchoring::default(),
+        anchoring: Anchoring::of(&sub.style),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -29768,7 +29781,7 @@ impl TableRowLayoutCtx<'_> {
         column.tag = subject.name().to_string();
         column.zoom = style.zoom;
         column.pointer_events = false;
-        column.anchoring = Anchoring::under_cells_box();
+        column.anchoring = Anchoring::of(style).beneath_cells();
         if style.background.alpha > 0 || !style.layers().is_empty() {
             column.background = style.background;
             column.backgrounds = style.layers();
@@ -29827,7 +29840,7 @@ impl TableRowLayoutCtx<'_> {
             creates_stacking_context(section_style) || section.opacity < 1.0;
         section.has_anchor_data = is_anchored(section_style);
         section.has_motion_path = section_style.has_motion_path();
-        section.anchoring = Anchoring::under_cells_box();
+        section.anchoring = Anchoring::of(section_style).beneath_cells();
         section
     }
 
@@ -31009,7 +31022,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_auto_visibility,
         has_anchor_data,
         has_motion_path,
-        anchoring: Anchoring::default(),
+        anchoring: Anchoring::of(style),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -36463,7 +36476,7 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
             first.inline = true;
             first.outline = None;
             if inline.is_positioned() {
-                first.anchoring = Anchoring::positioned_inline();
+                first.anchoring = first.anchoring.of_positioned_inline();
             }
             self.children.push(Rc::new(first));
         }
@@ -36607,6 +36620,7 @@ fn box_around_block(inline: &InlineDecoration, rect: Rect) -> LayoutBox {
         selectable: style.selectable,
         outline: box_outline(style),
         visual_offset: inline.carried,
+        anchoring: Anchoring::of(style),
         ..anonymous_box(inline.node, rect, Vec::new(), look, inline.opacity)
     }
 }
@@ -39877,7 +39891,7 @@ fn inline_fragment_box(
         }
     }
     if decoration.is_positioned() {
-        fragment.anchoring = Anchoring::positioned_inline();
+        fragment.anchoring = fragment.anchoring.of_positioned_inline();
     }
     fragment
 }
