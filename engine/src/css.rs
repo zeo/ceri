@@ -24293,7 +24293,7 @@ fn string_end(bytes: &[u8], open: usize) -> usize {
 // where the url without quotes ends whose bracket this is, as nothing in one but the closing
 // bracket means anything
 fn bare_url_end(bytes: &[u8], open: usize) -> Option<usize> {
-    let name = open.checked_sub(3)?;
+    let name = open.checked_sub(3).filter(|_| bytes[open] == b'(')?;
     let in_name = |byte: u8| {
         byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'\\') || byte >= 128
     };

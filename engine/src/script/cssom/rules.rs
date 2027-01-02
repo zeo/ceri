@@ -678,8 +678,13 @@ mod tests {
                 &[".a{content:'x\n}", ".b{top:0}"],
             ),
             (
-                ".a{background:url(x'y;)} .b{top:0}",
-                &[".a{background:url(x'y;)}", ".b{top:0}"],
+                ".a{background:url(x'y;)} .url{top:0}[url]{top:0}.b{top:0}",
+                &[
+                    ".a{background:url(x'y;)}",
+                    ".url{top:0}",
+                    "[url]{top:0}",
+                    ".b{top:0}",
+                ],
             ),
             ("<!-- .a{top:0} --> .b{top:0}", &[".a{top:0}", ".b{top:0}"]),
             (".a{top:0;.b{", &[".a{top:0;.b{}}"]),
