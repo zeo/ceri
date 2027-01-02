@@ -5,9 +5,13 @@ use super::{
 use crate::css::Stylesheet;
 use crate::dom::{Document, NodeId};
 use crate::font::FontSet;
-use crate::layout::{ImageLayer, LayoutBox, LayoutDocument, Size, layout_with_state};
+use crate::layout::{
+    Around, ImageLayer, LayoutBox, LayoutDocument, Rect, Size, layout_with_state,
+    visual_offset_for, visual_rect_for,
+};
 use crate::paint::FramedPicture;
 use crate::script::{FramePaint, LayoutInputs};
+use crate::transform::Matrix;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -38,18 +42,57 @@ pub(super) struct FramePicture {
     fonts: Rc<FontSet>,
     font_changes: u64,
     shown: FramedPicture,
+    // whether any of the iframe was in view
+    seen: bool,
 }
 
-fn collect_frames<'a>(layout: &'a LayoutBox, frames: &mut Vec<&'a LayoutBox>) {
+// the boxes of the iframes, and whether any of each is in view
+fn collect_frames<'a>(
+    layout: &'a LayoutBox,
+    (around, drawn): (Around, Matrix),
+    view: Size,
+    frames: &mut Vec<(&'a LayoutBox, bool)>,
+) {
+    let rect = visual_rect_for(layout, around);
+    let drawn = match layout.transform.as_deref() {
+        Some(own) => drawn.multiply(&own.about(rect.x, rect.y)),
+        None => drawn,
+    };
     if layout.is_frame()
         && layout.visible
         && !layout.backgrounds.first().is_some_and(|it| it.replaces)
     {
-        frames.push(layout);
+        frames.push((layout, is_in_view(rect, &drawn, view)));
     }
+    let inside = layout.inside(visual_offset_for(layout, around));
     for child in &layout.children {
-        collect_frames(child, frames);
+        collect_frames(child, (inside, drawn), view, frames);
     }
+}
+
+fn is_in_view(rect: Rect, drawn: &Matrix, view: Size) -> bool {
+    let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
+    let corners = [
+        (rect.x, rect.y),
+        (right, rect.y),
+        (rect.x, bottom),
+        (right, bottom),
+    ]
+    .map(|(x, y)| drawn.map_point(x, y));
+    // a corner behind the viewer says nothing of where the rest is
+    let [Some(a), Some(b), Some(c), Some(d)] = corners else {
+        return true;
+    };
+    let reaches = |a: f32, b: f32, c: f32, d: f32, length: f32| {
+        a.min(b).min(c).min(d) < length && a.max(b).max(c).max(d) > 0.0
+    };
+    reaches(a.0, b.0, c.0, d.0, view.width) && reaches(a.1, b.1, c.1, d.1, view.height)
+}
+
+// when one of these next has something else to show
+fn next_wake(pictures: &BTreeMap<NodeId, FramePicture>) -> Option<u64> {
+    let seen = pictures.values().filter(|picture| picture.seen);
+    seen.filter_map(|picture| picture.wake).min()
 }
 
 fn same_pictures(old: &[ImageLayer], new: &[ImageLayer]) -> bool {
@@ -118,8 +161,7 @@ impl Browser {
         let mut remaining = crate::image::MAX_RASTER_PIXELS;
         let layers =
             self.child_frame_layers(page, layout, device_scale, &mut pictures, &mut remaining);
-        page.frame_wake
-            .set(pictures.values().filter_map(|picture| picture.wake).min());
+        page.frame_wake.set(next_wake(&pictures));
         page.runtime.note_shown_frames(&layers);
         layers
     }
@@ -134,16 +176,20 @@ impl Browser {
     ) -> Vec<ImageLayer> {
         let mut boxes = Vec::new();
         if page.document.borrow().has_iframes {
-            collect_frames(&layout.root, &mut boxes);
+            let place = (Around::NOTHING, Matrix::IDENTITY);
+            collect_frames(&layout.root, place, layout.viewport, &mut boxes);
         }
-        let shown: BTreeSet<_> = boxes.iter().map(|element| element.node).collect();
+        let shown: BTreeSet<_> = boxes.iter().map(|(element, _)| element.node).collect();
         pictures.retain(|node, _| shown.contains(node));
         let mut layers = Vec::new();
-        for element in boxes {
+        for (element, seen) in boxes {
             let node = element.node;
+            // one out of view keeps the picture it had, and leaves the others its pixels
+            let mut unused = *remaining;
+            let remaining = if seen { &mut *remaining } else { &mut unused };
             if let Some(embedded) = page.embedded.borrow_mut().get_mut(&node) {
                 let image = frame_size(element, device_scale, remaining)
-                    .and_then(|(viewport, scale)| embedded.picture(viewport, scale));
+                    .and_then(|(viewport, scale)| embedded.picture(viewport, scale, seen));
                 layers.extend(image.map(|image| ImageLayer {
                     node,
                     image,
@@ -153,8 +199,11 @@ impl Browser {
                 continue;
             }
             let held = pictures.remove(&node);
-            if let Some(picture) = self.frame_picture(page, element, device_scale, held, remaining)
-            {
+            let picture = match seen {
+                true => self.frame_picture(page, element, device_scale, held, remaining),
+                false => held.map(|held| FramePicture { seen, ..held }),
+            };
+            if let Some(picture) = picture {
                 layers.push(ImageLayer {
                     node,
                     image: picture.shown.image.clone(),
@@ -316,10 +365,7 @@ impl Browser {
                 children = std::mem::take(&mut held.children);
             }
             layers.extend(self.child_frame_layers(page, &layout, scale, &mut children, remaining));
-            wake = wake
-                .into_iter()
-                .chain(children.values().filter_map(|child| child.wake))
-                .min();
+            wake = wake.into_iter().chain(next_wake(&children)).min();
         }
         if self.overlay_scrollbars.is_some() {
             layout = layout.with_overlay_bars(self.overlay_bars());
@@ -363,6 +409,7 @@ impl Browser {
             fonts,
             font_changes,
             shown,
+            seen: true,
         })
     }
 

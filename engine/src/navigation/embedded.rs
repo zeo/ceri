@@ -56,8 +56,8 @@ impl Embedded {
         self.host.browser_mut()
     }
 
-    // what the page looks like at a size, painted anew only when it changed
-    pub(super) fn picture(&mut self, viewport: Size, scale: f32) -> Option<Arc<Image>> {
+    // what the page looks like at a size, painted anew only when it changed and can be seen
+    pub(super) fn picture(&mut self, viewport: Size, scale: f32, seen: bool) -> Option<Arc<Image>> {
         let shown = if self.host.viewport() != viewport {
             self.host.input(InputEvent::Resize(viewport)).map(drop)
         } else {
@@ -67,7 +67,7 @@ impl Embedded {
             if (self.host.scale() - scale).abs() > 1e-4 {
                 self.host.input(InputEvent::ScaleChanged(scale))?;
             }
-            self.host.render()
+            if seen { self.host.render() } else { Ok(None) }
         });
         if let Ok(Some(frame)) = shown {
             self.image = Some(Arc::new(crate::paint::canvas_image(&frame.canvas)));

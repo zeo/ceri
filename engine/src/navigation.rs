@@ -21662,6 +21662,49 @@ bb</pre>
     }
 
     #[test]
+    fn a_page_in_a_frame_is_painted_once_it_comes_into_view() {
+        let mut browser = crate::css::random_pages::page(
+            r#"<div style="height: 3000px; position: relative; overflow: hidden">
+                <iframe id="below" srcdoc="<body style='background: #0f0'>"
+                    style="position: absolute; top: 1000px; left: 20px; border: 0"></iframe>
+                <div style="transform: translateX(-900px)">
+                    <iframe id="aside" srcdoc="<body style='background: #00f'>"
+                        style="position: absolute; top: 40px; left: 20px; border: 0"></iframe>
+                </div></div>"#,
+        );
+        browser.advance_time(10).expect("the frames load");
+        let view = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let shown = |browser: &Browser| {
+            let page = browser.page.as_ref().expect("the page is there");
+            page.frame_pictures.borrow().len()
+        };
+        let color = |browser: &Browser| {
+            let picture = browser.paint(view).expect("it should paint");
+            let at = (100 * picture.width() as usize + 100) * 4;
+            let pixels = picture.rgba_pixels();
+            [pixels[at], pixels[at + 1], pixels[at + 2]]
+        };
+        assert_eq!(color(&browser), [255; 3]);
+        assert_eq!(shown(&browser), 0, "neither is in view");
+        browser
+            .evaluate_script("scrollTo(0, 950)")
+            .expect("it scrolls");
+        assert_eq!(color(&browser), [0, 255, 0]);
+        assert_eq!(shown(&browser), 1, "the other is beside the window");
+        let moved = "scrollTo(0, 0); aside.parentNode.style.transform = 'none'";
+        browser.evaluate_script(moved).expect("it moves");
+        assert_eq!(color(&browser), [0, 0, 255]);
+        assert_eq!(
+            shown(&browser),
+            2,
+            "the one that was in view keeps its picture"
+        );
+    }
+
+    #[test]
     fn a_frame_still_held_is_left_alone_and_the_one_before_it_is_painted_over() {
         let viewport = Size {
             width: 320.0,
