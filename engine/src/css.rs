@@ -38457,28 +38457,64 @@ fn parse_origin(value: &str) -> Option<(Length, Length)> {
     parse_background_position(&words)
 }
 
-// puts a space between tokens that touch, as a minifier leaves them in `calc(1px + 2px)0` and
-// `solid#fff`, so whitespace alone tells a value's words apart
+// puts a space between tokens that touch, as a minifier leaves them in `calc(1px + 2px)0`,
+// `solid#fff` and `0-2px`, so whitespace alone tells a value's words apart
 fn spaced_tokens(value: &str) -> Cow<'_, str> {
+    // what a token is so far, as another number may begin where one cannot go on
+    #[derive(PartialEq)]
+    enum Token {
+        Sign,
+        Digits,
+        Pointed,
+        Other,
+    }
     let bytes = value.as_bytes();
     let mut output = String::new();
     let mut copied = 0;
     let mut index = 0;
     // the byte the last token ended with, none after whitespace or a separator
-    let mut before = None;
+    let mut before: Option<u8> = None;
+    let mut token = Token::Other;
     while let Some(&byte) = bytes.get(index) {
         let closed = matches!(before, Some(b')' | b']' | b'"' | b'\'' | b'%'));
         let opens = matches!(byte, b'#' | b'[' | b'"' | b'\'');
         let starts = byte.is_ascii_alphanumeric()
             || matches!(byte, b'.' | b'-' | b'+' | b'_' | b'\\')
             || !byte.is_ascii();
-        if (before.is_some() && opens) || (closed && starts) {
+        let digit = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_digit);
+        let signed = |at: usize| digit(at) || bytes.get(at) == Some(&b'.') && digit(at + 1);
+        let counts = matches!(token, Token::Digits | Token::Pointed);
+        let another = match byte {
+            b'.' if token == Token::Other => {
+                before.is_some_and(|it| it.is_ascii_alphanumeric()) && digit(index + 1)
+            }
+            b'.' => token == Token::Pointed && digit(index + 1),
+            b'-' | b'+' => before.is_some() && counts && signed(index + 1),
+            _ => false,
+        };
+        let apart = (before.is_some() && (opens || another)) || (closed && starts);
+        if apart {
             output.push_str(&value[copied..index]);
             output.push(' ');
             copied = index;
         }
+        let first = before.is_none() || apart;
+        let exponent = counts
+            && !first
+            && matches!(byte, b'e' | b'E')
+            && (digit(index + 1)
+                || matches!(bytes.get(index + 1), Some(b'-' | b'+')) && digit(index + 2));
+        token = match byte {
+            _ if exponent => Token::Pointed,
+            b'0'..=b'9' if first || token == Token::Sign => Token::Digits,
+            b'0'..=b'9' => token,
+            b'.' if first || token != Token::Other => Token::Pointed,
+            b'-' | b'+' if first => Token::Sign,
+            _ => Token::Other,
+        };
         before = (opens || starts || matches!(byte, b')' | b']' | b'%')).then_some(byte);
         index += match byte {
+            _ if exponent => 2,
             b'"' | b'\'' => string_length(&bytes[index..]),
             // an unquoted address is one token whatever it holds
             b'(' if index >= 3
@@ -42489,6 +42525,14 @@ mod tests {
             ("url(a[1]b#c)0 0", "url(a[1]b#c) 0 0"),
             ("rgb(1 2 3/50%)", "rgb(1 2 3/50%)"),
             ("calc((1px + 2px)*3)", "calc((1px + 2px)*3)"),
+            ("0-2px 3.5-1e-3px", "0 -2px 3.5 -1e-3px"),
+            ("inset(0-100vmax)", "inset(0 -100vmax)"),
+            ("1.5.5px .2s.1s 2+.5", "1.5 .5px .2s .1s 2 +.5"),
+            (
+                "url(a-0-2.png) a1-2 --0-1 10px-5px",
+                "url(a-0-2.png) a1-2 --0-1 10px-5px",
+            ),
+            ("U+0000-00FF, 1e3, #12e-3", "U+0000-00FF, 1e3, #12e-3"),
         ] {
             assert_eq!(spaced_tokens(written), spaced);
         }
