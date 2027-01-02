@@ -30082,6 +30082,13 @@ rustup</i></span></p>
             ));
             assert_eq!(read.as_deref(), Ok(*expected), "{style}");
         }
+        let read = browser.evaluate_script(
+            "{ const p = document.querySelector('p'), style = getComputedStyle(p);
+            ['transform', 'animation-name', 'appearance'].map((name) => {
+                p.style.cssText = name + ': var(--blank)'; return style.getPropertyValue(name)
+            }).join() }",
+        );
+        assert_eq!(read.as_deref(), Ok("none,none,none"));
     }
 
     #[test]

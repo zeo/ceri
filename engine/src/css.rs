@@ -16600,10 +16600,12 @@ impl Stylesheet {
         let mut declared: BTreeMap<String, String> = values
             .iter()
             .filter_map(|(property, (_, _, raw))| {
-                Some((
-                    property.clone(),
-                    resolve_custom_value(raw, custom_properties)?.into_owned(),
-                ))
+                let value = resolve_custom_value(raw, custom_properties)?;
+                // what the property does not take leaves it unset, as in the style
+                if !std::ptr::eq(&*value, raw.as_str()) && !takes_substituted(property, &value) {
+                    return None;
+                }
+                Some((property.clone(), value.into_owned()))
             })
             .collect();
         // a longhand a shorthand sets reads as the shorthand gave it, unless a declaration
