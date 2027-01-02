@@ -2140,6 +2140,8 @@ pub struct ScriptRuntime {
     readers: filereader::Readers,
     ports: messaging::Ports,
     frame_windows: HashMap<NodeId, frames::FrameWindow>,
+    // the writes and the sheets the motion in them was last settled by
+    frames_settled: Option<(u64, u64)>,
     // how pages of other origins know this one
     link: Rc<remote::WindowLink>,
     remote_windows: RefCell<HashMap<u32, remote::RemoteWindow>>,
@@ -3988,6 +3990,7 @@ impl ScriptRuntime {
             readers: filereader::Readers::default(),
             ports: messaging::Ports::default(),
             frame_windows: HashMap::default(),
+            frames_settled: None,
             link: Rc::default(),
             remote_windows: RefCell::default(),
             next_remote_window: Cell::new(0),
@@ -21369,6 +21372,7 @@ impl ScriptRuntime {
             readers: _,
             ports: _,
             frame_windows: _,
+            frames_settled: _,
             link: _,
             remote_windows: _,
             next_remote_window: _,

@@ -120,8 +120,10 @@ struct Changed {
     index: RuleIndex,
     keyframes: bool,
     // these can make elements look different that they do not name: by what stands around them,
-    // by the size or name of a container, by a name they call or by a counter that runs on
+    // by a name they call or by a counter that runs on
     reaches_others: bool,
+    // those that make something a container, whose size and name what is in it can ask for
+    containers: Option<RuleIndex>,
     // these can set elements in motion or give them custom properties, which is followed for ones
     // that nothing else is kept for
     concerns_all: bool,
@@ -200,14 +202,19 @@ impl Changed {
         let runs_on = declared.any(|declaration| {
             matches!(
                 declaration.property.as_str(),
-                "container"
-                    | "container-name"
-                    | "container-type"
-                    | "counter-reset"
-                    | "counter-increment"
-                    | "counter-set"
+                "counter-reset" | "counter-increment" | "counter-set"
             )
         });
+        let holds = |rule: &Rule| {
+            let mut declared = rule.declarations.iter();
+            declared.any(|declaration| {
+                matches!(
+                    declaration.property.as_str(),
+                    "container" | "container-name" | "container-type"
+                )
+            })
+        };
+        let holding: Vec<usize> = (0..rules.len()).filter(|&at| holds(&rules[at])).collect();
         let mut declared = rules.iter().flat_map(|rule| rule.declarations.iter());
         let concerns_all = declared.any(|declaration| {
             ["--", "transition", "animation"]
@@ -227,6 +234,7 @@ impl Changed {
             pseudos,
             keyframes: false,
             concerns_all,
+            containers: (!holding.is_empty()).then(|| RuleIndex::build_subset(&rules, &holding)),
             reaches_others: runs_on || !slotted.is_empty() || !parts.is_empty(),
             scope_chains,
             rules,
@@ -236,6 +244,10 @@ impl Changed {
     // whether a selector among these matches the element, whatever the conditions around its
     // rule say
     fn names(&self, target: CascadeTarget<'_>) -> bool {
+        self.names_by(&self.index, target)
+    }
+
+    fn names_by(&self, index: &RuleIndex, target: CascadeTarget<'_>) -> bool {
         let CascadeTarget {
             element,
             document,
@@ -248,7 +260,7 @@ impl Changed {
         let bloom = element.class_bloom();
         let flags = active_state_flags(state);
         let ancestors = names_above(document, node);
-        self.index.any_candidate(element, pseudo, is_root, |entry| {
+        index.any_candidate(element, pseudo, is_root, |entry| {
             if !entry.passes_prefilter(bloom, &ancestors, flags) {
                 return false;
             }
@@ -432,6 +444,26 @@ impl Stylesheet {
                 dropped.cascades.extend(sized.map(|entry| (key, entry)));
             }
             dropped.cascades.extend(kept.shadows.entries.drain());
+        }
+        if let Some(containers) = &changed.containers {
+            let held = |&(node, element): &(NodeId, &Element)| {
+                crate::host::between::pause();
+                let target = CascadeTarget {
+                    element,
+                    document,
+                    node,
+                    pseudo: None,
+                    state,
+                    host_only: false,
+                };
+                changed.names_by(containers, target)
+            };
+            let holders = document.connected_elements().filter(held);
+            let restyled = Rematched {
+                alone: Vec::new(),
+                whole: holders.map(|(node, _)| node).collect(),
+            };
+            kept.drop_rematched(restyled, document, dropped);
         }
     }
 
@@ -683,6 +715,8 @@ mod tests {
             "position: absolute",
             "float: left",
             "font-size: 20px",
+            "box-sizing: border-box",
+            "box-sizing: inherit",
         ]);
         format!("{subject} {{ {declared} }}")
     }

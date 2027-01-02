@@ -39379,8 +39379,8 @@ fn marker_image(
     let layers = image.layers();
     let layer = layers.first()?;
     let natural = match layer.image {
-        LayerImage::Url(source) => match state.marker_images.get(&source) {
-            Some(loaded) => (*loaded)?,
+        LayerImage::Url(source) => match crate::css::known_picture(state, source) {
+            Some(loaded) => loaded?,
             None => Natural::default(),
         },
         _ => Natural::default(),

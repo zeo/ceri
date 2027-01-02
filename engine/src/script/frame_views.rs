@@ -169,6 +169,21 @@ impl ScriptRuntime {
         })?
     }
 
+    // whether nothing moves in any frame and nothing was written since that was last looked at
+    pub(crate) fn frames_at_rest(&self) -> bool {
+        let document = self.document.borrow();
+        self.frames_settled == Some((document.version(), document.sheets_version()))
+            && (self
+                .frame_windows
+                .values()
+                .filter(|frame| frame.document.is_some()))
+            .all(|frame| {
+                let view = frame.view.borrow();
+                view.as_ref()
+                    .is_some_and(|view| view.inputs.borrow().motion.is_still())
+            })
+    }
+
     // settles what the styles of the frames set in motion, and answers whether anything
     // changed, with the events that calls for
     pub(crate) fn settle_frame_motion(&mut self) -> (bool, Vec<MotionEvent>) {
@@ -188,6 +203,9 @@ impl ScriptRuntime {
                 }
             });
         }
+        let document = self.document.borrow();
+        self.frames_settled = Some((document.version(), document.sheets_version()));
+        drop(document);
         (changed, events)
     }
 

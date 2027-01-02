@@ -1805,6 +1805,7 @@ fn run_live_engine_worker(
                     Some((between * 5).clamp(SCRIPTS_TURN, SCRIPTS_TURN * 5))
                 }
             };
+            let unstyled = host.browser.waiting_for_style();
             let turns = turns!(off_beat: false);
             if let Err(error) = turns.during(host, |host| host.finish_page(time)) {
                 send(EngineWorkerEvent::Failed(error));
@@ -1814,8 +1815,10 @@ fn run_live_engine_worker(
             shown = false;
             // what the scripts took is not time the page has run
             last_tick = Instant::now();
-            undrawn = None;
             unfinished = host.browser.is_unfinished();
+            // a page that only now has its sheets is drawn before its scripts go on
+            let styled = unstyled && !host.browser.waiting_for_style();
+            undrawn = (styled && unfinished && last_frame.is_none()).then(Instant::now);
             if !unfinished {
                 nav_at = last_tick;
                 fresh = true;
@@ -3040,6 +3043,7 @@ impl EngineHost {
             InputEvent::Click { .. } => self.browser.pick_release(true),
             _ => false,
         };
+        let ticks = matches!(event, InputEvent::AdvanceTime(_));
         let held = self.pointer_buttons != 0
             || self.browser.dragging()
             || self.browser.pointer_locked()
@@ -3531,7 +3535,8 @@ impl EngineHost {
         self.browser.settle_embedded_focus();
         self.dirty |= self.browser.settle_menu()?;
         // state changes may start a transition, which needs frames until it finishes
-        let transitioning = self.browser.sample_transitions(self.viewport)?;
+        let quiet = ticks && result.tasks_run == 0;
+        let transitioning = self.browser.sample_motion(self.viewport, quiet)?;
         self.dirty |= result.frame_requested
             || result.handled
             || result.tasks_run > 0

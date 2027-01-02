@@ -146,6 +146,14 @@ impl Touched {
         known.extend(passed.into_iter().map(|node| (node, held)));
         held
     }
+
+    fn spares(&self, document: &Document, relisted: bool) -> impl FnMut(NodeId) -> bool {
+        let untouched = self.alone.is_empty() && self.below.is_empty() && !relisted;
+        let mut held = HashMap::default();
+        move |node| {
+            untouched || !self.alone.contains(&node) && !self.holds(document, node, &mut held)
+        }
+    }
 }
 
 impl KeptStyles {
@@ -183,8 +191,15 @@ impl KeptStyles {
         touched.alone.extend(written.own);
         let pictures = differing(&before.image_sizes, &now.image_sizes, |was, is| was == is);
         touched.alone.extend(pictures);
-        touched.note_moving(before, now);
         touched.note_custom_properties(before, now);
+        // a style says itself that it moves, and so does one that takes after another that does
+        let ticked = before.clock <= now.clock
+            && before.transitions == now.transitions
+            && before.animation_clocks == now.animation_clocks
+            && before.script_animations == now.script_animations;
+        if !ticked {
+            touched.note_moving(before, now);
+        }
 
         self.1.clear();
         let StyleMemo {
@@ -194,17 +209,17 @@ impl KeptStyles {
             declared,
         } = &mut self.0;
         let moved = before.clock != now.clock;
-        let mut held = HashMap::default();
-        let mut stands =
-            |node| !touched.alone.contains(&node) && !touched.holds(document, node, &mut held);
-        let untouched =
-            touched.alone.is_empty() && touched.below.is_empty() && written.relisted.is_empty();
+        let relisted = !written.relisted.is_empty();
+        let mut stands = touched.spares(document, relisted);
         let sheet = std::ptr::from_ref(sheet);
         entries.retain(|&(node, _), slot| {
             let moving = |(_, _, wake, moving, _): &MemoizedStyle| {
                 *moving != Moves::Nothing || wake.is_some()
             };
-            if moved && slot.as_slice().iter().any(moving) || !untouched && !stands(node) {
+            // what one in motion hands down gives those in it a style for each moment
+            let many = slot.as_slice().len() > 1;
+            let gone = moved && (many || slot.as_slice().iter().any(moving));
+            if gone || !stands(node) {
                 return false;
             }
             for (inputs, ..) in slot.as_mut_slice() {
@@ -212,13 +227,20 @@ impl KeptStyles {
             }
             true
         });
+        drop(stands);
+        // those that moved are held by nothing else
+        shared.retain(|_, slot| slot.forget_unused());
+        if ticked {
+            touched.note_moving(before, now);
+        }
+        let mut stands = touched.spares(document, relisted);
         elements.retain(|&node, known| {
             known.inputs.0 = sheet;
-            untouched || stands(node)
+            stands(node)
         });
         declared.retain(|&node, known| {
             known.inputs.0 = sheet;
-            untouched || stands(node)
+            stands(node)
         });
         if shared.len() > entries.len() + 256 {
             shared.clear();

@@ -363,6 +363,12 @@ impl Motion {
         self.share_clocks();
     }
 
+    // whether time alone changes nothing and no event waits to be told
+    pub(crate) fn is_still(&self) -> bool {
+        let empty = self.transitions.is_empty() && self.animations.is_empty();
+        empty && self.events.is_empty() && !self.steered
+    }
+
     // the next look reads every element again
     pub(crate) fn forget_read(&mut self) {
         self.read = None;

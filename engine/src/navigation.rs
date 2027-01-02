@@ -4243,8 +4243,9 @@ impl Browser {
             {
                 runtime.report(format!("page load events failed: {error}"));
             }
+            let styling = pending();
             if script.order != ScriptOrder::Async
-                && pending()
+                && styling
                 && let Some(wait) = self.settle_sheets(
                     rest,
                     inputs,
@@ -4255,6 +4256,14 @@ impl Browser {
             {
                 runtime.fire_sheet_events(&mut arrived);
                 rest.waiting = Some(wait);
+                return false;
+            }
+            // the page is as its sheets have it now and is drawn before its deferred scripts run
+            if time.is_some_and(|limit| limit != std::time::Duration::MAX)
+                && script.order == ScriptOrder::Deferred
+                && styling
+                && !pending()
+            {
                 return false;
             }
             if time.is_some()
@@ -5509,16 +5518,16 @@ impl Browser {
             blocking: blocking_scripts,
             places: Cell::default(),
         };
-        let until = early
-            .filter(|&next| {
-                next < scripts.blocking
-                    || layout_inputs
-                        .borrow()
-                        .unparsed_sheets
-                        .as_ref()
-                        .is_none_or(|parser| parser.pending.is_empty())
-            })
-            .unwrap_or(scripts.all.len());
+        let until = early.map_or(scripts.all.len(), |next| {
+            let styled = (layout_inputs.borrow().unparsed_sheets.as_ref())
+                .is_none_or(|parser| parser.pending.is_empty());
+            if next < scripts.blocking || styled {
+                return next;
+            }
+            let mut later = scripts.all.iter();
+            let deferred = later.position(|script| script.order == ScriptOrder::Deferred);
+            deferred.unwrap_or(scripts.all.len())
+        });
         let mut rest = Unfinished {
             url: url.clone(),
             base,
@@ -5812,6 +5821,15 @@ impl Browser {
     // settles what the styles of this frame set in motion and tells the page's script of it,
     // with whatever its own reads of styles and boxes have set in motion since the last one
     pub fn sample_transitions(&mut self, viewport: Size) -> Result<bool, NavigationError> {
+        self.sample_motion(viewport, false)
+    }
+
+    // the same, where quiet says that only time has passed, which starts nothing in a frame
+    pub(crate) fn sample_motion(
+        &mut self,
+        viewport: Size,
+        quiet: bool,
+    ) -> Result<bool, NavigationError> {
         let _profile = crate::profile::scope("frame: motion");
         let viewport = self.effective_viewport(viewport);
         let Some(page) = self.page.as_ref() else {
@@ -5832,7 +5850,8 @@ impl Browser {
         page.runtime.follow_motion();
         let mut events = page.layout_inputs.borrow_mut().motion.take_events();
         let framed = page.document.borrow().has_iframes;
-        if let Some(page) = self.page.as_mut().filter(|_| framed) {
+        let passed_over = quiet && framed && page.runtime.frames_at_rest();
+        if let Some(page) = self.page.as_mut().filter(|_| framed && !passed_over) {
             let (moved, called) = page.runtime.settle_frame_motion();
             changed |= moved;
             events.extend(called);

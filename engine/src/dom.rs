@@ -3224,18 +3224,19 @@ impl Document {
 
     // the policy for a freshly parsed document, which drops the style attributes it refuses
     pub(crate) fn set_content_security_policy(&mut self, policies: Rc<crate::csp::Policies>) {
-        self.blocked_styles.clear();
-        self.block_styles(self.root.get(), &policies);
+        let blocked = std::mem::take(&mut self.blocked_styles);
+        self.block_styles(self.root.get(), &policies, !blocked.is_empty());
         self.content_security_policy = policies;
     }
 
     // the policy of a frame's document, where that differs from the one it has
     pub(crate) fn set_frame_policy(&mut self, root: NodeId, policies: Rc<crate::csp::Policies>) {
-        self.block_styles(root, &policies);
+        self.block_styles(root, &policies, false);
         self.frame_policies.insert(root, policies);
     }
 
-    fn block_styles(&mut self, root: NodeId, policies: &crate::csp::Policies) {
+    // with whether some that were blocked until now may not be any more
+    fn block_styles(&mut self, root: NodeId, policies: &crate::csp::Policies, freed: bool) {
         let blocked = (self.descendants(root))
             .filter_map(|node| {
                 let style = self.element(node)?.attr("style")?;
@@ -3250,6 +3251,9 @@ impl Document {
                 (!policies.permits(check)).then_some(node)
             })
             .collect::<Vec<_>>();
+        if blocked.is_empty() && !freed {
+            return;
+        }
         if !blocked.is_empty() {
             self.blocked_styles.extend(blocked);
             self.inline_style_version = next_stamp();

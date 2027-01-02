@@ -2869,6 +2869,8 @@ struct CascadeStyleKey {
     cascade: *const Cascade,
     // the parent's style, when a declaration takes a value from it with `inherit`
     inherited: *const Style,
+    // the same where that is all it takes, as a sheet has every element do
+    box_sizing: Option<BoxSizing>,
     custom_properties: *const CustomProps,
     default_display: Display,
     default_tag: u8,
@@ -3170,6 +3172,18 @@ enum StyleSlot {
 }
 
 impl StyleSlot {
+    // drops the styles that nothing else holds, and says whether any is left
+    fn forget_unused(&mut self) -> bool {
+        let used = |style: &Rc<Style>| Rc::strong_count(style) > 1;
+        match self {
+            Self::One(one) => used(one),
+            Self::Many(many) => {
+                many.retain(used);
+                !many.is_empty()
+            }
+        }
+    }
+
     #[inline]
     fn as_slice(&self) -> &[Rc<Style>] {
         match self {
@@ -14902,7 +14916,14 @@ impl Stylesheet {
         // one that takes after a parent in motion moves with it, which the same style under a
         // parent that only looks alike does not
         let mut moves = false;
-        let inherited = (eligible && takes_from_parent(&cascaded))
+        let (takes_sizing, takes_more) = match eligible {
+            true => takes_from_parent(&cascaded),
+            false => (false, false),
+        };
+        let box_sizing = (takes_sizing && !takes_more)
+            .then(|| self.parent_box_sizing(&context))
+            .flatten();
+        let inherited = (takes_more || takes_sizing && box_sizing.is_none())
             .then(|| {
                 without_reports(|| {
                     let reported = moment_reports();
@@ -14918,6 +14939,7 @@ impl Stylesheet {
                 document: context.document.identity(),
                 cascade: Rc::as_ptr(&cascaded),
                 inherited: inherited.as_ref().map_or(std::ptr::null(), Rc::as_ptr),
+                box_sizing,
                 custom_properties: custom_properties.map_or(std::ptr::null(), std::ptr::from_ref),
                 default_display: default_display(name),
                 default_tag: match element {
@@ -15130,6 +15152,12 @@ impl Stylesheet {
         if !reset_inherited_property(style, &from, property) {
             let from = match keyword {
                 "inherit" => {
+                    if property == "box-sizing"
+                        && let Some(box_sizing) = self.parent_box_sizing(context)
+                    {
+                        style.box_sizing = box_sizing;
+                        return;
+                    }
                     if names_a_size(property) {
                         SIZES_INHERITED.with(|inherited| inherited.set(true));
                     }
@@ -15704,7 +15732,7 @@ impl Stylesheet {
             && let Some((image, source, resolution)) =
                 replacing_image(cascaded, Some(custom_properties))
         {
-            let natural = state.marker_images.get(&source).copied().flatten();
+            let natural = known_picture(state, source).flatten();
             let natural = natural.unwrap_or(crate::image::Natural::of((0, 0)));
             if let Some(ratio) = natural.ratio
                 && (style.aspect_ratio_auto || style.aspect_ratio.is_none())
@@ -15962,6 +15990,48 @@ impl Stylesheet {
             pseudo: None,
             ..context.clone()
         }))
+    }
+
+    // that of the element styled around it, which is the same whatever that one inherits, or none
+    // where it is not known to stand still
+    fn parent_box_sizing(&self, context: &StyleContext<'_>) -> Option<BoxSizing> {
+        let node = match context.pseudo {
+            Some(_) => context.node,
+            None => context
+                .document
+                .event_ancestors(context.node)
+                .find(|&above| context.document.is_element(above))?,
+        };
+        let known = STYLE_MEMO.with_borrow(|memo| {
+            let slot = memo
+                .as_ref()?
+                .entries
+                .get(&(node, pseudo_cache_key(None)))?;
+            let styled = slot
+                .as_slice()
+                .iter()
+                .find(|(seen, _, wake, moving, noted)| {
+                    let still = match moving {
+                        Moves::Nothing => wake.is_none(),
+                        Moves::Looks => noted.is_some_and(|noted| !noted.relayout),
+                        Moves::Content => false,
+                    };
+                    still
+                        && seen.stylesheet == self
+                        && seen.document == context.document
+                        && seen.state == context.state
+                });
+            styled.map(|(_, style, ..)| style.box_sizing)
+        })?;
+        if cfg!(feature = "recheck") {
+            let fresh = without_reports(|| self.parent_style(context)).map(|one| one.box_sizing);
+            assert_eq!(
+                Some(known),
+                fresh,
+                "{node:?} was known by another box-sizing"
+            );
+        }
+        Some(known)
     }
 
     // a pseudo-element's style under its element's, and its font size in pixels
@@ -18027,12 +18097,10 @@ impl Stylesheet {
             .map(|part| part.as_ptr())
             .collect::<crate::hashing::HashSet<_>>();
         let mut kept = KeptParts::default();
-        let mut remaining = KeptParts::YOUNG;
         let cache = KEPT_PARTS.take();
         for (hash, entries) in cache.old.into_iter().chain(cache.young) {
             for entry in entries {
-                if entry.text.len() <= remaining && parts.contains(&Rc::as_ptr(&entry.parsed)) {
-                    remaining -= entry.text.len();
+                if parts.contains(&Rc::as_ptr(&entry.parsed)) {
                     kept.insert(hash, entry);
                 }
             }
@@ -18258,6 +18326,13 @@ impl Stylesheet {
             None => document.meta_color_scheme().map(str::to_string),
         };
         let matching = Matching::of(document, state, self, page_scheme);
+        // the rules are those of this sheet whatever was written into the page's since, which the
+        // sheet that takes its place is compared by
+        if let Some(last) = &mut cascades.matching
+            && last.beside_sheets_version == matching.beside_sheets_version
+        {
+            last.rules_version = matching.rules_version;
+        }
         if cascades.matching.is_none() && self.carry_over(cascades, dropped, document, state, pass)
         {
             cascades.matching = Some(matching.clone());
@@ -24749,6 +24824,19 @@ fn style_alt_part(style: &mut Style, part: PseudoElement, sized: Option<&Style>)
     }
 }
 
+// the size of a picture of a marker or of content, none inside where it could not be had. what
+// is laid out without one is for the moment
+pub(crate) fn known_picture(
+    state: &StyleState,
+    source: crate::image::ImageSource,
+) -> Option<Option<crate::image::Natural>> {
+    let known = state.marker_images.get(&source).copied();
+    if known.is_none() {
+        report_moment();
+    }
+    known
+}
+
 // a picture in content is a box of its own size, or one it takes as a replaced element would
 fn picture_style(inherited: &Style, image: LayerList, state: &StyleState) -> Style {
     let mut style = *inherited;
@@ -24761,7 +24849,7 @@ fn picture_style(inherited: &Style, image: LayerList, state: &StyleState) -> Sty
     let LayerImage::Url(source) = layer.image else {
         return style;
     };
-    let (width, height) = match state.marker_images.get(&source) {
+    let (width, height) = match known_picture(state, source) {
         None => (0.0, 0.0),
         Some(None) => {
             style.display = Display::None;
@@ -25998,8 +26086,15 @@ impl KeptParts {
 
     fn insert(&mut self, hash: u64, part: KeptPart) {
         if self.size >= Self::YOUNG {
-            self.old = std::mem::take(&mut self.young);
+            let gone = std::mem::replace(&mut self.old, std::mem::take(&mut self.young));
             self.size = 0;
+            // the sheets of one page alone can be larger than this
+            for (hash, mut parts) in gone {
+                parts.retain(|part| Rc::strong_count(&part.parsed) > 1);
+                if !parts.is_empty() {
+                    self.old.entry(hash).or_default().append(&mut parts);
+                }
+            }
         }
         self.size += part.text.len();
         self.young.entry(hash).or_default().push(part);
@@ -28694,15 +28789,22 @@ fn parse_container_name(value: &str) -> Option<u32> {
 
 // font: style and weight words, then a size with an optional line height, then the families
 #[inline]
-// whether a declaration says `inherit` for something the parent's inherited values do not hold
-fn takes_from_parent(cascade: &Cascade) -> bool {
-    cascade.iter().any(|(property, (_, _, value))| {
-        css_wide_keyword(value) == Some("inherit")
-            && !matches!(
-                property.as_str(),
-                "font" | "font-family" | "font-size" | "line-height" | "color"
-            )
-    })
+// whether declarations say `inherit` for box-sizing and for something else that the parent's
+// inherited values do not hold
+fn takes_from_parent(cascade: &Cascade) -> (bool, bool) {
+    let (mut sizing, mut more) = (false, false);
+    for (property, (_, _, value)) in cascade {
+        if css_wide_keyword(value) != Some("inherit") {
+            continue;
+        }
+        match property.as_str() {
+            "box-sizing" => sizing = true,
+            "font" | "font-family" | "font-size" | "font-style" | "font-weight" | "line-height"
+            | "color" | "cursor" | "letter-spacing" | "text-align" | "text-transform" => {}
+            _ => more = true,
+        }
+    }
+    (sizing, more)
 }
 
 pub(crate) fn css_wide_keyword(value: &str) -> Option<&'static str> {
