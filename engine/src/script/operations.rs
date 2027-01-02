@@ -4041,6 +4041,7 @@ impl ScriptRuntime {
                         return Err(self.type_error("import attributes must be an object"));
                     }
                     let keys = self.all_own_property_keys(&with_val)?;
+                    let mut unknown = None;
                     for key in keys {
                         if super::object::is_symbol_key(&key) {
                             continue;
@@ -4054,12 +4055,23 @@ impl ScriptRuntime {
                                     self.type_error("import attribute value must be a string")
                                 );
                             }
-                            if key == "type" {
-                                type_attribute = Some(val);
+                            match key == "type" {
+                                true => type_attribute = Some(val),
+                                false => unknown = Some(key),
                             }
                         }
                     }
+                    if let Some(key) = unknown {
+                        return Err(self.type_error(format!("Invalid attribute key \"{key}\".")));
+                    }
                 }
+            }
+            // what is not known fails before anything is fetched, as style sheets do in a worker
+            if let Some(Value::String(kind)) = &type_attribute
+                && !matches!(&**kind, "json" | "text" | "bytes")
+                && (&**kind != "css" || self.worker_sender.is_some())
+            {
+                return Err(self.type_error(format!("unsupported dynamic import type {kind}")));
             }
             if matches!(base, Some(ScriptBase::Opaque))
                 && crate::weburl::Url::parse(&specifier_str, None).is_none()

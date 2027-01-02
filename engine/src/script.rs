@@ -22805,12 +22805,13 @@ mod tests {
             .execute(
                 r#"
                 const status = document.getElementById("status");
-                import("./config.json", { with: { type: "css" } }).catch((error) => {
-                    status.textContent = error;
-                });
+                for (const attributes of [{ type: "css" }, { type: "x" }, { type: "json", other: "x" }])
+                    import("./config.json", { with: attributes }).catch((error) => {
+                        status.textContent += "|" + error;
+                    });
                 "#,
             )
-            .expect("unsupported JSON type should stay a rejected promise");
+            .expect("unsupported types should stay rejected promises");
         runtime.advance_time(0).expect("the import should load");
         let status = document
             .borrow()
@@ -22818,7 +22819,9 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("TypeError: unsupported dynamic import type css")
+            Some(
+                "idle|TypeError: unsupported dynamic import type x|TypeError: Invalid attribute key \"other\".|TypeError: unsupported dynamic import type css"
+            )
         );
     }
 
