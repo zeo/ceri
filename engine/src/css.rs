@@ -8879,8 +8879,9 @@ pub(crate) struct Style {
     // width and height named stretch, already resolved against the containing block, which a
     // boxless element still reports as the keyword
     pub(crate) stretched: [bool; 2],
-    // min-width and min-height by a content keyword, the lengths then left auto
+    // the least and the most width and height by a content keyword, the lengths then left auto
     pub(crate) min_content_size: [ContentSize; 2],
+    pub(crate) max_content_size: [ContentSize; 2],
     pub min_width: Length,
     pub max_width: Length,
     pub min_height: Length,
@@ -9418,6 +9419,7 @@ impl Style {
             content_size: [ContentSize::None; 2],
             stretched: [false; 2],
             min_content_size: [ContentSize::None; 2],
+            max_content_size: [ContentSize::None; 2],
             min_width: Length::Auto,
             max_width: Length::Auto,
             min_height: Length::Auto,
@@ -15912,6 +15914,23 @@ impl Stylesheet {
             style.overflow_y = Overflow::Visible;
         }
         for axis in 0..2 {
+            for most in [false, true] {
+                let by_content = match most {
+                    false => &mut style.min_content_size[axis],
+                    true => &mut style.max_content_size[axis],
+                };
+                if *by_content != ContentSize::Stretch {
+                    continue;
+                }
+                *by_content = ContentSize::None;
+                let size = stretched_size(&style, axis).unwrap_or(Length::Auto);
+                *match (axis, most) {
+                    (0, false) => &mut style.min_width,
+                    (0, true) => &mut style.max_width,
+                    (_, false) => &mut style.min_height,
+                    (_, true) => &mut style.max_height,
+                } = size;
+            }
             style.stretched[axis] = style.content_size[axis] == ContentSize::Stretch;
             if style.stretched[axis] {
                 style.content_size[axis] = ContentSize::None;
@@ -28562,6 +28581,7 @@ pub(crate) fn apply_try_tactic(
             std::mem::swap(&mut style.max_width, &mut style.max_height);
             style.content_size.swap(0, 1);
             style.min_content_size.swap(0, 1);
+            style.max_content_size.swap(0, 1);
             data.size_exprs.swap(0, 1);
             data.size_exprs.swap(2, 4);
             data.size_exprs.swap(3, 5);
@@ -29436,12 +29456,18 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
             style.min_width = from.min_width;
             style.min_content_size[0] = from.min_content_size[0];
         }
-        "max-width" => style.max_width = from.max_width,
+        "max-width" => {
+            style.max_width = from.max_width;
+            style.max_content_size[0] = from.max_content_size[0];
+        }
         "min-height" => {
             style.min_height = from.min_height;
             style.min_content_size[1] = from.min_content_size[1];
         }
-        "max-height" => style.max_height = from.max_height,
+        "max-height" => {
+            style.max_height = from.max_height;
+            style.max_content_size[1] = from.max_content_size[1];
+        }
         "box-sizing" => style.box_sizing = from.box_sizing,
         "margin" => style.margin = from.margin,
         "margin-top" => style.margin.top = from.margin.top,
@@ -29910,6 +29936,16 @@ fn parse_line_clamp(value: &str) -> Option<Option<std::num::NonZeroU32>> {
     }
     let lines = u32::try_from(math::eval_integer(value.trim())?).ok()?;
     std::num::NonZeroU32::new(lines).map(Some)
+}
+
+fn parse_content_size(value: &str) -> Option<ContentSize> {
+    Some(match ascii_lower(value).as_ref() {
+        "fit-content" | "-webkit-fit-content" => ContentSize::Fit,
+        "max-content" | "-webkit-max-content" => ContentSize::Max,
+        "min-content" | "-webkit-min-content" => ContentSize::Min,
+        "stretch" | "-webkit-fill-available" => ContentSize::Stretch,
+        _ => return None,
+    })
 }
 
 // a stretched size fills the containing block's whole extent less the margins, and less the
@@ -32589,13 +32625,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                     style.height = Length::Auto;
                 }
                 set_anchor_size(style, axis, value);
-            } else if let Some(content) = match ascii_lower(value).as_ref() {
-                "fit-content" | "-webkit-fit-content" => Some(ContentSize::Fit),
-                "max-content" | "-webkit-max-content" => Some(ContentSize::Max),
-                "min-content" | "-webkit-min-content" => Some(ContentSize::Min),
-                "stretch" | "-webkit-fill-available" => Some(ContentSize::Stretch),
-                _ => None,
-            } {
+            } else if let Some(content) = parse_content_size(value) {
                 style.content_size[axis] = content;
                 if axis == 0 {
                     style.width = Length::Auto;
@@ -32607,108 +32637,31 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 }
             }
         }
-        // none and auto both read as no limit
-        "min-width" => {
-            if let Some(length) = parse_length(value) {
-                style.min_width = length;
-                style.min_content_size[0] = ContentSize::None;
-                if style.anchor.is_some() {
-                    clear_anchor_size(style, 2);
-                }
-            } else if is_valid_anchor_expr(value, false) {
-                style.min_width = Length::Auto;
-                style.min_content_size[0] = ContentSize::None;
-                set_anchor_size(style, 2, value);
-            } else if let Some(content) = match ascii_lower(value).as_ref() {
-                "none" => Some(ContentSize::None),
-                "fit-content" | "-webkit-fit-content" => Some(ContentSize::Fit),
-                "max-content" | "-webkit-max-content" => Some(ContentSize::Max),
-                "min-content" | "-webkit-min-content" => Some(ContentSize::Min),
-                _ => None,
-            } {
-                style.min_width = Length::Auto;
-                style.min_content_size[0] = content;
-                if style.anchor.is_some() {
-                    clear_anchor_size(style, 2);
-                }
-            }
-        }
-        "max-width" => {
-            if let Some(length) = parse_length(value) {
-                style.max_width = length;
-                if style.anchor.is_some() {
-                    clear_anchor_size(style, 3);
-                }
-            } else if is_valid_anchor_expr(value, false) {
-                style.max_width = Length::Auto;
-                set_anchor_size(style, 3, value);
-            } else if matches!(
-                ascii_lower(value).as_ref(),
-                "none"
-                    | "min-content"
-                    | "max-content"
-                    | "fit-content"
-                    | "stretch"
-                    | "-webkit-min-content"
-                    | "-webkit-max-content"
-                    | "-webkit-fit-content"
-                    | "-webkit-fill-available"
-            ) {
-                style.max_width = Length::Auto;
-                if style.anchor.is_some() {
-                    clear_anchor_size(style, 3);
-                }
-            }
-        }
-        "min-height" => {
-            if let Some(length) = parse_length(value) {
-                style.min_height = length;
-                style.min_content_size[1] = ContentSize::None;
-                if style.anchor.is_some() {
-                    clear_anchor_size(style, 4);
-                }
-            } else if is_valid_anchor_expr(value, false) {
-                style.min_height = Length::Auto;
-                style.min_content_size[1] = ContentSize::None;
-                set_anchor_size(style, 4, value);
-            } else if let Some(content) = match ascii_lower(value).as_ref() {
-                "none" => Some(ContentSize::None),
-                "fit-content" | "-webkit-fit-content" => Some(ContentSize::Fit),
-                "max-content" | "-webkit-max-content" => Some(ContentSize::Max),
-                "min-content" | "-webkit-min-content" => Some(ContentSize::Min),
-                _ => None,
-            } {
-                style.min_height = Length::Auto;
-                style.min_content_size[1] = content;
-                if style.anchor.is_some() {
-                    clear_anchor_size(style, 4);
-                }
-            }
-        }
-        "max-height" => {
-            if let Some(length) = parse_length(value) {
-                style.max_height = length;
-                if style.anchor.is_some() {
-                    clear_anchor_size(style, 5);
-                }
-            } else if is_valid_anchor_expr(value, false) {
-                style.max_height = Length::Auto;
-                set_anchor_size(style, 5, value);
-            } else if matches!(
-                ascii_lower(value).as_ref(),
-                "none"
-                    | "min-content"
-                    | "max-content"
-                    | "fit-content"
-                    | "stretch"
-                    | "-webkit-min-content"
-                    | "-webkit-max-content"
-                    | "-webkit-fit-content"
-                    | "-webkit-fill-available"
-            ) {
-                style.max_height = Length::Auto;
-                if style.anchor.is_some() {
-                    clear_anchor_size(style, 5);
+        "min-width" | "max-width" | "min-height" | "max-height" => {
+            let anchored = is_valid_anchor_expr(value, false);
+            // none and auto both read as no limit
+            let free = anchored || value.eq_ignore_ascii_case("none");
+            let size = match parse_length(value) {
+                Some(length) => Some((length, ContentSize::None)),
+                None if free => Some((Length::Auto, ContentSize::None)),
+                None => parse_content_size(value).map(|content| (Length::Auto, content)),
+            };
+            if let Some((length, content)) = size {
+                let axis = usize::from(property.ends_with("height"));
+                let most = property.starts_with("max");
+                let (limit, by_content) = match (axis, most) {
+                    (0, false) => (&mut style.min_width, &mut style.min_content_size),
+                    (0, true) => (&mut style.max_width, &mut style.max_content_size),
+                    (_, false) => (&mut style.min_height, &mut style.min_content_size),
+                    (_, true) => (&mut style.max_height, &mut style.max_content_size),
+                };
+                *limit = length;
+                by_content[axis] = content;
+                let limited = 2 + axis * 2 + usize::from(most);
+                if anchored {
+                    set_anchor_size(style, limited, value);
+                } else if style.anchor.is_some() {
+                    clear_anchor_size(style, limited);
                 }
             }
         }

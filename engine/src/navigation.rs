@@ -18548,6 +18548,33 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
     }
 
     #[test]
+    fn a_box_can_be_held_to_what_its_content_takes() {
+        let sizes = [
+            "max-width: min-content",
+            "max-width: max-content",
+            "width: 90px; max-width: fit-content",
+            "min-width: stretch; width: 9px",
+            "height: 5px; min-height: min-content",
+            "height: 90px; max-height: max-content",
+        ];
+        let boxes: String = (sizes.iter())
+            .map(|size| format!("<section><div style='{size}'><b></b><b></b></div></section>"))
+            .collect();
+        let mut browser = Browser::new(bundle(&format!(
+            "<style>section {{ width: 200px }} b {{ float: left; width: 30px; height: 20px }}
+            div {{ display: flow-root }}</style>{boxes}"
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let read = browser.evaluate_script(
+            "[...document.querySelectorAll('div')].map((e) => e.offsetWidth + ' ' + e.offsetHeight).join()",
+        );
+        let expected = "30 40,60 20,60 20,200 20,200 20,200 20";
+        assert_eq!(read.as_deref(), Ok(expected));
+    }
+
+    #[test]
     fn a_fixed_box_is_where_it_belongs_whatever_box_around_it_is_moved() {
         let around = [
             "position: fixed; right: 0; bottom: 0; width: 1px",

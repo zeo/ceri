@@ -13010,8 +13010,13 @@ impl LineFit {
             && style.margin.left != Length::Auto
             && style.margin.right != Length::Auto
             && style.width == Length::Auto
-            && style.content_size[0] == ContentSize::None
-            && style.min_content_size[0] == ContentSize::None
+            && [
+                style.content_size,
+                style.min_content_size,
+                style.max_content_size,
+            ]
+            .iter()
+            .all(|by_content| by_content[0] == ContentSize::None)
             && style.position == Position::Static
             && style.float == Float::None
             && !style.writing_mode.is_vertical()
@@ -13898,6 +13903,30 @@ fn layout_element_with_clamp(
     own_clamp: Option<Rc<LineClamp>>,
     fit: Option<&mut LineFit>,
 ) -> Option<LayoutBox> {
+    // how tall the content makes the box, where a limit of its height goes by that
+    let limits = [style.min_content_size[1], style.max_content_size[1]];
+    let has_height = style.height != Length::Auto || input.size_override.1.is_some();
+    let natural_height = if has_height && limits != [ContentSize::None; 2] {
+        let mut free = *style;
+        free.content_size[1] = ContentSize::None;
+        free.min_content_size[1] = ContentSize::None;
+        free.max_content_size[1] = ContentSize::None;
+        (free.height, free.min_height, free.max_height) =
+            (Length::Auto, Length::Auto, Length::Auto);
+        let alone = ElementLayoutInput {
+            size_override: (input.size_override.0, None),
+            floats: None,
+            ..input.clone()
+        };
+        let clamp = own_clamp.clone();
+        Some(
+            layout_element_with_clamp(alone, &free, bars, scroll_override, clamp, None)?
+                .rect
+                .height,
+        )
+    } else {
+        None
+    };
     let ElementLayoutInput {
         node,
         containing_x,
@@ -14036,33 +14065,41 @@ fn layout_element_with_clamp(
             minimum,
         )
     };
+    let width_by = |content: ContentSize| {
+        let width = match content {
+            _ if style.writing_mode.is_vertical() => return None,
+            ContentSize::Max => measure(false, false),
+            ContentSize::Min => measure(false, true),
+            ContentSize::Fit => {
+                measure(false, false).min(containing_width.max(measure(false, true)))
+            }
+            ContentSize::None | ContentSize::Stretch => return None,
+        };
+        Some(width - horizontal_extras)
+    };
     let min_width = style
         .min_width
         .box_length(percent_width, font_size)
         .map(inner_width)
-        .or_else(|| {
-            let least = match style.min_content_size[0] {
-                _ if style.writing_mode.is_vertical() => return None,
-                ContentSize::Max => measure(false, false),
-                ContentSize::Min => measure(false, true),
-                ContentSize::Fit => {
-                    measure(false, false).min(containing_width.max(measure(false, true)))
-                }
-                ContentSize::None | ContentSize::Stretch => return None,
-            };
-            Some(least - horizontal_extras)
-        })
+        .or_else(|| width_by(style.min_content_size[0]))
         .unwrap_or(0.0);
     let max_width = style
         .max_width
         .box_length(percent_width, font_size)
         .map(inner_width)
+        .or_else(|| width_by(style.max_content_size[0]))
         .unwrap_or(f32::INFINITY);
+    let height_by = |content: ContentSize| {
+        (natural_height.filter(|_| content != ContentSize::None))
+            .map(|height| height - vertical_inner)
+    };
     let min_height = resolve_height(style.min_height, containing_height, font_size)
         .map(inner_height)
+        .or_else(|| height_by(style.min_content_size[1]))
         .unwrap_or(0.0);
     let max_height = resolve_height(style.max_height, containing_height, font_size)
         .map(inner_height)
+        .or_else(|| height_by(style.max_content_size[1]))
         .unwrap_or(f32::INFINITY);
     // in quirks mode the root element and the body are as tall as the viewport at least
     let viewport_fill = (explicit_height.is_none()
@@ -17492,6 +17529,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             anon.min_height = Length::Auto;
             anon.max_height = Length::Auto;
             anon.min_content_size = [ContentSize::None; 2];
+            anon.max_content_size = [ContentSize::None; 2];
             anon.box_sizing = crate::css::BoxSizing::ContentBox;
             anon.border = [BorderSide::INITIAL; 4];
             anon.overflow = Overflow::Visible;
@@ -17912,27 +17950,30 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         } else {
             item.style.max_height
         };
-        item.max_main = resolve_main(max_property).map_or(f32::INFINITY, to_content);
+        let mut width_by = |item: &FlexItem<'_>, content: ContentSize| match content {
+            ContentSize::Min => intrinsic_width_of(item, true, cache),
+            ContentSize::Max => intrinsic_width_of(item, false, cache),
+            _ => {
+                let room = available_main.map_or(f32::INFINITY, |main| {
+                    main - item.main_margins(row) - item.main_inner(row)
+                });
+                intrinsic_width_of(item, false, cache)
+                    .min(room)
+                    .max(intrinsic_width_of(item, true, cache))
+            }
+        };
+        let max_keyword = item.style.max_content_size[0];
+        item.max_main = match resolve_main(max_property) {
+            Some(size) => to_content(size),
+            None if row && max_keyword != ContentSize::None => width_by(item, max_keyword),
+            None => f32::INFINITY,
+        };
         // an auto minimum keeps an item from shrinking below its content minimum
         let specified = resolve_main(main_property).map(to_content);
         let min_keyword = item.style.min_content_size[0];
         item.min_main = match resolve_main(min_property) {
             Some(size) => to_content(size),
-            None if row && min_keyword != ContentSize::None => {
-                let narrowest = intrinsic_width_of(item, true, cache);
-                match min_keyword {
-                    ContentSize::Min => narrowest,
-                    ContentSize::Max => intrinsic_width_of(item, false, cache),
-                    _ => {
-                        let room = available_main.map_or(f32::INFINITY, |main| {
-                            main - item.main_margins(row) - item.main_inner(row)
-                        });
-                        intrinsic_width_of(item, false, cache)
-                            .min(room)
-                            .max(narrowest)
-                    }
-                }
-            }
+            None if row && min_keyword != ContentSize::None => width_by(item, min_keyword),
             None if matches!(item.style.overflow, Overflow::Visible | Overflow::Clip) => {
                 // a non-flexing item whose specified main size cannot raise base stays frozen
                 if specified.is_some_and(|s| s <= item.base.min(item.max_main))
@@ -31646,6 +31687,26 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         .unwrap_or_else(|| stylesheet.style_for_rc(node.style_context(&parent, style_state)));
     if style.display == Display::None {
         return 0.0;
+    }
+    let most = style.max_content_size[0];
+    if own_width && most != ContentSize::None {
+        let measure = |own_width: bool, minimum: bool| {
+            let mut free = *style;
+            free.max_content_size[0] = ContentSize::None;
+            let input = MaxContentInput {
+                node,
+                stylesheet,
+                style_state,
+                parent: parent.clone(),
+                containing_width,
+                containing_height,
+                own_width,
+                definite,
+                pre_style: Some((Rc::new(free), false)),
+            };
+            measure_intrinsic_width(input, minimum)
+        };
+        return measure(true, minimum).min(measure(false, most == ContentSize::Min));
     }
     // a box sized to its widest or its narrowest content is that wide whichever is asked for
     let minimum = match style.content_size[0] {
