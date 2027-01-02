@@ -322,7 +322,7 @@ impl ScriptRuntime {
             document.remove(child);
         }
         let parsed = document.parse_document(source);
-        let quirks = document.is_quirky(parsed);
+        let quirks = document.quirks_of(parsed);
         document.set_quirks(root, quirks);
         for child in document.children(parsed).to_vec() {
             document.remove(child);

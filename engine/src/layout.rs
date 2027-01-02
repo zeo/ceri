@@ -673,6 +673,8 @@ impl Anchoring {
     const LENDS_BACKGROUND: u16 = 512;
     // a block in a positioned inline element, which the absolute boxes in both move along with
     const CARRIES_ABSOLUTE: u16 = 1024;
+    // the margin below the box is one that quirks mode leaves out at the edge of the page or a cell
+    const QUIRKY_MARGIN: u16 = 2048;
 
     fn with_pins(self, pins: Self) -> Self {
         Self((self.0 & !(Self::PINNED_X | Self::PINNED_Y)) | pins.0 | Self::CONTAINS_ABSOLUTE)
@@ -692,6 +694,14 @@ impl Anchoring {
 
     pub(crate) fn under_cells(self) -> bool {
         self.0 & Self::UNDER_CELLS != 0
+    }
+
+    fn with_quirky_margin(self, quirky: bool) -> Self {
+        Self(self.0 | (u16::from(quirky) * Self::QUIRKY_MARGIN))
+    }
+
+    fn has_quirky_margin(self) -> bool {
+        self.0 & Self::QUIRKY_MARGIN != 0
     }
 
     fn carrying_absolute(self) -> Self {
@@ -1087,11 +1097,23 @@ pub(crate) struct ResolvedEdges {
 enum LineStrut {
     Pending(f32, FontStack, f32, FontStyle),
     Resolved(f32, f32),
+    // in quirks mode a line is as high as what stands on it
+    Absent,
 }
 
 impl LineStrut {
+    fn of(node: Subject<'_>, style: &Style, line_height: f32, font_size: f32) -> Self {
+        // a marker beside the line is text on it
+        if node.document.quirky_lines() && style.display != Display::ListItem {
+            return Self::Absent;
+        }
+        let font = font_style(style, font_size);
+        Self::Pending(line_height, style.font_family, font_size, font)
+    }
+
     fn resolve(&mut self) -> (f32, f32) {
         match *self {
+            Self::Absent => (f32::MIN, f32::MIN),
             Self::Resolved(above, below) => (above, below),
             Self::Pending(height, family, size, font) => {
                 let (above, below) = line_extent(
@@ -14284,7 +14306,7 @@ fn layout_element_with_clamp(
         && margins_pass_through(node, style)
         && border.top == 0.0
         && padding.top == 0.0;
-    let mut top_collapse = MarginCollapse::of(margin.top);
+    let mut top_collapse = MarginCollapse::beside(node, style, margin.top, false);
     if can_pass_top {
         let scan = scan_leading_children(
             node,
@@ -14624,12 +14646,7 @@ fn layout_element_with_clamp(
         right: 0.0,
         first_indent: used_indent(style.text_indent, content_width, font_size),
         band: line_height,
-        strut: LineStrut::Pending(
-            line_height,
-            style.font_family,
-            font_size,
-            font_style(style, font_size),
-        ),
+        strut: LineStrut::of(node, style, line_height, font_size),
         floats: Some(float_area.clone()),
         decorations: Vec::new(),
         nesting: Vec::new(),
@@ -15046,6 +15063,7 @@ fn layout_element_with_clamp(
         pending_margin: &mut pending_margin,
         ends_cleared: &mut ends_cleared,
         at_top_edge: &mut at_top_edge,
+        leaves_margins_out: leaves_margins_out(node),
         has_in_flow_content: &mut has_in_flow_content,
         has_in_flow_block: &mut has_in_flow_block,
         list_counter: &mut list_counter,
@@ -15348,8 +15366,11 @@ fn layout_element_with_clamp(
         } else {
             unclamped_height.is_none_or(|h| h == 0.0)
         };
-    let mut bottom_collapse = MarginCollapse::of(margin.bottom);
-    if let Some(pending) = pending_margin.take() {
+    let mut bottom_collapse = MarginCollapse::beside(node, style, margin.bottom, true);
+    if let Some(mut pending) = pending_margin.take() {
+        if leaves_margins_out(node) {
+            pending = pending.without_quirky();
+        }
         // the last child's margin goes through a bottom edge that nothing holds in place, and is
         // gone where the least or the greatest height moves that edge
         if in_block_flow
@@ -15490,7 +15511,7 @@ fn layout_element_with_clamp(
         control_insets,
         control_value,
         self_collapsing,
-        bottom_collapse_neg: bottom_collapse.neg,
+        bottom_collapse,
         has_auto_visibility,
         mode,
         position_block,
@@ -15889,7 +15910,7 @@ struct BlockBoxFinish<'a> {
     control_insets: Option<(f32, f32)>,
     control_value: Option<String>,
     self_collapsing: bool,
-    bottom_collapse_neg: f32,
+    bottom_collapse: MarginCollapse,
     has_auto_visibility: bool,
     mode: LayoutMode,
     position_block: ContainingBlock,
@@ -15931,7 +15952,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         control_insets,
         control_value,
         self_collapsing,
-        bottom_collapse_neg,
+        bottom_collapse,
         has_auto_visibility,
         mode,
         position_block,
@@ -16120,9 +16141,9 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         flow_meta: if style.display == Display::TableCell {
             BoxFlowMeta::CellContent(flow_height)
         } else if self_collapsing {
-            BoxFlowMeta::SelfCollapsing(bottom_collapse_neg)
-        } else if bottom_collapse_neg < 0.0 {
-            BoxFlowMeta::BottomMarginNeg(bottom_collapse_neg)
+            BoxFlowMeta::SelfCollapsing(bottom_collapse.neg)
+        } else if bottom_collapse.neg < 0.0 {
+            BoxFlowMeta::BottomMarginNeg(bottom_collapse.neg)
         } else {
             match line_baselines {
                 Some((first, last)) if first == last => BoxFlowMeta::LineBaseline(last),
@@ -16148,7 +16169,8 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         has_auto_visibility: child_has_auto_visibility,
         has_anchor_data: is_anchored(style) || flags.has_anchor_data,
         has_motion_path: style.has_motion_path() || flags.has_motion_path,
-        anchoring: Anchoring::default(),
+        anchoring: Anchoring::default()
+            .with_quirky_margin(bottom_collapse.quirky > bottom_collapse.pos),
         cached_extent: CachedExtent::default(),
         grid_tracks: None,
     };
@@ -23638,12 +23660,7 @@ fn layout_multicol_element(
         right: 0.0,
         first_indent: used_indent(style.text_indent, col_width, font_size),
         band: line_height,
-        strut: LineStrut::Pending(
-            line_height,
-            style.font_family,
-            font_size,
-            font_style(style, font_size),
-        ),
+        strut: LineStrut::of(node, style, line_height, font_size),
         floats: None,
         decorations: Vec::new(),
         nesting: Vec::new(),
@@ -35714,6 +35731,7 @@ struct FlowBlockHost<'r, 'doc> {
     // whether that margin is of an empty block that was moved clear of floats
     ends_cleared: &'r mut bool,
     at_top_edge: &'r mut bool,
+    leaves_margins_out: bool,
     has_in_flow_content: &'r mut bool,
     has_in_flow_block: &'r mut bool,
     list_counter: &'r mut i32,
@@ -35816,9 +35834,11 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
             *self.at_top_edge && !(self.float_area).holds_back(child_style.clear, line.y);
         let prev_pending = self.pending_margin.take();
         let own_context = establishes_formatting_context(&child_style);
+        let leaves_out = self.leaves_margins_out && !*self.has_in_flow_content;
         // with no adjoining margin or floats to clear the child's own layout handles its margin
         let child_top = if !collapsed_with_top
             && !own_context
+            && !leaves_out
             && child_style.clear == Clear::None
             && prev_pending.unwrap_or_default() == MarginCollapse::default()
         {
@@ -35842,13 +35862,17 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
             .top
         };
         let child_top_total = child_top.total();
+        let shown = |margins: MarginCollapse| match leaves_out {
+            true => margins.without_quirky(),
+            false => margins,
+        };
         let mut child_y = if let Some(pending) = prev_pending {
-            line.y + pending.join(child_top).total() - child_top_total
+            line.y + pending.join(shown(child_top)).total() - child_top_total
         } else if collapsed_with_top {
             // the margin that went through this box's top edge is its own now
             line.y - child_top_total
         } else {
-            line.y
+            line.y + (shown(child_top).total() - child_top_total)
         };
         let clear_to = self.float_area.clearance(child_style.clear);
         // an empty block beside floats it clears ends the margins before it even where they
@@ -35970,7 +35994,7 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
                 && (collapsed_with_top || !beside_cleared)
             {
                 if !collapsed_with_top {
-                    let child_collapse = child_box.bottom_collapse();
+                    let child_collapse = shown(child_box.bottom_collapse());
                     *self.pending_margin = Some(match prev_pending {
                         Some(pending) => pending.join(child_collapse),
                         None => child_collapse,
@@ -38919,6 +38943,7 @@ fn flush_line_inner(
     }
     let line_start = x;
     let (mut above, mut below) = line.strut.resolve();
+    let quirky = matches!(line.strut, LineStrut::Absent);
     let (mut from_top, mut from_bottom) = (0.0_f32, 0.0_f32);
     // what an element aligned to the top or bottom of the line holds is lined up by itself
     let mut held: Vec<(usize, f32, f32)> = Vec::new();
@@ -38935,8 +38960,12 @@ fn flush_line_inner(
         let holder = line.holder(&open);
         if let Some((decoration, opening)) = fragment.edge {
             // an inline box opened on the line holds it open by its own line height, content
-            // or none, while one that only closes after a break does not
-            let Some(decoration) = line.decorations.get(decoration).filter(|_| opening) else {
+            // or none, while one that only closes after a break does not, nor one without edges
+            // in quirks mode
+            let holds_open = |it: &&InlineDecoration| {
+                opening && (!quirky || it.tag == "br" || it.has_edge(true) || it.has_edge(false))
+            };
+            let Some(decoration) = line.decorations.get(decoration).filter(holds_open) else {
                 continue;
             };
             let style = &decoration.style;
@@ -38967,6 +38996,9 @@ fn flush_line_inner(
             &mut from_top
         };
         *side = side.max(above + below);
+    }
+    if above == f32::MIN {
+        (above, below) = (0.0, 0.0);
     }
     // what hangs from the top makes room below the baseline, and what stands at the bottom above
     below = below.max(from_top - above);
@@ -40085,6 +40117,8 @@ pub(crate) fn resolve_margins(
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct MarginCollapse {
     pos: f32,
+    // of those that quirks mode leaves out at the edges of the page and of cells
+    quirky: f32,
     neg: f32,
 }
 
@@ -40093,7 +40127,37 @@ impl MarginCollapse {
     fn of(margin: f32) -> Self {
         Self {
             pos: margin.max(0.0),
+            quirky: 0.0,
             neg: margin.min(0.0),
+        }
+    }
+
+    // that of the margin above a box, or of the one below it
+    fn beside(node: Subject<'_>, style: &Style, margin: f32, below: bool) -> Self {
+        let own = Self::of(margin);
+        let quirky = node.document.quirks()
+            && style.default_margins[usize::from(below)]
+            && match node.name() {
+                "p" | "pre" | "listing" | "xmp" | "plaintext" => true,
+                "blockquote" | "dir" | "dl" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "menu"
+                | "ol" | "ul" => !below,
+                _ => false,
+            };
+        match quirky {
+            true => Self {
+                pos: 0.0,
+                quirky: own.pos,
+                ..own
+            },
+            false => own,
+        }
+    }
+
+    // what is left of it at the edge of a box that leaves the quirky ones out
+    fn without_quirky(self) -> Self {
+        Self {
+            quirky: 0.0,
+            ..self
         }
     }
 
@@ -40102,6 +40166,7 @@ impl MarginCollapse {
         let neg = neg.min(total).min(0.0);
         Self {
             pos: (total - neg).max(0.0),
+            quirky: 0.0,
             neg,
         }
     }
@@ -40110,13 +40175,14 @@ impl MarginCollapse {
     fn join(self, other: Self) -> Self {
         Self {
             pos: self.pos.max(other.pos),
+            quirky: self.quirky.max(other.quirky),
             neg: self.neg.min(other.neg),
         }
     }
 
     #[inline]
     fn total(self) -> f32 {
-        self.pos + self.neg
+        self.pos.max(self.quirky) + self.neg
     }
 }
 
@@ -40140,8 +40206,23 @@ impl LayoutBox {
             BoxFlowMeta::BottomMarginNeg(neg) | BoxFlowMeta::SelfCollapsing(neg) => neg,
             _ => 0.0,
         };
-        MarginCollapse::from_total_and_neg(self.margin.bottom, neg)
+        let margins = MarginCollapse::from_total_and_neg(self.margin.bottom, neg);
+        match self.anchoring.has_quirky_margin() {
+            true => MarginCollapse {
+                pos: 0.0,
+                quirky: margins.pos,
+                ..margins
+            },
+            false => margins,
+        }
     }
+}
+
+// whether the default margins of its first and last children end at a box in quirks mode
+fn leaves_margins_out(node: Subject<'_>) -> bool {
+    node.document.quirks()
+        && node.generated.is_none()
+        && matches!(node.name(), "body" | "td" | "th")
 }
 
 struct LeadingScan {
@@ -40425,7 +40506,10 @@ fn scan_leading_children(
         }
     }
     LeadingScan {
-        margin,
+        margin: match leaves_margins_out(node) {
+            true => margin.without_quirky(),
+            false => margin,
+        },
         any,
         all_self_collapsing,
         had_in_flow_block,
@@ -40446,7 +40530,7 @@ fn flow_top_info(
 ) -> FlowTopInfo {
     let (stylesheet, style_state) = styles;
     let own_top = style.margin.top.resolve(width, font_size).unwrap_or(0.0);
-    let own_top_collapse = MarginCollapse::of(own_top);
+    let own_top_collapse = MarginCollapse::beside(node, style, own_top, false);
     let border = used_border(style);
     let padding_top = style
         .padding
@@ -40513,7 +40597,7 @@ fn flow_top_info(
         };
     let through = if self_collapsing {
         let own_bottom = style.margin.bottom.resolve(width, font_size).unwrap_or(0.0);
-        top.join(MarginCollapse::of(own_bottom))
+        top.join(MarginCollapse::beside(node, style, own_bottom, true))
     } else {
         top
     };

@@ -4843,6 +4843,7 @@ impl Browser {
                 &inputs.sheets,
                 page.document.borrow().content_css(),
                 self.user_stylesheet.as_deref(),
+                page.document.borrow().quirks(),
             );
             let merged = Rc::new(parsed);
             merged.succeed(&inputs.stylesheet);
@@ -5433,6 +5434,7 @@ impl Browser {
             &sheets,
             document.borrow().content_css(),
             self.user_stylesheet.as_deref(),
+            document.borrow().quirks(),
         );
         for dropped in dropped_rules {
             runtime.report(format!("dropped CSS rule: {dropped}"));
@@ -5680,6 +5682,7 @@ impl Browser {
                 &inputs.sheets,
                 page.document.borrow().content_css(),
                 self.user_stylesheet.as_deref(),
+                page.document.borrow().quirks(),
             );
             let merged = Rc::new(parsed);
             merged.succeed(&inputs.stylesheet);
@@ -10632,19 +10635,19 @@ fn page_sheet(
     sheets: &[(SheetSource, SheetText)],
     content_css: &[String],
     user_css: Option<&str>,
+    quirks: bool,
 ) -> (Stylesheet, Vec<String>) {
     let user_css = user_css.map(str::trim).filter(|css| !css.is_empty());
-    let (mut stylesheet, dropped) = Stylesheet::parse_parts(
-        content_css
-            .iter()
-            .map(|css| css.as_str().into())
-            .chain(sheet_parts(sheets).map(|part| part.text))
-            .chain(
-                (user_css.into_iter())
-                    .flat_map(crate::css::rule_runs)
-                    .map(Into::into),
-            ),
-    );
+    let parts = (content_css.iter())
+        .map(|css| css.as_str().into())
+        .chain(sheet_parts(sheets).map(|part| part.text))
+        .chain(
+            (user_css.into_iter())
+                .flat_map(crate::css::rule_runs)
+                .map(Into::into),
+        );
+    let (mut stylesheet, dropped) =
+        crate::css::reading_quirks(quirks, || Stylesheet::parse_parts(parts));
     stylesheet.set_tree_styles(sheets.iter().filter_map(
         |((_, _, media, root, _, active), text)| {
             let root = (*root)?;
@@ -11164,7 +11167,8 @@ pub(crate) fn refresh_stylesheet(
         .unparsed_sheets
         .as_ref()
         .and_then(|parser| parser.user_css.as_deref());
-    let (stylesheet, dropped) = page_sheet(&sheets, document.content_css(), user_css);
+    let (stylesheet, dropped) =
+        page_sheet(&sheets, document.content_css(), user_css, document.quirks());
     inputs.notes.extend(
         dropped
             .into_iter()
@@ -18535,6 +18539,64 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
         );
         let expected: Vec<&str> = boxes.iter().map(|(_, expected)| *expected).collect();
         assert_eq!(read.as_deref(), Ok(expected.join(",").as_str()));
+    }
+
+    #[test]
+    fn a_page_is_laid_out_for_the_browsers_its_doctype_names() {
+        let page = r#"<style>
+            body { font: 10px/20px Ahem }
+            td { line-height: 20px }
+            i { display: inline-block; width: 5px; height: 5px }
+            #bare { margin-left: 30; width: 40 }
+            </style><body><h1>A</h1><div><p id="nested">A</p></div>
+            <table id="table"><tr><td><p id="first">A</p><p></p></td></tr></table>
+            <table><tr><td><p></p><div id="after">A</div></td></tr></table>
+            <form id="form"><input id="field" style="width: 100px; padding: 5px"></form>
+            <div id="picture"><i></i></div><div id="empty"><span></span><i></i></div>
+            <div id="padded"><span style="padding: 1px"></span><i></i></div>
+            <div id="small"><span style="line-height: 7px">A</span></div>
+            <div id="broken"><br></div><div id="bare"></div><div class="lone" id="lone"></div>"#;
+        let transitional = "-//W3C//DTD XHTML 1.0 Transitional//EN";
+        let old = "-//W3C//DTD HTML 4.01 Transitional//EN";
+        for (doctype, expected) in [
+            (
+                "<!doctype html>",
+                "CSS1Compat h1:13 first:11 after:11 table:46 form:0 field:114 picture:20 empty:20 padded:20 small:20 broken:20 bare:0",
+            ),
+            (
+                &format!("<!doctype html public \"{transitional}\" \"x\">"),
+                "CSS1Compat h1:13 first:11 after:11 table:46 form:0 field:114 picture:5 empty:5 padded:20 small:7 broken:20 bare:0",
+            ),
+            (
+                &format!("<!doctype html public \"{old}\" \"x\">"),
+                "CSS1Compat h1:13 first:11 after:11 table:46 form:0 field:114 picture:5 empty:5 padded:20 small:7 broken:20 bare:0",
+            ),
+            (
+                &format!("<!doctype html public \"{old}\">"),
+                "BackCompat h1:8 first:1 after:1 table:26 form:10 field:100 picture:5 empty:5 padded:20 small:7 broken:20 bare:30",
+            ),
+            (
+                "",
+                "BackCompat h1:8 first:1 after:1 table:26 form:10 field:100 picture:5 empty:5 padded:20 small:7 broken:20 bare:30",
+            ),
+        ] {
+            let mut resources = ResourceBundle::default();
+            let page = format!("{doctype}{page}").into_bytes();
+            resources.insert("/", "text/html", page).expect("a page");
+            let mut browser = Browser::new(resources);
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("page should load");
+            let read = browser.evaluate_script(
+                "{ const at = (e) => e.getBoundingClientRect(), of = (id) => document.getElementById(id);
+                const tall = ['picture', 'empty', 'padded', 'small', 'broken'].map((id) => id + ':' + at(of(id)).height);
+                const inside = (id) => id + ':' + (at(of(id)).y - at(of(id).closest('td')).y);
+                [document.compatMode, 'h1:' + Math.round(at(document.querySelector('h1')).y), inside('first'), inside('after'),
+                'table:' + at(of('table')).height, 'form:' + parseFloat(getComputedStyle(of('form')).marginBottom),
+                'field:' + at(of('field')).width, ...tall, 'bare:' + parseFloat(getComputedStyle(of('bare')).marginLeft)].join(' ') }",
+            );
+            assert_eq!(read.as_deref(), Ok(expected), "{doctype}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use super::tokens::{Name, Nul, RawText, StartTag, Tag, Token, Tokenizer, decode_text, is_space};
-use super::{Attributes, Document, Element, Namespace, NodeId, NodeKind};
+use super::{Attributes, Document, Element, Namespace, NodeId, NodeKind, Quirks};
 
 // an unclosed tag repeated through a page nests everything after it one deeper each time
 pub(super) const MAX_DEPTH: usize = 512;
@@ -101,7 +101,7 @@ pub(super) struct TreeBuilder<'d> {
     head: Option<NodeId>,
     form: Option<NodeId>,
     frameset_ok: bool,
-    quirks: bool,
+    quirks: Quirks,
     foster: bool,
     // text read where a table allows none, which decides together whether it moves out
     table_text: String,
@@ -343,7 +343,7 @@ impl<'d> TreeBuilder<'d> {
             head: None,
             form: None,
             frameset_ok: true,
-            quirks: false,
+            quirks: Quirks::None,
             foster: false,
             table_text: String::new(),
             skip_newline: false,
@@ -386,7 +386,7 @@ impl<'d> TreeBuilder<'d> {
             text_inside: text_inside(element.namespace, &element.name),
         });
         let root = self.document.tree_root(context);
-        self.quirks = self.document.quirks_documents.contains(&root);
+        self.quirks = self.document.quirks_of(root);
         // what a template holds belongs to a document that runs no scripts
         self.scripting = tag != Tag::Template && self.document.runs_scripts(root);
         self.raw = raw_text_of(tag, self.scripting);
@@ -463,15 +463,15 @@ impl<'d> TreeBuilder<'d> {
         ) {
             self.leave_for_body();
         }
-        if self.quirks && !self.rootless && self.context.is_none() {
-            self.document.quirks_documents.insert(self.parent);
+        if !self.rootless && self.context.is_none() {
+            self.document.set_quirks(self.parent, self.quirks);
         }
     }
 
     // builds what is missing up to the body
     fn leave_for_body(&mut self) {
         if matches!(self.mode, Mode::Initial) {
-            self.quirks = true;
+            self.quirks = Quirks::Full;
             self.mode = Mode::BeforeHtml;
         }
         if self.mode == Mode::BeforeHtml {
@@ -1421,7 +1421,7 @@ impl<'d> TreeBuilder<'d> {
         let kind = tag.name.tag;
         match mode {
             Mode::Initial => {
-                self.quirks = true;
+                self.quirks = Quirks::Full;
                 self.mode = Mode::BeforeHtml;
                 self.start(Mode::BeforeHtml, tag);
             }
@@ -1824,7 +1824,7 @@ impl<'d> TreeBuilder<'d> {
                 self.frameset_ok = false;
             }
             Tag::Table => {
-                if !self.quirks {
+                if self.quirks != Quirks::Full {
                     self.close_paragraph();
                 }
                 self.insert(tag.name, tag.attrs);
@@ -2078,7 +2078,7 @@ impl<'d> TreeBuilder<'d> {
                 if matches!(kind, Tag::Head | Tag::Body | Tag::Html | Tag::Br) {
                     // up to an open head, which the tag then ends
                     if mode == Mode::Initial {
-                        self.quirks = true;
+                        self.quirks = Quirks::Full;
                     }
                     if mode != Mode::BeforeHead {
                         self.imply(Tag::Html);
@@ -2087,7 +2087,7 @@ impl<'d> TreeBuilder<'d> {
                     self.mode = Mode::InHead;
                     self.end(Mode::InHead, name);
                 } else if mode == Mode::Initial {
-                    self.quirks = true;
+                    self.quirks = Quirks::Full;
                     self.mode = Mode::BeforeHtml;
                 }
             }

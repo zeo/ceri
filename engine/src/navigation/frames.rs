@@ -212,7 +212,8 @@ impl Browser {
             }
             (_, Some(user)) => {
                 let inputs = paint.inputs.borrow();
-                Rc::new(page_sheet(&inputs.sheets, &[], Some(user)).0)
+                let quirks = paint.document.borrow().quirks();
+                Rc::new(page_sheet(&inputs.sheets, &[], Some(user), quirks).0)
             }
             (_, None) => sheet.clone(),
         };

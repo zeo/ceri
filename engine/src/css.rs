@@ -4745,6 +4745,7 @@ pub(crate) struct InheritedText {
     pub(crate) scrollbar_color: Option<(Color, Color)>,
     // -webkit-text-fill-color, which paints glyphs in place of color; none is currentcolor
     pub(crate) text_fill: Option<Color>,
+    pub(crate) page_color: Option<Color>,
     pub(crate) text_align: TextAlign,
     pub(crate) text_align_last: Option<TextAlign>,
     // a factor of the font size, or a length an ancestor already turned into pixels
@@ -4805,6 +4806,7 @@ impl Default for InheritedText {
             caret_color: None,
             scrollbar_color: None,
             text_fill: None,
+            page_color: None,
             text_align: TextAlign::Start,
             text_align_last: None,
             line_height: Length::Auto,
@@ -4912,6 +4914,7 @@ impl InheritedText {
             caret_color,
             scrollbar_color,
             text_fill,
+            page_color,
             text_align,
             text_align_last,
             line_height,
@@ -4970,6 +4973,7 @@ impl InheritedText {
             && *caret_color == style.caret_color
             && *scrollbar_color == style.scrollbar_color
             && *text_fill == style.text_fill
+            && *page_color == style.page_color
             && *space_collapse == style.space_collapse
             && *wrap == style.wrap
             && *text_wrap_style == style.text_wrap_style
@@ -5272,6 +5276,7 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         caret_color: style.caret_color,
         scrollbar_color: style.scrollbar_color,
         text_fill: style.text_fill,
+        page_color: style.page_color,
         text_align: style.text_align,
         text_align_last: style.text_align_last,
         line_height: style.line_height,
@@ -8779,6 +8784,11 @@ pub(crate) struct Style {
     pub(crate) zoom: f32,
     // working it out took the size of the viewport, other than in a length that still says so
     pub(crate) reads_viewport: bool,
+    // whether the margins above and below it are the browser's own, which quirks mode leaves out
+    // at the edges of the page and of cells
+    pub(crate) default_margins: [bool; 2],
+    // the color of the body, which a table takes in quirks mode
+    pub(crate) page_color: Option<Color>,
     pub display: Display,
     pub position: Position,
     pub z_index: Option<i32>,
@@ -9332,6 +9342,8 @@ impl Style {
         let mut style = Self {
             zoom: parent_text.zoom,
             reads_viewport: false,
+            default_margins: [false; 2],
+            page_color: parent_text.page_color,
             display: default_display(name),
             position: Position::Static,
             z_index: None,
@@ -9396,7 +9408,7 @@ impl Style {
             margin: Edges::zero(),
             padding: Edges::zero(),
             background: Color::transparent(),
-            color: parent_color,
+            color: (parent_text.page_color.filter(|_| name == "table")).unwrap_or(parent_color),
             font_size: Length::px(parent_font_size),
             font_size_basis: parent_text.font_size_basis,
             line_height: parent_text.line_height,
@@ -9945,6 +9957,8 @@ pub struct Stylesheet {
     shadow_replaces_content: std::cell::Cell<bool>,
     // an empty map means navigation checked the sources and none applied
     tree_styles: Option<HashMap<NodeId, Vec<SheetString>>>,
+    // whether its page is in quirks mode
+    quirks: bool,
     // whether a selector reads text nodes or the style attribute, which change without the
     // document's selector version moving
     reads_unversioned: bool,
@@ -12646,6 +12660,7 @@ impl Stylesheet {
             shadow_sheets_by_root: RefCell::default(),
             shadow_replaces_content: std::cell::Cell::default(),
             tree_styles: None,
+            quirks: false,
             styled_pseudo_elements: styled_pseudo,
             font_faces,
             scope_chains,
@@ -12683,7 +12698,9 @@ impl Stylesheet {
             offset += text.len() + 1;
             kept.push(part);
         }
-        (Self::of_parts(sheet, kept), dropped)
+        let mut sheet = Self::of_parts(sheet, kept);
+        sheet.quirks = QUIRKS.get();
+        (sheet, dropped)
     }
 
     fn of_parts(joined: ParsedSheet, parts: Vec<Rc<ParsedSheet>>) -> Self {
@@ -15492,7 +15509,17 @@ impl Stylesheet {
                     )
                 })
             });
+        let quirks = pseudo.is_none() && document.quirks();
         for (_, rank, _, property, declared) in values {
+            if quirks {
+                let margins = style.default_margins.iter_mut();
+                for (own, _) in margins
+                    .zip(sets_margins(property))
+                    .filter(|(_, sets)| *sets)
+                {
+                    *own = rank.is_user_agents();
+                }
+            }
             let mut resolved = resolve_custom_value(declared, custom_props_ref);
             if may_have_attr {
                 let resolve_fs = if property == "font-size" || property == "font" {
@@ -15993,6 +16020,9 @@ impl Stylesheet {
             if !pictured {
                 style.backgrounds = None;
             }
+        }
+        if quirks && name == "body" {
+            style.page_color = Some(style.color);
         }
         style.cached_text = CachedTextId(parent_text.child_uncached(&style).0.id);
         style.reads_viewport = viewport_reads() != viewed;
@@ -16830,9 +16860,10 @@ impl Stylesheet {
             }
         }
         if let Some(inline) = inline {
-            for (position, declaration) in parse_declarations_lossy(&without_comments(inline))
-                .into_iter()
-                .enumerate()
+            for (position, declaration) in
+                parse_declarations_lossy(&without_comments(inline), self.quirks)
+                    .into_iter()
+                    .enumerate()
             {
                 let specificity = if declaration.important {
                     Specificity::INLINE_IMPORTANT
@@ -16866,7 +16897,10 @@ impl Stylesheet {
         inline: Option<&str>,
         variables: Option<CustomPropsRef<'_>>,
     ) -> BorrowedCascade<'a> {
-        let mut layers = LayeredDeclarations::default();
+        let mut layers = LayeredDeclarations {
+            quirks: self.quirks,
+            ..LayeredDeclarations::default()
+        };
         for key in matched {
             let rule = self.matched_rule(ua, key);
             for (position, decl) in rule.declarations.iter().enumerate() {
@@ -16971,7 +17005,7 @@ impl Stylesheet {
             return Some(sheet.clone());
         }
         let parts = texts.iter().map(|text| Cow::Borrowed(&**text));
-        let sheet = Rc::new(Stylesheet::parse_parts(parts).0);
+        let sheet = Rc::new(reading_quirks(self.quirks, || Stylesheet::parse_parts(parts)).0);
         if sheet.has_replacing_content {
             self.shadow_replaces_content.set(true);
         }
@@ -18547,7 +18581,8 @@ impl Stylesheet {
                 let Some(inline_text) = inline else {
                     return base_cascade;
                 };
-                let declarations = parse_declarations_lossy(&without_comments(inline_text));
+                let declarations =
+                    parse_declarations_lossy(&without_comments(inline_text), self.quirks);
                 let mut merged: Option<Cascade> = None;
                 for (position, declaration) in declarations.into_iter().enumerate() {
                     let specificity = if declaration.important {
@@ -18799,15 +18834,17 @@ impl Stylesheet {
             .filter(|_| pseudo.is_none() && !document.style_blocked(node))
         {
             if contains_ascii_ci(inline, b"revert") {
-                let mut layers = LayeredDeclarations::default();
+                let mut layers = LayeredDeclarations {
+                    quirks: document.quirks(),
+                    ..LayeredDeclarations::default()
+                };
                 layers.inline(inline, variables);
                 merge_shadow_declarations(&mut scoped, node_depth, layers.finish());
                 return read(scoped);
             }
-            for (position, declaration) in parse_declarations_lossy(&without_comments(inline))
-                .into_iter()
-                .enumerate()
-            {
+            let declarations =
+                parse_declarations_lossy(&without_comments(inline), document.quirks());
+            for (position, declaration) in declarations.into_iter().enumerate() {
                 let specificity = if declaration.important {
                     Specificity::INLINE_IMPORTANT
                 } else {
@@ -18924,6 +18961,7 @@ type RankedValue<'a> = (Specificity, usize, Cow<'a, str>);
 
 #[derive(Default)]
 struct LayeredDeclarations<'a> {
+    quirks: bool,
     entries: HashMap<Cow<'a, str>, Vec<RankedValue<'a>>>,
 }
 
@@ -18979,7 +19017,7 @@ impl<'a> LayeredDeclarations<'a> {
     }
 
     fn inline(&mut self, text: &str, variables: Option<CustomPropsRef<'_>>) {
-        for (position, decl) in parse_declarations_lossy(&without_comments(text))
+        for (position, decl) in parse_declarations_lossy(&without_comments(text), self.quirks)
             .into_iter()
             .enumerate()
         {
@@ -20916,6 +20954,8 @@ enum PseudoClass {
     Fullscreen,
     // the root of the document that something in it fills the screen of
     AroundFullscreen,
+    // whether the page is in quirks mode
+    Quirks,
     // the lowercased language of :lang(), which a longer tag matches by its leading subtags
     Lang(String),
     State(String),
@@ -21070,6 +21110,10 @@ impl Specificity {
 
     fn is_important(self) -> bool {
         self.0 & IMPORTANT != 0
+    }
+
+    fn is_user_agents(self) -> bool {
+        self < PRESENTATION_HINT
     }
 
     // later layers win among normal declarations and earlier ones among important ones
@@ -21858,6 +21902,24 @@ impl Selector {
 }
 
 impl CompoundSelector {
+    // in quirks mode one that asks for the pointer and for nothing else means links alone
+    fn hold_to_links(&mut self) {
+        let asks_pointer =
+            |class: &PseudoClass| matches!(class, PseudoClass::Hover | PseudoClass::Active);
+        if self.tag.is_none()
+            && self.id.is_none()
+            && self.classes.is_empty()
+            && self.attributes.is_empty()
+            && self.pseudo_element.is_none()
+            && self.shadow_pseudo.is_none()
+            && !self.pseudo_classes.is_empty()
+            && self.pseudo_classes.iter().all(asks_pointer)
+        {
+            let links = Selector::parse_list(":any-link").expect("a selector that parses");
+            self.pseudo_classes.push(PseudoClass::Where(links));
+        }
+    }
+
     fn has_complex_argument(&self) -> bool {
         self.pseudo_classes.iter().any(|class| {
             class.inner().any(|selector| {
@@ -22011,7 +22073,7 @@ impl PseudoClass {
     // the change keys of the attributes it reads, "*" where they are not told apart
     fn read_keys(&self) -> &'static [&'static str] {
         match self {
-            Self::Defined | Self::Never => &[],
+            Self::Defined | Self::Never | Self::Quirks => &[],
             Self::Media(_) => &["[muted]"],
             Self::Checked => &["[checked]", "[selected]", "[type]"],
             Self::Disabled | Self::Enabled => &["[disabled]"],
@@ -22368,6 +22430,7 @@ impl PseudoClass {
                     && !state.popovers.contains(&node)
                     && state.fullscreen != Some(node)
             }
+            Self::Quirks => document.quirks(),
             Self::Fullscreen => state.fullscreen == Some(node),
             Self::AroundFullscreen => state.fullscreen.is_some_and(|shown| {
                 shown != node
@@ -23830,6 +23893,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         "modal" => PseudoClass::Modal,
                         "fullscreen" | "-webkit-full-screen" => PseudoClass::Fullscreen,
                         "-ceri-around-fullscreen" => PseudoClass::AroundFullscreen,
+                        "-ceri-quirks" => PseudoClass::Quirks,
                         "active-view-transition" => PseudoClass::ActiveViewTransition,
                         "playing" => PseudoClass::Media(MediaState::Playing),
                         "paused" => PseudoClass::Media(MediaState::Paused),
@@ -26222,6 +26286,7 @@ fn renumbered_layer(name: &str, first: usize) -> Cow<'_, str> {
 // a script that adds a rule or a sheet leaves the others as they were
 struct KeptPart {
     text: Box<str>,
+    quirks: bool,
     parsed: Rc<ParsedSheet>,
     dropped: Rc<[String]>,
 }
@@ -26238,7 +26303,8 @@ impl KeptParts {
     const YOUNG: usize = 2 << 20;
 
     fn find(&mut self, hash: u64, text: &str) -> Option<(Rc<ParsedSheet>, Rc<[String]>)> {
-        let find = |parts: &Vec<KeptPart>| parts.iter().position(|kept| *kept.text == *text);
+        let holds = |kept: &KeptPart| kept.quirks == QUIRKS.get() && *kept.text == *text;
+        let find = |parts: &Vec<KeptPart>| parts.iter().position(holds);
         if let Some(parts) = self.young.get(&hash)
             && let Some(index) = find(parts)
         {
@@ -26394,6 +26460,7 @@ fn parsed_part(text: &str) -> (Rc<ParsedSheet>, Rc<[String]>) {
     let dropped = Rc::<[String]>::from(dropped);
     let part = KeptPart {
         text: text.into(),
+        quirks: QUIRKS.get(),
         parsed: parsed.clone(),
         dropped: dropped.clone(),
     };
@@ -28833,7 +28900,15 @@ fn parse_rule_body(
     sink: &mut RuleSink<'_>,
 ) -> Result<(), String> {
     let selectors = match Selector::parse_list(selector) {
-        Ok(selectors) => Rc::<[Selector]>::from(selectors),
+        Ok(mut selectors) => {
+            if QUIRKS.get() {
+                let parts = selectors
+                    .iter_mut()
+                    .flat_map(|selector| &mut selector.parts);
+                parts.for_each(|part| part.compound.hold_to_links());
+            }
+            Rc::<[Selector]>::from(selectors)
+        }
         Err(error) => return sink.drop_or_fail(format!("{selector}: {error}")),
     };
     let layer = match &scope.layer {
@@ -28927,6 +29002,16 @@ fn parse_container_type(value: &str) -> Option<bool> {
         "size" => Some(true),
         "inline-size" => Some(false),
         _ => None,
+    }
+}
+
+// whether a declaration sets the margin above a block, and whether the one below it
+fn sets_margins(property: &str) -> [bool; 2] {
+    match property {
+        "margin" | "margin-block" => [true; 2],
+        "margin-top" | "margin-block-start" => [true, false],
+        "margin-bottom" | "margin-block-end" => [false, true],
+        _ => [false; 2],
     }
 }
 
@@ -30326,6 +30411,21 @@ fn length_token(token: &str, percent: bool) -> bool {
         && matches!(parse_length(token), Some(length) if length != Length::Auto)
 }
 
+thread_local! {
+    // whether what is read belongs to a page in quirks mode
+    static QUIRKS: Cell<bool> = const { Cell::new(false) };
+    // whether a bare number is a length, as it is for the values of a page in quirks mode and for
+    // all that were found to stand
+    static BARE_LENGTHS: Cell<bool> = const { Cell::new(true) };
+}
+
+pub(crate) fn reading_quirks<R>(quirks: bool, read: impl FnOnce() -> R) -> R {
+    let around = QUIRKS.replace(quirks);
+    let read = read();
+    QUIRKS.set(around);
+    read
+}
+
 pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
     if value.is_empty() {
         return false;
@@ -30579,9 +30679,6 @@ fn keyword_grammar(property: &str) -> Option<(usize, &'static str)> {
     })
 }
 
-// whether a property's grammar holds a value; one whose grammar is not written down here takes
-// any. a page's own sheets are read leniently: a bare number stands for pixels, since the page may
-// be in quirks mode, and a filter may point at an svg one, which draws as none
 // the aliases that take other values than the property they stand for
 const OWN_VALUES: [&str; 9] = [
     "-webkit-mask-clip",
@@ -30650,12 +30747,23 @@ fn reads_bare_lengths(property: &str) -> bool {
         )
 }
 
+// whether a property's grammar holds a value; one whose grammar is not written down here takes
+// any. a page's own sheets are read leniently: in quirks mode a bare number stands for pixels,
+// and a filter may point at an svg one, which draws as none
 fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
     let property = if OWN_VALUES.contains(&property) {
         property
     } else {
         crate::properties::standard(property)
     };
+    let bare = lenient && QUIRKS.get() && reads_bare_lengths(property);
+    let around = BARE_LENGTHS.replace(bare);
+    let takes = holds_value(property, value, lenient, bare);
+    BARE_LENGTHS.set(around);
+    takes
+}
+
+fn holds_value(property: &str, value: &str, lenient: bool, bare_lengths: bool) -> bool {
     let value = value.trim();
     let lower = value.to_ascii_lowercase();
     if CSS_WIDE_KEYWORDS.contains(&lower.as_str())
@@ -30667,9 +30775,7 @@ fn takes_value(property: &str, value: &str, lenient: bool) -> bool {
     if find_attr_function(value).is_some() {
         return attr_functions_parse(value);
     }
-    if let Some(accepted) =
-        grammar::accepts(property, value, lenient && reads_bare_lengths(property))
-    {
+    if let Some(accepted) = grammar::accepts(property, value, bare_lengths) {
         return accepted;
     }
     match property {
@@ -31306,7 +31412,11 @@ fn parse_declarations(
 }
 
 // skip invalid declarations without building error strings callers discard
-fn parse_declarations_lossy(source: &str) -> Vec<Declaration> {
+fn parse_declarations_lossy(source: &str, quirks: bool) -> Vec<Declaration> {
+    reading_quirks(quirks, || parse_all_declarations(source))
+}
+
+fn parse_all_declarations(source: &str) -> Vec<Declaration> {
     let mut declarations = Vec::new();
     let mut cursor = 0;
     while let Some(item) = next_css_item(source, &mut cursor) {
@@ -31476,6 +31586,11 @@ button:disabled, input[type="button" i]:disabled, input[type="submit" i]:disable
 select:disabled { color: light-dark(#6d6d6d, #aaaaaa); border-color: light-dark(rgba(118, 118, 118, 0.3), rgba(133, 133, 133, 0.3)); opacity: 0.7 }
 q::before { content: open-quote }
 q::after { content: close-quote }
+form:where(:-ceri-quirks) { margin-block-end: 1em }
+img[align="left" i]:where(:-ceri-quirks) { margin-right: 3px }
+img[align="right" i]:where(:-ceri-quirks) { margin-left: 3px }
+table:where(:-ceri-quirks) { font-size: medium; font-style: normal; font-variant: normal; font-weight: normal; line-height: normal; white-space: normal; text-align: start }
+input:not([type="image" i]):where(:-ceri-quirks), textarea:where(:-ceri-quirks) { box-sizing: border-box }
 "#;
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -33334,6 +33449,7 @@ pub(crate) fn parse_length(value: &str) -> Option<Length> {
         return None;
     }
     Some(match unit {
+        "" if number != 0.0 && !BARE_LENGTHS.get() => return None,
         "px" | "" => Length::Px(number),
         "%" => Length::percent(number),
         "em" => Length::em(number),
@@ -44367,7 +44483,6 @@ mod tests {
             ("width", "-0"),
             ("width", "attr(data-w)"),
             ("width", "var(--w)"),
-            ("width", "100"),
             ("max-width", "-webkit-fill-available"),
             ("display", "inline flex"),
             ("display", "block flow-root list-item"),
@@ -44387,6 +44502,7 @@ mod tests {
         }
         for (property, dropped) in [
             ("width", "bogus"),
+            ("width", "100"),
             ("width", "10px 20px"),
             ("display", "inline block"),
             ("cursor", "hand"),
@@ -44397,12 +44513,17 @@ mod tests {
             ("visibility", "none"),
             ("color", "notacolor"),
             ("transition-duration", "0"),
+            ("transform", "translate(10)"),
         ] {
             assert!(
                 !takes_declaration(property, dropped),
                 "{property}: {dropped}"
             );
         }
+        // in quirks mode some properties take a bare number for pixels
+        reading_quirks(true, || {
+            assert!(takes_declaration("width", "100") && !takes_declaration("gap", "100"));
+        });
         let (sheet, dropped) = Stylesheet::parse_recovering(
             "@font-face { font-family: wide; src: url(a.woff2); font-weight: 100 900 }
              p { width: 10px; width: bogus; color: red; color: }",

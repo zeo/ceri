@@ -144,7 +144,7 @@ pub(super) enum Token<'a> {
     Comment(String),
     Doctype {
         doctype: super::Doctype,
-        quirks: bool,
+        quirks: super::Quirks,
     },
 }
 
@@ -383,10 +383,11 @@ impl<'a> Tokenizer<'a> {
                 public: text(public),
                 system: text(system),
             },
-            quirks: broken
-                || close == self.source.len()
-                || !name.eq_ignore_ascii_case("html")
-                || quirky_identifiers(public, system),
+            quirks: if broken || close == self.source.len() || !name.eq_ignore_ascii_case("html") {
+                super::Quirks::Full
+            } else {
+                quirks_of_identifiers(public, system)
+            },
         }
     }
 
@@ -626,22 +627,33 @@ const QUIRKY_PUBLIC: &[&str] = &[
     "-//webtechs//dtd mozilla html",
 ];
 
-// whether the identifiers of a doctype are ones old pages were written with
-fn quirky_identifiers(public: Option<&str>, system: Option<&str>) -> bool {
+// what the identifiers of a doctype say of the browsers a page was written for
+fn quirks_of_identifiers(public: Option<&str>, system: Option<&str>) -> super::Quirks {
+    use super::Quirks;
     let public = public.map(str::to_ascii_lowercase);
-    let framed = |public: &str| {
-        public.starts_with("-//w3c//dtd html 4.01 frameset//")
-            || public.starts_with("-//w3c//dtd html 4.01 transitional//")
+    let starts = |public: &str, version: &str| {
+        ["frameset//", "transitional//"]
+            .iter()
+            .any(|kind| (public.strip_prefix(version)).is_some_and(|rest| rest.starts_with(kind)))
     };
-    system.is_some_and(|system| {
+    let framed = |public: &str| starts(public, "-//w3c//dtd html 4.01 ");
+    let quirky = system.is_some_and(|system| {
         system.eq_ignore_ascii_case("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")
-    }) || public.is_some_and(|public| {
+    }) || public.as_deref().is_some_and(|public| {
         matches!(
-            public.as_str(),
+            public,
             "-//w3o//dtd w3 html strict 3.0//en//" | "-/w3c/dtd html 4.0 transitional/en" | "html"
         ) || QUIRKY_PUBLIC.iter().any(|known| public.starts_with(known))
-            || system.is_none() && framed(&public)
-    })
+            || system.is_none() && framed(public)
+    });
+    let limited = public.as_deref().is_some_and(|public| {
+        starts(public, "-//w3c//dtd xhtml 1.0 ") || system.is_some() && framed(public)
+    });
+    match (quirky, limited) {
+        (true, _) => Quirks::Full,
+        (false, true) => Quirks::Limited,
+        (false, false) => Quirks::None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

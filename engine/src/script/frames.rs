@@ -1177,7 +1177,7 @@ impl ScriptRuntime {
                         document.set_source(root, around, None);
                     } else {
                         // markup in an attribute needs no doctype
-                        document.set_quirks(root, false);
+                        document.set_quirks(root, crate::dom::Quirks::None);
                     }
                     root
                 }

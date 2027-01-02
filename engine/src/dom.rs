@@ -936,6 +936,16 @@ pub(crate) struct ShadowOptions {
     pub(crate) serializable: bool,
 }
 
+// how far a document is laid out the way old browsers did, as its doctype tells
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Quirks {
+    #[default]
+    None,
+    // but for the height of lines as the standards say
+    Limited,
+    Full,
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     slots: Vec<Slot>,
@@ -997,7 +1007,8 @@ pub struct Document {
     // the source each picture's image was chosen from
     picture_sources: HashMap<NodeId, NodeId>,
     // document nodes whose markup asks for the ways of old browsers
-    quirks_documents: HashSet<NodeId>,
+    // those that are not laid out as standards say
+    quirks_documents: HashMap<NodeId, Quirks>,
     // the encoding and type of what document nodes were read from, where that is not utf-8 html
     sources: HashMap<NodeId, (Encoding, Option<Box<str>>)>,
     // documents that never run a script
@@ -1296,7 +1307,7 @@ impl Document {
             parsed_forms: HashMap::default(),
             nonces: HashMap::default(),
             picture_sources: HashMap::default(),
-            quirks_documents: HashSet::default(),
+            quirks_documents: HashMap::default(),
             sources: HashMap::default(),
             inert_documents: HashSet::default(),
             new_animations: Vec::new(),
@@ -3650,7 +3661,13 @@ impl Document {
     }
 
     pub(crate) fn is_quirky(&self, document: NodeId) -> bool {
-        self.quirks_documents.contains(&document)
+        self.quirks_of(document) == Quirks::Full
+    }
+
+    pub(crate) fn quirks_of(&self, document: NodeId) -> Quirks {
+        (self.quirks_documents.get(&document))
+            .copied()
+            .unwrap_or_default()
     }
 
     // connected through any number of shadow roots to their hosts, as the DOM's
@@ -4174,11 +4191,17 @@ impl Document {
         self.is_quirky(self.root.get())
     }
 
-    pub(crate) fn set_quirks(&mut self, document: NodeId, quirks: bool) {
-        if quirks {
-            self.quirks_documents.insert(document);
-        } else {
+    // whether a line is as high as what is on it and not as its block says, which pages of the
+    // time between the old browsers and the standards expect too
+    pub(crate) fn quirky_lines(&self) -> bool {
+        self.quirks_of(self.root.get()) != Quirks::None
+    }
+
+    pub(crate) fn set_quirks(&mut self, document: NodeId, quirks: Quirks) {
+        if quirks == Quirks::None {
             self.quirks_documents.remove(&document);
+        } else {
+            self.quirks_documents.insert(document, quirks);
         }
     }
 
@@ -5675,7 +5698,7 @@ impl Document {
     ) -> Option<&[NodeId]> {
         let [selector] = selectors else { return None };
         let id = selector.subject_id()?;
-        if id.is_empty() || self.quirks_documents.contains(&self.root()) {
+        if id.is_empty() || self.quirks() {
             return None;
         }
         let ids = if scope == self.root() {
