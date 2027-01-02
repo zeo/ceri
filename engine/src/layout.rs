@@ -1356,6 +1356,11 @@ struct BalanceBuffer {
     justify: bool,
     items: Vec<BalanceItem>,
     pending_opening_edges: Vec<InlineFragment>,
+    // whether a line was broken on purpose, as by a br, after which chromium balances nothing
+    forced: bool,
+    // how many items there were at the last box that is out of the flow, and how many fragments
+    // the last of them had
+    passed: Option<(usize, usize)>,
 }
 
 impl BalanceBuffer {
@@ -1365,7 +1370,14 @@ impl BalanceBuffer {
             justify: align == TextAlign::Justify,
             items: Vec::new(),
             pending_opening_edges: Vec::new(),
+            forced: false,
+            passed: None,
         }
+    }
+
+    fn place(&self) -> (usize, usize) {
+        let last = self.items.last().map_or(0, |item| item.fragments.len());
+        (self.items.len(), last)
     }
 
     fn is_empty(&self) -> bool {
@@ -1536,6 +1548,9 @@ impl InlineLine {
             from_right: self.rtl,
         };
         let carried = self.carried();
+        if let Some(buf) = &mut self.balance {
+            buf.passed = Some(buf.place());
+        }
         if inline || self.has_content() {
             self.spots.push(LineSpot {
                 spot: spot.clone(),
@@ -1756,7 +1771,11 @@ impl InlineLine {
     }
 
     fn joins_text(&self, edges: std::ops::Range<usize>) -> bool {
-        self.fragments[edges].iter().all(|edge| {
+        self.edges_join(&self.fragments[edges])
+    }
+
+    fn edges_join(&self, edges: &[InlineFragment]) -> bool {
+        edges.iter().all(|edge| {
             let Some((index, opening)) = edge.edge else {
                 return false;
             };
@@ -15005,7 +15024,6 @@ fn layout_element_with_clamp(
         TextWrapStyle::Balance | TextWrapStyle::Pretty
     ) && style.wrap
         && !ellipsis
-        && clamp.is_none()
         && matches!(
             style.space_collapse,
             SpaceCollapse::Collapse | SpaceCollapse::PreserveBreaks
@@ -36776,6 +36794,9 @@ fn break_line(line: &mut InlineLine, text: &mut Vec<TextRun>, context: &InlineCo
         line.first_indent = 0.0;
         line.fit_to_floats(context.content_x, context.content_width);
     }
+    if let Some(buf) = &mut line.balance {
+        buf.forced = true;
+    }
     line.advance_bidi_paragraph();
 }
 
@@ -37764,17 +37785,24 @@ impl TextPlacer {
     ) {
         let content_width = self.context.content_width;
         let mut space_width = self.space;
-        if let Some(previous) = line
-            .balance
-            .as_mut()
-            .filter(|balance| balance.pending_opening_edges.is_empty())
-            .and_then(|balance| balance.items.last_mut()?.fragments.last_mut())
-            .filter(|previous| previous.edge.is_none() && previous.atomic.is_none())
-        {
+        // the text before it, from which only edges without any room part it
+        let previous = line.balance.as_ref().and_then(|balance| {
+            let before = &balance.items.last()?.fragments;
+            let at = before.iter().rposition(|it| it.edge.is_none())?;
+            (before[at].atomic.is_none()
+                && line.edges_join(&before[at + 1..])
+                && line.edges_join(&balance.pending_opening_edges))
+            .then_some((at, &before[at]))
+        });
+        if let Some((at, previous)) = previous {
             if space_before {
                 space_width += self.kerns_around_space(previous, visible).1;
             } else if self.levels.is_none() {
-                previous.width += self.kern_between(previous, visible);
+                let kern = self.kern_between(previous, visible);
+                let items = line.balance.as_mut().and_then(|it| it.items.last_mut());
+                if let Some(item) = items {
+                    item.fragments[at].width += kern;
+                }
             }
         }
         let space_frag = if space_before && line.has_content() {
@@ -38976,7 +39004,20 @@ struct BalanceToken {
     width: f32,
 }
 
-fn greedy_balance_lines(tokens: &[BalanceToken], available: f32, slop: f32) -> Vec<(usize, usize)> {
+// the room of the first line, which an indent takes some of, and of those after it
+#[derive(Clone, Copy)]
+struct LineRoom {
+    first: f32,
+    other: f32,
+}
+
+impl LineRoom {
+    fn of(self, line: usize) -> f32 {
+        if line == 0 { self.first } else { self.other }
+    }
+}
+
+fn greedy_balance_lines(tokens: &[BalanceToken], room: LineRoom, slop: f32) -> Vec<(usize, usize)> {
     let mut lines = Vec::new();
     let mut start = 0;
     let mut used = 0.0_f32;
@@ -38986,7 +39027,7 @@ fn greedy_balance_lines(tokens: &[BalanceToken], available: f32, slop: f32) -> V
         } else {
             tok.space_width + tok.width
         };
-        if i > start && used + add > available + slop {
+        if i > start && used + add > room.of(lines.len()) + slop {
             lines.push((start, i));
             start = i;
             used = tok.width;
@@ -39004,7 +39045,7 @@ fn greedy_balance_lines(tokens: &[BalanceToken], available: f32, slop: f32) -> V
 fn dp_balance_lines(
     tokens: &[BalanceToken],
     line_count: usize,
-    available: f32,
+    room: LineRoom,
     slop: f32,
 ) -> Vec<(usize, usize)> {
     let n = tokens.len();
@@ -39017,13 +39058,14 @@ fn dp_balance_lines(
     };
     let ideal = ((total_words + total_spaces - avg_space * (line_count - 1) as f32)
         / line_count as f32)
-        .clamp(0.0, available);
+        .clamp(0.0, room.other);
 
     let mut dp = vec![vec![f32::INFINITY; n + 1]; line_count + 1];
     let mut prev = vec![vec![0usize; n + 1]; line_count + 1];
     dp[0][0] = 0.0;
 
     for l in 1..=line_count {
+        let available = room.of(l - 1);
         for end in l..=n {
             let mut w = 0.0_f32;
             let mut best_cost = f32::INFINITY;
@@ -39054,7 +39096,7 @@ fn dp_balance_lines(
         }
     }
     if !dp[line_count][n].is_finite() {
-        return greedy_balance_lines(tokens, available, slop);
+        return greedy_balance_lines(tokens, room, slop);
     }
     let mut out = Vec::with_capacity(line_count);
     let mut cur = n;
@@ -39078,7 +39120,7 @@ fn dp_pretty_lines(
     tokens: &[BalanceToken],
     offset: usize,
     max_lines: usize,
-    available: f32,
+    room: LineRoom,
     slop: f32,
 ) -> Vec<(usize, usize)> {
     let slice = &tokens[offset..];
@@ -39091,6 +39133,7 @@ fn dp_pretty_lines(
     dp[0][0] = 0.0;
 
     for l in 1..=max_lines {
+        let available = room.of(l - 1);
         for end in l..=n {
             let is_last_line = end == n;
             let mut w = 0.0_f32;
@@ -39135,7 +39178,7 @@ fn dp_pretty_lines(
         }
     }
     if best_l == 0 {
-        return greedy_balance_lines(slice, available, slop)
+        return greedy_balance_lines(slice, room, slop)
             .into_iter()
             .map(|(a, b)| (a + offset, b + offset))
             .collect();
@@ -39169,6 +39212,12 @@ fn flush_balanced_paragraph(
         line.balance = Some(buf);
         return;
     }
+    // something empty at the end leaves the last word alone in chromium, as a generated box that
+    // covers a card does
+    let ends_empty = !trailing_edges.is_empty()
+        || buf.passed.take().is_some_and(|(count, edges)| {
+            count == items.len() && items[count - 1].fragments.len() > edges
+        });
     // coalesce non-breakable adjacent items into atomic breakable tokens
     let mut tokens: Vec<BalanceToken> = Vec::with_capacity(items.len());
     for item in items {
@@ -39199,26 +39248,38 @@ fn flush_balanced_paragraph(
         last.fragments.extend(trailing_edges);
     }
     line.fit_to_floats(content_x, content_width);
-    let available = line.available(content_width);
+    let indent = line.first_indent;
+    let first = line.available(content_width);
+    let room = LineRoom {
+        first,
+        other: first + indent,
+    };
     let slop = 1.0 / 64.0 / crate::font::device_scale();
-    let greedy = greedy_balance_lines(&tokens, available, slop);
+    let greedy = greedy_balance_lines(&tokens, room, slop);
     let g = greedy.len();
-    let no_floats = line.left == 0.0 && line.right == 0.0;
-    let chosen = if g <= 1 || !no_floats || tokens.len() > 256 {
+    let no_floats = line.indent() == indent && line.left + line.right == indent;
+    let clamped =
+        (line.clamp()).is_some_and(|clamp| clamp.ended.get() as usize + g > clamp.lines as usize);
+    let chosen = if g <= 1 || !no_floats || clamped || tokens.len() > 256 {
         greedy
     } else if wrap_style == TextWrapStyle::Balance {
-        if g <= 6 {
-            dp_balance_lines(&tokens, g, available, slop)
+        if g <= 6 && !buf.forced {
+            dp_balance_lines(&tokens, g, room, slop)
         } else {
             greedy
         }
     } else if let Some(&(last, end)) = greedy.last()
-        && leaves_orphan(end - last, tokens[last].width, available)
+        && !ends_empty
+        && leaves_orphan(end - last, tokens[last].width, room.other)
     {
         let kept = g.saturating_sub(4);
         let start = greedy[kept].0;
         let mut lines = greedy[..kept].to_vec();
-        lines.extend(dp_pretty_lines(&tokens, start, g - kept, available, slop));
+        let room = LineRoom {
+            first: room.of(kept),
+            ..room
+        };
+        lines.extend(dp_pretty_lines(&tokens, start, g - kept, room, slop));
         lines
     } else {
         greedy
