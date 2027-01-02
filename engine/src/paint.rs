@@ -8594,20 +8594,36 @@ fn paint_outline(
     else {
         return;
     };
-    let inner = Shape::from_rect(rect, layout_box.radii).outset(outline.offset);
-    let outer = inner.outset(outline.width);
-    let width = outline.width;
-    let border = BoxBorder {
-        widths: ResolvedEdges {
-            top: width,
-            right: width,
-            bottom: width,
-            left: width,
-        },
-        styles: [outline.style; 4],
-        colors: [outline.color; 4],
+    // a focus ring lies on whole pixels, and has round corners even on a square box
+    let edge = match outline.around {
+        Some(_) => Shape::from_rect(canvas.snap_rect(rect), layout_box.radii),
+        None => Shape::from_rect(rect, layout_box.radii),
     };
-    paint_border(canvas, outer, inner, &border, opacity, clip);
+    let shape = |by: f32| match edge.outset(by) {
+        square if outline.around.is_some() && square.is_square() => {
+            let radius = by - outline.offset + outline.width / 2.0;
+            Shape::from_rect(shape_rect(square), [(radius, radius); 4])
+        }
+        shape => shape,
+    };
+    let mut band = |offset: f32, width: f32, color: Color| {
+        let border = BoxBorder {
+            widths: ResolvedEdges {
+                top: width,
+                right: width,
+                bottom: width,
+                left: width,
+            },
+            styles: [outline.style; 4],
+            colors: [color; 4],
+        };
+        let (outer, inner) = (shape(offset + width), shape(offset));
+        paint_border(canvas, outer, inner, &border, opacity, clip);
+    };
+    band(outline.offset, outline.width, outline.color);
+    if let Some(around) = outline.around {
+        band(outline.offset + outline.width, outline.width / 2.0, around);
+    }
 }
 
 // an overflow clip with rounded corners clips to the padding box's curves as well

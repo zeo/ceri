@@ -31117,6 +31117,10 @@ optgroup { font-weight: bold }
 optgroup::before { content: attr(label); display: block; min-height: 1.2em; padding: 0 2px 1px }
 optgroup > option { padding-left: 20px; font-weight: normal }
 input::placeholder, textarea::placeholder { color: #757575 }
+:focus-visible { outline: auto 1px -webkit-focus-ring-color }
+a:focus-visible { outline-offset: 1px }
+input[type="checkbox" i]:focus-visible, input[type="radio" i]:focus-visible { outline-offset: 2px }
+html:focus-visible, body:focus-visible, iframe:focus-visible, object:focus-visible, embed:focus-visible { outline: none }
 input:disabled, textarea:disabled { color: light-dark(#545454, #aaaaaa); cursor: default; background-color: light-dark(rgba(239, 239, 239, 0.3), rgba(59, 59, 59, 0.3)); border-color: light-dark(rgba(118, 118, 118, 0.3), rgba(133, 133, 133, 0.3)) }
 input:is([type="file" i], [type="range" i], [type="checkbox" i], [type="radio" i], [type="image" i], [type="hidden" i]):disabled { background-color: transparent }
 button:disabled, input[type="button" i]:disabled, input[type="submit" i]:disabled, input[type="reset" i]:disabled, input[type="color" i]:disabled {

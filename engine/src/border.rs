@@ -24,6 +24,8 @@ pub enum BorderStyle {
     Line,
     // a cell's half of the collapsed border on a side, which its table draws
     Shared,
+    // the browser's focus ring, for outlines alone
+    Auto,
 }
 
 impl BorderStyle {
@@ -69,6 +71,7 @@ impl BorderStyle {
             Self::Ridge => "ridge",
             Self::Inset | Self::Field => "inset",
             Self::Outset | Self::Button => "outset",
+            Self::Auto => "auto",
         }
     }
 }
@@ -229,12 +232,15 @@ pub(crate) fn control_look(style: &Style) -> Option<(f32, Color)> {
 pub struct OutlineStyle {
     pub side: BorderSide,
     pub offset: f32,
+    // the thin line around a focus ring, by which it shows on any color
+    pub around: Color,
 }
 
 impl OutlineStyle {
     pub(crate) const INITIAL: Self = Self {
         side: BorderSide::INITIAL,
         offset: 0.0,
+        around: Color::WHITE,
     };
 }
 
@@ -450,6 +456,24 @@ fn parse_side(value: &str, color: &dyn Fn(&str) -> Option<Color>) -> Option<Bord
     Some(side)
 }
 
+// a side whose style may also be auto
+fn parse_outline(value: &str, color: &dyn Fn(&str) -> Option<Color>) -> Option<BorderSide> {
+    let auto = |word: &&str| word.eq_ignore_ascii_case("auto");
+    let (auto, rest): (Vec<_>, Vec<_>) = split_words(value).into_iter().partition(auto);
+    if auto.is_empty() {
+        return parse_side(value, color);
+    }
+    let side = parse_side(&rest.join(" "), color)?;
+    (auto.len() == 1 && side.style == BorderStyle::None).then_some(BorderSide {
+        style: BorderStyle::Auto,
+        ..side
+    })
+}
+
+fn around_ring(color: &dyn Fn(&str) -> Option<Color>) -> Color {
+    color("light-dark(white, #101010)").unwrap_or(Color::WHITE)
+}
+
 // one to four values for top, right, bottom and left, or for the corners from top-left
 pub(crate) fn expand<T: Copy>(values: &[T]) -> Option<[T; 4]> {
     Some(match *values {
@@ -572,8 +596,9 @@ pub(crate) fn apply(
             }
         }
         "outline" => {
-            if let Some(side) = parse_side(value, color) {
+            if let Some(side) = parse_outline(value, color) {
                 style.outline.side = side;
+                style.outline.around = around_ring(color);
             }
         }
         "outline-width" => {
@@ -582,15 +607,15 @@ pub(crate) fn apply(
             }
         }
         "outline-style" => {
-            // auto draws as the platform's focus ring, which here is solid
             let value = value.trim();
             let parsed = if value.eq_ignore_ascii_case("auto") {
-                Some(BorderStyle::Solid)
+                Some(BorderStyle::Auto)
             } else {
                 BorderStyle::parse(value)
             };
             if let Some(outline_style) = parsed {
                 style.outline.side.style = outline_style;
+                style.outline.around = around_ring(color);
             }
         }
         "outline-color" => {

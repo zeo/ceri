@@ -29794,6 +29794,42 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn focus_shows_as_a_ring_around_the_edge_of_a_box() {
+        let mut browser = Browser::new(bundle(
+            r#"<style>
+                body { margin: 0; background: rgb(0, 200, 0) }
+                div { position: absolute; top: 20px; width: 60px; height: 40px; background: rgb(0, 0, 200) }
+            </style>
+            <div id="plain" tabindex="0" style="left: 20px"></div>
+            <div id="bordered" tabindex="0" style="left: 120px; border: 5px solid rgb(200, 0, 0)"></div>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let size = Size {
+            width: 220.0,
+            height: 80.0,
+        };
+        let (green, blue, red) = ([0, 200, 0], [0, 0, 200], [200, 0, 0]);
+        let (white, ring) = ([255; 3], [16; 3]);
+        for (focus, left, expected) in [
+            ("plain.focus()", 20, [white, ring, ring, blue, blue]),
+            ("bordered.focus()", 120, [green, white, ring, ring, red]),
+            (
+                "bordered.blur(); plain.focus({ focusVisible: false })",
+                20,
+                [green, green, blue, blue, blue],
+            ),
+        ] {
+            browser.evaluate_script(focus).expect("script should run");
+            let canvas = browser.paint(size).expect("the page should paint");
+            let row =
+                [-2, -1, 0, 1, 2].map(|x| pixel_at(&canvas, (left + x) as u32, 40)[..3].to_vec());
+            assert_eq!(row, expected, "{focus}");
+        }
+    }
+
+    #[test]
     fn a_stylesheet_that_leaves_something_open_ends_with_itself() {
         let mut resources = bundle(
             r##"<style>:root { --unclosed: 1px; </style>

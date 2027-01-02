@@ -988,16 +988,33 @@ pub(crate) struct BoxOutline {
     pub(crate) style: BorderStyle,
     pub(crate) color: Color,
     pub(crate) offset: f32,
+    // of the line around a focus ring
+    pub(crate) around: Option<Color>,
 }
 
 fn box_outline(style: &Style) -> Option<Box<BoxOutline>> {
     let side = style.outline.side;
+    let color = side.color.unwrap_or(style.color);
+    if side.style == BorderStyle::Auto {
+        // a focus ring is two device pixels wide whatever the width, the inner one of them over
+        // the edge of the box, or both where the box has a border for them
+        let pixel = 1.0 / crate::font::device_scale();
+        let bordered = (style.border.iter()).all(|side| side.used_width() > 0.0);
+        return Some(Box::new(BoxOutline {
+            width: 2.0 * pixel,
+            style: BorderStyle::Solid,
+            color,
+            offset: style.outline.offset - if bordered { 2.0 } else { 1.0 } * pixel,
+            around: Some(style.outline.around),
+        }));
+    }
     (side.used_width() > 0.0).then(|| {
         Box::new(BoxOutline {
             width: side.used_width(),
             style: side.style,
-            color: side.color.unwrap_or(style.color),
+            color,
             offset: style.outline.offset,
+            around: None,
         })
     })
 }
@@ -27097,7 +27114,7 @@ impl CollapsedEdge {
             BorderStyle::Outset | BorderStyle::Button => 3,
             BorderStyle::Groove => 2,
             BorderStyle::Inset | BorderStyle::Field => 1,
-            BorderStyle::None | BorderStyle::Hidden | BorderStyle::Shared => 0,
+            BorderStyle::None | BorderStyle::Hidden | BorderStyle::Shared | BorderStyle::Auto => 0,
         }
     }
 

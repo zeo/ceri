@@ -1969,6 +1969,11 @@ pub struct ScriptRuntime {
     pub(crate) forced_pseudo_classes: Watched<BTreeMap<NodeId, BTreeSet<&'static str>>>,
     // the last user input was a pointer press, so only text controls show focus
     pointer_modality: bool,
+    // whether the focus is to be seen, as the focus() that moves it says, and the one that did
+    focus_asked: Option<bool>,
+    focus_shown: Option<bool>,
+    // the focused element, and the writes and sheets by which it was last seen fit for that
+    focus_fits: Option<(NodeId, u64, u64)>,
     control_values: Watched<HashMap<NodeId, String>>,
     inline_styles: RefCell<style::InlineStyles>,
     control_checked: HashMap<NodeId, bool>,
@@ -3867,6 +3872,9 @@ impl ScriptRuntime {
             target_element: None,
             forced_pseudo_classes: Watched::default(),
             pointer_modality: false,
+            focus_asked: None,
+            focus_shown: None,
+            focus_fits: None,
             control_values: Watched::default(),
             inline_styles: RefCell::default(),
             control_checked: HashMap::default(),
@@ -5899,6 +5907,7 @@ impl ScriptRuntime {
         frame: Option<NodeId>,
         element: Option<NodeId>,
     ) -> Result<bool, ScriptError> {
+        let shown = self.focus_asked.take();
         if (self.focused_frame, self.focused_element) == (frame, element) {
             return Ok(false);
         }
@@ -5909,6 +5918,7 @@ impl ScriptRuntime {
             self.commit_edit(previous)?;
         }
         self.space_press = None;
+        self.focus_shown = shown;
         let left = std::mem::replace(&mut self.focused_frame, frame);
         let previous = std::mem::replace(&mut self.focused_element, element);
         if let Some(node) = element
@@ -6576,9 +6586,13 @@ impl ScriptRuntime {
             } else {
                 Shared::new(self.popovers.iter().copied().collect())
             },
-            focus_visible: self
-                .focused_element
-                .is_some_and(|node| !self.pointer_modality || self.is_text_control(node)),
+            focus_visible: self.focused_element.is_some_and(|node| {
+                self.focus_shown.unwrap_or_else(|| {
+                    !self.pointer_modality
+                        || self.is_text_control(node)
+                        || self.is_editing_host(node)
+                })
+            }),
             active: self.active_node,
             forced: if self.forced_pseudo_classes.is_empty() {
                 Shared::default()
@@ -13356,13 +13370,19 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             Builtin::ElementFocus(handle) => {
-                let still = match arguments.first() {
-                    Some(options) if !operations::is_primitive(options) => {
-                        self.get_property(options, "preventScroll")?.truthy()
-                    }
-                    _ => false,
-                };
-                if self.focus_node(handle.id)? && !still {
+                let (mut shown, mut still) = (None, false);
+                if let Some(options) = arguments.first().filter(|it| !operations::is_primitive(it))
+                {
+                    shown = match self.get_property(options, "focusVisible")? {
+                        Value::Undefined => None,
+                        value => Some(value.truthy()),
+                    };
+                    still = self.get_property(options, "preventScroll")?.truthy();
+                }
+                self.focus_asked = shown;
+                let moved = self.focus_node(handle.id);
+                self.focus_asked = None;
+                if moved? && !still {
                     self.reveal_focus()?;
                 }
                 Ok(Value::Undefined)
@@ -21194,6 +21214,9 @@ impl ScriptRuntime {
             target_element: _,
             forced_pseudo_classes: _,
             pointer_modality: _,
+            focus_asked: _,
+            focus_shown: _,
+            focus_fits: _,
             control_values: _,
             inline_styles: _,
             control_checked: _,

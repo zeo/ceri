@@ -881,7 +881,11 @@ fn system(name: &str) -> Option<Color> {
         "linktext" | "-webkit-link" => colors.link_text,
         "visitedtext" => colors.visited_text,
         "activetext" | "-webkit-activelink" => colors.active_text,
-        "-webkit-focus-ring-color" => colors.canvas_text,
+        "-webkit-focus-ring-color" => match colors.canvas_text {
+            Color::BLACK => Color::opaque(16, 16, 16),
+            Color::WHITE => Color::opaque(238, 238, 238),
+            forced => forced,
+        },
         "graytext" | "inactivecaptiontext" => colors.gray_text,
         "highlight" | "selecteditem" | "accentcolor" => colors.highlight,
         "highlighttext" | "selecteditemtext" | "accentcolortext" => colors.highlight_text,
