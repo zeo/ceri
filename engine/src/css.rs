@@ -6224,10 +6224,11 @@ pub(crate) struct StyleContext<'a> {
     pub(crate) state: &'a StyleState,
 }
 
-// a stop without a position is placed between its neighbors once the gradient has a size
+// a stop without a position is placed between its neighbors once the gradient has a size. one
+// without a color is the spot where those of its neighbors are mixed half and half
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GradientStop {
-    pub(crate) color: Color,
+    pub(crate) color: Option<Color>,
     pub(crate) position: Option<Length>,
 }
 
@@ -6252,6 +6253,8 @@ pub(crate) struct Radial {
 pub(crate) enum GradientKind {
     // degrees clockwise from up
     Linear(f32),
+    // from one point to another
+    Between(Box<[(Length, Length); 2]>),
     // toward a corner, as the signs of x and y; the angle follows the box's shape
     Corner(f32, f32),
     Radial(Box<Radial>),
@@ -30460,18 +30463,13 @@ pub(crate) fn is_image(value: &str) -> bool {
         | "radial-gradient"
         | "repeating-radial-gradient"
         | "conic-gradient"
-        | "repeating-conic-gradient" => parse_gradient(value).is_some(),
-        _ => matches!(
-            name,
-            "url"
-                | "-webkit-cross-fade"
-                | "-webkit-gradient"
-                | "-webkit-linear-gradient"
-                | "-webkit-repeating-linear-gradient"
-                | "-webkit-radial-gradient"
-                | "-webkit-repeating-radial-gradient"
-                | "paint"
-        ),
+        | "repeating-conic-gradient"
+        | "-webkit-gradient"
+        | "-webkit-linear-gradient"
+        | "-webkit-repeating-linear-gradient"
+        | "-webkit-radial-gradient"
+        | "-webkit-repeating-radial-gradient" => parse_gradient(value).is_some(),
+        _ => matches!(name, "url" | "-webkit-cross-fade" | "paint"),
     }
 }
 
@@ -33959,6 +33957,9 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
     let open = value.find('(')?;
     let name = value[..open].trim().to_ascii_lowercase();
     let arguments = value[open + 1..].strip_suffix(')')?;
+    if name == "-webkit-gradient" {
+        return parse_gradient_between(arguments);
+    }
     let (prefixed, rest_name) = if let Some(rest) = name.strip_prefix("-webkit-") {
         (true, rest)
     } else if let Some(rest) = name
@@ -34006,6 +34007,10 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
                 (GradientKind::Linear(180.0), &parts[..])
             }
         }
+        "radial-gradient" if prefixed => {
+            let (kind, taken) = parse_legacy_radial(&parts)?;
+            (kind, &parts[taken..])
+        }
         "radial-gradient" => {
             if first_clean.is_empty() {
                 if interpolation.is_some() {
@@ -34047,17 +34052,20 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
                     .filter(|length| matches!(length, Length::Percent(_) | Length::Px(0.0)))
             })
     };
-    let mut parsed = Vec::new();
+    let mut parsed: Vec<GradientStop> = Vec::new();
     for part in stops {
         let words = split_words(part.trim());
         let (color, positions) = words.split_first()?;
-        let Some(color) = parse_color(color) else {
-            // a lone position is a transition hint, which blends as a plain midpoint here
-            if words.len() == 1 && parse_position(words[0]).is_some() {
-                continue;
+        let color = parse_color(color);
+        if color.is_none() {
+            let follows_color = parsed.last().is_some_and(|stop| stop.color.is_some());
+            if prefixed || !follows_color || !positions.is_empty() {
+                return None;
             }
-            return None;
-        };
+            let position = Some(parse_position(words[0])?);
+            parsed.push(GradientStop { color, position });
+            continue;
+        }
         if positions.len() > 2 {
             return None;
         }
@@ -34077,11 +34085,70 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
     if let [only] = parsed[..] {
         parsed.push(only);
     }
-    (parsed.len() >= 2).then_some(Gradient {
+    let ends_in_color = parsed.last().is_some_and(|stop| stop.color.is_some());
+    ends_in_color.then_some(Gradient {
         kind,
         repeating,
         stops: parsed,
         interpolation,
+    })
+}
+
+// -webkit-gradient(linear, ..): the two points a gradient runs between, and its stops in any order
+fn parse_gradient_between(arguments: &str) -> Option<Gradient> {
+    let percent = |word: &str| parse_number(word.strip_suffix('%')?).map(Length::percent);
+    let point = |text: &str| {
+        let along = |word: &str, start: &str, end: &str| match word.to_ascii_lowercase() {
+            word if word == start => Some(Length::percent(0.0)),
+            word if word == end => Some(Length::percent(100.0)),
+            word if word == "center" => Some(Length::percent(50.0)),
+            word => parse_number(&word)
+                .map(Length::px)
+                .or_else(|| percent(&word)),
+        };
+        let &[x, y] = split_words(text).as_slice() else {
+            return None;
+        };
+        Some((along(x, "left", "right")?, along(y, "top", "bottom")?))
+    };
+    let parts = split_top_level(arguments);
+    let [shape, from, to, stops @ ..] = parts.as_slice() else {
+        return None;
+    };
+    if !shape.trim().eq_ignore_ascii_case("linear") {
+        return None;
+    }
+    let mut parsed = Vec::new();
+    for stop in stops {
+        let (name, inside) = stop.trim().strip_suffix(')')?.split_once('(')?;
+        let (at, color) = match name.to_ascii_lowercase().as_str() {
+            "from" => (0.0, inside),
+            "to" => (1.0, inside),
+            "color-stop" => {
+                let (at, color) = inside.split_once(',')?;
+                let share = || percent(at.trim())?.resolve(1.0, 0.0);
+                let at = parse_number(at.trim()).or_else(share)?;
+                (at.clamp(0.0, 1.0), color)
+            }
+            _ => return None,
+        };
+        parsed.push((at, parse_color(color.trim())?));
+    }
+    parsed.sort_by(|(one, _), (other, _)| one.total_cmp(other));
+    // without a stop nothing is drawn, and with one the gradient is that color throughout
+    let only = parsed.last().map_or(Color::transparent(), |stop| stop.1);
+    parsed.resize(parsed.len().max(2), (1.0, only));
+    let stops = (parsed.into_iter())
+        .map(|(at, color)| GradientStop {
+            color: Some(color),
+            position: Some(Length::percent(at * 100.0)),
+        })
+        .collect();
+    Some(Gradient {
+        kind: GradientKind::Between(Box::new([point(from)?, point(to)?])),
+        repeating: false,
+        stops,
+        interpolation: None,
     })
 }
 
@@ -34119,9 +34186,6 @@ fn parse_linear_direction(value: &str) -> Option<GradientKind> {
 
 fn parse_legacy_linear_direction(value: &str) -> Option<GradientKind> {
     let lower = value.to_ascii_lowercase();
-    if lower.starts_with("to ") {
-        return parse_linear_direction(&lower);
-    }
     if let Some(angle) = crate::transform::parse_angle(&lower) {
         // legacy prefixed linear-gradient angles start from east counter-clockwise
         return Some(GradientKind::Linear(
@@ -34130,6 +34194,49 @@ fn parse_legacy_linear_direction(value: &str) -> Option<GradientKind> {
     }
     let (from_x, from_y) = parse_side_keywords(&lower)?;
     Some(gradient_kind_from_vector(-from_x, -from_y))
+}
+
+// the center, and the shape and size, ahead of the stops of a -webkit-radial-gradient(), with how
+// many of its arguments they are
+fn parse_legacy_radial(parts: &[&str]) -> Option<(GradientKind, usize)> {
+    let center = parse_background_position(parts[0].trim());
+    let mut taken = usize::from(center.is_some());
+    let mut radial = Radial {
+        circle: false,
+        size: RadialSize::FarthestCorner,
+        center: center.unwrap_or((Length::percent(50.0), Length::percent(50.0))),
+    };
+    let words = split_words(parts.get(taken)?);
+    if let [across, down] = words[..]
+        && let (Some(across), Some(down)) = (parse_length(across), parse_length(down))
+    {
+        radial.size = RadialSize::Explicit(across, down);
+        return Some((GradientKind::Radial(Box::new(radial)), taken + 1));
+    }
+    let (mut shapes, mut sizes) = (0, 0);
+    for word in &words {
+        match word.to_ascii_lowercase().as_str() {
+            "circle" => (radial.circle, shapes) = (true, shapes + 1),
+            "ellipse" => shapes += 1,
+            size => {
+                radial.size = match size {
+                    "closest-side" | "contain" => RadialSize::ClosestSide,
+                    "closest-corner" => RadialSize::ClosestCorner,
+                    "farthest-side" => RadialSize::FarthestSide,
+                    "farthest-corner" | "cover" => RadialSize::FarthestCorner,
+                    // a color comes first
+                    _ if shapes + sizes == 0 => break,
+                    _ => return None,
+                };
+                sizes += 1;
+            }
+        }
+    }
+    if shapes > 1 || sizes > 1 {
+        return None;
+    }
+    taken += usize::from(shapes + sizes > 0);
+    Some((GradientKind::Radial(Box::new(radial)), taken))
 }
 
 // the starting angle and center ahead of a conic gradient's stops, an empty start included
@@ -43569,11 +43676,11 @@ mod tests {
             gradient.stops,
             [
                 GradientStop {
-                    color: Color::opaque(255, 0, 0),
+                    color: Some(Color::opaque(255, 0, 0)),
                     position: Some(Length::percent(0.0)),
                 },
                 GradientStop {
-                    color: Color::opaque(0, 0, 255),
+                    color: Some(Color::opaque(0, 0, 255)),
                     position: Some(Length::percent(100.0)),
                 },
             ]
@@ -43585,6 +43692,49 @@ mod tests {
         assert!(none.shadows.is_none());
         assert!(none.layers().is_empty());
         assert_eq!(none.background, Color::opaque(16, 16, 16));
+    }
+
+    #[test]
+    fn gradients_take_a_midpoint_and_the_forms_of_old() {
+        let gradient = |value: &str| parse_gradient(value);
+        let bent = gradient("linear-gradient(red, 20%, blue)").expect("a midpoint");
+        let midpoint = GradientStop {
+            color: None,
+            position: Some(Length::percent(20.0)),
+        };
+        assert_eq!(bent.stops[1], midpoint);
+        for wrong in [
+            "linear-gradient(20%, red, blue)",
+            "linear-gradient(red, 20%, 30%, blue)",
+            "linear-gradient(red, blue, 20%)",
+            "-webkit-linear-gradient(red, 20%, blue)",
+            "-webkit-linear-gradient(to bottom, red, blue)",
+            "-webkit-radial-gradient(circle at center, red, blue)",
+            "-webkit-gradient(linear, left top, right top, from(red), color-stop(blue))",
+        ] {
+            assert_eq!(gradient(wrong), None, "{wrong}");
+        }
+        let old = "-webkit-gradient(linear, 20 top, right 70%, to(blue), color-stop(0%, red))";
+        let old = gradient(old).expect("the first form of a gradient");
+        let ends = [
+            (Length::px(20.0), Length::percent(0.0)),
+            (Length::percent(100.0), Length::percent(70.0)),
+        ];
+        assert_eq!(old.kind, GradientKind::Between(Box::new(ends)));
+        let along = gradient("linear-gradient(red 0%, blue 100%)").expect("a gradient");
+        assert_eq!(old.stops, along.stops);
+        for (old, new) in [
+            ("center, circle cover, ", "circle, "),
+            ("0 0, closest-side, ", "closest-side at 0 0, "),
+            ("center, 20px 10px, ", "20px 10px, "),
+            ("", ""),
+        ] {
+            assert_eq!(
+                gradient(&format!("-webkit-radial-gradient({old}red, blue)")),
+                gradient(&format!("radial-gradient({new}red, blue)")),
+                "{old}"
+            );
+        }
     }
 
     #[test]

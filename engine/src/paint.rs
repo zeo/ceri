@@ -1,8 +1,8 @@
 use crate::border::{BorderStyle, Reach, TileFit};
 use crate::css::{
-    BackgroundLayer, BackgroundSize, BlendMode, Color, Gradient, GradientKind, GradientStop,
-    LayerImage, Length, MaskBox, MaskMode, ObjectFit, Overflow, Position, PseudoElement, Radial,
-    RadialSize, Style, TextLayer,
+    BackgroundLayer, BackgroundSize, BlendMode, Color, Gradient, GradientKind, LayerImage, Length,
+    MaskBox, MaskMode, ObjectFit, Overflow, Position, PseudoElement, Radial, RadialSize, Style,
+    TextLayer,
 };
 use crate::hashing::{HashMap, HashSet};
 use crate::image::Image;
@@ -6865,6 +6865,19 @@ impl Ramp {
             GradientKind::Corner(x, y) => {
                 linear_ramp((x * height).atan2(-y * width), width, height)
             }
+            GradientKind::Between(ref ends) => {
+                let [from, to] = ends.each_ref().map(|(x, y)| {
+                    let at = |length: &Length, size| length.resolve(size, font_size).unwrap_or(0.0);
+                    (at(x, width), at(y, height))
+                });
+                let along = (to.0 - from.0, to.1 - from.1);
+                let squared = along.0 * along.0 + along.1 * along.1;
+                let axis = match squared > 0.0 {
+                    true => (along.0 / squared, along.1 / squared),
+                    false => (0.0, 0.0),
+                };
+                (RampShape::Linear(from, axis), squared.sqrt())
+            }
             GradientKind::Radial(ref radial) => {
                 let Radial {
                     circle,
@@ -6899,7 +6912,7 @@ impl Ramp {
                 far_x.hypot(far_y) * std::f32::consts::TAU
             }
         } * canvas.scale;
-        let mut stops = ramp_stops(&gradient.stops, length, font_size, opacity);
+        let mut stops = ramp_stops(gradient, length, font_size, opacity);
         let (first, last) = (stops[0].0, stops[stops.len() - 1].0);
         let mut repeating = gradient.repeating;
         // a repeat too short to draw paints the average of its stops spread evenly, and a
@@ -7144,11 +7157,12 @@ fn radial_radii(
 // stop offsets as fractions of the line: the ends default to its ends, a stop never sits
 // before an earlier one, and stops without a position spread evenly between their neighbors
 fn ramp_stops(
-    stops: &[GradientStop],
+    gradient: &Gradient,
     length: f32,
     font_size: f32,
     opacity: f32,
 ) -> Vec<(f32, [f32; 4])> {
+    let stops = &gradient.stops;
     let mut offsets: Vec<Option<f32>> = stops
         .iter()
         .map(|stop| {
@@ -7180,23 +7194,76 @@ fn ramp_stops(
         }
         index += 1;
     }
-    stops
-        .iter()
-        .zip(offsets)
-        .map(|(stop, offset)| {
-            let color = stop.color;
-            let alpha = f32::from(color.alpha) / 255.0 * opacity.clamp(0.0, 1.0);
-            (
-                offset.unwrap_or(0.0),
-                [
-                    f32::from(color.red) * alpha,
-                    f32::from(color.green) * alpha,
-                    f32::from(color.blue) * alpha,
-                    alpha,
-                ],
-            )
-        })
-        .collect()
+    let placed = |at: usize| {
+        let color = stops[at].color.unwrap_or(Color::transparent());
+        (
+            offsets[at].unwrap_or(0.0),
+            premultiplied(color, opacity.clamp(0.0, 1.0)),
+        )
+    };
+    let mut ramp = Vec::with_capacity(stops.len());
+    for (at, stop) in stops.iter().enumerate() {
+        if stop.color.is_some() {
+            ramp.push(placed(at));
+        } else {
+            let (before, halfway, after) = (placed(at - 1), placed(at).0, placed(at + 1));
+            bend_ramp(&mut ramp, before, halfway, after, gradient.interpolation);
+        }
+    }
+    ramp
+}
+
+fn premultiplied(color: Color, opacity: f32) -> [f32; 4] {
+    let alpha = f32::from(color.alpha) / 255.0 * opacity;
+    [
+        f32::from(color.red) * alpha,
+        f32::from(color.green) * alpha,
+        f32::from(color.blue) * alpha,
+        alpha,
+    ]
+}
+
+// the curve between two stops whose colors are mixed half and half elsewhere than in the middle,
+// drawn through as many stops, at the same spots, as in chromium
+fn bend_ramp(
+    ramp: &mut Vec<(f32, [f32; 4])>,
+    before: (f32, [f32; 4]),
+    halfway: f32,
+    after: (f32, [f32; 4]),
+    interpolation: Option<crate::css::ColorInterpolation>,
+) {
+    const NEAR: f32 = 1e-5;
+    let (left, right) = (halfway - before.0, after.0 - halfway);
+    if (left - right).abs() < NEAR {
+        return;
+    }
+    if left < NEAR || right < NEAR {
+        ramp.push((halfway, if left < NEAR { after.1 } else { before.1 }));
+        return;
+    }
+    let offsets: [f32; 9] = std::array::from_fn(|step| {
+        let step = step as f32;
+        match left > right {
+            true if step < 7.0 => before.0 + left * (7.0 + step) / 13.0,
+            true => halfway + right * (step - 6.0) / 3.0,
+            false if step < 2.0 => before.0 + left * (step + 1.0) / 3.0,
+            false => halfway + right * (step - 2.0) / 13.0,
+        }
+    });
+    let span = left + right;
+    let power = 0.5_f32.ln() / (left / span).ln();
+    for offset in offsets {
+        let share = ((offset - before.0) / span).powf(power);
+        let color = match interpolation {
+            Some(space) => {
+                premultiplied(sample_ramp_in_space(before.1, after.1, share, space), 1.0)
+            }
+            None => std::array::from_fn(|channel| {
+                before.1[channel] + (after.1[channel] - before.1[channel]) * share
+            }),
+        };
+        ramp.push((offset, color));
+    }
 }
 
 struct ShadowFill {
@@ -10904,7 +10971,7 @@ fn box_has_opaque_background(layout_box: &LayoutBox, surface: Shape) -> bool {
                     &layer.image,
                     LayerImage::Gradient(gradient)
                         if !gradient.stops.is_empty()
-                            && gradient.stops.iter().all(|stop| stop.color.alpha == 255)
+                            && gradient.stops.iter().all(|stop| stop.color.is_none_or(|color| color.alpha == 255))
                 )
         })
 }
@@ -14012,7 +14079,7 @@ fn is_likely_opaque_gradient_box(layout_box: &LayoutBox) -> bool {
                     &layer.image,
                     LayerImage::Gradient(gradient)
                         if !gradient.stops.is_empty()
-                            && gradient.stops.iter().all(|stop| stop.color.alpha == 255)
+                            && gradient.stops.iter().all(|stop| stop.color.is_none_or(|color| color.alpha == 255))
                 )
         })
 }
@@ -21456,6 +21523,32 @@ mod tests {
             [[0, 0, 0], [255, 255, 255], [0, 0, 0], [255, 255, 255]],
             "the stripes repeat each half turn"
         );
+    }
+
+    // the colors of a page a hundred pixels wide, asked for by the pixel
+    fn painted(page: &str) -> impl Fn(usize, usize) -> [u8; 3] + use<> {
+        let html = format!("<html><body>{page}</body></html>");
+        let document = Document::parse_markup(&html).expect("document should parse");
+        let stylesheet = Stylesheet::parse("body { margin: 0; background: #ffffff }")
+            .expect("stylesheet should parse");
+        let size = Size {
+            width: 100.0,
+            height: 100.0,
+        };
+        let canvas = paint(&crate::layout::layout(&document, &stylesheet, size));
+        move |x, y| {
+            let index = (y * canvas.width() as usize + x) * 4;
+            <[u8; 3]>::try_from(&canvas.rgba_pixels()[index..index + 3]).expect("a pixel")
+        }
+    }
+
+    #[test]
+    fn a_gradient_bends_around_its_midpoint() {
+        let style = "height: 100px; background: linear-gradient(90deg, #000000, 20%, #ffffff)";
+        let pixel = painted(&format!("<div style='{style}'></div>"));
+        let gray = |x: usize| pixel(x, 50)[0];
+        assert!((120..=136).contains(&gray(20)), "{}", gray(20));
+        assert!(gray(10) > 80 && gray(60) < 220, "{} {}", gray(10), gray(60));
     }
 
     #[test]
