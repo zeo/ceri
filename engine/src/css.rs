@@ -29841,7 +29841,9 @@ fn apply_font_shorthand(style: &mut Style, value: &str) -> bool {
     let words = split_words(value);
     let Some(size_index) = words.iter().position(|word| {
         let size = word.split('/').next().unwrap_or(word);
-        parse_length(size).is_some() && !word.chars().all(|character| character.is_ascii_digit())
+        // a number of more than nothing is a weight
+        let number = word.bytes().all(|byte| byte.is_ascii_digit());
+        parse_length(size).is_some() && (!number || word.bytes().all(|byte| byte == b'0'))
             || ["smaller", "larger"]
                 .iter()
                 .chain(&FONT_SIZE_KEYWORDS)
