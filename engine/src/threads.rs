@@ -41,8 +41,46 @@ pub(crate) fn share_rows<T: Send>(
     });
 }
 
+// has the threads take the items one by one until there are none left
+pub(crate) fn share_out<Item: Send>(
+    items: impl IntoIterator<Item = Item, IntoIter: Send>,
+    threads: usize,
+    work: impl Fn(Item) + Sync,
+) {
+    let items = items.into_iter();
+    if threads < 2 {
+        return items.for_each(work);
+    }
+    let items = std::sync::Mutex::new(items);
+    let take = || {
+        loop {
+            let item = items.lock().unwrap().next();
+            let Some(item) = item else { break };
+            work(item);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(take);
+        }
+        take();
+    });
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn items_are_taken_once_each() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        for (count, threads) in [(0, 3), (1, 3), (7, 1), (100, 6)] {
+            let taken: Vec<AtomicU32> = (0..count).map(|_| AtomicU32::new(0)).collect();
+            super::share_out(&taken, threads, |item| {
+                item.fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(taken.iter().all(|item| item.load(Ordering::Relaxed) == 1));
+        }
+    }
+
     #[test]
     fn rows_are_shared_out_once_each() {
         for (rows, threads) in [(0, 3), (1, 3), (7, 3), (8, 4), (100, 6)] {

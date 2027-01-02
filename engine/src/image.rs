@@ -321,7 +321,8 @@ impl fmt::Display for ImageError {
 impl std::error::Error for ImageError {}
 
 // what a request for a picture asks for, in an Accept header
-pub(crate) const ACCEPTED: &str = "image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
+pub(crate) const ACCEPTED: &str =
+    "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
 
 // decodes any supported image by its leading bytes, falling back to the declared type for SVG
 pub(crate) fn decode_image(bytes: &[u8], mime_type: &str) -> Result<Image, ImageError> {
@@ -343,6 +344,9 @@ fn decode_known_image(bytes: &[u8], mime_type: &str) -> Result<Image, ImageError
     if crate::webp::is_webp(bytes) {
         return crate::webp::decode_webp(bytes);
     }
+    if crate::avif::is_avif(bytes) {
+        return crate::avif::decode_avif(bytes);
+    }
     let declared_svg = mime_type
         .split(';')
         .next()
@@ -362,6 +366,7 @@ pub(crate) fn is_photo(bytes: &[u8]) -> bool {
         || crate::jpeg::is_jpeg(bytes)
         || crate::gif::is_gif(bytes)
         || crate::webp::is_webp(bytes)
+        || crate::avif::is_avif(bytes)
 }
 
 // the MIME type and bytes of a data: URL, with base64 or percent-encoded payloads

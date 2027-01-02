@@ -830,6 +830,7 @@ fn file_type(name: &str) -> &'static str {
         Some("xml") => "text/xml",
         Some("pdf") => "application/pdf",
         Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
         _ => match mime_type_for(path) {
             "application/octet-stream" => "",
             known => known,

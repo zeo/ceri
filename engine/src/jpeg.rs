@@ -908,7 +908,7 @@ fn idct_line(input: [f32; 8]) -> [f32; 8] {
     ]
 }
 
-fn orient(image: Image, orientation: u16) -> Image {
+pub(crate) fn orient(image: Image, orientation: u16) -> Image {
     if !(2..=8).contains(&orientation) {
         return image;
     }

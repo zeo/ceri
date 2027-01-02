@@ -333,6 +333,7 @@ pub(crate) fn thread_run_ms() -> Option<f64> {
 mod animated;
 mod audio;
 mod autohint;
+mod avif;
 mod bidi;
 mod blend;
 mod border;

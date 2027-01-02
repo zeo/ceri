@@ -102,7 +102,7 @@ This binary is for trying the engine. Apps use the runtime in the repository roo
 
 **Forms and editing.** All the standard controls, constraint validation, form reset and submission (URL-encoded and multipart), selection, IME composition and `contenteditable`.
 
-**Images and SVG.** PNG, JPEG, GIF, WebP and SVG, with animated GIF and WebP. SVG has text, gradients, patterns, markers, masks, filters and `<foreignObject>`.
+**Images and SVG.** PNG, JPEG, GIF, WebP, AVIF and SVG, with animated GIF and WebP. SVG has text, gradients, patterns, markers, masks, filters and `<foreignObject>`.
 
 **Canvas and GPU.** A 2D canvas, `OffscreenCanvas`, and WebGL 1 and 2, which draw on the CPU. WebGPU runs on Direct3D 11 on Windows and has a software backend.
 

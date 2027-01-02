@@ -34528,7 +34528,13 @@ fn parse_image_set_type(token: &str) -> Option<bool> {
     let mime = parse_css_string(inner.trim())?;
     Some(matches!(
         mime.trim().to_ascii_lowercase().as_str(),
-        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/svg+xml"
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "image/svg+xml"
     ))
 }
 

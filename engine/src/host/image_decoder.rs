@@ -1,4 +1,4 @@
-// webcodecs-aligned host image decoder seam over ceri-engine's png, jpeg, bmp, webp, and gif codecs
+// webcodecs-aligned host image decoder seam over ceri-engine's png, jpeg, bmp, webp, avif, and gif codecs
 
 use crate::gif::GifFrame;
 use crate::image::check_dimensions;
@@ -321,6 +321,18 @@ impl HostImageDecoder {
                     });
                 }
                 let img = crate::webp::decode_webp(bytes).map_err(|e| e.to_string())?;
+                Ok(Self::from_static(
+                    canonical,
+                    img.width,
+                    img.height,
+                    image_to_rgba(&img),
+                ))
+            }
+            "image/avif" => {
+                if !crate::avif::is_avif(bytes) {
+                    return Err("input bytes do not match image/avif signature".to_string());
+                }
+                let img = crate::avif::decode_avif(bytes).map_err(|e| e.to_string())?;
                 Ok(Self::from_static(
                     canonical,
                     img.width,
@@ -876,6 +888,7 @@ fn normalize_mime(mime_type: &str) -> Option<&'static str> {
         "image/jpeg" | "image/jpg" => Some("image/jpeg"),
         "image/bmp" | "image/x-ms-bmp" => Some("image/bmp"),
         "image/webp" => Some("image/webp"),
+        "image/avif" => Some("image/avif"),
         "image/gif" => Some("image/gif"),
         _ => None,
     }
@@ -1149,7 +1162,8 @@ mod tests {
         assert!(HostImageDecoder::is_type_supported("image/bmp"));
         assert!(HostImageDecoder::is_type_supported("image/webp"));
         assert!(HostImageDecoder::is_type_supported("image/gif"));
-        assert!(!HostImageDecoder::is_type_supported("image/avif"));
+        assert!(HostImageDecoder::is_type_supported("image/avif"));
+        assert!(!HostImageDecoder::is_type_supported("image/tiff"));
 
         let rgba = vec![
             220, 40, 20, 255, 20, 200, 60, 255, 30, 80, 230, 255, 240, 220, 10, 255,

@@ -19489,7 +19489,7 @@ mod css_image_set {
     fn image_set_type_filtering_skips_unsupported_formats() {
         let html = r#"<style>
             * { margin: 0; padding: 0; }
-            #a { width: 30px; height: 30px; background-image: image-set(url("/1x.svg") 2x type("image/avif"), url("/2x.svg") type("image/svg+xml") 2x); }
+            #a { width: 30px; height: 30px; background-image: image-set(url("/1x.svg") 2x type("image/tiff"), url("/2x.svg") type("image/svg+xml") 2x); }
             #b { width: 30px; height: 30px; background-image: image-set("data:image/png;base64,iVBOR" 2x type("image/jxl"), url("/3x.svg") 1x type("image/svg+xml")); }
         </style><div id="a"></div><div id="b"></div>"#;
         let mut host = host_with_images(

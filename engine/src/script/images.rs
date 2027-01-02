@@ -983,6 +983,7 @@ fn decodable_type(mime: &str) -> bool {
         "image/jpeg",
         "image/gif",
         "image/webp",
+        "image/avif",
         "image/svg+xml",
     ]
     .iter()
