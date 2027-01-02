@@ -235,7 +235,7 @@ impl RequestPolicy {
                     "'{method}' is unsupported in no-cors mode."
                 )));
             }
-            headers.retain(|name, value| name != "range" && is_simple_header(name, value));
+            headers.retain(|name, value| may_carry(self.mode, name, value));
         }
         Ok(())
     }
@@ -307,8 +307,20 @@ fn unsafe_headers(headers: &BTreeMap<String, String>) -> Vec<&str> {
         .collect()
 }
 
+// stands for the headers of a response among the modes of requests
+pub(super) const RESPONSE: &str = "response";
+
+// whether script may give a request of this mode, or a response, the header
+pub(super) fn may_carry(mode: &str, name: &str, value: &str) -> bool {
+    match mode {
+        RESPONSE => !matches!(name, "set-cookie" | "set-cookie2"),
+        "no-cors" => name != "range" && is_simple_header(name, value),
+        _ => !is_forbidden_header(name, value),
+    }
+}
+
 // headers the browser alone sets
-fn is_forbidden_header(name: &str) -> bool {
+fn is_forbidden_header(name: &str, value: &str) -> bool {
     matches!(
         name,
         "accept-charset"
@@ -334,6 +346,15 @@ fn is_forbidden_header(name: &str) -> bool {
             | "via"
     ) || name.starts_with("proxy-")
         || name.starts_with("sec-")
+        || matches!(
+            name,
+            "x-http-method" | "x-http-method-override" | "x-method-override"
+        ) && value.split(',').any(|method| {
+            matches!(
+                method.trim().to_ascii_uppercase().as_str(),
+                "CONNECT" | "TRACE" | "TRACK"
+            )
+        })
 }
 
 fn header<'a>(headers: &'a BTreeMap<String, String>, wanted: &str) -> Option<&'a str> {
@@ -698,18 +719,7 @@ impl WebFetch {
             )));
         }
         let mut headers = request.headers().clone();
-        headers.retain(|name, value| {
-            !is_forbidden_header(name)
-                && !(matches!(
-                    name.as_str(),
-                    "x-http-method" | "x-http-method-override" | "x-method-override"
-                ) && value.split(',').any(|method| {
-                    matches!(
-                        method.trim().to_ascii_uppercase().as_str(),
-                        "CONNECT" | "TRACE" | "TRACK"
-                    )
-                }))
-        });
+        headers.retain(|name, value| !is_forbidden_header(name, value));
         if self.crossed && self.mode == "cors" {
             self.preflight(&request, &headers, provider)?;
         }
@@ -1380,6 +1390,15 @@ mod tests {
                 { method: "PUT", mode: "no-cors" }, { cache: "only-if-cached" }, { body: "x" }]) {
                 try { new Request("/a", init); console.log("made"); } catch (e) { console.log(e.message.slice(30)); }
             }
+            for (const mode of ["cors", "no-cors"]) {
+                const { url, headers } = new Request("about:blank", { mode, headers: { cookie: "a", accept: "b" } });
+                headers.append("sec-x", "1");
+                headers.set("x-http-method", "GET, track");
+                headers.append("x-own", "1");
+                headers.append("accept", "c".repeat(127));
+                console.log(url, mode, [...headers.keys()].join(), headers.get("accept").length);
+            }
+            fetch("about:blank").catch((e) => console.log(e.name));
             "#,
         );
         assert_eq!(
@@ -1393,6 +1412,9 @@ mod tests {
                 " Request with GET/HEAD method cannot have body.",
                 "GET cors same-origin about:client follow default false half",
                 "GET no-cors omit about:client follow reload false half",
+                "TypeError",
+                "about:blank cors accept,x-own 130",
+                "about:blank no-cors accept 1",
                 "patch cors same-origin https://page.example/r follow default true half",
             ]
             .map(String::from)

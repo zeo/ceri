@@ -3896,7 +3896,7 @@ fn headers_get_set_cookie_iteration_and_request_json_work() {
     runtime.advance_time(1000).expect("microtasks drain");
     assert_eq!(
         runtime.logs().join("\n"),
-        "a=1,b=2,c=3|a=1, b=2, c=3|set-cookie=a=1;set-cookie=b=2;set-cookie=c=3;x-test=ok|a=1,b=2,c=3|a=1,b=2,c=3|99:ceri|solo=9|0|true"
+        "a=1,b=2,c=3|a=1, b=2, c=3|set-cookie=a=1;set-cookie=b=2;set-cookie=c=3;x-test=ok|||99:ceri|solo=9|0|true"
     );
 }
 

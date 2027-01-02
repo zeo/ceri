@@ -3100,9 +3100,19 @@ struct HeadersData {
     values: BTreeMap<String, String>,
     set_cookies: Vec<String>,
     mutable: bool,
+    // that of the request they belong to, or that they are of a response, which has a say in what
+    // script may write
+    mode: Option<&'static str>,
 }
 
 impl HeadersData {
+    fn takes(&self, name: &str, value: &str) -> Result<bool, ScriptError> {
+        if !self.mutable {
+            return Err(runtime_error("headers are immutable"));
+        }
+        Ok((self.mode).is_none_or(|mode| cors::may_carry(mode, name, value)))
+    }
+
     fn append(&mut self, name: String, value: String) {
         if name == "set-cookie" {
             self.set_cookies.push(value.clone());
@@ -12401,9 +12411,9 @@ impl ScriptRuntime {
                         set_cookies = Vec::new();
                     }
                     value => {
-                        let (vals, cookies) = headers_parts_from_init(value)?;
-                        headers = vals;
-                        set_cookies = cookies;
+                        headers = headers_parts_from_init(value)?.0;
+                        headers.retain(|name, value| cors::may_carry("cors", name, value));
+                        set_cookies = Vec::new();
                     }
                 }
             }
@@ -12473,7 +12483,6 @@ impl ScriptRuntime {
         let mut status = 200;
         let mut status_text = String::new();
         let mut headers = BTreeMap::new();
-        let mut set_cookies = Vec::new();
         let init = match init {
             Value::Undefined | Value::Null => None,
             Value::Object(init) => Some(init),
@@ -12508,9 +12517,8 @@ impl ScriptRuntime {
             if let Some(value) = init.get("headers").map(Value::resolve)
                 && !matches!(value, Value::Undefined | Value::Null)
             {
-                let (vals, cookies) = headers_parts_from_init(value)?;
-                headers = vals;
-                set_cookies = cookies;
+                headers = headers_parts_from_init(value)?.0;
+                headers.retain(|name, value| cors::may_carry(cors::RESPONSE, name, value));
             }
         }
         let body_present = !matches!(body, Value::Undefined | Value::Null);
@@ -12538,12 +12546,14 @@ impl ScriptRuntime {
             headers.insert("content-type".to_string(), mime_type);
         }
         let mime_type = headers.get("content-type").cloned().unwrap_or_default();
+        let headers = headers_handle(headers, true);
+        headers.borrow_mut().mode = Some(cors::RESPONSE);
         let response = response_data(
             String::new(),
             status,
             status_text,
             mime_type,
-            headers_handle_with_cookies(headers, set_cookies, true),
+            headers,
             body_present.then_some(body),
             ResponseMetadata {
                 redirected: false,
@@ -14364,10 +14374,13 @@ impl ScriptRuntime {
             HeadersMember::Append => {
                 let (name, value) = normalized_header_pair(&arguments)?;
                 let mut headers = headers.borrow_mut();
-                if !headers.mutable {
-                    return Err(runtime_error("headers are immutable"));
+                let whole = match headers.values.get(&name) {
+                    Some(before) => format!("{before}, {value}"),
+                    None => value.clone(),
+                };
+                if headers.takes(&name, &whole)? {
+                    headers.append(name, value);
                 }
-                headers.append(name, value);
                 Ok(Value::Undefined)
             }
             HeadersMember::Delete => {
@@ -14453,10 +14466,9 @@ impl ScriptRuntime {
             HeadersMember::Set => {
                 let (name, value) = normalized_header_pair(&arguments)?;
                 let mut headers = headers.borrow_mut();
-                if !headers.mutable {
-                    return Err(runtime_error("headers are immutable"));
+                if headers.takes(&name, &value)? {
+                    headers.set(name, value);
                 }
-                headers.set(name, value);
                 Ok(Value::Undefined)
             }
         }
@@ -19017,6 +19029,7 @@ fn headers_handle_with_cookies(
         values,
         set_cookies,
         mutable,
+        mode: None,
     }))
 }
 
@@ -19047,16 +19060,13 @@ fn held_address(reference: &str) -> Option<String> {
     content_address(reference).or_else(|| extension_address(reference))
 }
 
-// a blob: or data: address, whose content no server has
+// a blob: or data: address, whose content no server has, or an about: one, which has none
 fn content_address(reference: &str) -> Option<String> {
     let address = reference.trim().split('#').next().unwrap_or_default();
-    ["blob:", "data:"]
+    let (scheme, _) = address.split_once(':')?;
+    ["about", "blob", "data"]
         .iter()
-        .any(|scheme| {
-            address
-                .get(..5)
-                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
-        })
+        .any(|known| scheme.eq_ignore_ascii_case(known))
         .then(|| address.to_string())
 }
 
@@ -19087,10 +19097,12 @@ fn request_handle(
         body: body.clone(),
         object: None,
     }));
+    let headers = headers_handle(headers, true);
+    headers.borrow_mut().mode = Some(policy.mode);
     Rc::new(RequestData {
         url,
         method,
-        headers: headers_handle(headers, true),
+        headers,
         body,
         stream,
         policy,
