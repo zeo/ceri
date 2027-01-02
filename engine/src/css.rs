@@ -8911,6 +8911,8 @@ pub(crate) struct Style {
     pub flex_grow: f32,
     pub flex_shrink: f32,
     pub flex_basis: Length,
+    // what of its content a flex item starts from, whatever size it has
+    pub(crate) flex_content: ContentSize,
     pub order: i32,
     pub grid_template_columns: Tracks,
     pub grid_template_rows: Tracks,
@@ -9075,6 +9077,7 @@ impl Style {
             flex_grow: self.old_box.flex,
             flex_shrink: self.old_box.flex,
             flex_basis: Length::Auto,
+            flex_content: ContentSize::None,
             order: self.old_box.group,
             align_self: None,
             ..*self
@@ -9430,6 +9433,7 @@ impl Style {
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: Length::Auto,
+            flex_content: ContentSize::None,
             order: 0,
             grid_template_columns: Tracks::NONE,
             grid_template_rows: Tracks::NONE,
@@ -32895,7 +32899,10 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             style.flex_shrink = parse_number(value).unwrap_or(style.flex_shrink).max(0.0);
         }
         "flex-basis" => {
-            style.flex_basis = parse_flex_basis(value).unwrap_or(style.flex_basis);
+            if let Some((basis, content)) = parse_flex_basis(value) {
+                style.flex_basis = basis;
+                style.flex_content = content;
+            }
         }
         "order" => {
             if let Some(order) = math::eval_integer(value) {
@@ -33007,10 +33014,11 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         }
         "flex-grow" => style.flex_grow = parse_number(value).unwrap_or(style.flex_grow).max(0.0),
         "flex" => {
-            if let Some((grow, shrink, basis)) = parse_flex_shorthand(value) {
+            if let Some((grow, shrink, (basis, content))) = parse_flex_shorthand(value) {
                 style.flex_grow = grow;
                 style.flex_shrink = shrink;
                 style.flex_basis = basis;
+                style.flex_content = content;
             }
         }
         "text-align" => {
@@ -34644,9 +34652,7 @@ fn extract_flex_parts(value: &str) -> Option<(String, String, String)> {
     for word in split_words(value) {
         if let Some(number) = parse_number(word) {
             numbers.push(number);
-        } else if word.eq_ignore_ascii_case("content") {
-            basis = Some("auto");
-        } else if parse_length(word).is_some() {
+        } else if parse_flex_basis(word).is_some() {
             basis = Some(word);
         } else {
             return None;
@@ -38971,11 +38977,15 @@ fn alignment_pair(value: &str, content: bool) -> (&str, &str) {
     (first, other)
 }
 
-fn parse_flex_basis(value: &str) -> Option<Length> {
-    if value.trim().eq_ignore_ascii_case("content") {
-        return Some(Length::Auto);
-    }
-    parse_size_length(value)
+// where a flex item starts from: a length, or what of its content
+fn parse_flex_basis(value: &str) -> Option<(Length, ContentSize)> {
+    let content = match ascii_lower(value.trim()).as_ref() {
+        "content" | "max-content" => ContentSize::Max,
+        "min-content" => ContentSize::Min,
+        "fit-content" => ContentSize::Fit,
+        _ => return Some((parse_size_length(value)?, ContentSize::None)),
+    };
+    Some((Length::Auto, content))
 }
 
 fn parse_size_length(value: &str) -> Option<Length> {
@@ -38986,11 +38996,12 @@ fn parse_size_length(value: &str) -> Option<Length> {
 }
 
 // the flex shorthand: none, auto, initial, or up to two numbers and a basis
-fn parse_flex_shorthand(value: &str) -> Option<(f32, f32, Length)> {
+fn parse_flex_shorthand(value: &str) -> Option<(f32, f32, (Length, ContentSize))> {
+    let auto = (Length::Auto, ContentSize::None);
     match value.trim().to_ascii_lowercase().as_str() {
-        "none" => return Some((0.0, 0.0, Length::Auto)),
-        "auto" => return Some((1.0, 1.0, Length::Auto)),
-        "initial" => return Some((0.0, 1.0, Length::Auto)),
+        "none" => return Some((0.0, 0.0, auto)),
+        "auto" => return Some((1.0, 1.0, auto)),
+        "initial" => return Some((0.0, 1.0, auto)),
         _ => {}
     }
     let mut numbers = Vec::new();
@@ -39008,11 +39019,12 @@ fn parse_flex_shorthand(value: &str) -> Option<(f32, f32, Length)> {
         return None;
     }
     // bare flex factors set the basis to no percent, and a zero after two of them to no pixels
-    let basis = basis.unwrap_or(match numbers.get(2) {
+    let length = match numbers.get(2) {
         Some(0.0) => Length::Px(0.0),
-        Some(_) => return None,
-        None => Length::Percent(0.0),
-    });
+        Some(_) if basis.is_none() => return None,
+        _ => Length::Percent(0.0),
+    };
+    let basis = basis.unwrap_or((length, ContentSize::None));
     Some((
         grow.unwrap_or(1.0).max(0.0),
         shrink.unwrap_or(1.0).max(0.0),

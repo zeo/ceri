@@ -17398,6 +17398,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             anon.flex_grow = 0.0;
             anon.flex_shrink = 1.0;
             anon.flex_basis = Length::Auto;
+            anon.flex_content = ContentSize::None;
             anon.order = 0;
             anon.align_self = None;
             Rc::new(anon)
@@ -17758,7 +17759,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         // starts from its content
         let basis_is_open =
             percent_main.is_none() && matches!(item.style.flex_basis, Length::Percent(_));
-        let basis = if basis_is_open {
+        let content_basis = item.style.flex_content;
+        let basis = if basis_is_open || content_basis != ContentSize::None {
             None
         } else {
             resolve_main(item.style.flex_basis).or_else(|| resolve_main(main_property))
@@ -17769,7 +17771,11 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         let mut min_bounded_by_base = false;
         item.base = match basis {
             Some(size) => to_content(size),
-            None if row && item.style.content_size[0] == ContentSize::Min => {
+            None if row
+                && (content_basis == ContentSize::Min
+                    || content_basis == ContentSize::None
+                        && item.style.content_size[0] == ContentSize::Min) =>
+            {
                 intrinsic_width_of(item, true, cache)
             }
             // a picture with a ratio alone starts from all the room there is
@@ -17841,7 +17847,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                         item.deferred_min = true;
                         specified.unwrap_or(f32::INFINITY)
                     } else {
-                        let min_width = intrinsic_width_of(item, true, cache);
+                        let min_width = intrinsic_width_of(item, true, cache).min(item.max_main);
                         specified.map_or(min_width, |specified| specified.min(min_width))
                     }
                 } else if item.base >= specified.unwrap_or(f32::INFINITY)
@@ -17851,7 +17857,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     // nothing takes it below its base
                     0.0
                 } else {
-                    let content = content_height(item, cache);
+                    let content = content_height(item, cache).min(item.max_main);
                     specified.map_or(content, |specified| specified.min(content))
                 }
             }
@@ -17960,7 +17966,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     if item.deferred_min {
                         item.deferred_min = false;
                         item.min_main = if item.style.flex_shrink > 0.0 {
-                            item.min_main.min(intrinsic_width_of(item, true, cache))
+                            (item.min_main.min(item.max_main))
+                                .min(intrinsic_width_of(item, true, cache))
                         } else {
                             0.0
                         };
@@ -47435,6 +47442,23 @@ mod tests {
         );
         assert_eq!(wrapped[0][2], word);
         assert!(wrapped[1][1] > wrapped[0][1]);
+        // an item may start from its content whatever width it has
+        let based = measured_in_squares(
+            "<div style='display: flex; width: 400px'><i style='flex: 0 0 max-content; width: 5px'>AAAAAAAAAA AAAAAAAAAA</i></div>
+             <div style='display: flex; width: 400px'><i style='flex: 0 0 min-content'>AAAAAAAAAA AAAAAAAAAA</i></div>
+             <div style='display: flex; width: 400px'><i style='flex: 70px 0 0'>A</i></div>",
+        );
+        assert!(based[0][2] > 2.0 * word);
+        assert_eq!((based[1][2], based[2][2]), (word, 70.0));
+        // what an item may be at most bounds what its content asks for
+        let bounded = measured_in_squares(
+            "<div style='display: flex; flex-wrap: wrap; width: 40px; justify-content: center'><i style='flex: 0 1 100%; max-width: 100%'><b style='display: block; width: 100px'></b></i></div>\
+             <div style='display: flex; flex-wrap: wrap; width: 40px'><i style='flex: 1; max-width: 10px'><b style='display: block; width: 100px'></b></i><i style='flex: 1'></i></div>",
+        );
+        let [whole, narrow, beside] = [0, 1, 2].map(|index| bounded[index]);
+        assert_eq!((whole[0], whole[2]), (narrow[0], 40.0));
+        assert_eq!((beside[0], beside[1]), (narrow[0] + 10.0, narrow[1]));
+        assert_eq!((narrow[2], beside[2]), (10.0, 30.0));
         let empty = measured_in_squares(
             "<div style='display: flex; flex-wrap: wrap; width: 20px'></div><div style='display: flex; width: 20px'></div><i style='display: block; height: 10px'></i>",
         );
