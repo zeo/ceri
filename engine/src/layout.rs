@@ -17004,7 +17004,7 @@ fn widest_piece(
     if !text.wrap {
         return widest_line(value, before, text, font_size, measure);
     }
-    if text.overflow_wrap == OverflowWrap::Anywhere {
+    if text.long_words() == OverflowWrap::Anywhere {
         let stripped = strip_soft_hyphens(value);
         let text_str = stripped.as_ref();
         let mut widest_cluster = 0.0_f32;
@@ -31455,8 +31455,7 @@ impl IntrinsicLine {
             let measure = |s: &str| {
                 measure_text(s, text.family, size, style, letter) + word_spacing_in(s, word)
             };
-            let anywhere =
-                self.minimum && text.wrap && text.overflow_wrap == OverflowWrap::Anywhere;
+            let anywhere = self.minimum && text.wrap && text.long_words() == OverflowWrap::Anywhere;
             let fonts = crate::font::active_fonts();
             if anywhere {
                 let mut first = 0.0;
@@ -31522,8 +31521,8 @@ impl IntrinsicLine {
         if let Some(run) = &self.font {
             let wrapping = self.minimum && (run.text.wrap || font.text.wrap);
             let can_split = wrapping
-                && (run.text.overflow_wrap == OverflowWrap::Anywhere
-                    || font.text.overflow_wrap == OverflowWrap::Anywhere);
+                && (run.text.long_words() == OverflowWrap::Anywhere
+                    || font.text.long_words() == OverflowWrap::Anywhere);
             let start = self.boundaries.last().copied().unwrap_or_default();
             let boundary =
                 wrapping && break_between(&self.text[start..], word, font.text.word_break);
@@ -31532,7 +31531,7 @@ impl IntrinsicLine {
                 || run.font() != font.font()
                 || run.text.letter_spacing != font.text.letter_spacing
                 || run.text.word_spacing != font.text.word_spacing
-                || self.minimum && run.text.overflow_wrap != font.text.overflow_wrap;
+                || self.minimum && run.text.long_words() != font.text.long_words();
             if boundary
                 || changed
                 || self.before != 0.0
@@ -31582,7 +31581,7 @@ impl IntrinsicLine {
         let whitespace = |c: char| c.is_ascii_whitespace();
         let wrap = self.minimum && parent.text.wrap;
         if wrap
-            && parent.text.overflow_wrap == OverflowWrap::Anywhere
+            && parent.text.long_words() == OverflowWrap::Anywhere
             && !value.trim_ascii().is_empty()
         {
             if value.starts_with(whitespace) && self.space.is_none() {
@@ -31603,7 +31602,7 @@ impl IntrinsicLine {
                 if self.minimum
                     && (space.text.wrap
                         || self.font.as_ref().is_some_and(|p| {
-                            p.text.wrap && p.text.overflow_wrap == OverflowWrap::Anywhere
+                            p.text.wrap && p.text.long_words() == OverflowWrap::Anywhere
                         }))
                 {
                     self.flush();
@@ -32079,7 +32078,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         && (has_inline
             || minimum
                 && text.wrap
-                && text.overflow_wrap == OverflowWrap::Anywhere
+                && text.long_words() == OverflowWrap::Anywhere
                 && children.iter().all(|(c, _)| matches!(c, Child::Text(..))))
     {
         let mut line = IntrinsicLine {
@@ -36763,7 +36762,7 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
         && line.overflows(line.used, context.content_width)
     {
         if line.last_break.is_none()
-            && child_context.text.overflow_wrap != OverflowWrap::Normal
+            && child_context.text.long_words() != OverflowWrap::Normal
             && child_context.text.wrap
         {
             line.break_before_last_cluster();
@@ -37552,7 +37551,7 @@ impl TextPlacer {
                 rem_offset += prefix_u16;
             }
             if !split_any {
-                if self.context.text.overflow_wrap != OverflowWrap::Normal {
+                if self.context.text.long_words() != OverflowWrap::Normal {
                     let bounds = grapheme_boundaries(visible);
                     if bounds.len() > 1 {
                         let mut piece = String::new();
@@ -37606,7 +37605,7 @@ impl TextPlacer {
             }
             return;
         }
-        if self.context.text.overflow_wrap != OverflowWrap::Normal {
+        if self.context.text.long_words() != OverflowWrap::Normal {
             let bounds = grapheme_boundaries(visible);
             if bounds.len() > 1 {
                 let mut piece = String::new();
@@ -37680,7 +37679,7 @@ impl TextPlacer {
             && (!breakable
                 || space_before
                     && !self.space_left_before
-                    && self.context.text.overflow_wrap != OverflowWrap::Normal);
+                    && self.context.text.long_words() != OverflowWrap::Normal);
         let wraps = wraps || across;
         let breakable = (self.context.text.wrap || wraps)
             && (breakable || {
@@ -37699,7 +37698,7 @@ impl TextPlacer {
                             })
                         || across
                             && !self.context.text.wrap
-                            && self.context.text.overflow_wrap != OverflowWrap::Normal
+                            && self.context.text.long_words() != OverflowWrap::Normal
                 })
             });
         if line.balance.is_some() {
@@ -38040,7 +38039,7 @@ impl TextPlacer {
         }
         // a word too wide for any line breaks between grapheme clusters when overflow-wrap allows
         if self.context.text.wrap
-            && self.context.text.overflow_wrap != OverflowWrap::Normal
+            && self.context.text.long_words() != OverflowWrap::Normal
             && line.overflows(line.used + active_width, content_width)
         {
             let bounds = grapheme_boundaries(active_visible);

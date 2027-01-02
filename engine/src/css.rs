@@ -5019,6 +5019,14 @@ impl InheritedText {
 }
 
 impl InheritedText {
+    // how a word breaks that is too long for a line, which an old value of word-break says too
+    pub(crate) fn long_words(&self) -> OverflowWrap {
+        match self.word_break {
+            crate::linebreak::WordBreak::BreakWord => OverflowWrap::Anywhere,
+            _ => self.overflow_wrap,
+        }
+    }
+
     // the pixels an ancestor computed, at another zoom
     fn rescaled(mut self, zoom: f32) -> Self {
         let ratio = zoom / self.zoom;
@@ -32350,11 +32358,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 "normal" => style.word_break = WordBreak::Normal,
                 "break-all" => style.word_break = WordBreak::BreakAll,
                 "keep-all" => style.word_break = WordBreak::KeepAll,
-                // the legacy value reads as a normal word-break with words broken anywhere
-                "break-word" => {
-                    style.word_break = WordBreak::Normal;
-                    style.overflow_wrap = OverflowWrap::Anywhere;
-                }
+                "break-word" => style.word_break = WordBreak::BreakWord,
                 _ => {}
             }
         }

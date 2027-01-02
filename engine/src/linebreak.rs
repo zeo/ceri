@@ -66,6 +66,8 @@ pub(crate) enum WordBreak {
     BreakAll,
     // CJK text breaks only where other scripts would
     KeepAll,
+    // an old way to let a word too long for its line break anywhere
+    BreakWord,
 }
 
 fn in_ranges(ranges: &[(u32, u32)], point: u32) -> bool {
