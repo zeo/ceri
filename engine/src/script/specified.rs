@@ -172,6 +172,7 @@ fn flex(text: &str) -> Option<String> {
         [grow, shrink] if number(grow) && number(shrink) => format!("{grow} {shrink} 0%"),
         [grow, basis] if number(grow) => format!("{grow} 1 {basis}"),
         [basis, grow] if number(grow) => format!("{grow} 1 {basis}"),
+        [basis, grow, shrink] if !number(basis) => format!("{grow} {shrink} {basis}"),
         _ => return None,
     })
 }
@@ -448,7 +449,7 @@ fn colored(property: &str) -> bool {
 fn zero_unit(property: &str, function: Option<&Function>, before: &str) -> &'static str {
     let Some(function) = function else {
         let lengths = if property == "flex" {
-            split_words(before).len() == 3
+            matches!(split_words(before)[..], [grow, shrink, _] if [grow, shrink].into_iter().all(math::is_number))
         } else {
             takes_lengths(property)
         };
@@ -550,6 +551,7 @@ mod tests {
             ("border-radius", "1px 2px / 1px 2px", "1px 2px"),
             ("flex", "1", "1 1 0%"),
             ("flex", "0 0 0", "0 0 0px"),
+            ("flex", "96px 1 0", "1 0 96px"),
             ("flex", "none", "0 0 auto"),
             ("color", "#0E10aB", "rgb(14, 16, 171)"),
             (
