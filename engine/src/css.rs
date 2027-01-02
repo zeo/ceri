@@ -4495,9 +4495,8 @@ impl TabSize {
     const INITIAL: Self = Self::Spaces(8.0);
 
     fn parse(value: &str) -> Option<Self> {
-        let value = value.trim();
-        if let Ok(spaces) = value.parse::<f32>() {
-            return (spaces.is_finite() && spaces >= 0.0).then_some(Self::Spaces(spaces));
+        if let Some(spaces) = parse_number(value) {
+            return (spaces >= 0.0).then_some(Self::Spaces(spaces));
         }
         parse_length(value)
             .filter(|length| *length != Length::Auto && !length.has_percent())
@@ -5387,12 +5386,16 @@ impl FontWeight {
             "bold" => Self::BOLD,
             "bolder" => base.bolder(),
             "lighter" => base.lighter(),
-            number => Self(
-                number
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|weight| (1.0..=1000.0).contains(weight))? as u16,
-            ),
+            number => {
+                let weight = parse_number(number)?;
+                let weights = 1.0..=1000.0;
+                // what math makes is brought into the range, where a plain number outside is wrong
+                let plain = number.parse::<f32>().is_ok();
+                if plain && !weights.contains(&weight) {
+                    return None;
+                }
+                Self(weight.clamp(1.0, 1000.0) as u16)
+            }
         })
     }
 }
@@ -35087,7 +35090,7 @@ fn declared_longhand(shorthand: &str, value: &str, longhand: &str) -> Option<Str
             [_, _, "0"] => "0px".to_string(),
             _ => words
                 .iter()
-                .find(|word| word.parse::<f64>().is_err())
+                .find(|word| parse_number(word).is_none())
                 .map_or_else(|| "0%".to_string(), |word| word.to_string()),
         });
     }
@@ -45482,6 +45485,31 @@ mod tests {
         assert_eq!(pair("two"), [some("x"), some("y")]);
         assert_eq!(pair("three"), [None, some("y")]);
         assert_eq!(pair("four"), [None, some("y")]);
+    }
+
+    #[test]
+    fn weights_tabs_and_flex_factors_take_math() {
+        let element = Element::new("p");
+        let placed = placed(&element, &[]);
+        for (weight, flex, expected) in [
+            ("clamp(400, 650, 700)", "calc(1 + 1)", (650, 2.0, 1.0)),
+            ("calc(700 * 2)", "1 calc(2 * 2)", (1000, 1.0, 4.0)),
+            ("350", "3", (350, 3.0, 1.0)),
+        ] {
+            let source =
+                format!("p {{ font-weight: {weight}; flex: {flex}; tab-size: calc(2 * 2) }}");
+            let sheet = Stylesheet::parse(&source).unwrap();
+            let style = sheet.style_for(context(&placed, &StyleState::default()));
+            let read = (style.font_weight.0, style.flex_grow, style.flex_shrink);
+            assert_eq!(read, expected, "{source}");
+            assert_eq!(style.flex_basis, Length::Percent(0.0));
+            assert_eq!(style.tab_size, TabSize::Spaces(4.0));
+        }
+        assert!(Stylesheet::parse("p { font-weight: 1400 }").is_err());
+        assert_eq!(
+            declared_longhand("flex", "calc(1 + 1)", "flex-basis").as_deref(),
+            Some("0%")
+        );
     }
 
     #[test]
