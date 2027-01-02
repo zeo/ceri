@@ -1877,10 +1877,10 @@ fn eval_motion_path_about_origin(
                         width: (ref_rect.width - rx_len(*left) - rx_len(*right)).max(0.0),
                         height: (ref_rect.height - ry_len(*top) - ry_len(*bottom)).max(0.0),
                     };
-                    let resolved_radii = crate::layout::resolve_corner_radii(
+                    let resolved_radii = crate::layout::resolve_inset_radii(
                         **radii,
-                        rect.width,
-                        rect.height,
+                        (ref_rect.width, ref_rect.height),
+                        (rect.width, rect.height),
                         font_size,
                     );
                     let segs = rounded_rect_segments(rect, resolved_radii);
@@ -1893,10 +1893,10 @@ fn eval_motion_path_about_origin(
                         width: rx_len(*lw).max(0.0),
                         height: ry_len(*lh).max(0.0),
                     };
-                    let resolved_radii = crate::layout::resolve_corner_radii(
+                    let resolved_radii = crate::layout::resolve_inset_radii(
                         **radii,
-                        rect.width,
-                        rect.height,
+                        (ref_rect.width, ref_rect.height),
+                        (rect.width, rect.height),
                         font_size,
                     );
                     let segs = rounded_rect_segments(rect, resolved_radii);
@@ -1931,10 +1931,10 @@ fn eval_motion_path_about_origin(
                         width: (r - l).max(0.0),
                         height: (b - t).max(0.0),
                     };
-                    let resolved_radii = crate::layout::resolve_corner_radii(
+                    let resolved_radii = crate::layout::resolve_inset_radii(
                         **radii,
-                        rect.width,
-                        rect.height,
+                        (ref_rect.width, ref_rect.height),
+                        (rect.width, rect.height),
                         font_size,
                     );
                     let segs = rounded_rect_segments(rect, resolved_radii);

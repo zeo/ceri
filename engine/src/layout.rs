@@ -1068,13 +1068,23 @@ pub(crate) fn resolve_corner_radii(
     height: f32,
     font_size: f32,
 ) -> CornerRadii {
+    resolve_inset_radii(radii, (width, height), (width, height), font_size)
+}
+
+// those of a rectangle cut from a box, which percentages are taken of
+pub(crate) fn resolve_inset_radii(
+    radii: CornerLengths,
+    base: (f32, f32),
+    (width, height): (f32, f32),
+    font_size: f32,
+) -> CornerRadii {
     if radii == crate::border::SQUARE_CORNERS {
         return [(0.0, 0.0); 4];
     }
     let resolved = radii.map(|(horizontal, vertical)| {
         (
-            horizontal.resolve(width, font_size).unwrap_or(0.0).max(0.0),
-            vertical.resolve(height, font_size).unwrap_or(0.0).max(0.0),
+            (horizontal.resolve(base.0, font_size).unwrap_or(0.0)).max(0.0),
+            (vertical.resolve(base.1, font_size).unwrap_or(0.0)).max(0.0),
         )
     });
     fit_corner_radii(resolved, width, height)

@@ -453,10 +453,10 @@ impl ClipPath {
                     width: (width - x(*left) - x(*right)).max(0.0),
                     height: (height - y(*top) - y(*bottom)).max(0.0),
                 };
-                let radii = crate::layout::resolve_corner_radii(
+                let radii = crate::layout::resolve_inset_radii(
                     **radii,
-                    rect.width,
-                    rect.height,
+                    (width, height),
+                    (rect.width, rect.height),
                     font_size,
                 );
                 ClipRegion::Rounded(rect, radii)
@@ -468,10 +468,10 @@ impl ClipPath {
                     width: x(*lw).max(0.0),
                     height: y(*lh).max(0.0),
                 };
-                let radii = crate::layout::resolve_corner_radii(
+                let radii = crate::layout::resolve_inset_radii(
                     **radii,
-                    rect.width,
-                    rect.height,
+                    (width, height),
+                    (rect.width, rect.height),
                     font_size,
                 );
                 ClipRegion::Rounded(rect, radii)
@@ -497,10 +497,10 @@ impl ClipPath {
                     width: (r - l).max(0.0),
                     height: (b - t).max(0.0),
                 };
-                let radii = crate::layout::resolve_corner_radii(
+                let radii = crate::layout::resolve_inset_radii(
                     **radii,
-                    rect.width,
-                    rect.height,
+                    (width, height),
+                    (rect.width, rect.height),
                     font_size,
                 );
                 ClipRegion::Rounded(rect, radii)
@@ -912,6 +912,11 @@ mod tests {
             panic!("inset with radii")
         };
         assert_eq!(radii, [(4.0, 4.0), (8.0, 8.0), (4.0, 4.0), (8.0, 8.0)]);
+        let Some(ClipRegion::Rounded(_, radii)) = region("inset(50% 0 0 round 50%)", 100.0, 60.0)
+        else {
+            panic!("inset with radii")
+        };
+        assert_eq!(radii, [(25.0, 15.0); 4], "shares of the box, made to fit");
         assert_eq!(
             region("circle()", 100.0, 40.0),
             Some(ClipRegion::Rounded(
