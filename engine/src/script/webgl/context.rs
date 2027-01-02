@@ -821,6 +821,7 @@ impl Context {
             }
         }
         crate::image::Image {
+            premultiplied: false,
             levels: Default::default(),
             vector: None,
             width,

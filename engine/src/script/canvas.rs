@@ -570,8 +570,8 @@ impl Composite {
         let (keep, stay) = match self {
             Self::SourceOver => return source_over(pixel, source),
             Self::Blend(mode) => {
-                let source = source.map(f32::from);
-                return crate::paint::blend_premultiplied_over(pixel, source, 1.0, mode);
+                let pixel = std::slice::from_mut(pixel);
+                return crate::mix::mix_row(pixel, &[source], (None, 1.0), mode);
             }
             Self::SourceIn => (ba, 0.0),
             Self::SourceOut => (1.0 - ba, 0.0),
@@ -635,6 +635,28 @@ fn each_covered(coverage: &Coverage, mut paint: impl FnMut(usize, usize, u8)) {
                     paint(x, y, value);
                 }
             }
+        }
+    }
+}
+
+// the same with the pixels that follow one another covered alike, and how many they are
+fn for_runs(coverage: &Coverage, mut paint: impl FnMut(usize, usize, usize, u8)) {
+    if coverage.width == 0 {
+        return;
+    }
+    let left = coverage.left as usize;
+    for (y, row) in (coverage.top as usize..).zip(coverage.values.chunks_exact(coverage.width)) {
+        let mut rest = row;
+        while let Some(&value) = rest.first() {
+            let eights = (rest.as_chunks::<8>().0.iter())
+                .take_while(|eight| u64::from_ne_bytes(**eight) == u64::from_ne_bytes([value; 8]));
+            let sure = eights.count() * 8;
+            let more = rest[sure..].iter().take_while(|next| **next == value);
+            let count = sure + more.count();
+            if value != 0 {
+                paint(left + row.len() - rest.len(), y, count, value);
+            }
+            rest = &rest[count..];
         }
     }
 }
@@ -841,7 +863,9 @@ pub(super) struct CanvasContextData {
     smoothing_quality: Smoothing,
     bitmap: Bitmap,
     // the bitmap as paint reads it, rebuilt after the next change
-    snapshot: Option<std::sync::Arc<Image>>,
+    // the picture of it since it was last drawn on, with plain colors and with those multiplied by
+    // alpha
+    snapshots: [Option<std::sync::Arc<Image>>; 2],
     // pixels of another origin were drawn in without cors, so script may not read any back
     tainted: bool,
     // the object script holds the context by
@@ -875,14 +899,15 @@ fn renderer_canvas_key() -> String {
 }
 
 impl CanvasContextData {
-    fn present(&mut self) -> Option<Arc<Image>> {
+    fn present(&mut self, premultiplied: bool) -> Option<Arc<Image>> {
         if self.bitmap.pixels.is_empty() {
             return None;
         }
-        if self.snapshot.is_none() {
-            self.snapshot = Some(Arc::new(self.shown().to_image()));
+        let kept = usize::from(premultiplied);
+        if self.snapshots[kept].is_none() {
+            self.snapshots[kept] = Some(Arc::new(self.shown().to_image(premultiplied)));
         }
-        self.snapshot.clone()
+        self.snapshots[kept].clone()
     }
 
     pub(super) fn trace(&self, tracer: &mut heap::Tracer) {
@@ -927,6 +952,36 @@ fn scale(pixel: [u8; 4], amount: u32) -> [u8; 4] {
     pixel.map(|channel| mul255(channel.into(), amount) as u8)
 }
 
+// lays one premultiplied color over a run of pixels
+fn lay_color(run: &mut [[u8; 4]], color: [u8; 4]) {
+    if color[3] == 255 {
+        return run.fill(color);
+    }
+    if color == [0; 4] {
+        return;
+    }
+    let inverse = 255 - u16::from(color[3]);
+    let mut across = [0; 16];
+    for (at, channel) in across.iter_mut().enumerate() {
+        *channel = color[at % 4];
+    }
+    let (fours, rest) = run.as_flattened_mut().as_chunks_mut::<16>();
+    for four in fours {
+        // as mul255 has it, in the sixteen bits that a product takes at most
+        let mut products = [0_u16; 16];
+        for at in 0..16 {
+            products[at] = u16::from(four[at]) * inverse + 128;
+        }
+        for at in 0..16 {
+            let part = (products[at] + (products[at] >> 8)) >> 8;
+            four[at] = (part as u8).saturating_add(across[at]);
+        }
+    }
+    for pixel in rest.as_chunks_mut::<4>().0 {
+        source_over(pixel, color);
+    }
+}
+
 fn source_over(pixel: &mut [u8; 4], source: [u8; 4]) {
     let inverse = 255 - u32::from(source[3]);
     for (channel, source) in pixel.iter_mut().zip(source) {
@@ -960,7 +1015,7 @@ impl CanvasContextData {
             smoothing_enabled: true,
             smoothing_quality: Smoothing::Low,
             bitmap: Bitmap::new(width, height),
-            snapshot: None,
+            snapshots: Default::default(),
             tainted: false,
             object: None,
             settings: Settings::default(),
@@ -1303,7 +1358,15 @@ impl CanvasContextData {
         self.state = state;
         let size = (layer.width as usize, layer.height as usize);
         let pixels = Rc::make_mut(&mut layer.pixels).as_flattened_mut();
-        crate::filter::apply(&filters, pixels, size, 1.0, false);
+        let surface = crate::filter::Surface {
+            pixels,
+            size,
+            scale: 1.0,
+            mirrored: false,
+            corner: (0, 0),
+            coarse: false,
+        };
+        crate::filter::apply(&filters, surface);
         let reach = -(crate::filter::reach(&filters).ceil());
         self.draw_layer(layer, reach, reach);
     }
@@ -1316,7 +1379,7 @@ impl CanvasContextData {
             self.draw_unfiltered_picture(&picture);
         }
         self.state.transform = transform;
-        self.snapshot = None;
+        self.snapshots = Default::default();
     }
 
     fn draw_color_line(
@@ -1490,6 +1553,15 @@ impl CanvasContextData {
             let premultiplied = premultiply([color.red, color.green, color.blue, color.alpha]);
             let clip = self.state.clip.clone();
             let pixels = Rc::make_mut(&mut self.bitmap.pixels);
+            if clip.is_none() && composite == Composite::SourceOver {
+                // what is inside a shape is covered alike for long
+                for_runs(&coverage, |x, y, count, value| {
+                    let source = scale(premultiplied, thinned(value, alpha, None, (x, y)));
+                    lay_color(&mut pixels[y * stride + x..][..count], source);
+                });
+                self.snapshots = Default::default();
+                return;
+            }
             each_covered(&coverage, |x, y, value| {
                 let amount = thinned(value, alpha, clip.as_deref(), (x, y));
                 if amount == 0 {
@@ -1503,7 +1575,7 @@ impl CanvasContextData {
                     composite.blend(source, pixel);
                 }
             });
-            self.snapshot = None;
+            self.snapshots = Default::default();
             return;
         }
         self.lay_pixels(&coverage, pixel_at);
@@ -1529,7 +1601,7 @@ impl CanvasContextData {
             // each of these operators clears the destination outside the source
             let Some(source) = coverage.as_ref().filter(|c| c.width > 0) else {
                 pixels.fill([0; 4]);
-                self.snapshot = None;
+                self.snapshots = Default::default();
                 return;
             };
             let left = (source.left as usize).min(stride);
@@ -1578,7 +1650,7 @@ impl CanvasContextData {
                 });
             }
         }
-        self.snapshot = None;
+        self.snapshots = Default::default();
     }
 
     // composites the colour each covered pixel has in the user space of the moment it paints
@@ -1604,7 +1676,7 @@ impl CanvasContextData {
                 composite.blend(scale(premultiplied, amount), &mut pixels[y * stride + x]);
             }
         });
-        self.snapshot = None;
+        self.snapshots = Default::default();
     }
 
     fn draw_picture(&mut self, picture: &Picture) {
@@ -1625,7 +1697,7 @@ impl CanvasContextData {
             && state.clip.is_none()
             && state.composite == Composite::SourceOver
             && !self.casts_shadow();
-        self.snapshot = None;
+        self.snapshots = Default::default();
         if direct {
             let (left, top) = self.place((x, y));
             self.bitmap
@@ -2135,30 +2207,31 @@ impl Bitmap {
         Self::from_raw(image.width, image.height, pixels)
     }
 
-    fn to_image(&self) -> Image {
+    fn to_image(&self, premultiplied: bool) -> Image {
+        let color = |[red, green, blue, alpha]: [u8; 4]| Color {
+            red,
+            green,
+            blue,
+            alpha,
+        };
+        let pixels = self.pixels.iter();
         Image {
             levels: Default::default(),
             vector: None,
             width: self.width,
             height: self.height,
-            pixels: self
-                .pixels
-                .iter()
-                .map(|&pixel| {
-                    let [red, green, blue, alpha] = unpremultiply(pixel);
-                    Color {
-                        red,
-                        green,
-                        blue,
-                        alpha,
-                    }
-                })
-                .collect(),
+            premultiplied,
+            pixels: if premultiplied {
+                pixels.map(|pixel| color(*pixel)).collect()
+            } else {
+                pixels.map(|pixel| color(unpremultiply(*pixel))).collect()
+            },
         }
     }
 
-    // calls paint with every pixel the rectangle reaches and how much of it, out of 255
-    fn cover(&mut self, rect: Rect4, mut paint: impl FnMut(&mut [u8; 4], u32, i64, i64)) {
+    // calls paint with every run of pixels the rectangle reaches alike, how much of each, out of
+    // 255, and the column and the row of its first
+    fn cover(&mut self, rect: Rect4, mut paint: impl FnMut(&mut [[u8; 4]], u32, i64, i64)) {
         let (left, top, width, height) = normalized(rect);
         let (right, bottom) = (left + width, top + height);
         let columns = left.floor().max(0.0) as i64..right.ceil().min(self.width as f32) as i64;
@@ -2168,30 +2241,35 @@ impl Bitmap {
             let vertical = overlap(top, bottom, row);
             // every pixel between the first and the last is covered from side to side
             let within = crate::font::nearest(vertical * 255.0);
+            let edge =
+                |column: i64| crate::font::nearest(overlap(left, right, column) * vertical * 255.0);
             let start = row as usize * self.width as usize;
-            for column in columns.clone() {
-                let coverage = if column == columns.start || column + 1 == columns.end {
-                    crate::font::nearest(overlap(left, right, column) * vertical * 255.0)
-                } else {
-                    within
-                };
-                if coverage > 0 {
-                    paint(&mut pixels[start + column as usize], coverage, column, row);
+            let (first, last) = (columns.start, columns.end - 1);
+            let mut run = |columns: std::ops::Range<i64>, coverage: u32| {
+                if coverage > 0 && !columns.is_empty() {
+                    let run = start + columns.start as usize..start + columns.end as usize;
+                    paint(&mut pixels[run], coverage, columns.start, row);
                 }
-            }
+            };
+            run(first..(first + 1).min(columns.end), edge(first));
+            run(first + 1..last, within);
+            run(last.max(first + 1)..columns.end, edge(last));
         }
     }
 
     fn fill_rect(&mut self, rect: Rect4, color: Color) {
         let source = premultiply([color.red, color.green, color.blue, color.alpha]);
-        self.cover(rect, |pixel, coverage, _, _| {
-            source_over(pixel, scale(source, coverage))
+        self.cover(rect, |run, coverage, _, _| {
+            lay_color(run, scale(source, coverage))
         });
     }
 
     fn clear_rect(&mut self, rect: Rect4) {
-        self.cover(rect, |pixel, coverage, _, _| {
-            *pixel = scale(*pixel, 255 - coverage)
+        self.cover(rect, |run, coverage, _, _| match coverage {
+            255 => run.fill([0; 4]),
+            _ => run
+                .iter_mut()
+                .for_each(|pixel| *pixel = scale(*pixel, 255 - coverage)),
         });
     }
 
@@ -2335,10 +2413,16 @@ impl Bitmap {
         let (dx, dy, dw, dh) = to;
         let (sx, sy, sw, sh) = picture.from;
         let (scale_x, scale_y) = (sw / dw, sh / dh);
-        self.cover(to, |pixel, coverage, column, row| {
-            let u = sx + (column as f32 + 0.5 - dx) * scale_x;
+        self.cover(to, |run, coverage, first, row| {
             let v = sy + (row as f32 + 0.5 - dy) * scale_y;
-            source_over(pixel, scale(picture.texel(u, v), coverage));
+            for (column, pixel) in (first..).zip(run) {
+                let u = sx + (column as f32 + 0.5 - dx) * scale_x;
+                let texel = picture.texel(u, v);
+                match coverage {
+                    255 => source_over(pixel, texel),
+                    _ => source_over(pixel, scale(texel, coverage)),
+                }
+            }
         });
     }
 
@@ -2682,7 +2766,7 @@ impl ScriptRuntime {
                 if !document.is_connected(node) {
                     return None;
                 }
-                Some((node, context.present()?))
+                Some((node, context.present(true)?))
             })
             .chain(
                 self.canvas_links
@@ -2707,7 +2791,7 @@ impl ScriptRuntime {
     // what paint would show for a canvas a context draws
     pub(super) fn present_canvas(&self, node: NodeId) -> Option<Arc<Image>> {
         match self.canvas_contexts.get(&node) {
-            Some(context) => context.borrow_mut().present(),
+            Some(context) => context.borrow_mut().present(false),
             None => self
                 .present_webgl(node)
                 .or_else(|| self.present_webgpu(node))
@@ -2840,7 +2924,7 @@ impl ScriptRuntime {
             if let Some(bitmap) = shown.as_mut().filter(|_| !renderer.alpha) {
                 bitmap.make_opaque();
             }
-            renderer.shown = shown.map(|bitmap| Arc::new(bitmap.to_image()));
+            renderer.shown = shown.map(|bitmap| Arc::new(bitmap.to_image(false)));
             renderer.tainted = tainted;
         }
         Ok(Value::Undefined)
@@ -2852,7 +2936,7 @@ impl ScriptRuntime {
             && let Some(shown) = &renderer.shown
         {
             let blank = Bitmap::new(shown.width, shown.height);
-            renderer.shown = Some(Arc::new(blank.to_image()));
+            renderer.shown = Some(Arc::new(blank.to_image(false)));
             renderer.tainted = false;
         }
     }
@@ -3469,7 +3553,7 @@ impl ScriptRuntime {
                 "fillRect" if context.plain().is_some() => {
                     let fill = context.plain().unwrap_or(Color::BLACK);
                     context.bitmap.fill_rect((n(0), n(1), n(2), n(3)), fill);
-                    context.snapshot = None;
+                    context.snapshots = Default::default();
                 }
                 "fillRect" => {
                     let path = context.rect_path((n(0), n(1), n(2), n(3)));
@@ -3479,7 +3563,7 @@ impl ScriptRuntime {
                     if context.state.transform == IDENTITY && context.state.clip.is_none() =>
                 {
                     context.bitmap.clear_rect((n(0), n(1), n(2), n(3)));
-                    context.snapshot = None;
+                    context.snapshots = Default::default();
                 }
                 _ => {
                     let path = context.rect_path((n(0), n(1), n(2), n(3)));
@@ -3495,7 +3579,7 @@ impl ScriptRuntime {
                             let pixel = &mut pixels[y * stride + x];
                             *pixel = scale(*pixel, 255 - mul255(value.into(), reach.into()));
                         });
-                        context.snapshot = None;
+                        context.snapshots = Default::default();
                     }
                 }
             }
@@ -4688,7 +4772,7 @@ impl ScriptRuntime {
             (coordinates[0], coordinates[1]),
             dirty,
         );
-        context.snapshot = None;
+        context.snapshots = Default::default();
         Ok(())
     }
 }
@@ -4998,6 +5082,25 @@ fn stroke_polyline_coverage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_takes_a_color_as_each_of_its_pixels_does() {
+        let under: Vec<[u8; 4]> = (0..=255_u8)
+            .map(|alpha| premultiply([alpha.wrapping_mul(7), 255, alpha / 3, alpha]))
+            .collect();
+        for alpha in 0..=255 {
+            let color = premultiply([255, 90, 13, alpha]);
+            for length in [3, 8, 251] {
+                let (mut together, mut apart) =
+                    (under[..length].to_vec(), under[..length].to_vec());
+                lay_color(&mut together, color);
+                for pixel in &mut apart {
+                    source_over(pixel, color);
+                }
+                assert_eq!(together, apart, "{color:?}");
+            }
+        }
+    }
 
     #[test]
     fn paths_fill_and_stroke_under_the_transform_and_state_that_save_keeps() {

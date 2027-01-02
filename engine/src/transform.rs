@@ -255,6 +255,12 @@ pub(crate) struct Unmapping {
 }
 
 impl Unmapping {
+    // the rows of the inverse where it is the same everywhere, as it is without perspective
+    pub(crate) fn plane(&self) -> Option<[f32; 6]> {
+        self.flat
+            .then(|| std::array::from_fn(|at| self.inverse[at]))
+    }
+
     #[inline(always)]
     pub(crate) fn point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
         let inverse = &self.inverse;

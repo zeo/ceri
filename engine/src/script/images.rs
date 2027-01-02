@@ -1421,6 +1421,7 @@ mod tests {
         let side = 4096;
         let picture = || {
             Arc::new(Image {
+                premultiplied: false,
                 width: side,
                 height: side,
                 pixels: vec![crate::css::Color::BLACK; (side * side) as usize],

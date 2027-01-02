@@ -1676,6 +1676,7 @@ impl Containment {
     const OWN_LAYER: u16 = 128;
     const MOVING: u16 = 256;
     const HOLDS_FIXED: u16 = 512;
+    const SNAPS: u16 = 1024;
     const KEYWORDS: [(&str, u16); 5] = [
         ("size", Self::SIZE),
         ("inline-size", Self::INLINE_SIZE),
@@ -1737,7 +1738,11 @@ impl Containment {
             made | match name {
                 "transform" | "translate" | "rotate" | "scale" | "perspective"
                 | "transform-style" => {
-                    Self::STACKS | Self::HOLDS_ABSOLUTE | Self::HOLDS_FIXED | Self::MOVING
+                    Self::STACKS
+                        | Self::HOLDS_ABSOLUTE
+                        | Self::HOLDS_FIXED
+                        | Self::MOVING
+                        | if name == "transform" { Self::SNAPS } else { 0 }
                 }
                 "filter" | "backdrop-filter" => {
                     Self::STACKS | Self::HOLDS_ABSOLUTE | Self::HOLDS_FIXED | Self::OWN_LAYER
@@ -1774,6 +1779,11 @@ impl Containment {
 
     pub(crate) fn clips(self) -> bool {
         self.0 & Self::PAINT != 0
+    }
+
+    // what the box holds is placed from the whole pixel that its corner is put on
+    pub(crate) fn starts_on_pixel(self) -> bool {
+        self.0 & (Self::PAINT | Self::SNAPS) != 0
     }
 
     // the box shows no baseline to what is around it

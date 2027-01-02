@@ -204,6 +204,7 @@ impl Animation {
             self.compose(self.index + 1);
         }
         self.current = Arc::new(Image {
+            premultiplied: false,
             levels: Default::default(),
             vector: None,
             width: self.width,

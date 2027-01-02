@@ -17,6 +17,8 @@ pub(crate) struct Image {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) pixels: Vec<Color>,
+    // whether the channels are multiplied by alpha already, as a canvas has them
+    pub(crate) premultiplied: bool,
     pub(crate) levels: Levels,
     // what an svg is drawn from at any size but its own
     pub(crate) vector: Option<Arc<Vector>>,
@@ -139,6 +141,7 @@ impl Image {
             width,
             height,
             pixels: vec![Color::transparent(); width as usize * height as usize],
+            premultiplied: false,
             levels: Levels::default(),
             vector: None,
         }
@@ -150,6 +153,7 @@ impl Image {
             width,
             height,
             pixels,
+            premultiplied: false,
             levels: Levels::default(),
             vector: None,
         }
@@ -190,17 +194,18 @@ impl Image {
                     self.pixel(x, y1),
                     self.pixel(x1, y1),
                 ];
-                // With four opaque texels the alpha weighting cancels out exactly.
-                if texels.iter().all(|texel| texel.alpha == 255) {
+                // with four opaque texels the alpha weighting cancels out exactly
+                if self.premultiplied || texels.iter().all(|texel| texel.alpha == 255) {
                     let [a, b, c, d] = texels;
                     let mean = |a, b, c, d| {
                         ((u16::from(a) + u16::from(b) + u16::from(c) + u16::from(d) + 2) / 4) as u8
                     };
-                    pixels.push(Color::opaque(
-                        mean(a.red, b.red, c.red, d.red),
-                        mean(a.green, b.green, c.green, d.green),
-                        mean(a.blue, b.blue, c.blue, d.blue),
-                    ));
+                    pixels.push(Color {
+                        red: mean(a.red, b.red, c.red, d.red),
+                        green: mean(a.green, b.green, c.green, d.green),
+                        blue: mean(a.blue, b.blue, c.blue, d.blue),
+                        alpha: mean(a.alpha, b.alpha, c.alpha, d.alpha),
+                    });
                     continue;
                 }
                 let mut sum = [0_u32; 4];
@@ -228,6 +233,7 @@ impl Image {
             width,
             height,
             pixels,
+            premultiplied: self.premultiplied,
             levels: Levels::default(),
             vector: None,
         })

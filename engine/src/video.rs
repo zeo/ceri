@@ -3705,6 +3705,7 @@ fn to_picture(frame: VideoFrame, planed: bool) -> Option<Picture> {
     } = frame;
     let image = match &surface {
         Some(_) if planed && width > 0 && height > 0 => Image {
+            premultiplied: false,
             levels: Default::default(),
             vector: None,
             width,
@@ -3743,6 +3744,7 @@ fn to_image(width: u32, height: u32, bgra: &[u8]) -> Option<Image> {
         })
         .collect();
     Some(Image {
+        premultiplied: false,
         levels: Default::default(),
         vector: None,
         width,
@@ -9783,6 +9785,7 @@ mod tests {
         let surface = Arc::new(Flaky(AtomicUsize::new(0)));
         let picture = Picture {
             image: Arc::new(Image {
+                premultiplied: false,
                 levels: Default::default(),
                 vector: None,
                 width: 1,

@@ -1,6 +1,9 @@
 // rows of premultiplied pixels laid over others. every x86_64 processor has the wide
 // instructions used for four at once
 
+use crate::css::BlendMode;
+use crate::mix::mix_row;
+
 type Four = [u8; 16];
 
 const ALPHAS: u128 = 0xFF00_0000_FF00_0000_FF00_0000_FF00_0000;
@@ -71,6 +74,83 @@ fn lay_four(target: &mut Four, source: &Four, factor: u32) {
     let pixels = target.as_chunks_mut::<4>().0.iter_mut();
     for (target, source) in pixels.zip(source.as_chunks::<4>().0) {
         lay_one(target, *source, factor);
+    }
+}
+
+// the same by a blend mode, where that much of the row shows
+pub(crate) fn lay_row(target: &mut [[u8; 4]], source: &[[u8; 4]], opacity: f32, mode: BlendMode) {
+    if mode == BlendMode::Normal {
+        lay_over(target, source, (opacity * 256.0).round() as u32);
+    } else {
+        mix_row(target, source, (None, opacity), mode);
+    }
+}
+
+// the same where each pixel shows by a share of its own
+pub(crate) fn lay_shares(
+    target: &mut [[u8; 4]],
+    source: &[[u8; 4]],
+    (shares, opacity): (&[f32], f32),
+    mode: BlendMode,
+) {
+    if mode != BlendMode::Normal {
+        return mix_row(target, source, (Some(shares), opacity), mode);
+    }
+    let whole = (opacity * 256.0).round();
+    let factor = |share: f32| (whole * share + 0.5) as u16;
+    let (targets, target_rest) = target.as_flattened_mut().as_chunks_mut::<16>();
+    let (sources, source_rest) = source.as_flattened().as_chunks::<16>();
+    let (fours, rest) = shares.as_chunks::<4>();
+    for ((target, source), shares) in targets.iter_mut().zip(sources).zip(fours) {
+        if u128::from_le_bytes(*source) != 0 {
+            lay_four_by(target, source, shares.map(factor));
+        }
+    }
+    let pixels = target_rest.as_chunks_mut::<4>().0.iter_mut();
+    for ((target, source), share) in pixels.zip(source_rest.as_chunks::<4>().0).zip(rest) {
+        lay_one(target, *source, factor(*share).into());
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn lay_four_by(target: &mut Four, source: &Four, factors: [u16; 4]) {
+    use std::arch::x86_64::*;
+    // all are 16 bytes, and neither load nor store needs them aligned
+    unsafe {
+        let half = |target: __m128i, source: __m128i, factors: __m128i| {
+            let faded = _mm_srli_epi16::<8>(_mm_mullo_epi16(source, factors));
+            let alpha = _mm_shufflehi_epi16::<0xFF>(_mm_shufflelo_epi16::<0xFF>(faded));
+            let product = _mm_mullo_epi16(target, _mm_sub_epi16(_mm_set1_epi16(255), alpha));
+            let carried = _mm_add_epi16(_mm_set1_epi16(1), _mm_srli_epi16::<8>(product));
+            _mm_add_epi16(faded, _mm_srli_epi16::<8>(_mm_add_epi16(product, carried)))
+        };
+        let zero = _mm_setzero_si128();
+        let below = _mm_loadu_si128(target.as_ptr().cast());
+        let above = _mm_loadu_si128(source.as_ptr().cast());
+        // each of the four for all the channels of its pixel
+        let each: [[u16; 4]; 4] = factors.map(|factor| [factor; 4]);
+        let each: *const __m128i = each.as_ptr().cast();
+        let low = half(
+            _mm_unpacklo_epi8(below, zero),
+            _mm_unpacklo_epi8(above, zero),
+            _mm_loadu_si128(each),
+        );
+        let high = half(
+            _mm_unpackhi_epi8(below, zero),
+            _mm_unpackhi_epi8(above, zero),
+            _mm_loadu_si128(each.add(1)),
+        );
+        _mm_storeu_si128(target.as_mut_ptr().cast(), _mm_packus_epi16(low, high));
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn lay_four_by(target: &mut Four, source: &Four, factors: [u16; 4]) {
+    let pixels = target.as_chunks_mut::<4>().0.iter_mut();
+    for ((target, source), factor) in pixels.zip(source.as_chunks::<4>().0).zip(factors) {
+        lay_one(target, *source, factor.into());
     }
 }
 

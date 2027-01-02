@@ -194,6 +194,14 @@ pub struct ResolvedShadow {
     pub(crate) open: [bool; 2],
 }
 
+impl ResolvedShadow {
+    // how far past the edges of the box, moved by the offset, it is drawn
+    pub(crate) fn reach(&self) -> f32 {
+        // a blur reaches three times its deviation, which is half the radius, and a pixel or two
+        self.spread.max(0.0) + self.blur * 1.5 + 3.0
+    }
+}
+
 #[inline(always)]
 fn clone_vec_fast<T: Clone>(vec: &[T]) -> Vec<T> {
     if vec.is_empty() {
@@ -793,6 +801,10 @@ impl Anchoring {
 
     pub(crate) fn contains_fixed(self) -> bool {
         self.0 & Self::CONTAINS_FIXED != 0
+    }
+
+    pub(crate) fn starts_on_pixel(self) -> bool {
+        self.0 & Self::PAINT_ROOT != 0
     }
 
     pub(crate) fn contains_absolute(self) -> bool {
@@ -3372,7 +3384,7 @@ fn resolve_shadows(
         length
             .resolve(containing_width, font_size)
             .unwrap_or(0.0)
-            .clamp(-2048.0, 2048.0)
+            .clamp(-100_000.0, 100_000.0)
     };
     shadows
         .shadows()
@@ -8490,6 +8502,7 @@ impl LayoutDocument {
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
+        let _extents = crate::paint::memoize_extents();
         let hit = hit_test_box(&self.root, x, y, Some(self.root.rect), Around::NOTHING)?;
         if let Some(modal) = self.topmost_modal
             && !self.is_hit_inside_modal_or_above(hit.within.node, modal)
@@ -11351,13 +11364,14 @@ impl LayoutBox {
     }
 
     pub(crate) fn shows_another(&self) -> bool {
-        let fixed = crate::css::Attachment::Fixed;
         !self.filters.backdrop().is_empty()
             || self.mix_blend_mode != crate::css::BlendMode::Normal
-            || self
-                .backgrounds
-                .iter()
-                .any(|layer| layer.attachment == fixed)
+            || self.has_fixed_background()
+    }
+
+    pub(crate) fn has_fixed_background(&self) -> bool {
+        let fixed = crate::css::Attachment::Fixed;
+        (self.backgrounds.iter()).any(|layer| layer.attachment == fixed)
     }
 
     pub(crate) fn moves_with_scroll(&self) -> bool {
@@ -13818,7 +13832,7 @@ fn layout_styled_element(
     {
         layout.placement.get_or_insert_default().border_image = Some(image);
     }
-    if style.contain.clips() {
+    if style.contain.starts_on_pixel() || style.will_change.starts_on_pixel() {
         layout.anchoring.0 |= Anchoring::PAINT_ROOT;
     }
     Some(layout)

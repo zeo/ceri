@@ -17,11 +17,11 @@ pub(crate) fn sharers(pixels: usize, worth_one: usize) -> usize {
 }
 
 // has the threads work on so many rows of a picture each, given the number of the first of them
-pub(crate) fn share_rows(
-    pixels: &mut [u8],
+pub(crate) fn share_rows<T: Send>(
+    pixels: &mut [T],
     stride: usize,
     threads: usize,
-    work: impl Fn(usize, &mut [u8]) + Sync,
+    work: impl Fn(usize, &mut [T]) + Sync,
 ) {
     let rows = pixels.len() / stride.max(1);
     if threads < 2 || rows < 2 {

@@ -343,6 +343,7 @@ mod camera;
 mod card;
 mod cff;
 mod clip_path;
+mod coarse;
 mod color_glyph;
 mod colors;
 mod csp;
@@ -375,6 +376,7 @@ mod media;
 mod media_controls;
 #[cfg(feature = "media")]
 mod microphone;
+mod mix;
 mod motion;
 #[cfg(feature = "native-http")]
 mod native_http;
@@ -399,6 +401,7 @@ mod replay;
     )),
     allow(dead_code)
 )]
+mod scaled;
 mod script;
 mod segment;
 mod selection;
