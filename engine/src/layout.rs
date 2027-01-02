@@ -42483,6 +42483,7 @@ mod tests {
             easing: None,
             composite: None,
             value: value.to_string(),
+            whole: None,
         };
         Effect {
             tracks: Rc::new(vec![Track {

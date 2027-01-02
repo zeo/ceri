@@ -500,6 +500,7 @@ fn tracks_of(frames: &[Frame]) -> Rc<Vec<Track>> {
                 easing: Some(frame.easing.clone()),
                 composite: frame.composite,
                 value: value.clone(),
+                whole: None,
             });
         }
     }
@@ -1247,10 +1248,23 @@ impl ScriptRuntime {
             frames[at].values.push(value);
         };
         for track in tracks.iter() {
-            for stop in &track.stops {
+            let longhands = crate::properties::find(&track.property)
+                .filter(|property| property.is_shorthand())
+                .map(|property| property.longhands());
+            // a shorthand is told by what it sets
+            let split = longhands.is_some_and(|mut longhands| {
+                longhands.any(|longhand| tracks.iter().any(|track| track.property == longhand))
+            });
+            for stop in track.stops.iter().filter(|_| !split) {
+                let known: Vec<_> = crate::css::custom_names_in(&stop.value)
+                    .filter_map(|name| Some((name, self.computed_custom_property(node, name)?)))
+                    .collect();
+                let value = stop.given(&track.property, &|_, value| {
+                    crate::css::with_variables(value, &known)
+                });
                 let easing = stop.easing.as_ref().unwrap_or(easing);
-                let value = &stop.value;
-                place(stop.offset, easing, stop.composite, &track.property, value);
+                let value = value.unwrap_or_default();
+                place(stop.offset, easing, stop.composite, &track.property, &value);
             }
         }
         for offset in [0.0, 1.0] {

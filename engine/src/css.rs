@@ -3,7 +3,7 @@ use crate::dom::{Document, Element, Namespace, NodeId};
 use crate::grid::{Areas, GridLine, GridPlacement, Tracks, parse_line, parse_placement};
 use crate::hashing::HashMap;
 use crate::keyframes::{
-    Composite, Direction, Effect, EffectClock, EffectTiming, Phase, Stop, Track, Underlying,
+    Composite, Direction, Effect, EffectClock, EffectTiming, Phase, Stop, Track, Underlying, Whole,
 };
 use crate::media::{ContainerQuery, MediaQueryList};
 use std::borrow::Cow;
@@ -13787,9 +13787,8 @@ impl Stylesheet {
             let mut probe_state = state.clone();
             self.populate_custom_properties(document, &mut probe_state);
             let map = inherited_custom_properties(&probe_state, document, node);
-            return match map.and_then(|map| Some((map, map.get(name)?))) {
-                Some((map, raw)) => resolve_custom_value(raw, CustomPropsRef::Props(map))
-                    .map(std::borrow::Cow::into_owned),
+            return match map.and_then(|map| map.get(name)) {
+                Some(value) => Some(value.to_string()),
                 None => self
                     .registered_property(document, name)
                     .and_then(|registered| registered.initial_value.clone()),
@@ -13806,7 +13805,7 @@ impl Stylesheet {
         }
         let shadows = document.has_shadow_roots();
         let _styles = memoize_styles();
-        let mut collected: Option<BTreeMap<String, String>> = None;
+        let mut map = CustomMap::default();
         for current in chain {
             let check = shadows
                 || document.element(current).is_some_and(|element| {
@@ -13815,28 +13814,12 @@ impl Stylesheet {
             if !check {
                 continue;
             }
-            for (property, (_, _, value)) in self
-                .cascaded_values(document, current, None, &probe_state)
-                .iter()
-            {
-                if !property.starts_with("--") {
-                    continue;
-                }
-                let properties = collected.get_or_insert_with(BTreeMap::new);
-                match value.trim().to_ascii_lowercase().as_str() {
-                    "initial" => {
-                        properties.remove(property);
-                    }
-                    "inherit" | "unset" => {}
-                    _ => {
-                        properties.insert(property.clone(), value.clone());
-                    }
-                }
+            let cascaded = self.cascaded_values(document, current, None, &probe_state);
+            if let Some(own) = custom_map(&map, &declared_custom_properties(Some(&cascaded))) {
+                map = own;
             }
         }
-        let map = collected?;
-        let raw = map.get(name)?;
-        resolve_custom_value(raw, CustomPropsRef::Map(&map)).map(std::borrow::Cow::into_owned)
+        map.get(name).map(str::to_string)
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -13948,11 +13931,12 @@ impl Stylesheet {
         None
     }
 
-    // the custom properties the animations and transitions of an element's ancestors give it
+    // the custom properties the animations and transitions of an element's ancestors give it, and
+    // those of the element a box it generates
     fn inherited_motion(
         &self,
         document: &Document,
-        node: NodeId,
+        (node, pseudo): (NodeId, Option<PseudoElement>),
         state: &StyleState,
     ) -> Option<Rc<MovingProperties>> {
         if state.reduced_motion
@@ -13982,7 +13966,11 @@ impl Stylesheet {
                     ..InheritedMotion::default()
                 };
             }
-            for above in document.ancestors(node) {
+            for above in pseudo
+                .map(|_| node)
+                .into_iter()
+                .chain(document.ancestors(node))
+            {
                 if let Some(known) = motion.passed_down.get(&above) {
                     inherited = known.clone();
                     break;
@@ -13996,25 +13984,19 @@ impl Stylesheet {
         while let Some(current) = chain.pop() {
             let own = self
                 .own_animated_custom_properties(document, current, state)
-                .map(|own| {
-                    own.into_iter()
-                        .filter(|(property, _)| {
-                            self.registered_property(document, property)
-                                .is_none_or(|registered| registered.inherits)
-                        })
-                        .collect::<BTreeMap<_, _>>()
-                })
-                .filter(|own| !own.is_empty());
-            if let Some(mut own) = own {
-                if let Some(above) = &inherited {
-                    for (property, value) in &above.values {
-                        own.entry(property.clone()).or_insert_with(|| value.clone());
-                    }
-                }
-                inherited = Some(Rc::new(MovingProperties {
-                    values: own,
-                    named: RefCell::default(),
-                }));
+                .unwrap_or_default();
+            let declares = state.custom_properties.contains_key(&current);
+            if !own.is_empty() || inherited.is_some() && declares {
+                let cascaded = self.cascaded_values(document, current, None, state);
+                let properties =
+                    inherited_custom_properties(state, document, current).unwrap_or(&EMPTY_PROPS);
+                let mut moving =
+                    MovingProperties::on_element(inherited.as_deref(), &own, &cascaded, properties);
+                moving.values.retain(|property, _| {
+                    self.registered_property(document, property)
+                        .is_none_or(|registered| registered.inherits)
+                });
+                inherited = (!moving.values.is_empty()).then(|| Rc::new(moving));
             }
             INHERITED_MOTION.with(|motion| {
                 let passed_down = &mut motion.borrow_mut().passed_down;
@@ -14025,47 +14007,12 @@ impl Stylesheet {
     }
 
     // whether a declared value names a moving custom property, itself or through others
-    fn reads_motion(
-        &self,
-        cascaded: &Cascade,
-        custom_properties: &CustomProps,
-        motion: &MovingProperties,
-        passing: bool,
-    ) -> bool {
-        let reads = cascaded.iter().any(|(property, (_, _, value))| {
+    fn reads_motion(&self, cascaded: &Cascade, motion: &MovingProperties) -> bool {
+        cascaded.iter().any(|(property, (_, _, value))| {
             !property.starts_with("--")
                 && find_var_function(value).is_some()
-                && motion.named_in(value, custom_properties)
-        });
-        // a map made for one generated box may leave its address to the next
-        if passing {
-            motion.named.take();
-        }
-        reads
-    }
-
-    fn reads_inherited_motion(
-        &self,
-        context: &StyleContext<'_>,
-        cascaded: &Cascade,
-        custom_properties: Option<&CustomMap>,
-    ) -> bool {
-        let Some(motion) = self.inherited_motion(context.document, context.node, context.state)
-        else {
-            return false;
-        };
-        let own = context.pseudo.and_then(|_| {
-            with_own_custom_properties(
-                cascaded,
-                custom_properties,
-                context.state.custom_properties.id(),
-            )
-        });
-        let custom_properties = own
-            .as_ref()
-            .or(custom_properties)
-            .map_or(&*EMPTY_PROPS, |map| &**map);
-        self.reads_motion(cascaded, custom_properties, &motion, own.is_some())
+                && motion.named_in(value, cascaded, &mut Vec::new())
+        })
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -14906,7 +14853,13 @@ impl Stylesheet {
         // a missing picture can read the element's own alternative text
         let eligible = context.state.forced_colors.is_none()
             && !natural.is_some_and(|size| size.failed)
-            && !self.reads_inherited_motion(&context, &cascaded, custom_map)
+            && !self
+                .inherited_motion(
+                    context.document,
+                    (context.node, context.pseudo),
+                    context.state,
+                )
+                .is_some_and(|motion| self.reads_motion(&cascaded, &motion))
             && !(own.is_some_and(|node| self.may_replace_content(context.document, node))
                 && cascaded.get("content").is_some())
             && own.is_none_or(|node| {
@@ -15647,26 +15600,27 @@ impl Stylesheet {
         // animated custom properties of the ancestors, which an element that names none of
         // them does not move with
         let inherited_motion = self
-            .inherited_motion(document, node, state)
+            .inherited_motion(document, (node, pseudo), state)
             .filter(|motion| {
                 custom_overrides.is_some()
                     || !effects.is_empty()
-                    || self.reads_motion(cascaded, custom_properties, motion, pseudo.is_some())
+                    || self.reads_motion(cascaded, motion)
             });
-        let mut moving_over: Vec<(&str, Option<&str>)> = Vec::new();
-        if custom_overrides.is_some() || inherited_motion.is_some() {
+        let moving = (custom_overrides.is_some() || inherited_motion.is_some()).then(|| {
+            MovingProperties::on_element(
+                inherited_motion.as_deref(),
+                &custom_overrides.unwrap_or_default(),
+                cascaded,
+                custom_properties,
+            )
+        });
+        let moving_over: Vec<(&str, Option<&str>)> = (moving.iter())
+            .flat_map(|moving| &moving.values)
+            .map(|(name, value)| (name.as_str(), value.as_deref()))
+            .collect();
+        if moving.is_some() {
             *shareable = false;
             report_moment();
-            if let Some(motion) = &inherited_motion {
-                for (name, value) in &motion.values {
-                    moving_over.push((name.as_str(), Some(value.as_str())));
-                }
-            }
-            if let Some(overrides) = &custom_overrides {
-                for (name, value) in overrides {
-                    moving_over.push((name.as_str(), Some(value.as_str())));
-                }
-            }
             let moving_props = CustomPropsRef::Overlay {
                 base: custom_properties,
                 over: &moving_over,
@@ -24267,11 +24221,21 @@ fn keyframe_tracks(stops: &[KeyframeStop], mode: WritingMode, rtl: bool) -> Vec<
             let parts =
                 expand_declaration_for_motion(&declaration.property, &declaration.value, mode, rtl);
             let whole = parts.len() > 1;
+            let pending = whole && find_var_function(&declaration.value).is_some();
             for (property, value) in parts {
-                let list = if whole && property == declaration.property {
-                    &mut shorthands
-                } else {
-                    &mut tracks
+                let own = whole && property == declaration.property;
+                let list = if own { &mut shorthands } else { &mut tracks };
+                let (value, whole) = match pending && !own {
+                    true => {
+                        let property = declaration.property.clone();
+                        let whole = Whole {
+                            property,
+                            mode,
+                            rtl,
+                        };
+                        (declaration.value.clone(), Some(whole))
+                    }
+                    false => (value, None),
                 };
                 let stops = &mut crate::keyframes::track(list, &property).stops;
                 // later declarations at an offset override earlier ones
@@ -24281,12 +24245,20 @@ fn keyframe_tracks(stops: &[KeyframeStop], mode: WritingMode, rtl: bool) -> Vec<
                     easing: stop.easing.clone(),
                     composite: stop.composite,
                     value,
+                    whole,
                 });
             }
         }
     }
     shorthands.extend(tracks);
     shorthands
+}
+
+// the part of a shorthand's value that one of its properties takes
+pub(crate) fn part_in_motion(whole: &Whole, property: &str, value: &str) -> Option<String> {
+    expand_declaration_for_motion(&whole.property, value, whole.mode, whole.rtl)
+        .into_iter()
+        .find_map(|(name, part)| (name == property).then_some(part))
 }
 
 fn parse_keyframes(name: &str, body: &str) -> Option<Keyframes> {
@@ -36088,7 +36060,11 @@ fn expand_declaration_for_motion(
         }
         return out;
     }
-    if let Some(expanded) = expand_shorthand_entries(property, value) {
+    let expanded = match property {
+        "text-decoration" => declared_longhands(property, value),
+        _ => expand_shorthand_entries(property, value),
+    };
+    if let Some(expanded) = expanded {
         let mut out: Vec<(String, String)> = expanded
             .into_iter()
             .map(|(longhand, part)| (longhand.to_string(), part))
@@ -36956,69 +36932,39 @@ fn registered_custom_map(
         };
     }
     let fallback_for = |prop: &str| fallback_property(inherited, regs, prop).map(str::to_string);
-    let declared_value = |prop: &str, raw: &str| -> Option<String> {
-        declared_property(inherited, regs, prop, raw).map(str::to_string)
-    };
-    let base_ref = if resets.is_empty() {
-        CustomPropsRef::Props(inherited)
-    } else {
-        CustomPropsRef::Overlay {
-            base: inherited,
-            over: &resets,
-        }
-    };
-    // stage raw declarations only when sibling var(--other) resolution needs a changed value
-    let needs_stage = declared_custom
-        .iter()
-        .any(|&(prop, raw)| regs.contains_key(prop) && find_var_function(raw).is_some());
-    let staged: Option<Vec<(&str, Option<&str>)>> = (needs_stage
-        && declared_custom.iter().any(|&(prop, raw)| {
-            base_ref.get(prop) != declared_property(inherited, regs, prop, raw)
-        }))
-    .then(|| {
-        let mut over = Vec::with_capacity(resets.len() + declared_custom.len());
-        over.extend_from_slice(&resets);
-        for &(prop, raw) in declared_custom {
-            over.push((prop, declared_property(inherited, regs, prop, raw)));
-        }
-        over
-    });
-    let stage_ref = match &staged {
-        Some(over) => CustomPropsRef::Overlay {
-            base: inherited,
-            over,
-        },
-        None => base_ref,
-    };
-    let mut changes: Vec<(String, Option<String>)> = resets
-        .iter()
-        .map(|&(k, v)| (k.to_string(), v.map(str::to_string)))
-        .collect();
-    for &(prop, raw) in declared_custom {
-        let keyword = raw.trim();
-        let checked = regs.get(prop).filter(|_| {
-            !["initial", "inherit", "unset"]
-                .iter()
-                .any(|wide| keyword.eq_ignore_ascii_case(wide))
+    let reset =
+        |(name, value): &(&str, Option<&str>)| (name.to_string(), value.map(str::to_string));
+    // one that names others takes what those are on this element, and is inherited as it is here
+    let names_others = (declared_custom.iter()).any(|&(_, raw)| find_var_function(raw).is_some());
+    let staged = names_others.then(|| {
+        let declared = declared_custom.iter().map(|&(prop, raw)| {
+            let value = declared_property(inherited, regs, prop, raw);
+            (prop.to_string(), value.map(str::to_string))
         });
-        let value = match checked {
+        CustomProps::layer(inherited, resets.iter().map(reset).chain(declared))
+    });
+    let staged = staged.flatten();
+    let properties = CustomPropsRef::Props(staged.as_ref().unwrap_or(inherited));
+    let mut changes: Vec<(String, Option<String>)> = resets.iter().map(reset).collect();
+    for &(prop, raw) in declared_custom {
+        let registered = regs.get(prop);
+        let value = match replaced_property(prop, raw, properties) {
             _ if sizes_itself(regs, font_size_raw, prop, raw) => fallback_for(prop),
-            Some(reg) => resolve_custom_value(raw, stage_ref)
-                .as_deref()
-                .and_then(|sub| validate_registered_value(&reg.syntax, sub, false, font_size))
-                .or_else(|| fallback_for(prop)),
-            None => declared_value(prop, raw),
+            Some(value) => match registered.filter(|_| !is_wide_keyword(&value)) {
+                Some(registered) => {
+                    validate_registered_value(&registered.syntax, &value, false, font_size)
+                        .or_else(|| fallback_for(prop))
+                }
+                None => declared_property(inherited, regs, prop, &value).map(str::to_string),
+            },
+            None => registered.and_then(|_| fallback_for(prop)),
         };
-        let current = changes
-            .iter()
-            .rev()
-            .find(|(k, _)| k == prop)
-            .map(|(_, v)| v.as_deref())
-            .unwrap_or_else(|| inherited.get(prop));
-        if current == value.as_deref() {
-            continue;
+        let current = (resets.iter())
+            .find(|(name, _)| *name == prop)
+            .map_or_else(|| inherited.get(prop), |&(_, value)| value);
+        if current != value.as_deref() {
+            changes.push((prop.to_string(), value));
         }
-        changes.push((prop.to_string(), value));
     }
     let own = if !changes.is_empty() {
         CustomProps::layer(inherited, changes).map(Rc::new)
@@ -37068,7 +37014,7 @@ fn declared_property<'a>(
         regs.get(prop).and_then(|reg| reg.initial_value.as_deref())
     } else if keyword.eq_ignore_ascii_case("inherit") {
         inherited.get(prop)
-    } else if keyword.eq_ignore_ascii_case("unset") {
+    } else if is_wide_keyword(keyword) {
         fallback_property(inherited, regs, prop)
     } else {
         Some(raw)
@@ -37153,17 +37099,23 @@ fn custom_map(inherited: &CustomMap, declared_custom: &[(&str, &str)]) -> Option
     if declared_custom.is_empty() {
         return None;
     }
-    let changes = declared_custom.iter().filter_map(|&(property, value)| {
-        let kw = value.trim();
-        if kw.eq_ignore_ascii_case("inherit") || kw.eq_ignore_ascii_case("unset") {
-            None
-        } else if kw.eq_ignore_ascii_case("initial") {
-            Some((property.to_string(), None))
-        } else {
-            Some((property.to_string(), Some(value.to_string())))
-        }
-    });
-    CustomProps::layer(inherited, changes).map(Rc::new)
+    registered_custom_map(
+        inherited,
+        &BTreeMap::new(),
+        0.0,
+        false,
+        None,
+        declared_custom,
+    )
+}
+
+// whether a property takes its value from elsewhere. one that goes back to what lower rules say is
+// here only where a fallback said so, when there are none to go back to
+fn is_wide_keyword(value: &str) -> bool {
+    let value = value.trim();
+    ["initial", "inherit", "unset", "revert", "revert-layer"]
+        .iter()
+        .any(|wide| value.eq_ignore_ascii_case(wide))
 }
 
 // the custom properties an element's cascade declares, in an order that does not depend on
@@ -37432,7 +37384,6 @@ impl Eq for CustomProps {}
 #[derive(Clone, Copy)]
 enum CustomPropsRef<'a> {
     Props(&'a CustomProps),
-    Map(&'a BTreeMap<String, String>),
     Overlay {
         base: &'a CustomProps,
         over: &'a [(&'a str, Option<&'a str>)],
@@ -37444,7 +37395,6 @@ impl<'a> CustomPropsRef<'a> {
     fn get(self, name: &str) -> Option<&'a str> {
         match self {
             Self::Props(props) => props.get(name),
-            Self::Map(map) => map.get(name).map(String::as_str),
             Self::Overlay { base, over } => {
                 if let Some(&(_, value)) = over.iter().rev().find(|&&(key, _)| key == name) {
                     value
@@ -37645,49 +37595,120 @@ fn kept_custom_map(
     own
 }
 
-// animated custom properties and what they move
+// any `--name` in a text counts, so a name in a string is taken for one that is read
+pub(crate) fn custom_names_in(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let name = &rest[rest.find("--")?..];
+        let end = name
+            .find(|letter: char| {
+                letter.is_ascii_whitespace() || matches!(letter, ',' | ')' | '(' | ';' | '/')
+            })
+            .unwrap_or(name.len());
+        let (name, after) = name.split_at(end);
+        rest = after;
+        Some(name)
+    })
+}
+
+// a value with its var() functions replaced by what is known of the custom properties in it
+pub(crate) fn with_variables(value: &str, known: &[(&str, String)]) -> Option<String> {
+    let known = known
+        .iter()
+        .map(|(name, value)| (*name, Some(value.as_str())));
+    let properties = CustomPropsRef::Overlay {
+        base: &EMPTY_PROPS,
+        over: &known.collect::<Vec<_>>(),
+    };
+    substituted(value, properties)
+}
+
+// the custom properties that move on an element, and the values they have now if any
 struct MovingProperties {
-    values: BTreeMap<String, String>,
-    // whether each custom property of a map, by the map's address, comes out of a moving one
-    named: RefCell<HashMap<(usize, String), bool>>,
+    values: BTreeMap<String, Option<String>>,
 }
 
 impl MovingProperties {
-    // any `--name` in the text counts, so a name in a string is taken for one that is read
-    fn named_in(&self, text: &str, properties: &CustomProps) -> bool {
-        let mut rest = text;
-        while let Some(at) = rest.find("--") {
-            let name = &rest[at..];
-            let end = name
-                .find(|letter: char| {
-                    letter.is_ascii_whitespace() || matches!(letter, ',' | ')' | '(' | ';' | '/')
-                })
-                .unwrap_or(name.len());
-            let (name, after) = name.split_at(end);
-            if name.contains('\\') || self.moves(name, properties) {
-                return true;
-            }
-            rest = after;
-        }
-        false
+    // whether a text names one, itself or through what its element declares
+    fn named_in<'a>(
+        &self,
+        text: &'a str,
+        declared: &'a Cascade,
+        through: &mut Vec<&'a str>,
+    ) -> bool {
+        custom_names_in(text).any(|name| name.contains('\\') || self.moves(name, declared, through))
     }
 
-    fn moves(&self, name: &str, properties: &CustomProps) -> bool {
-        if self.values.contains_key(name) {
-            return true;
+    fn moves<'a>(&self, name: &'a str, declared: &'a Cascade, through: &mut Vec<&'a str>) -> bool {
+        match declared.get(name) {
+            Some((_, _, value)) if !takes_inherited(value) => {
+                if through.contains(&name) {
+                    return false;
+                }
+                through.push(name);
+                find_var_function(value).is_some() && self.named_in(value, declared, through)
+            }
+            _ => self.values.contains_key(name),
         }
-        let key = (std::ptr::from_ref(properties) as usize, name.to_string());
-        if let Some(&known) = self.named.borrow().get(&key) {
-            return known;
-        }
-        // a property that names itself through others counts as moving
-        self.named.borrow_mut().insert(key.clone(), true);
-        let moves = properties
-            .get(name)
-            .is_some_and(|value| self.named_in(value, properties));
-        self.named.borrow_mut().insert(key, moves);
-        moves
     }
+
+    // those that move on an element under one where `above` do: the ones it animates itself and
+    // those it declares by way of moving ones, but not what it declares in any other way.
+    // `properties` are its own as they stand
+    fn on_element(
+        above: Option<&Self>,
+        animated: &BTreeMap<String, String>,
+        declared: &Cascade,
+        properties: &CustomProps,
+    ) -> Self {
+        let mut values = above.map(|above| above.values.clone()).unwrap_or_default();
+        let own: Vec<(&str, &str)> = declared_custom_properties(Some(declared))
+            .into_iter()
+            .filter(|&(name, value)| !animated.contains_key(name) && !takes_inherited(value))
+            .collect();
+        let moving = Self {
+            values: values
+                .keys()
+                .filter(|name| !own.iter().any(|(declared, _)| declared == name))
+                .chain(animated.keys())
+                .map(|name| (name.clone(), None))
+                .collect(),
+        };
+        let by_others: Vec<(&str, &str)> = (own.iter().copied())
+            .filter(|&(name, _)| moving.moves(name, declared, &mut Vec::new()))
+            .collect();
+        values.retain(|name, _| moving.values.contains_key(name));
+        values.extend(
+            animated
+                .iter()
+                .map(|(name, value)| (name.clone(), Some(value.clone()))),
+        );
+        let over: Vec<(&str, Option<&str>)> = (by_others.iter())
+            .map(|&(name, value)| (name, Some(value)))
+            .chain(
+                values
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_deref())),
+            )
+            .collect();
+        let view = CustomPropsRef::Overlay {
+            base: properties,
+            over: &over,
+        };
+        let replaced: Vec<(String, Option<String>)> = (by_others.iter())
+            .map(|&(name, value)| {
+                let value = replaced_property(name, value, view).map(Cow::into_owned);
+                (name.to_string(), value)
+            })
+            .collect();
+        values.extend(replaced);
+        Self { values }
+    }
+}
+
+fn takes_inherited(value: &str) -> bool {
+    let value = value.trim();
+    value.eq_ignore_ascii_case("inherit") || value.eq_ignore_ascii_case("unset")
 }
 
 // what each element hands its children of the animated custom properties, under the style pass, the
@@ -37763,31 +37784,11 @@ fn with_own_custom_properties(
             kept.1.push(entry);
             return Some(merged);
         }
-        let changes = own.iter().filter_map(|&(property, value)| {
-            match value.trim().to_ascii_lowercase().as_str() {
-                "initial" => Some((property.clone(), None)),
-                "inherit" | "unset" => None,
-                _ => Some((property.clone(), Some(value.clone()))),
-            }
-        });
-        let merged = match inherited {
-            Some(base) => match CustomProps::layer(base, changes) {
-                Some(layered) => Rc::new(layered),
-                None => return None,
-            },
-            None => {
-                let mut map = BTreeMap::new();
-                for (property, value) in changes {
-                    if let Some(value) = value {
-                        map.insert(property, value);
-                    }
-                }
-                if map.is_empty() {
-                    return None;
-                }
-                Rc::new(CustomProps::from_map(map))
-            }
-        };
+        let declared: Vec<(&str, &str)> = own
+            .iter()
+            .map(|&(property, value)| (property.as_str(), value.as_str()))
+            .collect();
+        let merged = custom_map(&inherited.cloned().unwrap_or_default(), &declared)?;
         // each kept map is a whole copy of what its element inherits, and the hits are an
         // element's ::after following its ::before, so two are enough
         if kept.1.len() == OWN_CUSTOM_MAPS_KEPT {
@@ -38001,6 +38002,24 @@ fn resolve_custom_value<'a>(
     value: &'a str,
     properties: CustomPropsRef<'a>,
 ) -> Option<Cow<'a, str>> {
+    replaced_value(None, value, properties)
+}
+
+// what a custom property declared as `value` comes to, which is nothing where it names itself by
+// way of others
+fn replaced_property<'a>(
+    name: &'a str,
+    value: &'a str,
+    properties: CustomPropsRef<'a>,
+) -> Option<Cow<'a, str>> {
+    replaced_value(Some(name), value, properties)
+}
+
+fn replaced_value<'a>(
+    of: Option<&'a str>,
+    value: &'a str,
+    properties: CustomPropsRef<'a>,
+) -> Option<Cow<'a, str>> {
     let Some(first) = find_var_function(value) else {
         return Some(Cow::Borrowed(value));
     };
@@ -38024,16 +38043,12 @@ fn resolve_custom_value<'a>(
         }
     }
     let mut output = String::with_capacity(value.len());
-    let mut stack = Vec::new();
-    let mut budget = MAX_SUBSTITUTED;
-    resolve_custom_value_into(
-        value,
-        first,
-        properties,
-        &mut stack,
-        &mut budget,
-        &mut output,
-    )?;
+    let mut replacing = Replacing {
+        within: of.into_iter().collect(),
+        circle: usize::MAX,
+        budget: MAX_SUBSTITUTED,
+    };
+    resolve_custom_value_into(value, first, properties, &mut replacing, &mut output)?;
     if let Cow::Owned(spaced) = spaced_tokens(&output) {
         output = spaced;
     }
@@ -38462,12 +38477,19 @@ fn push_var_literal(output: &mut String, prev_was_var: bool, literal: &str) {
 // names the one before twice doubles it
 const MAX_SUBSTITUTED: usize = 1 << 20;
 
+struct Replacing<'a> {
+    // the custom properties in whose values the one being read is
+    within: Vec<&'a str>,
+    // the first of them that was named again, and so has no value, like all from there on
+    circle: usize,
+    budget: usize,
+}
+
 fn resolve_custom_value_into<'a>(
     value: &'a str,
     first: usize,
     properties: CustomPropsRef<'a>,
-    stack: &mut Vec<&'a str>,
-    budget: &mut usize,
+    replacing: &mut Replacing<'a>,
     output: &mut String,
 ) -> Option<()> {
     let mut cursor = 0;
@@ -38484,14 +38506,12 @@ fn resolve_custom_value_into<'a>(
         } else {
             parse_var_arguments(arguments)?
         };
-        *budget = budget.checked_sub(close - start)?;
-        let mut write_resolved =
-            |raw: &'a str, stack: &mut Vec<&'a str>, out: &mut String| match find_var_function(raw)
-            {
+        replacing.budget = replacing.budget.checked_sub(close - start)?;
+        let write_resolved = |raw: &'a str, replacing: &mut Replacing<'a>, out: &mut String| {
+            match find_var_function(raw) {
                 Some(at) => {
                     let saved = out.len();
-                    let written =
-                        resolve_custom_value_into(raw, at, properties, stack, budget, out);
+                    let written = resolve_custom_value_into(raw, at, properties, replacing, out);
                     if written.is_none() {
                         out.truncate(saved);
                         None
@@ -38500,28 +38520,35 @@ fn resolve_custom_value_into<'a>(
                     }
                 }
                 None => {
-                    *budget = budget.checked_sub(raw.len())?;
+                    replacing.budget = replacing.budget.checked_sub(raw.len())?;
                     out.push_str(raw);
                     Some(())
                 }
-            };
+            }
+        };
         let sub_start = output.len();
         if env {
             match environment_variable(name) {
                 Some(known) => output.push_str(known),
-                None => write_resolved(fallback?, stack, output)?,
+                None => write_resolved(fallback?, replacing, output)?,
             }
-        } else if stack.contains(&name) {
-            write_resolved(fallback?, stack, output)?;
-        } else if let Some(raw) = properties.get(name) {
-            stack.push(name);
-            let ok = write_resolved(raw, stack, output);
-            stack.pop();
-            if ok.is_none() {
-                write_resolved(fallback?, stack, output)?;
+        } else if let Some(at) = replacing.within.iter().position(|outer| *outer == name) {
+            replacing.circle = replacing.circle.min(at);
+            return None;
+        } else if let Some(raw) = properties.get(name).filter(|_| !crate::stack::is_low()) {
+            let depth = replacing.within.len();
+            replacing.within.push(name);
+            let written = write_resolved(raw, replacing, output);
+            replacing.within.pop();
+            if written.is_none() {
+                if replacing.circle < depth {
+                    return None;
+                }
+                replacing.circle = usize::MAX;
+                write_resolved(fallback?, replacing, output)?;
             }
         } else {
-            write_resolved(fallback?, stack, output)?;
+            write_resolved(fallback?, replacing, output)?;
         }
         // adjacent var() calls or token-adjacent var() substitutions cannot fuse into one CSS token
         if sub_start > 0
@@ -42441,8 +42468,9 @@ mod tests {
             ),
             ("--w".to_string(), "11px".to_string()),
         ]);
+        let properties = CustomProps::from_map(properties);
         let resolved = |value: &str| {
-            resolve_custom_value(value, CustomPropsRef::Map(&properties))
+            resolve_custom_value(value, CustomPropsRef::Props(&properties))
                 .map(std::borrow::Cow::into_owned)
         };
         for (value, expected) in [
@@ -45004,12 +45032,13 @@ mod tests {
                 format!("var(--p{last}) var(--p{last})"),
             );
         }
+        let properties = CustomProps::from_map(properties);
         assert_eq!(
-            resolve_custom_value("var(--p63)", CustomPropsRef::Map(&properties)),
+            resolve_custom_value("var(--p63)", CustomPropsRef::Props(&properties)),
             None
         );
         assert_eq!(
-            resolve_custom_value("var(--p1)", CustomPropsRef::Map(&properties)).as_deref(),
+            resolve_custom_value("var(--p1)", CustomPropsRef::Props(&properties)).as_deref(),
             Some("aaaaaaaa aaaaaaaa")
         );
     }

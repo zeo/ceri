@@ -1,7 +1,7 @@
 // keyframe effects as css animations and script's Element.animate both sample them: where the
 // timing puts an effect at a time, and the value each animated property has there
 
-use crate::css::{PropertySyntax, Timing};
+use crate::css::{PropertySyntax, Timing, WritingMode};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -237,6 +237,32 @@ pub(crate) struct Stop {
     pub(crate) easing: Option<Timing>,
     pub(crate) composite: Option<Composite>,
     pub(crate) value: String,
+    // what the value is of where the property takes a part of it, which shows only once its
+    // var() functions are replaced
+    pub(crate) whole: Option<Whole>,
+}
+
+// a shorthand, and the directions that logical ones go by
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Whole {
+    pub(crate) property: String,
+    pub(crate) mode: WritingMode,
+    pub(crate) rtl: bool,
+}
+
+impl Stop {
+    // the value it gives a property, none where a var() function in it has none
+    pub(crate) fn given(
+        &self,
+        property: &str,
+        substitute: &dyn Fn(&str, &str) -> Option<String>,
+    ) -> Option<String> {
+        let Some(whole) = &self.whole else {
+            return substitute(property, &self.value);
+        };
+        let value = substitute(&whole.property, &self.value)?;
+        crate::css::part_in_motion(whole, property, &value)
+    }
 }
 
 // one property's values through the keyframes, in the order of their offsets
@@ -315,13 +341,13 @@ impl Effect {
             offset: stop.offset,
             easing: stop.easing.as_ref().unwrap_or(&self.keyframe_easing),
             composite: stop.composite.unwrap_or(self.composite),
-            value: Some(stop.value.as_str()),
+            stop: Some(stop),
         };
         let missing = |offset: f64| Side {
             offset,
             easing: &self.keyframe_easing,
             composite: Composite::Replace,
-            value: None,
+            stop: None,
         };
         let stops = &track.stops;
         let (first, last) = (stops.first()?, stops.last()?);
@@ -357,8 +383,8 @@ impl Effect {
             0.0
         };
         let resolve = |side: &Side<'_>| -> Option<String> {
-            let substitute = |value| (underlying.substitute)(property, value);
-            let Some(value) = side.value.and_then(substitute) else {
+            let given = |stop: &Stop| stop.given(property, underlying.substitute);
+            let Some(value) = side.stop.and_then(given) else {
                 return (underlying.value)(property);
             };
             if side.composite == Composite::Replace {
@@ -460,7 +486,7 @@ struct Side<'a> {
     offset: f64,
     easing: &'a Timing,
     composite: Composite,
-    value: Option<&'a str>,
+    stop: Option<&'a Stop>,
 }
 
 #[cfg(test)]
@@ -479,6 +505,7 @@ mod tests {
                         easing: None,
                         composite: None,
                         value: (*value).to_string(),
+                        whole: None,
                     })
                     .collect(),
             }]),

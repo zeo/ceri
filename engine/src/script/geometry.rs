@@ -4432,7 +4432,7 @@ impl ScriptRuntime {
         .unwrap_or(false)
     }
 
-    fn computed_custom_property(&mut self, node: NodeId, name: &str) -> Option<String> {
+    pub(super) fn computed_custom_property(&mut self, node: NodeId, name: &str) -> Option<String> {
         if let Some(value) = self.in_frame(node, |rt| rt.computed_custom_property(node, name)) {
             return value;
         }
@@ -6965,7 +6965,7 @@ mod tests {
                     const len = cs.length;
                     const zero = cs[0];
                     a.style.setProperty("--accent", "#ffffff");
-                    const p3 = getComputedStyle(a).getPropertyValue("--live");
+                    const p3 = ["--accent", "--live"].map(name => cs.getPropertyValue(name));
                     a.setAttribute("data-out", [p1, p2, col, ownKeysLen > 10, hasColor, len > 10, typeof zero === "string", p3].join("|"));
                 })()"##,
             )
@@ -6981,7 +6981,7 @@ mod tests {
         };
         assert_eq!(
             out,
-            "#9e9e9e|42px|rgb(10, 20, 30)|true|true|true|true|#ffffff"
+            "#9e9e9e|42px|rgb(10, 20, 30)|true|true|true|true|#ffffff,#9e9e9e"
         );
         let before = {
             let doc = document.borrow();
