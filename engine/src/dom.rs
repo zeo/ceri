@@ -1954,6 +1954,16 @@ impl Document {
         std::iter::successors(self.composed_parent(id), |&node| self.composed_parent(node))
     }
 
+    // whether the node is the inner one or stands around it, also through the host of a shadow
+    // tree or the template whose content it is in
+    fn encloses(&self, node: NodeId, inner: NodeId) -> bool {
+        let holds = !self.children(node).is_empty()
+            || self.hosts_shadow(node)
+            || self.template_content(node).is_some();
+        let around = |&at: &NodeId| self.composed_parent(at).or_else(|| self.template_of(at));
+        node == inner || holds && std::iter::successors(around(&inner), around).any(|at| at == node)
+    }
+
     // whether the element hosts a shadow tree
     #[inline]
     pub(crate) fn hosts_shadow(&self, id: NodeId) -> bool {
@@ -4589,7 +4599,7 @@ impl Document {
         if !self.can_have_children(parent)
             || !self.contains(node)
             || matches!(self.kind(node), Some(NodeKind::Document))
-            || self.is_inclusive_ancestor(node, parent)
+            || self.encloses(node, parent)
         {
             return Err(DomError::HierarchyRequest);
         }

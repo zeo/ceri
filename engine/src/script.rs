@@ -26753,6 +26753,37 @@ mod tests {
     }
 
     #[test]
+    fn nothing_goes_into_its_own_shadow_tree_or_template() {
+        let document = document(r#"<p id="status"></p>"#);
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const results = [];
+                const attempt = (act) => { try { act(); results.push("done"); } catch (error) { results.push(error.name); } };
+                const host = document.createElement("div");
+                const around = document.createElement("div");
+                around.append(host);
+                const root = host.attachShadow({ mode: "open" });
+                root.innerHTML = "<b><i></i></b>";
+                attempt(() => root.appendChild(host));
+                attempt(() => root.firstChild.append(around));
+                attempt(() => root.firstChild.replaceChild(host, root.firstChild.firstChild));
+                const template = document.createElement("template");
+                template.innerHTML = "<template></template>";
+                attempt(() => template.content.append(template));
+                attempt(() => template.content.firstChild.content.append(template));
+                attempt(() => template.content.append(host));
+                attempt(() => root.append(document.createElement("u")));
+                document.getElementById("status").textContent = results.join();
+                "#,
+            )
+            .expect("dom errors should be catchable");
+        let refused = ["HierarchyRequestError"; 5].join(",");
+        assert_eq!(status_text(&document), Some(format!("{refused},done,done")));
+    }
+
+    #[test]
     fn frees_removed_subtrees_once_script_drops_them() {
         let document =
             document(r#"<main id="mount"><p id="kept">kept</p><p id="dropped">dropped</p></main>"#);
