@@ -238,7 +238,7 @@ impl TextDecoration {
     }
 
     // the lines of another, with everything that is inherited apart from them kept
-    fn with_lines_of(self, other: Self) -> Self {
+    pub(crate) fn with_lines_of(self, other: Self) -> Self {
         let mut l4 = self.l4.data();
         l4.thickness = other.l4.data().thickness;
         Self {

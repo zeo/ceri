@@ -641,14 +641,34 @@ pub(crate) enum BoxFlowMeta {
     RowBaseline(f32),
     // a table on a line of its own, which has a first baseline but no last one
     TableBaseline(f32),
-    // the baseline of a block's one line, or of the last of its lines, where they hold boxes:
-    // those can stand on a line by something other than their own baseline
-    LineBaseline(f32),
-    LastLineBaseline(f32),
+    // the baselines of a block's first and last line, where they hold boxes or text that stands on
+    // a line by something other than its own baseline
+    LineBaselines(Baselines),
     BottomMarginNeg(f32),
     SelfCollapsing(f32),
     // the height of a table cell's content, which its row may stretch the cell past
     CellContent(f32),
+}
+
+// a first and a last one in 1/64 of a pixel, in six bytes as boxes are copied often
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Baselines([[u8; 3]; 2]);
+
+impl Baselines {
+    fn of(first: f32, last: f32) -> Self {
+        const MOST: f32 = (1 << 23) as f32 - 1.0;
+        Self([first, last].map(|at| {
+            let [low, middle, high, _] =
+                ((at * 64.0).round().clamp(-MOST, MOST) as i32).to_le_bytes();
+            [low, middle, high]
+        }))
+    }
+
+    fn first_and_last(self) -> [f32; 2] {
+        (self.0)
+            .map(|[low, middle, high]| (i32::from_le_bytes([0, low, middle, high]) >> 8) as f32)
+            .map(|at| at / 64.0)
+    }
 }
 
 // how a box stands toward the absolute boxes about it, in a byte as boxes are copied often: the
@@ -1188,8 +1208,12 @@ struct InlineLine {
     floats: Option<Rc<FloatArea>>,
     // inline elements seen in this block, and those still open at the start of the line
     decorations: Vec<InlineDecoration>,
-    // where the first and last line ended so far have their baselines
+    // where the first and last line ended so far have their baselines, and whether any of the
+    // text on them is on another
     baselines: Option<(f32, f32)>,
+    raised_text: bool,
+    // the floats that did not fit beside what is on the line
+    waiting_floats: Vec<FloatToPlace>,
     open_inlines: Vec<usize>,
     // the inline elements being filled, outermost first
     nesting: Vec<usize>,
@@ -1219,8 +1243,17 @@ struct InlineLine {
     fragments: Vec<InlineFragment>,
     // inline-block and replaced boxes already placed by a flushed line
     placed: Vec<LayoutBox>,
+    // the lines flushed so far, where they may go apart into columns
+    ended: Option<Vec<EndedLine>>,
     // absolutely positioned boxes met on this line, which wait for it to end
     spots: Vec<LineSpot>,
+}
+
+// where a line ends, in the block and among the text and the boxes placed
+struct EndedLine {
+    bottom: f32,
+    text: usize,
+    placed: usize,
 }
 
 // where an out-of-flow box would stand if it were in flow, which is its place when its insets
@@ -2547,7 +2580,7 @@ impl InlineFragment {
 }
 
 // raised above the line's baseline, or pinned to the line's top or bottom
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum LineShift {
     Raise(f32),
     Top,
@@ -2564,6 +2597,17 @@ struct ParentStyle {
 }
 
 impl ParentStyle {
+    // the same for a box that the lines drawn through the text around it stop at: one that is not
+    // in the flow, or that stands on a line as a whole
+    fn without_lines(mut self) -> Self {
+        if self.text.decoration.has_lines() {
+            let mut text = *self.text;
+            text.decoration = text.decoration.with_lines_of(Default::default());
+            self.text = SharedText::of(&text);
+        }
+        self
+    }
+
     fn child(&self, style: &Style, font_size: f32, opacity: f32) -> Self {
         Self {
             font_size,
@@ -6435,6 +6479,9 @@ fn layout_document_children(
                 decorations: Vec::new(),
                 nesting: Vec::new(),
                 baselines: None,
+                raised_text: false,
+                waiting_floats: Vec::new(),
+                ended: None,
                 open_inlines: Vec::new(),
                 trailing_space: false,
                 trailing_space_level: 0,
@@ -6478,6 +6525,7 @@ fn layout_document_children(
                 },
                 &style,
                 &mut line,
+                0.0,
             );
             children.extend(line.placed.drain(..).map(Rc::new));
             continue;
@@ -10062,6 +10110,7 @@ fn append_positioned_nodes_with_static(
     } in nodes
     {
         let parent = origin.as_ref().map_or(&parent, |origin| &origin.parent);
+        let parent = &parent.clone().without_lines();
         let node = match origin.as_ref().and_then(|origin| origin.generated.as_ref()) {
             Some((pseudo, content)) => Subject {
                 generated: Some((*pseudo, content.as_str())),
@@ -12211,12 +12260,22 @@ fn same_after_move(fresh: &LayoutBox, kept: &LayoutBox) -> bool {
         near(&mut fresh.rect.height, kept.rect.height);
         near(&mut fresh.scroll_content.width, kept.scroll_content.width);
         near(&mut fresh.scroll_content.height, kept.scroll_content.height);
+        if let (BoxFlowMeta::LineBaselines(lines), BoxFlowMeta::LineBaselines(known)) =
+            (&mut fresh.flow_meta, kept.flow_meta)
+        {
+            // each may have gone to the next 64th
+            let mut both = lines
+                .first_and_last()
+                .into_iter()
+                .zip(known.first_and_last());
+            if both.all(|(a, b)| (a - b).abs() < 0.02) {
+                *lines = known;
+            }
+        }
         if let (
             BoxFlowMeta::RowBaseline(a) | BoxFlowMeta::TableBaseline(a),
             BoxFlowMeta::RowBaseline(b) | BoxFlowMeta::TableBaseline(b),
         )
-        | (BoxFlowMeta::LineBaseline(a), BoxFlowMeta::LineBaseline(b))
-        | (BoxFlowMeta::LastLineBaseline(a), BoxFlowMeta::LastLineBaseline(b))
         | (BoxFlowMeta::BottomMarginNeg(a), BoxFlowMeta::BottomMarginNeg(b))
         | (BoxFlowMeta::SelfCollapsing(a), BoxFlowMeta::SelfCollapsing(b))
         | (BoxFlowMeta::CellContent(a), BoxFlowMeta::CellContent(b)) =
@@ -14843,6 +14902,9 @@ fn layout_element_with_clamp(
         decorations: Vec::new(),
         nesting: Vec::new(),
         baselines: None,
+        raised_text: false,
+        waiting_floats: Vec::new(),
+        ended: None,
         open_inlines: Vec::new(),
         fragments: Vec::new(),
         placed: Vec::new(),
@@ -15309,6 +15371,7 @@ fn layout_element_with_clamp(
                     *flow_host.has_in_flow_content = true;
                     if let Some(pending) = flow_host.pending_margin.take() {
                         line.y += pending.total();
+                        line.fit_to_floats(content_x, content_width);
                     }
                 }
                 let source = source_in(node.document, text_node, value);
@@ -15333,24 +15396,18 @@ fn layout_element_with_clamp(
                     return;
                 }
                 if child_style.float != Float::None {
-                    if let Some(pending) = flow_host.pending_margin.take() {
-                        line.y += pending.total();
-                        line.fit_to_floats(content_x, content_width);
-                    }
-                    place_float(
-                        InlineElementInput {
-                            node: child,
-                            parent: effective_parent.clone(),
-                            context: effective_context,
-                            stylesheet,
-                            style_state,
-                            viewport,
-                            containing_block: descendant_block,
-                            track_viewport,
-                        },
-                        &child_style,
-                        &mut line,
-                    );
+                    let input = InlineElementInput {
+                        node: child,
+                        parent: effective_parent.clone(),
+                        context: effective_context,
+                        stylesheet,
+                        style_state,
+                        viewport,
+                        containing_block: descendant_block,
+                        track_viewport,
+                    };
+                    let margin = flow_host.open_margin();
+                    place_float(input, &child_style, &mut line, margin);
                     return;
                 }
                 if !child_style.display.is_inline_level() {
@@ -15660,7 +15717,8 @@ fn layout_element_with_clamp(
         let mut boxes = children
             .iter()
             .filter(|child| !child.floated && !child.position.is_out_of_flow());
-        !has_in_flow_block && (text.is_empty() || boxes.any(|child| !child.inline))
+        !has_in_flow_block
+            && (text.is_empty() || line.raised_text || boxes.any(|child| !child.inline))
     });
     let line_baselines = line_baselines.map(|(first, last)| {
         let offset = line_shift - rect.y;
@@ -16342,8 +16400,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
             BoxFlowMeta::BottomMarginNeg(bottom_collapse.neg)
         } else {
             match line_baselines {
-                Some((first, last)) if first == last => BoxFlowMeta::LineBaseline(last),
-                Some((_, last)) => BoxFlowMeta::LastLineBaseline(last),
+                Some((first, last)) => BoxFlowMeta::LineBaselines(Baselines::of(first, last)),
                 None => BoxFlowMeta::None,
             }
         },
@@ -16794,6 +16851,9 @@ fn layout_text_item(
         decorations: Vec::new(),
         nesting: Vec::new(),
         baselines: None,
+        raised_text: false,
+        waiting_floats: Vec::new(),
+        ended: None,
         open_inlines: Vec::new(),
         trailing_space: false,
         trailing_space_level: u8::from(context.text.rtl),
@@ -17180,8 +17240,9 @@ fn first_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
     if let Some(offset) = layout.row_baseline() {
         return Some(layout.rect.y + shift_y + offset);
     }
-    if let BoxFlowMeta::LineBaseline(only) = layout.flow_meta {
-        return Some(layout.rect.y + shift_y + only);
+    if let BoxFlowMeta::LineBaselines(lines) = layout.flow_meta {
+        let [first, _] = lines.first_and_last();
+        return Some(layout.rect.y + shift_y + first);
     }
     let mut best: Option<f32> = None;
     if !layout.text.is_empty() {
@@ -17216,8 +17277,8 @@ fn last_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
     if let Some(offset) = layout.row_baseline() {
         return Some(layout.rect.y + shift_y + offset);
     }
-    if let BoxFlowMeta::LineBaseline(last) | BoxFlowMeta::LastLineBaseline(last) = layout.flow_meta
-    {
+    if let BoxFlowMeta::LineBaselines(lines) = layout.flow_meta {
+        let [_, last] = lines.first_and_last();
         return Some(layout.rect.y + shift_y + last);
     }
     let mut best: Option<f32> = None;
@@ -22925,6 +22986,54 @@ fn collect_line_bands(
     bands
 }
 
+// the lines flushed so far, each as what can go into a column by itself
+fn push_line_atoms(
+    line: &mut InlineLine,
+    text: &mut Vec<TextRun>,
+    next_group: &mut usize,
+    atoms: &mut Vec<FragmentAtom>,
+    [orphans, widows]: [usize; 2],
+) {
+    let ended = line.ended.replace(Vec::new()).unwrap_or_default();
+    let line_count = ended.len();
+    let mut line_group = 0;
+    if line_count > 1 {
+        line_group = *next_group;
+        *next_group += 1;
+    }
+    let (mut runs, mut placed) = (text.drain(..), line.placed.drain(..));
+    let mut before = EndedLine {
+        bottom: 0.0,
+        text: 0,
+        placed: 0,
+    };
+    for (line_index, line) in ended.into_iter().enumerate() {
+        let height = line.bottom - before.bottom;
+        let runs = runs.by_ref().take(line.text - before.text).collect();
+        let boxes = placed.by_ref().take(line.placed - before.placed);
+        let band = LineBand {
+            top: before.bottom,
+            height,
+            runs,
+            inline_boxes: boxes.map(Rc::new).collect(),
+        };
+        atoms.push(FragmentAtom {
+            kind: FragmentAtomKind::DirectLine(band),
+            height,
+            margin_top: 0.0,
+            margin_bottom: 0.0,
+            break_before: BreakEdge::Auto,
+            break_after: BreakEdge::Auto,
+            line_group,
+            line_index,
+            line_count,
+            orphans,
+            widows,
+        });
+        before = line;
+    }
+}
+
 struct NodeBreakMeta {
     break_before: BreakEdge,
     break_after: BreakEdge,
@@ -23862,14 +23971,16 @@ fn layout_multicol_element(
         decorations: Vec::new(),
         nesting: Vec::new(),
         baselines: None,
+        raised_text: false,
+        waiting_floats: Vec::new(),
+        ended: Some(Vec::new()),
         open_inlines: Vec::new(),
         fragments: Vec::new(),
         placed: Vec::new(),
         spots: Vec::new(),
     };
 
-    let direct_orphans = style.orphans.max(1) as usize;
-    let direct_widows = style.widows.max(1) as usize;
+    let lone_lines = [style.orphans, style.widows].map(|lines| lines.max(1) as usize);
     let flush_inline_into_atoms =
         |line: &mut InlineLine,
          runs: &mut Vec<TextRun>,
@@ -23882,35 +23993,7 @@ fn layout_multicol_element(
                 col_width,
                 style.text_align.last_line(style.text_align_last),
             );
-            let placed: Vec<Rc<LayoutBox>> = line.placed.drain(..).map(Rc::new).collect();
-            if !runs.is_empty() || !placed.is_empty() {
-                let bands = collect_line_bands(runs, &placed, 0.0, line.y, line_height);
-                let line_count = bands.len();
-                let group_id = if line_count > 1 {
-                    let g = *next_group;
-                    *next_group += 1;
-                    g
-                } else {
-                    0
-                };
-                for (idx, band) in bands.into_iter().enumerate() {
-                    let h = band.height;
-                    atoms.push(FragmentAtom {
-                        kind: FragmentAtomKind::DirectLine(band),
-                        height: h,
-                        margin_top: 0.0,
-                        margin_bottom: 0.0,
-                        break_before: BreakEdge::Auto,
-                        break_after: BreakEdge::Auto,
-                        line_group: group_id,
-                        line_index: idx,
-                        line_count,
-                        orphans: direct_orphans,
-                        widows: direct_widows,
-                    });
-                }
-                runs.clear();
-            }
+            push_line_atoms(line, runs, next_group, atoms, lone_lines);
             line.y = 0.0;
             line.used = 0.0;
             line.height = line_height;
@@ -24127,8 +24210,7 @@ fn layout_multicol_element(
         positioned: &mut positioned,
         next_group: &mut next_group,
         meta_map: &meta_map,
-        direct_orphans,
-        direct_widows,
+        lone_lines,
     };
     let raw_children = flow_children(
         node,
@@ -35952,6 +36034,11 @@ struct FlowBlockHost<'r, 'doc> {
 }
 
 impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
+    // the margin of the block before, which is there but may still collapse with one that follows
+    fn open_margin(&self) -> f32 {
+        self.pending_margin.as_ref().map_or(0.0, |it| it.total())
+    }
+
     fn defer_positioned(
         &mut self,
         child: Subject<'doc>,
@@ -35959,10 +36046,9 @@ impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
         line: &mut InlineLine,
         origin: Option<InlineOrigin>,
     ) {
-        let margin = self.pending_margin.as_ref().map_or(0.0, |it| it.total());
         let spot = line.static_spot(
             style.display.is_inline_level(),
-            line.y + margin,
+            line.y + self.open_margin(),
             (self.content_x, self.content_width),
             self.block_style.text_align,
         );
@@ -36305,8 +36391,8 @@ struct ColumnsBlockHost<'r, 'doc> {
     positioned: &'r mut Vec<Subject<'doc>>,
     next_group: &'r mut usize,
     meta_map: &'r HashMap<NodeId, NodeBreakMeta>,
-    direct_orphans: usize,
-    direct_widows: usize,
+    // the fewest lines that may stay behind in a column, and go on into the next
+    lone_lines: [usize; 2],
 }
 
 impl<'r, 'doc> ColumnsBlockHost<'r, 'doc> {
@@ -36329,36 +36415,13 @@ impl<'r, 'doc> ColumnsBlockHost<'r, 'doc> {
                     .text_align
                     .last_line(self.block_style.text_align_last),
             );
-            let placed: Vec<Rc<LayoutBox>> = inline_line.placed.drain(..).map(Rc::new).collect();
-            if !inline_text.is_empty() || !placed.is_empty() {
-                let bands =
-                    collect_line_bands(inline_text, &placed, 0.0, inline_line.y, self.line_height);
-                let line_count = bands.len();
-                let group_id = if line_count > 1 {
-                    let g = *self.next_group;
-                    *self.next_group += 1;
-                    g
-                } else {
-                    0
-                };
-                for (idx, band) in bands.into_iter().enumerate() {
-                    let h = band.height;
-                    self.seg_atoms.push(FragmentAtom {
-                        kind: FragmentAtomKind::DirectLine(band),
-                        height: h,
-                        margin_top: 0.0,
-                        margin_bottom: 0.0,
-                        break_before: BreakEdge::Auto,
-                        break_after: BreakEdge::Auto,
-                        line_group: group_id,
-                        line_index: idx,
-                        line_count,
-                        orphans: self.direct_orphans,
-                        widows: self.direct_widows,
-                    });
-                }
-                inline_text.clear();
-            }
+            push_line_atoms(
+                inline_line,
+                inline_text,
+                self.next_group,
+                self.seg_atoms,
+                self.lone_lines,
+            );
         } else {
             clear_empty_line_edges(inline_line);
         }
@@ -36407,6 +36470,13 @@ enum BlockInlineTarget<'b, 'r, 'doc> {
 }
 
 impl<'b, 'r, 'doc> BlockInlineTarget<'b, 'r, 'doc> {
+    fn open_margin(&self) -> f32 {
+        match self {
+            Self::Flow(host) => host.open_margin(),
+            Self::Columns(_) => 0.0,
+        }
+    }
+
     // what goes on a line starts below the margin of the block before it and keeps the margins on
     // either side of it apart
     fn settle_margin(&mut self, line: &mut InlineLine) {
@@ -36612,7 +36682,8 @@ fn append_inline_element<'node, 'b, 'r, 'doc>(
             return;
         }
         if style.float != Float::None {
-            place_float(input, &style, line);
+            let margin = split.map_or(0.0, |target| target.open_margin());
+            place_float(input, &style, line, margin);
             return;
         }
         if !style.display.is_inline_level()
@@ -38432,6 +38503,7 @@ fn append_atomic(
         containing_block,
         track_viewport,
     } = input;
+    let parent = parent.without_lines();
     let font_size = style
         .font_size
         .resolve(parent.font_size, parent.font_size)
@@ -39160,6 +39232,8 @@ fn flush_line_inner(
     let line_start = x;
     let (mut above, mut below) = line.strut.resolve();
     let quirky = matches!(line.strut, LineStrut::Absent);
+    let filled = (line.fragments.iter())
+        .any(|fragment| !fragment.text.is_empty() || fragment.atomic.is_some());
     let (mut from_top, mut from_bottom) = (0.0_f32, 0.0_f32);
     // what an element aligned to the top or bottom of the line holds is lined up by itself
     let mut held: Vec<(usize, f32, f32)> = Vec::new();
@@ -39173,13 +39247,18 @@ fn flush_line_inner(
         if holds {
             fragment.toggle(&mut open);
         }
+        line.raised_text |= !fragment.text.is_empty() && fragment.shift != LineShift::Raise(0.0);
         let holder = line.holder(&open);
         if let Some((decoration, opening)) = fragment.edge {
             // an inline box opened on the line holds it open by its own line height, content
-            // or none, while one that only closes after a break does not, nor one without edges
-            // in quirks mode
+            // or none, while one that only closes after a break does not, nor in quirks mode one
+            // without edges, or a break that ends a line with something on it
             let holds_open = |it: &&InlineDecoration| {
-                opening && (!quirky || it.tag == "br" || it.has_edge(true) || it.has_edge(false))
+                opening
+                    && (!quirky
+                        || it.tag == "br" && !filled
+                        || it.has_edge(true)
+                        || it.has_edge(false))
             };
             let Some(decoration) = line.decorations.get(decoration).filter(holds_open) else {
                 continue;
@@ -39392,6 +39471,13 @@ fn flush_line_inner(
         .filter(|decoration| !closed.contains(decoration))
         .collect();
     line.y += height.max(0.0);
+    if let Some(ended) = &mut line.ended {
+        ended.push(EndedLine {
+            bottom: line.y,
+            text: text.len(),
+            placed: line.placed.len(),
+        });
+    }
     if let Some(clamp) = clamp {
         clamp.line_ended(line.y);
     }
@@ -39399,6 +39485,10 @@ fn flush_line_inner(
     line.height = 0.0;
     line.last_break = None;
     line.first_indent = 0.0;
+    for float in std::mem::take(&mut line.waiting_floats) {
+        let top = (line.floats.as_ref()).map_or(line.y, |floats| floats.below_earlier_tops(line.y));
+        float.place_at(top, line, (content_x, content_width));
+    }
     line.fit_to_floats(content_x, content_width);
     start
 }
@@ -40146,7 +40236,13 @@ fn rendered_legend(
     Some((laid_out, style))
 }
 
-fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLine) {
+// puts a float beside the line, or below the margin that is open above it and stays so
+fn place_float(
+    input: InlineElementInput<'_>,
+    style: &Style,
+    line: &mut InlineLine,
+    open_margin: f32,
+) {
     let InlineElementInput {
         node,
         parent,
@@ -40157,6 +40253,7 @@ fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLi
         containing_block,
         track_viewport,
     } = input;
+    let parent = parent.without_lines();
     let Some(floats) = line.floats.clone() else {
         return;
     };
@@ -40169,7 +40266,7 @@ fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLi
     } else {
         content_width
     };
-    let Some(mut laid_out) = layout_element(ElementLayoutInput {
+    let Some(laid_out) = layout_element(ElementLayoutInput {
         node,
         containing_x: 0.0,
         containing_y: 0.0,
@@ -40193,89 +40290,128 @@ fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLi
     }) else {
         return;
     };
-    let margin = laid_out.margin;
-    let outer = (
-        laid_out.rect.width + margin.left + margin.right,
-        laid_out.rect.height + margin.top + margin.bottom,
-    );
-    let mut y = floats.below_earlier_tops(line.y);
-    if let Some(clear_to) = floats.clearance(style.clear) {
-        y = y.max(clear_to);
-    }
-    loop {
-        let (left, right) = floats.insets(y, outer.1, content_x, content_width);
-        let beside_line = y < line.y + line.band && line.has_content();
-        let used = if beside_line { line.used } else { 0.0 };
-        if outer.0 <= content_width - left - right - used + 0.01 {
-            break;
+    let float = FloatToPlace {
+        laid_out,
+        style: Box::new(*style),
+        containing_width,
+    };
+    let top = floats.below_earlier_tops(line.y + open_margin);
+    let top = (floats.clearance(style.clear)).map_or(top, |clear_to| top.max(clear_to));
+    // one that does not fit beside what is on the line waits until the line is done, and so do
+    // those after it
+    if line.has_content() && top < line.y + line.band {
+        let (width, height) = float.outer();
+        let (left, right) = floats.insets(top, height, content_x, content_width);
+        let fits = width <= content_width - left - right - line.used + 0.01;
+        if !fits || !line.waiting_floats.is_empty() {
+            line.waiting_floats.push(float);
+            return;
         }
-        if let Some(bottom) = floats.next_bottom(y, outer.1) {
+    }
+    float.place_at(top, line, (content_x, content_width));
+}
+
+// a float that is laid out already, in the room that its percentages are of
+struct FloatToPlace {
+    laid_out: LayoutBox,
+    style: Box<Style>,
+    containing_width: f32,
+}
+
+impl FloatToPlace {
+    fn outer(&self) -> (f32, f32) {
+        let margin = self.laid_out.margin;
+        (
+            self.laid_out.rect.width + margin.left + margin.right,
+            self.laid_out.rect.height + margin.top + margin.bottom,
+        )
+    }
+
+    // puts it as high as it goes from there, and as far to its side as others leave it room
+    fn place_at(self, top: f32, line: &mut InlineLine, (content_x, content_width): (f32, f32)) {
+        let Some(floats) = line.floats.clone() else {
+            return;
+        };
+        let outer = self.outer();
+        let Self {
+            mut laid_out,
+            style,
+            containing_width,
+        } = self;
+        let margin = laid_out.margin;
+        let mut y = top;
+        loop {
+            let (left, right) = floats.insets(y, outer.1, content_x, content_width);
+            let beside_line = y < line.y + line.band && line.has_content();
+            let used = if beside_line { line.used } else { 0.0 };
+            if outer.0 <= content_width - left - right - used + 0.01 {
+                break;
+            }
+            let Some(bottom) = floats.next_bottom(y, outer.1) else {
+                break;
+            };
             y = bottom;
-        } else if beside_line {
-            y = line.y + line.height.max(line.band);
-        } else {
-            break;
         }
-    }
-    let (left, right) = floats.insets(y, outer.1, content_x, content_width);
-    let x = if style.float == Float::Left {
-        content_x + left
-    } else {
-        content_x + content_width - right - outer.0
-    };
-    let shift = (
-        x + margin.left - laid_out.rect.x,
-        y + margin.top - laid_out.rect.y,
-    );
-    move_layout_box(&mut laid_out, shift.0, shift.1);
-    laid_out.floated = true;
-    let margin_rect = Rect {
-        x,
-        y,
-        width: outer.0,
-        height: outer.1,
-    };
-    let shape = style.shape_outside.and_then(|spec| {
-        let data = spec.data();
-        let shape_path = data.shape?;
-        let bw = laid_out.border.widths;
-        let pad = resolve_edges(style.used_padding(), containing_width, laid_out.font_size);
-        let region = shape_path.resolve_in_boxes(
-            crate::clip_path::ClipBoxes {
-                width: laid_out.rect.width,
-                height: laid_out.rect.height,
-                border: [bw.top, bw.right, bw.bottom, bw.left],
-                padding: [pad.top, pad.right, pad.bottom, pad.left],
-                margin: [margin.top, margin.right, margin.bottom, margin.left],
-                radii: laid_out.radii,
-            },
-            laid_out.font_size,
-        )?;
-        let shape_margin = data
-            .margin
-            .resolve(content_width, laid_out.font_size)
-            .unwrap_or(0.0)
-            .max(0.0);
-        Some(Box::new(FloatShape {
-            region,
-            border_origin: (laid_out.rect.x, laid_out.rect.y),
-            margin_rect,
-            shape_margin,
-        }))
-    });
-    floats.placed.borrow_mut().push(PlacedFloat {
-        rect: margin_rect,
-        side: style.float,
-        shape,
-    });
-    line.placed.push(laid_out);
-    let (left, right) = line.insets(content_x, content_width);
-    if !line.has_content() {
-        (line.left, line.right) = (left, right);
-    } else {
-        // content already on the line keeps its place, and the rest of the line narrows
-        line.left = line.left.max(left);
-        line.right = line.right.max(right);
+        let (left, right) = floats.insets(y, outer.1, content_x, content_width);
+        let x = if style.float == Float::Left {
+            content_x + left
+        } else {
+            content_x + content_width - right - outer.0
+        };
+        let shift = (
+            x + margin.left - laid_out.rect.x,
+            y + margin.top - laid_out.rect.y,
+        );
+        move_layout_box(&mut laid_out, shift.0, shift.1);
+        laid_out.floated = true;
+        let margin_rect = Rect {
+            x,
+            y,
+            width: outer.0,
+            height: outer.1,
+        };
+        let shape = style.shape_outside.and_then(|spec| {
+            let data = spec.data();
+            let shape_path = data.shape?;
+            let bw = laid_out.border.widths;
+            let pad = resolve_edges(style.used_padding(), containing_width, laid_out.font_size);
+            let region = shape_path.resolve_in_boxes(
+                crate::clip_path::ClipBoxes {
+                    width: laid_out.rect.width,
+                    height: laid_out.rect.height,
+                    border: [bw.top, bw.right, bw.bottom, bw.left],
+                    padding: [pad.top, pad.right, pad.bottom, pad.left],
+                    margin: [margin.top, margin.right, margin.bottom, margin.left],
+                    radii: laid_out.radii,
+                },
+                laid_out.font_size,
+            )?;
+            let shape_margin = data
+                .margin
+                .resolve(content_width, laid_out.font_size)
+                .unwrap_or(0.0)
+                .max(0.0);
+            Some(Box::new(FloatShape {
+                region,
+                border_origin: (laid_out.rect.x, laid_out.rect.y),
+                margin_rect,
+                shape_margin,
+            }))
+        });
+        floats.placed.borrow_mut().push(PlacedFloat {
+            rect: margin_rect,
+            side: style.float,
+            shape,
+        });
+        line.placed.push(laid_out);
+        let (left, right) = line.insets(content_x, content_width);
+        if !line.has_content() {
+            (line.left, line.right) = (left, right);
+        } else {
+            // content already on the line keeps its place, and the rest of the line narrows
+            line.left = line.left.max(left);
+            line.right = line.right.max(right);
+        }
     }
 }
 
@@ -48736,6 +48872,9 @@ mod tests {
             decorations: Vec::new(),
             nesting: Vec::new(),
             baselines: None,
+            raised_text: false,
+            waiting_floats: Vec::new(),
+            ended: None,
             open_inlines: Vec::new(),
             trailing_space: false,
             trailing_space_level: 0,

@@ -16258,11 +16258,11 @@ mod css_shapes_level_1 {
 
     #[test]
     fn shape_outside_circle_wraps_lines_along_curved_edge() {
-        let html = r#"<style>
+        let html = r#"<!doctype html><style>
             * { margin: 0; padding: 0; }
             #wrap { width: 300px; font-size: 16px; line-height: 20px; }
             #f { float: left; width: 100px; height: 100px; shape-outside: circle(50%); }
-            .tok { display: inline-block; width: 20px; height: 16px; }
+            .tok { display: inline-block; vertical-align: top; width: 20px; height: 16px; }
         </style>
         <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
         let (doc, laid) = layout_html(html, 300.0, 200.0);
@@ -16311,11 +16311,11 @@ mod css_shapes_level_1 {
 
     #[test]
     fn shape_outside_ellipse_wraps_lines_asymmetrically() {
-        let html = r#"<style>
+        let html = r#"<!doctype html><style>
             * { margin: 0; padding: 0; }
             #wrap { width: 300px; font-size: 16px; line-height: 20px; }
             #f { float: left; width: 100px; height: 100px; shape-outside: ellipse(80px 30px at 0px 50px); }
-            .tok { display: inline-block; width: 20px; height: 16px; }
+            .tok { display: inline-block; vertical-align: top; width: 20px; height: 16px; }
         </style>
         <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
         let (doc, laid) = layout_html(html, 300.0, 200.0);
@@ -16340,11 +16340,11 @@ mod css_shapes_level_1 {
 
     #[test]
     fn shape_outside_inset_with_border_radius_and_offsets() {
-        let html = r#"<style>
+        let html = r#"<!doctype html><style>
             * { margin: 0; padding: 0; }
             #wrap { width: 300px; font-size: 16px; line-height: 20px; }
             #f { float: left; width: 100px; height: 100px; shape-outside: inset(20px 30px 20px 0px round 20px); }
-            .tok { display: inline-block; width: 20px; height: 16px; }
+            .tok { display: inline-block; vertical-align: top; width: 20px; height: 16px; }
         </style>
         <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
         let (doc, laid) = layout_html(html, 300.0, 200.0);
@@ -16368,11 +16368,11 @@ mod css_shapes_level_1 {
 
     #[test]
     fn shape_outside_polygon_triangle_diagonal_line_wrapping() {
-        let html = r#"<style>
+        let html = r#"<!doctype html><style>
             * { margin: 0; padding: 0; }
             #wrap { width: 300px; font-size: 16px; line-height: 20px; }
             #f { float: left; width: 100px; height: 100px; shape-outside: polygon(0 0, 100px 0, 0 100px); }
-            .tok { display: inline-block; width: 20px; height: 16px; }
+            .tok { display: inline-block; vertical-align: top; width: 20px; height: 16px; }
         </style>
         <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
         let (doc, laid) = layout_html(html, 300.0, 200.0);
@@ -16391,11 +16391,11 @@ mod css_shapes_level_1 {
 
     #[test]
     fn shape_outside_polygon_right_float_trapezoid() {
-        let html = r#"<style>
+        let html = r#"<!doctype html><style>
             * { margin: 0; padding: 0; }
             #wrap { width: 200px; font-size: 16px; line-height: 20px; text-align: right; }
             #f { float: right; width: 100px; height: 100px; shape-outside: polygon(100% 0, 100% 100%, 0 100%, 50% 0); }
-            .tok { display: inline-block; width: 20px; height: 16px; }
+            .tok { display: inline-block; vertical-align: top; width: 20px; height: 16px; }
         </style>
         <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
         let (doc, laid) = layout_html(html, 200.0, 200.0);
