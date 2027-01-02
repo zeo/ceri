@@ -3328,6 +3328,7 @@ pub(crate) struct Marks {
     disabled: Shared<BTreeSet<NodeId>>,
     interacted: Shared<BTreeSet<NodeId>>,
     values: Shared<BTreeMap<NodeId, String>>,
+    media: Shared<BTreeMap<NodeId, (bool, bool)>>,
     // the focused and the pressed element, each with all that holds it, innermost first
     focused: Vec<NodeId>,
     focus_visible: bool,
@@ -3348,6 +3349,7 @@ impl Marks {
             disabled: state.disabled.clone(),
             interacted: state.user_interacted.clone(),
             values: state.control_values.clone(),
+            media: state.media.clone(),
             focused: around(state.focused),
             focus_visible: state.focus_visible,
             active: around(state.active),
@@ -3365,6 +3367,7 @@ impl Marks {
             disabled: self.disabled,
             user_interacted: self.interacted,
             control_values: self.values,
+            media: self.media,
             focused: self.focused.first().copied(),
             focus_visible: self.focus_visible,
             active: self.active.first().copied(),
@@ -3473,6 +3476,7 @@ impl Marks {
             differing(&last.active, &self.active),
             target.filter(|_| last.target != self.target).collect(),
             Vec::new(),
+            crate::layout::changed_keys(&last.media, &self.media).collect(),
         ]
     }
 }
@@ -3547,6 +3551,7 @@ struct Matching {
     // the color scheme the page names in its head, which its root element takes on
     page_scheme: Option<String>,
     hovered_part: Option<(NodeId, PseudoElement)>,
+    active_part: Option<(NodeId, PseudoElement)>,
     fullscreen: Option<NodeId>,
     marks: Marks,
     custom_states: Shared<BTreeMap<NodeId, Vec<String>>>,
@@ -3590,7 +3595,7 @@ impl Matching {
                 "kept: cascades dropped by rules version",
             ),
             (
-                self.hovered_part != other.hovered_part,
+                self.hovered_part != other.hovered_part || self.active_part != other.active_part,
                 "kept: cascades dropped by hovered part",
             ),
             (
@@ -3655,6 +3660,7 @@ impl Matching {
             rules_version: document.rules_version(),
             beside_sheets_version: document.beside_sheets_version(),
             hovered_part: state.hovered_part,
+            active_part: state.active_part,
             fullscreen: state.fullscreen,
             marks: sheet.known_marks(document, state),
             custom_states: state.custom_states.clone(),
@@ -5881,6 +5887,7 @@ impl_empty_shared!(
     BTreeMap<NodeId, (f32, f32)>,
     BTreeMap<NodeId, String>,
     BTreeMap<NodeId, (usize, usize, bool)>,
+    BTreeMap<NodeId, (bool, bool)>,
     BTreeMap<(NodeId, AnimatableProperty), TransitionState>,
     HashMap<NodeId, CustomMap>,
     BTreeMap<NodeId, (u32, u32)>,
@@ -5909,6 +5916,9 @@ pub(crate) struct StyleState {
     pub(crate) hovered: Option<NodeId>,
     // a scrollbar or slider part under the pointer, which its :hover rules match
     pub(crate) hovered_part: Option<(NodeId, PseudoElement)>,
+    pub(crate) active_part: Option<(NodeId, PseudoElement)>,
+    // whether the audio and video elements that have something to say play or are muted
+    pub(crate) media: Shared<BTreeMap<NodeId, (bool, bool)>>,
     pub(crate) focused: Option<NodeId>,
     pub(crate) focus_visible: bool,
     // the element requestFullscreen put in fullscreen, which :fullscreen matches
@@ -6022,6 +6032,8 @@ impl StyleState {
     pub(crate) fn eq_ignoring_clock(&self, other: &Self) -> bool {
         self.hovered == other.hovered
             && self.hovered_part == other.hovered_part
+            && self.active_part == other.active_part
+            && self.media == other.media
             && self.focused == other.focused
             && self.focus_visible == other.focus_visible
             && self.fullscreen == other.fullscreen
@@ -6064,6 +6076,8 @@ impl StyleState {
     pub(crate) fn eq_ignoring_scroll(&self, other: &Self) -> bool {
         self.hovered == other.hovered
             && self.hovered_part == other.hovered_part
+            && self.active_part == other.active_part
+            && self.media == other.media
             && self.focused == other.focused
             && self.focus_visible == other.focus_visible
             && self.fullscreen == other.fullscreen
@@ -6127,6 +6141,7 @@ impl StyleState {
         self.unchecked.settle(&last.unchecked);
         self.indeterminate.settle(&last.indeterminate);
         self.custom_states.settle(&last.custom_states);
+        self.media.settle(&last.media);
         self.custom_elements.settle(&last.custom_elements);
         self.custom_validity.settle(&last.custom_validity);
         self.popovers.settle(&last.popovers);
@@ -6142,6 +6157,8 @@ impl StyleState {
     pub(crate) fn eq_for_measured(&self, other: &Self) -> bool {
         self.hovered == other.hovered
             && self.hovered_part == other.hovered_part
+            && self.active_part == other.active_part
+            && self.media == other.media
             && self.focused == other.focused
             && self.focus_visible == other.focus_visible
             && self.fullscreen == other.fullscreen
@@ -10710,7 +10727,7 @@ fn active_state_flags(state: &StyleState) -> u8 {
     if state.active.is_some() || forced {
         flags |= STATE_FLAG_ACTIVE;
     }
-    if state.hovered_part.is_some() {
+    if state.hovered_part.is_some() || state.active_part.is_some() {
         flags |= STATE_FLAG_PART_HOVER;
     }
     flags
@@ -10718,7 +10735,9 @@ fn active_state_flags(state: &StyleState) -> u8 {
 
 fn subject_state_flags(subject: &CompoundSelector) -> u8 {
     let mut flags = 0_u8;
-    if subject.part_hover {
+    if (subject.part_states.iter())
+        .any(|asked| matches!(asked, PartState::Hover | PartState::Active))
+    {
         flags |= STATE_FLAG_PART_HOVER;
     }
     for pseudo in &subject.pseudo_classes {
@@ -17453,6 +17472,7 @@ impl Stylesheet {
             active,
             target,
             _,
+            media,
         ] = self.reads_marks();
         if !defined {
             marks.defined = Shared::default();
@@ -17481,6 +17501,9 @@ impl Stylesheet {
             marks.active = Vec::new();
         }
         marks.target = marks.target.filter(|_| target);
+        if !media {
+            marks.media = Shared::default();
+        }
         marks
     }
 
@@ -20338,10 +20361,87 @@ struct CompoundSelector {
     pseudo_classes: Vec<PseudoClass>,
     pseudo_element: Option<PseudoElement>,
     shadow_pseudo: Option<ShadowPseudo>,
-    part_hover: bool,
-    // :horizontal or :vertical after a scrollbar part, which names the bar along that axis
-    part_horizontal: Option<bool>,
-    vt_only_child: bool,
+    // what it asks of the pseudo-element
+    part_states: Vec<PartState>,
+}
+
+// what a pseudo-element is a part of, which says what may follow it
+#[derive(Clone, Copy, PartialEq)]
+enum PartKind {
+    Scrollbar,
+    Control,
+    Other,
+}
+
+// a pseudo-class after a pseudo-element, which is about that one and not its element
+#[derive(Clone, Debug, PartialEq)]
+enum PartState {
+    Hover,
+    Active,
+    // the scrollbar along one axis
+    Horizontal(bool),
+    OnlyChild,
+    // any of these lists holds as a whole
+    Is(Vec<Vec<PartState>>),
+    Where(Vec<Vec<PartState>>),
+    Not(Vec<Vec<PartState>>),
+    // known, but nothing here is ever so
+    Never,
+}
+
+impl PartState {
+    // the one a name stands for after this pseudo-element, where it may follow it
+    fn named(name: &str, part: PseudoElement, kind: PartKind) -> Option<Self> {
+        let bar = kind == PartKind::Scrollbar;
+        Some(match name {
+            "hover" if kind != PartKind::Other => Self::Hover,
+            "active" if kind != PartKind::Other => Self::Active,
+            "focus" | "focus-visible" | "focus-within" if kind == PartKind::Control => Self::Never,
+            "horizontal" | "vertical" if bar => Self::Horizontal(name == "horizontal"),
+            "enabled" | "disabled" | "start" | "end" | "increment" | "decrement"
+            | "double-button" | "single-button" | "no-button" | "corner-present"
+                if bar =>
+            {
+                Self::Never
+            }
+            "window-inactive" if bar || part == PseudoElement::Selection => Self::Never,
+            "only-child" if part.is_view_transition_leaf() => Self::OnlyChild,
+            _ => return None,
+        })
+    }
+
+    fn holds(&self, node: NodeId, part: Option<PseudoElement>, state: &StyleState) -> bool {
+        let is = |known: Option<(NodeId, PseudoElement)>| {
+            part.is_some_and(|part| known == Some((node, part)))
+        };
+        let any = |lists: &[Vec<Self>]| {
+            (lists.iter()).any(|all| all.iter().all(|one| one.holds(node, part, state)))
+        };
+        match self {
+            Self::Hover => is(state.hovered_part),
+            Self::Active => is(state.active_part),
+            Self::Horizontal(horizontal) => {
+                part != Some(PseudoElement::ScrollbarBase)
+                    && *horizontal == part.is_some_and(PseudoElement::is_horizontal_bar)
+            }
+            Self::OnlyChild => VT_ONLY_CHILD.with(std::cell::Cell::get),
+            Self::Is(lists) | Self::Where(lists) => any(lists),
+            Self::Not(lists) => !any(lists),
+            Self::Never => false,
+        }
+    }
+
+    // how many classes it weighs
+    fn weight(&self) -> u32 {
+        match self {
+            Self::Where(_) => 0,
+            Self::Is(lists) | Self::Not(lists) => {
+                let weights = lists.iter().map(|all| all.iter().map(Self::weight).sum());
+                weights.max().unwrap_or(0)
+            }
+            _ => 1,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -20381,6 +20481,15 @@ impl ViewTransitionName {
                 .unwrap_or_default()
         })
     }
+}
+
+// a name or * followed by classes, or classes alone
+fn names_transition_classes(argument: &str) -> bool {
+    let Some((name, classes)) = argument.split_once('.') else {
+        return false;
+    };
+    (name.is_empty() || name == "*" || is_valid_view_transition_ident(name))
+        && classes.split('.').all(is_identifier)
 }
 
 fn is_valid_view_transition_ident(value: &str) -> bool {
@@ -20614,22 +20723,6 @@ impl PseudoElement {
         )
     }
 
-    pub(crate) fn is_control_part(self) -> bool {
-        matches!(
-            self,
-            Self::SliderTrack
-                | Self::SliderThumb
-                | Self::ScrollbarBase
-                | Self::Scrollbar
-                | Self::ScrollbarTrack
-                | Self::ScrollbarThumb
-                | Self::ScrollbarCorner
-                | Self::HorizontalScrollbar
-                | Self::HorizontalScrollbarTrack
-                | Self::HorizontalScrollbarThumb
-        )
-    }
-
     fn is_horizontal_bar(self) -> bool {
         matches!(
             self,
@@ -20833,6 +20926,9 @@ enum PseudoClass {
     Default,
     // nothing is filled in by the browser, so this never matches
     Autofill,
+    Media(MediaState),
+    // known, but nothing here is ever so
+    Never,
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     // as :is() but with no specificity
@@ -20841,6 +20937,13 @@ enum PseudoClass {
     // the shadow host, seen from its shadow tree's styles, optionally matching a compound
     Host(Option<Box<Selector>>),
     HostContext(Box<Selector>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaState {
+    Playing,
+    Paused,
+    Muted,
 }
 
 fn is_identifier(value: &str) -> bool {
@@ -21218,13 +21321,7 @@ impl Selector {
         };
         last.compound.shadow_pseudo.is_none()
             && pseudo_matches(last.compound.pseudo_element, pseudo)
-            && (!last.compound.part_hover
-                || pseudo.is_some_and(|part| state.hovered_part == Some((node, part))))
-            && last.compound.part_horizontal.is_none_or(|horizontal| {
-                pseudo != Some(PseudoElement::ScrollbarBase)
-                    && horizontal == pseudo.is_some_and(PseudoElement::is_horizontal_bar)
-            })
-            && (!last.compound.vt_only_child || VT_ONLY_CHILD.with(std::cell::Cell::get))
+            && (last.compound.part_states.iter()).all(|asked| asked.holds(node, pseudo, state))
             && self.matches_part_element(self.parts.len() - 1, element, document, node, state)
     }
 
@@ -21419,6 +21516,7 @@ const FOCUS_WITHIN_KEY: &str = ":focus-within";
 const ACTIVE_KEY: &str = ":active";
 const TARGET_KEY: &str = ":target";
 const DEFAULT_KEY: &str = ":default";
+const MEDIA_KEY: &str = ":playing";
 // stands for what no write to an element changes, as where the focus is
 const STATE_KEY: &str = ":state";
 const HOVER_KEY: &str = ":hover";
@@ -21427,7 +21525,7 @@ const HOVER_KEY: &str = ":hover";
 // ticked, whether it or what holds it is valid, as a required one is once ticked, what its value
 // is, whether it is on, and where the focus, the press and the address point. which button submits
 // its form is told by the writes in that alone
-const MARK_KEYS: [&str; 10] = [
+const MARK_KEYS: [&str; 11] = [
     DEFINED_KEY,
     CHECKED_KEY,
     VALID_KEY,
@@ -21438,6 +21536,7 @@ const MARK_KEYS: [&str; 10] = [
     ACTIVE_KEY,
     TARGET_KEY,
     DEFAULT_KEY,
+    MEDIA_KEY,
 ];
 
 fn compound_keys<'a>(compound: &'a CompoundSelector, found: &mut dyn FnMut(Key<'a>)) {
@@ -21895,9 +21994,7 @@ impl CompoundSelector {
         Specificity(
             u32::from(self.id.is_some()) + pseudo_specificity.0 + shadow_specificity.0,
             (self.classes.len() + self.attributes.len()) as u32
-                + u32::from(self.part_hover)
-                + u32::from(self.part_horizontal.is_some())
-                + u32::from(self.vt_only_child)
+                + (self.part_states.iter().map(PartState::weight)).sum::<u32>()
                 + pseudo_specificity.1
                 + shadow_specificity.1,
             u32::from(self.tag.is_some())
@@ -21914,7 +22011,8 @@ impl PseudoClass {
     // the change keys of the attributes it reads, "*" where they are not told apart
     fn read_keys(&self) -> &'static [&'static str] {
         match self {
-            Self::Defined => &[],
+            Self::Defined | Self::Never => &[],
+            Self::Media(_) => &["[muted]"],
             Self::Checked => &["[checked]", "[selected]", "[type]"],
             Self::Disabled | Self::Enabled => &["[disabled]"],
             Self::Open => &["[open]"],
@@ -21947,6 +22045,7 @@ impl PseudoClass {
             Self::Active => Some(ACTIVE_KEY),
             Self::Target => Some(TARGET_KEY),
             Self::Default => Some(DEFAULT_KEY),
+            Self::Media(_) => Some(MEDIA_KEY),
             _ => None,
         }
     }
@@ -22068,7 +22167,17 @@ impl PseudoClass {
                 control_in_range(element, document, node, state) == Some(*inside)
             }
             Self::Default => is_default_control(element, document, node),
-            Self::Autofill => false,
+            Self::Autofill | Self::Never => false,
+            Self::Media(asked) => {
+                let untouched = || (false, element.attr("muted").is_some());
+                let (playing, muted) = state.media.get(&node).copied().unwrap_or_else(untouched);
+                matches!(element.name.as_str(), "audio" | "video")
+                    && match asked {
+                        MediaState::Playing => playing,
+                        MediaState::Paused => !playing,
+                        MediaState::Muted => muted,
+                    }
+            }
             Self::FocusVisible => {
                 (state.focus_visible && state.focused == Some(node))
                     || state.forces(node, "focus-visible")
@@ -23354,10 +23463,9 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
         pseudo_classes: Vec::new(),
         pseudo_element: None,
         shadow_pseudo: None,
-        part_hover: false,
-        part_horizontal: None,
-        vt_only_child: false,
+        part_states: Vec::new(),
     };
+    let mut kind = PartKind::Other;
     let start = *cursor;
     while *cursor < source.len() {
         match source.as_bytes()[*cursor] {
@@ -23473,6 +23581,10 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         ViewTransitionTarget::Any
                     } else if is_valid_view_transition_ident(trimmed) {
                         ViewTransitionTarget::Named(ViewTransitionName::intern(trimmed))
+                    } else if name != "highlight" && names_transition_classes(trimmed) {
+                        // no element has a view-transition-class here
+                        selector.pseudo_element = Some(PseudoElement::Unrendered);
+                        continue;
                     } else {
                         return Err(format!("invalid ::{name} argument: {source}"));
                     };
@@ -23506,6 +23618,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                     "-webkit-scrollbar-thumb" => Some(PseudoElement::ScrollbarThumb),
                     "-webkit-scrollbar-corner" => Some(PseudoElement::ScrollbarCorner),
                     "backdrop" => Some(PseudoElement::Backdrop),
+                    "view-transition-group-children" if double => Some(PseudoElement::Unrendered),
                     "first-line"
                     | "file-selector-button"
                     | "cue"
@@ -23535,44 +23648,52 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                     } else if matches!(name.as_str(), "highlight" | "picker" | "scroll-button") {
                         return Err(format!("::{name} needs an argument: {source}"));
                     }
-                    if selector.pseudo_element.is_some() {
+                    // the markers of generated boxes and the marks of columns are not drawn apart
+                    let inner = match selector.pseudo_element {
+                        None => false,
+                        Some(PseudoElement::Before | PseudoElement::After) => name == "marker",
+                        Some(PseudoElement::Unrendered) => name == "scroll-marker",
+                        Some(_) => false,
+                    };
+                    if selector.pseudo_element.is_some() && !inner {
                         return Err(format!("selector has two pseudo elements: {source}"));
                     }
-                    selector.pseudo_element = Some(element);
+                    kind = if name.starts_with("-webkit-scrollbar") {
+                        PartKind::Scrollbar
+                    } else if name.starts_with("-webkit-") || name == "file-selector-button" {
+                        PartKind::Control
+                    } else {
+                        PartKind::Other
+                    };
+                    selector.pseudo_element = Some(match inner {
+                        true => PseudoElement::Unrendered,
+                        false => element,
+                    });
                     continue;
                 }
                 if double {
                     return Err(format!("unsupported pseudo element: ::{name}"));
                 }
-                // :hover after a part names the hovered part, not the hovered element
-                if name == "hover"
-                    && selector
-                        .pseudo_element
-                        .is_some_and(PseudoElement::is_control_part)
-                {
-                    selector.part_hover = true;
-                    continue;
-                }
-                if matches!(name.as_str(), "horizontal" | "vertical")
-                    && selector
-                        .pseudo_element
-                        .is_some_and(PseudoElement::is_control_part)
-                {
-                    selector.part_horizontal = Some(name == "horizontal");
-                    continue;
-                }
-                if name == "only-child"
-                    && selector
-                        .pseudo_element
-                        .is_some_and(PseudoElement::is_view_transition_leaf)
-                {
-                    selector.vt_only_child = true;
-                    continue;
-                }
                 let functional = source.as_bytes().get(*cursor) == Some(&b'(');
+                if let Some(part) = selector.pseudo_element {
+                    let asked = if functional {
+                        let argument = parse_function_argument(source, cursor)?;
+                        parse_part_states(&name, &argument, part, kind)
+                    } else {
+                        PartState::named(&name, part, kind)
+                    };
+                    selector.part_states.push(asked.ok_or_else(|| {
+                        format!("pseudo-class cannot follow pseudo-element: {source}")
+                    })?);
+                    continue;
+                }
                 let pseudo = if name == "not" {
                     let argument = parse_function_argument(source, cursor)?;
-                    PseudoClass::Not(Selector::parse_list(&argument)?)
+                    let list = Selector::parse_list(&argument)?;
+                    if list.iter().any(selector_contains_pseudo_element) {
+                        return Err(format!("pseudo-element disallowed inside :not(): {source}"));
+                    }
+                    PseudoClass::Not(list)
                 } else if functional && matches!(name.as_str(), "is" | "-webkit-any") {
                     let argument = parse_function_argument(source, cursor)?;
                     PseudoClass::Is(Selector::parse_forgiving_list(&argument))
@@ -23710,14 +23831,26 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         "fullscreen" | "-webkit-full-screen" => PseudoClass::Fullscreen,
                         "-ceri-around-fullscreen" => PseudoClass::AroundFullscreen,
                         "active-view-transition" => PseudoClass::ActiveViewTransition,
+                        "playing" => PseudoClass::Media(MediaState::Playing),
+                        "paused" => PseudoClass::Media(MediaState::Paused),
+                        "muted" => PseudoClass::Media(MediaState::Muted),
+                        "seeking"
+                        | "buffering"
+                        | "stalled"
+                        | "volume-locked"
+                        | "picture-in-picture"
+                        | "future"
+                        | "past"
+                        | "current"
+                        | "window-inactive"
+                        | "interest-source"
+                        | "interest-target"
+                        | "xr-overlay"
+                        | "-webkit-full-screen-ancestor"
+                        | "-internal-dialog-in-top-layer" => PseudoClass::Never,
                         _ => return Err(format!("unsupported pseudo-class: :{name}")),
                     }
                 };
-                if selector.pseudo_element.is_some() {
-                    return Err(format!(
-                        "pseudo-class cannot follow pseudo-element: {source}"
-                    ));
-                }
                 if let Some(shadow) = &mut selector.shadow_pseudo {
                     match shadow {
                         ShadowPseudo::Part { pseudo_classes, .. } => {
@@ -23937,6 +24070,32 @@ fn split_nth_of_clause(argument: &str) -> Option<(&str, &str)> {
 }
 
 // the argument of :has(): relative selectors that may start with a combinator
+// the lists in :is(), :where() or :not() after a pseudo-element. the first two leave out what
+// may not follow it, which can be all there is
+fn parse_part_states(
+    name: &str,
+    argument: &str,
+    part: PseudoElement,
+    kind: PartKind,
+) -> Option<PartState> {
+    let states = |source: &str| -> Option<Vec<PartState>> {
+        let source = source.trim();
+        let mut names = source.split(':');
+        let states =
+            (names.next() == Some("") && names.clone().next().is_some()).then_some(names)?;
+        states
+            .map(|name| PartState::named(&name.to_ascii_lowercase(), part, kind))
+            .collect()
+    };
+    let lists = argument.split(',').map(states);
+    match name {
+        "is" | "-webkit-any" => Some(PartState::Is(lists.flatten().collect())),
+        "where" => Some(PartState::Where(lists.flatten().collect())),
+        "not" => lists.collect::<Option<_>>().map(PartState::Not),
+        _ => None,
+    }
+}
+
 fn selector_contains_pseudo_element(selector: &Selector) -> bool {
     selector.parts.iter().any(|part| {
         part.compound.pseudo_element.is_some()
@@ -45816,6 +45975,61 @@ mod tests {
         assert_eq!(pair("two"), [some("x"), some("y")]);
         assert_eq!(pair("three"), [None, some("y")]);
         assert_eq!(pair("four"), [None, some("y")]);
+    }
+
+    #[test]
+    fn what_follows_a_pseudo_element_is_about_that_one() {
+        for (known, selectors) in [
+            (
+                true,
+                "::before:where() ::before:is(:hover) ::after:where(::before) ::marker:where() \
+                 ::-webkit-scrollbar-thumb:active ::-webkit-scrollbar-thumb:not(:hover):vertical \
+                 ::-webkit-scrollbar-button:double-button:start ::-webkit-slider-thumb:focus \
+                 ::-webkit-calendar-picker-indicator:hover ::selection:window-inactive \
+                 ::before::marker ::column::scroll-marker ::view-transition-new(*.a.b) \
+                 ::view-transition-old(.a) a:is(b::before) video:playing :paused :muted :future",
+            ),
+            (
+                false,
+                "::before:not() ::before:not(:hover) ::before:hover ::placeholder:hover \
+                 ::-webkit-scrollbar:focus ::-webkit-scrollbar-thumb:first-child ::before::before \
+                 ::view-transition-new(*.) a:not(b::before) a:not(::after)",
+            ),
+        ] {
+            for selector in selectors.split_whitespace() {
+                assert_eq!(parses_complex_selector(selector), known, "{selector}");
+            }
+        }
+        let thumb = PseudoElement::ScrollbarThumb;
+        let element = Element::new("div");
+        let scroller = placed(&element, &[]);
+        let at = Some((scroller.1, thumb));
+        for (asked, widths) in [
+            (":hover", [false, true, false]),
+            (":active", [false, false, true]),
+            (":not(:hover)", [true, false, true]),
+            (":where(:hover, :active, .a)", [false, true, true]),
+            (":is(:active:vertical)", [false, false, true]),
+            (":active:horizontal", [false, false, false]),
+            (":window-inactive", [false; 3]),
+        ] {
+            let source = format!("div::-webkit-scrollbar-thumb{asked} {{ width: 7px }}");
+            let sheet = Stylesheet::parse(&source).unwrap();
+            let states = [(None, None), (at, None), (None, at)];
+            let read = states.map(|(hovered_part, active_part)| {
+                let state = StyleState {
+                    hovered_part,
+                    active_part,
+                    ..StyleState::default()
+                };
+                let context = StyleContext {
+                    pseudo: Some(thumb),
+                    ..context(&scroller, &state)
+                };
+                sheet.style_for(context).width == Length::Px(7.0)
+            });
+            assert_eq!(read, widths, "{asked}");
+        }
     }
 
     #[test]

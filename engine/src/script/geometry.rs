@@ -2089,6 +2089,7 @@ impl ScriptRuntime {
             self.style_state(extras.hovered)
         };
         state.hovered_part = extras.hovered_part;
+        state.active_part = extras.active_part;
         state.viewport_width = self.viewport.width;
         state.viewport_height = self.viewport.height;
         state.color_scheme = extras.color_scheme;

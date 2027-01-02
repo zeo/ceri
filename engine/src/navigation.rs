@@ -3251,6 +3251,7 @@ pub struct Browser {
     pressed_at: Option<(f32, f32)>,
     // the scrollbar thumb under the pointer, which ::-webkit-scrollbar-thumb:hover matches
     hovered_thumb: Option<(NodeId, bool)>,
+    pressed_thumb: Option<(NodeId, bool)>,
     overlay_scrollbars: Option<OverlayScrollbars>,
     // query container sizes from the last layout, which container queries read
     container_sizes:
@@ -3456,7 +3457,9 @@ impl LayoutKey {
                 "frame: layout key moved by container sizes",
             ),
             (
-                last.hovered != next.hovered || last.hovered_part != next.hovered_part,
+                last.hovered != next.hovered
+                    || last.hovered_part != next.hovered_part
+                    || last.active_part != next.active_part,
                 "frame: layout key moved by hover",
             ),
             (
@@ -3607,6 +3610,14 @@ impl Drop for Browser {
         self.drop_page();
         self.drop_kept_pages();
     }
+}
+
+fn bar_part(thumb: Option<(NodeId, bool)>) -> Option<(NodeId, crate::css::PseudoElement)> {
+    use crate::css::PseudoElement;
+    thumb.map(|(node, vertical)| match vertical {
+        true => (node, PseudoElement::ScrollbarThumb),
+        false => (node, PseudoElement::HorizontalScrollbarThumb),
+    })
 }
 
 impl Browser {
@@ -3886,6 +3897,7 @@ impl Browser {
             media_press: None,
             pressed_at: None,
             hovered_thumb: None,
+            pressed_thumb: None,
             overlay_scrollbars: None,
             container_sizes: std::cell::RefCell::default(),
             cursor: crate::css::Cursor::Default,
@@ -5612,6 +5624,7 @@ impl Browser {
         }
         self.pressed_at = None;
         self.hovered_thumb = None;
+        self.pressed_thumb = None;
         self.overlay_scrollbars = self.overlay_scrollbars.map(|_| OverlayScrollbars::new());
         self.embedded_hover = None;
         self.embedded_press = None;
@@ -5839,7 +5852,8 @@ impl Browser {
         {
             let extras = &mut page.layout_inputs.borrow_mut().extras;
             extras.hovered = self.hovered_node;
-            extras.hovered_part = self.hovered_part();
+            extras.hovered_part = bar_part(self.hovered_thumb);
+            extras.active_part = bar_part(self.pressed_thumb);
             extras.container_sizes = self.container_sizes.borrow().clone();
         }
         let Some(page) = self.page.as_mut() else {
@@ -5868,19 +5882,6 @@ impl Browser {
         }
         self.process_pending_navigation()?;
         Ok(true)
-    }
-
-    fn hovered_part(&self) -> Option<(NodeId, crate::css::PseudoElement)> {
-        self.hovered_thumb.map(|(node, vertical)| {
-            (
-                node,
-                if vertical {
-                    crate::css::PseudoElement::ScrollbarThumb
-                } else {
-                    crate::css::PseudoElement::HorizontalScrollbarThumb
-                },
-            )
-        })
     }
 
     // shows the engine's own recovery document, which a host uses after a failed restart
@@ -7213,6 +7214,12 @@ impl Browser {
         }
     }
 
+    // the thumb being dragged, and whether that is another than before
+    pub(crate) fn press_thumb(&mut self, drag: Option<&ThumbDrag>) -> bool {
+        let thumb = drag.map(|drag| (drag.node, drag.vertical));
+        std::mem::replace(&mut self.pressed_thumb, thumb) != thumb
+    }
+
     fn set_thumb_hover(&mut self, drag: Option<&ThumbDrag>) -> bool {
         let thumb = drag
             .filter(|d| d.overlay_rail.is_none() && d.page == 0.0)
@@ -8225,7 +8232,8 @@ impl Browser {
         let document = page.document.clone();
         let document = document.borrow();
         let mut style_state = page.runtime.style_state(self.hovered_node);
-        style_state.hovered_part = self.hovered_part();
+        style_state.hovered_part = bar_part(self.hovered_thumb);
+        style_state.active_part = bar_part(self.pressed_thumb);
         style_state.viewport_width = viewport.width;
         style_state.viewport_height = viewport.height;
         self.preferences.hold_in(&mut style_state);
@@ -8459,6 +8467,7 @@ impl Browser {
         let mut extras = StyleState {
             hovered: self.hovered_node,
             hovered_part: style_state.hovered_part,
+            active_part: style_state.active_part,
             overlay_scrollbars: style_state.overlay_scrollbars,
             transitions: style_state.transitions.clone(),
             animation_clocks: style_state.animation_clocks.clone(),
@@ -29839,6 +29848,26 @@ rustup</i></span></p>
         // its images are laid out from the root's box
         let image = "body { background: linear-gradient(rgb(200, 0, 0) 50%, rgb(0, 200, 0) 50%) 0 0 / 200px 20px }";
         assert_eq!(painted(image), [child, [0, 200, 0], red]);
+    }
+
+    #[test]
+    #[cfg(feature = "media")]
+    fn selectors_tell_what_plays_and_what_is_muted() {
+        let mut browser = Browser::new(bundle(
+            "<style>p { width: 10px } p:has(:playing) { width: 20px } p:has(:paused:muted) { width: 30px }</style>\
+            <p><video></video></p>",
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let mut width = |script: &str| {
+            let read = format!("{script}; document.querySelector('p').offsetWidth");
+            browser.evaluate_script(&read).expect("script should run")
+        };
+        assert_eq!(width("const video = document.querySelector('video')"), "10");
+        assert_eq!(width("video.muted = true"), "30");
+        assert_eq!(width("video.play().catch(() => {})"), "20");
+        assert_eq!(width("video.pause(); video.muted = false"), "10");
     }
 
     #[test]

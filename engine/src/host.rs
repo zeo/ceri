@@ -3534,6 +3534,7 @@ impl EngineHost {
         self.pump_workers()?;
         self.browser.settle_embedded_focus();
         self.dirty |= self.browser.settle_menu()?;
+        self.dirty |= self.browser.press_thumb(self.selecting_thumb.as_ref());
         // state changes may start a transition, which needs frames until it finishes
         let quiet = ticks && result.tasks_run == 0;
         let transitioning = self.browser.sample_motion(self.viewport, quiet)?;

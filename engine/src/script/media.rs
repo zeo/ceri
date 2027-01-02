@@ -1202,6 +1202,20 @@ impl ScriptRuntime {
         })
     }
 
+    // whether the audio and video elements play and whether they are muted, as selectors ask it
+    pub(super) fn media_states(&self) -> crate::css::Shared<BTreeMap<NodeId, (bool, bool)>> {
+        if self.media.elements.is_empty() {
+            return Default::default();
+        }
+        let document = self.document.borrow();
+        let states = self.media.elements.iter().map(|(&node, element)| {
+            let muted =
+                (element.muted).unwrap_or_else(|| document.attribute(node, "muted").is_some());
+            (node, (!element.paused, muted))
+        });
+        crate::css::Shared::new(states.collect())
+    }
+
     // the elements whose sound can be heard, but for short effects
     pub(super) fn audible_media(&self) -> Vec<NodeId> {
         let document = self.document.borrow();

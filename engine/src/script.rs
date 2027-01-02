@@ -3672,6 +3672,8 @@ struct StateSources {
     watched: [u64; 9],
     versions: [u64; 2],
     definitions: usize,
+    #[cfg(feature = "media")]
+    media: Shared<BTreeMap<NodeId, (bool, bool)>>,
     screen: (f32, f32),
     resolution: f32,
     // only what plays depends on the time
@@ -6486,6 +6488,8 @@ impl ScriptRuntime {
             ],
             versions: [self.checked_version, self.custom_version],
             definitions: self.custom_definitions.len(),
+            #[cfg(feature = "media")]
+            media: self.media_states(),
             screen: self.current_display().size,
             resolution: self.viewport.device_pixel_ratio,
             clock: (!self.animations.is_empty()).then_some(self.clock),
@@ -6648,6 +6652,8 @@ impl ScriptRuntime {
             } else {
                 Shared::new(self.indeterminate.clone())
             },
+            #[cfg(feature = "media")]
+            media: self.media_states(),
             custom_states: if self.internals.is_empty() {
                 Shared::default()
             } else {
