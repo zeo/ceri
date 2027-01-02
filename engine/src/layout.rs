@@ -669,6 +669,10 @@ impl Anchoring {
     const CONTAINS_FIXED: u16 = 128;
     // a fixed box that a box around it holds, in place of the viewport
     const HELD: u16 = 256;
+    // the background is that of the page and shows all over the canvas
+    const LENDS_BACKGROUND: u16 = 512;
+    // a block in a positioned inline element, which the absolute boxes in both move along with
+    const CARRIES_ABSOLUTE: u16 = 1024;
 
     fn with_pins(self, pins: Self) -> Self {
         Self((self.0 & !(Self::PINNED_X | Self::PINNED_Y)) | pins.0 | Self::CONTAINS_ABSOLUTE)
@@ -688,6 +692,22 @@ impl Anchoring {
 
     pub(crate) fn under_cells(self) -> bool {
         self.0 & Self::UNDER_CELLS != 0
+    }
+
+    fn carrying_absolute(self) -> Self {
+        Self(self.0 | Self::CARRIES_ABSOLUTE)
+    }
+
+    fn carries_absolute(self) -> bool {
+        self.0 & (Self::CONTAINS_ABSOLUTE | Self::CARRIES_ABSOLUTE) != 0
+    }
+
+    fn lending_background(self, lends: bool) -> Self {
+        Self((self.0 & !Self::LENDS_BACKGROUND) | (u16::from(lends) * Self::LENDS_BACKGROUND))
+    }
+
+    pub(crate) fn lends_background(self) -> bool {
+        self.0 & Self::LENDS_BACKGROUND != 0
     }
 
     fn positioned_inline() -> Self {
@@ -3788,6 +3808,7 @@ fn lay_out_document(
         root.child_shift = (0.0, 0.0);
         root.has_child_shift = flags.has_child_shift;
         flush_child_shifts(root, (0.0, 0.0));
+        lend_background(root);
         // the viewport takes its direction from the body
         let html = root.children.iter().find(|child| child.tag == "html");
         root.from_right = html.is_some_and(|html| {
@@ -6190,6 +6211,28 @@ fn resolve_scroll_driven_animations(
         return true;
     }
     false
+}
+
+// the background of the root element, or that of the body when it has none, is the one of the page
+fn lend_background(root: &mut LayoutBox) {
+    fn mark(layout: &mut Rc<LayoutBox>, lends: bool) {
+        let marked = layout.anchoring.lending_background(lends);
+        if layout.anchoring != marked {
+            Rc::make_mut(layout).anchoring = marked;
+        }
+    }
+    let shows = |layout: &LayoutBox| layout.background.alpha > 0 || !layout.backgrounds.is_empty();
+    let Some(html) = (root.children.iter_mut()).find(|child| child.tag == "html") else {
+        return;
+    };
+    let own = shows(html);
+    mark(html, own);
+    if let Some(at) = html.children.iter().position(|child| child.tag == "body") {
+        let lends = !own && shows(&html.children[at]);
+        if html.children[at].anchoring.lends_background() != lends {
+            mark(&mut Rc::make_mut(html).children[at], lends);
+        }
+    }
 }
 
 fn layout_document_children(

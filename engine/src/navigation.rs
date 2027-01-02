@@ -29763,6 +29763,37 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn the_background_of_the_page_is_painted_once_and_beneath_everything() {
+        let size = Size {
+            width: 200.0,
+            height: 200.0,
+        };
+        let painted = |style: &str| {
+            let mut browser = Browser::new(bundle(&format!(
+                "<style>body {{ margin: 20px; position: relative }} {style}
+                div {{ position: absolute; top: 0; left: 0; width: 40px; height: 40px; z-index: -1; background: rgb(0, 0, 200) }}
+                </style><div></div><p style='height: 90px'></p>"
+            )));
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("page should load");
+            let canvas = browser.paint(size).expect("the page should paint");
+            [(30, 30), (100, 30), (5, 5)].map(|(x, y)| pixel_at(&canvas, x, y)[..3].to_vec())
+        };
+        let (child, red) = ([0, 0, 200], [200, 0, 0]);
+        let of_body = "body { background: rgb(200, 0, 0) }";
+        assert_eq!(painted(of_body), [child, red, red]);
+        let see_through = "body { background: rgba(0, 0, 0, 0.5) }";
+        assert_eq!(painted(see_through), [child, [127; 3], [127; 3]]);
+        // one beneath a root with a background of its own is that of the body alone, over the child
+        let of_both = "html { background: rgb(0, 200, 0) } body { background: rgb(200, 0, 0) }";
+        assert_eq!(painted(of_both), [red, red, [0, 200, 0]]);
+        // its images are laid out from the root's box
+        let image = "body { background: linear-gradient(rgb(200, 0, 0) 50%, rgb(0, 200, 0) 50%) 0 0 / 200px 20px }";
+        assert_eq!(painted(image), [child, [0, 200, 0], red]);
+    }
+
+    #[test]
     fn a_stylesheet_that_leaves_something_open_ends_with_itself() {
         let mut resources = bundle(
             r##"<style>:root { --unclosed: 1px; </style>

@@ -9178,6 +9178,9 @@ pub(crate) fn damage(
         height: new.viewport.height,
     };
     let mut area = Region::default();
+    if canvas_image_tiles(old, old_canvases) != canvas_image_tiles(new, new_canvases) {
+        add_clipped(&mut area, viewport_clip, viewport_clip);
+    }
     if !changed_area(
         &old.root,
         &new.root,
@@ -11319,17 +11322,8 @@ fn paint_document_unoccluded(
     images: &[ImageLayer],
     clip: Option<Rect>,
 ) {
-    // the root background paints the whole canvas, as CSS backgrounds require; its images
-    // stay with the root box
-    if let Some(root) = canvas_background(&document.root) {
-        let viewport = Shape::square(Rect {
-            x: 0.0,
-            y: 0.0,
-            width: document.viewport.width,
-            height: document.viewport.height,
-        });
-        paint_backgrounds(canvas, root, &[], viewport, viewport, root.opacity, clip);
-    }
+    let everywhere = standing::whole_view(document);
+    paint_canvas_background(canvas, document, images, &[clip.unwrap_or(everywhere)]);
     paint_box(
         canvas,
         &document.root,
@@ -11525,23 +11519,7 @@ fn paint_document_multi(
                         clear_clip_area(canvas, clip);
                     }
                 }
-                if let Some(root) = canvas_background(&document.root) {
-                    let viewport = Shape::square(Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: document.viewport.width,
-                        height: document.viewport.height,
-                    });
-                    paint_backgrounds_multi(
-                        canvas,
-                        root,
-                        &[],
-                        viewport,
-                        viewport,
-                        root.opacity,
-                        normal_clips.as_slice(),
-                    );
-                }
+                paint_canvas_background(canvas, document, images, normal_clips.as_slice());
                 paint_context_multi(
                     canvas,
                     &document.root,
@@ -11570,15 +11548,7 @@ fn paint_document_multi(
             clear_clip_area(canvas, clip);
         }
     }
-    if let Some(root) = canvas_background(&document.root) {
-        let viewport = Shape::square(Rect {
-            x: 0.0,
-            y: 0.0,
-            width: document.viewport.width,
-            height: document.viewport.height,
-        });
-        paint_backgrounds_multi(canvas, root, &[], viewport, viewport, root.opacity, clips);
-    }
+    paint_canvas_background(canvas, document, images, clips);
     paint_context_multi(
         canvas,
         &document.root,
@@ -11983,6 +11953,71 @@ pub(crate) fn canvas_color(document: &LayoutDocument) -> [u8; 3] {
         over(color.green, base.green),
         over(color.blue, base.blue),
     ]
+}
+
+// the background of the page covers the whole canvas: its images are laid out in the box of the
+// root element and repeat from there
+fn paint_canvas_background(
+    canvas: &mut Canvas,
+    document: &LayoutDocument,
+    images: &[ImageLayer],
+    clips: &[Rect],
+) {
+    let root = &document.root;
+    let Some(source) = canvas_background(root) else {
+        return;
+    };
+    let view = Shape::square(standing::whole_view(document));
+    if source.background.alpha > 0 {
+        let color = source.background.scale_alpha(source.opacity);
+        canvas.fill_shape_multi(view, &Paint::Solid(color), clips);
+    }
+    if source.backgrounds.is_empty() {
+        return;
+    }
+    let (rect, border) = canvas_images_area(root, source);
+    let outer = Shape::square(canvas.snap_rect(rect));
+    paint_layers_multi(
+        canvas,
+        &source.backgrounds,
+        source,
+        images,
+        outer.inset(border),
+        outer,
+        Some(view),
+        source.opacity,
+        clips,
+    );
+}
+
+// the box of the root element and its borders, by which those images are laid out
+fn canvas_images_area(root: &LayoutBox, source: &LayoutBox) -> (Rect, ResolvedEdges) {
+    let html = root.children.iter().find(|child| child.tag == "html");
+    html.map_or((source.rect, source.border.widths), |html| {
+        let inside = root.inside(visual_offset_for(root, Around::NOTHING));
+        (visual_rect_for(html, inside), html.border.widths)
+    })
+}
+
+// where each of them has its first tile
+fn canvas_image_tiles(document: &LayoutDocument, canvases: &[ImageLayer]) -> Vec<Rect> {
+    let Some(source) = canvas_background(&document.root) else {
+        return Vec::new();
+    };
+    let (rect, border) = canvas_images_area(&document.root, source);
+    let outer = Shape::square(rect);
+    let tile = |layer: &BackgroundLayer| {
+        let (area, _) = layer_areas(layer, outer, outer.inset(border), &source.border);
+        let mut images = canvases.iter().chain(&document.images);
+        let image = match layer.image {
+            LayerImage::Url(asked) => images
+                .find(|image| image.background == Some(asked) && image.node == source.node)
+                .map(|image| &*image.image),
+            _ => None,
+        };
+        background_placement(shape_rect(area), image, layer, source.font_size)
+    };
+    source.backgrounds.iter().map(tile).collect()
 }
 
 pub(crate) fn canvas_background(root: &LayoutBox) -> Option<&LayoutBox> {
@@ -14016,7 +14051,9 @@ fn paint_backgrounds(
     opacity: f32,
     clip: Option<Rect>,
 ) {
-    if layout_box.background.alpha == 0 && layout_box.backgrounds.is_empty() {
+    if layout_box.anchoring.lends_background()
+        || layout_box.background.alpha == 0 && layout_box.backgrounds.is_empty()
+    {
         return;
     }
     if layout_box.anchoring.under_cells() {
@@ -14104,7 +14141,9 @@ fn paint_backgrounds_multi(
     opacity: f32,
     clips: &[Rect],
 ) {
-    if layout_box.background.alpha == 0 && layout_box.backgrounds.is_empty() {
+    if layout_box.anchoring.lends_background()
+        || layout_box.background.alpha == 0 && layout_box.backgrounds.is_empty()
+    {
         return;
     }
     if layout_box.anchoring.under_cells() {
@@ -14163,6 +14202,7 @@ fn paint_backgrounds_clipped(
             images,
             surface,
             outer,
+            None,
             opacity,
             clips,
         );
@@ -14377,12 +14417,14 @@ fn paint_layers_multi(
     images: &[ImageLayer],
     surface: Shape,
     outer: Shape,
+    everywhere: Option<Shape>,
     opacity: f32,
     clips: &[Rect],
 ) {
     let font_size = layout_box.font_size;
     for layer in layers.iter().rev() {
         let (origin, painted) = layer_areas(layer, outer, surface, &layout_box.border);
+        let painted = everywhere.unwrap_or(painted);
         let origin = attached_origin(canvas, layout_box, layer)
             .unwrap_or_else(|| unsliced(layout_box, origin));
         let area = shape_rect(origin);
