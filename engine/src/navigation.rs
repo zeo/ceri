@@ -9967,7 +9967,7 @@ impl AsyncScript {
 }
 
 fn page_scripts(document: &Document) -> (Vec<PageScript>, usize) {
-    let nonce = |node| document.attribute(node, "nonce").map(str::to_string);
+    let nonce = |node| document.nonce(node).map(str::to_string);
     let has = |node, name| document.attribute(node, name).is_some();
     // a classic script marked nomodule is for browsers without modules
     let mut scripts = document
@@ -10019,7 +10019,7 @@ fn take_written_scripts(scripts: &mut PageScripts, runtime: &mut ScriptRuntime) 
         });
         let script = PageScript {
             node,
-            nonce: document.attribute(node, "nonce").map(str::to_string),
+            nonce: document.nonce(node).map(str::to_string),
             source,
             order: ScriptOrder::Deferred,
             request,
@@ -10436,7 +10436,7 @@ fn sheet_entries(document: &Document) -> impl Iterator<Item = (NodeId, SheetSour
         (
             node,
             (
-                document.attribute(node, "nonce").map(str::to_string),
+                document.nonce(node).map(str::to_string),
                 source,
                 document.attribute(node, "media").map(str::to_string),
                 scoped,
@@ -13429,6 +13429,31 @@ mod tests {
         assert_eq!(refused.len(), 1);
         // the hash of the script that carries the wrong nonce
         assert!(refused[0].contains("sha256-GhC4lBmw/oMeeTd3oQGsPJ4J+9+4PnBTo9Ju3uyyeuU="));
+    }
+
+    #[test]
+    fn a_nonce_set_through_the_property_lets_a_style_past_the_policy() {
+        let mut browser = Browser::new(bundle(
+            r#"<meta http-equiv="Content-Security-Policy" content="style-src 'nonce-abc'">
+            <p id="out">text</p>
+            <script>
+                for (const nonce of ["abc", "wrong"]) {
+                    const style = document.createElement("style");
+                    style.nonce = nonce;
+                    style.textContent = `#out { --${nonce}: applied }`;
+                    document.head.append(style);
+                }
+            </script>"#,
+        ));
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "['--abc', '--wrong'].map(name => getComputedStyle(out).getPropertyValue(name)).join('|')"
+                )
+                .unwrap(),
+            "applied|"
+        );
     }
 
     #[test]

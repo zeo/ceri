@@ -255,7 +255,7 @@ impl ScriptRuntime {
         if !self.web_mode || !url.is_web() {
             return None;
         }
-        let nonce = self.element_nonce(node);
+        let nonce = self.document.borrow().nonce(node).map(str::to_string);
         let initiator = crate::csp::Initiator {
             nonce: nonce.as_deref(),
             parser_inserted: false,
@@ -272,24 +272,13 @@ impl ScriptRuntime {
         )
     }
 
-    // the nonce a script last set, while the attribute is still the one it saw, else the
-    // attribute's
-    pub(super) fn element_nonce(&self, node: NodeId) -> Option<String> {
-        let document = self.document.borrow();
-        let attribute = document.attribute(node, "nonce");
-        match self.nonces.get(&node) {
-            Some((nonce, seen)) if seen.as_deref() == attribute => Some(nonce.clone()),
-            _ => attribute.map(str::to_string),
-        }
-    }
-
     pub(super) fn permits_script(
         &mut self,
         node: NodeId,
         inline: Option<&str>,
         url: Option<&str>,
     ) -> bool {
-        let nonce = self.element_nonce(node);
+        let nonce = self.document.borrow().nonce(node).map(str::to_string);
         let initiator = crate::csp::Initiator {
             nonce: nonce.as_deref(),
             parser_inserted: self.is_frame_markup_script(node),
@@ -361,7 +350,7 @@ impl ScriptRuntime {
         let page = self.cors_page();
         let asks = cors::ElementLoad::of(&self.document.borrow(), node).added_later();
         let module = matches!(source, ScriptSource::ExternalModule(_));
-        let nonce = self.element_nonce(node);
+        let nonce = self.document.borrow().nonce(node).map(str::to_string);
         let guard = policies.guard(
             crate::csp::Directive::ScriptElem,
             crate::csp::Initiator {
@@ -639,7 +628,7 @@ impl ScriptRuntime {
                 cors::ElementLoad::of(&document, node),
             )
         };
-        let nonce = self.element_nonce(node);
+        let nonce = self.document.borrow().nonce(node).map(str::to_string);
         let initiator = crate::csp::Initiator {
             nonce: nonce.as_deref(),
             parser_inserted: false,

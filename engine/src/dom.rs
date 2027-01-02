@@ -991,6 +991,9 @@ pub struct Document {
     page_arrivals: Vec<NodeId>,
     // the forms of controls that a parse put outside the form they were written in
     parsed_forms: HashMap<NodeId, NodeId>,
+    // nonces a script set through the property, each with the attribute it then had, since
+    // the property keeps its own value until the attribute changes
+    nonces: HashMap<NodeId, (String, Option<String>)>,
     // the source each picture's image was chosen from
     picture_sources: HashMap<NodeId, NodeId>,
     // document nodes whose markup asks for the ways of old browsers
@@ -1291,6 +1294,7 @@ impl Document {
             pageless_trees: HashSet::default(),
             page_arrivals: Vec::new(),
             parsed_forms: HashMap::default(),
+            nonces: HashMap::default(),
             picture_sources: HashMap::default(),
             quirks_documents: HashSet::default(),
             sources: HashMap::default(),
@@ -2527,6 +2531,21 @@ impl Document {
     #[inline]
     pub(crate) fn has_registered_properties(&self) -> bool {
         !self.registered_properties.is_empty()
+    }
+
+    // the nonce a script last set, while the attribute is still the one it saw, else the
+    // attribute's
+    pub(crate) fn nonce(&self, node: NodeId) -> Option<&str> {
+        let attribute = self.attribute(node, "nonce");
+        match self.nonces.get(&node) {
+            Some((nonce, seen)) if seen.as_deref() == attribute => Some(nonce),
+            _ => attribute,
+        }
+    }
+
+    pub(crate) fn set_nonce(&mut self, node: NodeId, nonce: String) {
+        let attribute = self.attribute(node, "nonce").map(str::to_string);
+        self.nonces.insert(node, (nonce, attribute));
     }
 
     pub(crate) fn set_picture_source(&mut self, image: NodeId, source: Option<NodeId>) {
@@ -3867,8 +3886,7 @@ impl Document {
         self.children(root)
             .iter()
             .filter_map(|&child| {
-                let element = self
-                    .element(child)
+                self.element(child)
                     .filter(|element| element.name == "style")?;
                 if self.disabled_sheets.contains(&child) {
                     return None;
@@ -3881,7 +3899,7 @@ impl Document {
                     crate::csp::Directive::StyleElem,
                     &text,
                     crate::csp::Initiator {
-                        nonce: element.attr("nonce"),
+                        nonce: self.nonce(child),
                         parser_inserted: false,
                     },
                 );
@@ -4726,6 +4744,7 @@ impl Document {
             self.template_contents.remove(&node);
             self.pageless_trees.remove(&node);
             self.parsed_forms.remove(&node);
+            self.nonces.remove(&node);
             self.picture_sources.remove(&node);
             self.quirks_documents.remove(&node);
             self.sources.remove(&node);

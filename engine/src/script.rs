@@ -2274,9 +2274,6 @@ pub struct ScriptRuntime {
     smil: smil::Smil,
     // the roots of the documents whose designMode is on
     design_documents: HashSet<NodeId>,
-    // nonces a script set through the property, each with the attribute it then had, since
-    // the property keeps its own value until the attribute changes
-    nonces: HashMap<NodeId, (String, Option<String>)>,
     // the documents and nodes an XML parser or an XML document's methods made
     xml_documents: xml::XmlDocuments,
     xml_nodes: xml::XmlNodes,
@@ -4086,7 +4083,6 @@ impl ScriptRuntime {
             named_lists: RefCell::default(),
             smil: smil::Smil::default(),
             design_documents: HashSet::default(),
-            nonces: HashMap::default(),
             xml_documents: HashMap::default(),
             xml_nodes: HashMap::default(),
             readable_images: RefCell::default(),
@@ -4546,7 +4542,6 @@ impl ScriptRuntime {
         self.forget_adopted(&nodes);
         self.form_reported.retain(|node, _| !gone(*node));
         self.design_documents.retain(|node| !gone(*node));
-        self.nonces.retain(|node, _| !gone(*node));
         self.xml_documents.retain(|node, _| !gone(*node));
         self.xml_nodes.retain(|node, _| !gone(*node));
         self.attribute_objects
@@ -21395,7 +21390,6 @@ impl ScriptRuntime {
             named_lists: _,
             smil: _,
             design_documents: _,
-            nonces: _,
             xml_documents: _,
             xml_nodes: _,
             readable_images: _,

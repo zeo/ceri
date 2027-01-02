@@ -5628,16 +5628,12 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             ("nonce", Access::Get) => {
-                Value::String(self.element_nonce(node).unwrap_or_default().into())
+                let document = self.document.borrow();
+                Value::String(document.nonce(node).unwrap_or_default().into())
             }
             ("nonce", Access::Set) => {
                 let nonce = self.coerce_string(first.clone())?;
-                let attribute = self
-                    .document
-                    .borrow()
-                    .attribute(node, "nonce")
-                    .map(str::to_string);
-                self.nonces.insert(node, (nonce, attribute));
+                self.document.borrow_mut().set_nonce(node, nonce);
                 Value::Undefined
             }
             // the tab key stops at an editing host all the same
