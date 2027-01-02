@@ -15474,22 +15474,23 @@ impl Stylesheet {
                 })
             });
         for (_, rank, _, property, declared) in values {
-            let Some(mut value) = resolve_custom_value(declared, custom_props_ref) else {
-                continue;
-            };
+            let mut resolved = resolve_custom_value(declared, custom_props_ref);
             if may_have_attr {
                 let resolve_fs = if property == "font-size" || property == "font" {
                     parent_font_size
                 } else {
                     attr_font_size
                 };
-                let Some(resolved) =
+                resolved = resolved.and_then(|value| {
                     resolve_attr_cold(value, element, resolve_fs / style.zoom, shareable)
-                else {
-                    continue;
-                };
-                value = resolved;
+                });
             }
+            // variables that come to nothing, or to what the property does not take, unset it: a
+            // weaker rule with a shorthand for it does not come through
+            let written = |value: &Cow<'_, str>| std::ptr::eq(&**value, declared);
+            let value = resolved
+                .filter(|value| written(value) || takes_substituted(property, value))
+                .unwrap_or(Cow::Borrowed("unset"));
             if let Some(keyword) = css_wide_keyword(&value) {
                 // one that comes out of a variable is not seen by `takes_from_parent`
                 if keyword == "inherit" && css_wide_keyword(declared).is_none() {
@@ -37613,6 +37614,29 @@ pub(crate) fn inherited_custom_map<'a>(
     });
     let owner = owner?;
     state.custom_properties.get(&owner)
+}
+
+// whether a property takes a value that came out of variables, which many elements ask of the same
+fn takes_substituted(property: &str, value: &str) -> bool {
+    const MOST: usize = 4096;
+    thread_local! {
+        static KNOWN: RefCell<HashMap<String, HashMap<String, bool>>> = RefCell::default();
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+    let known = KNOWN.with_borrow(|known| known.get(property)?.get(value).copied());
+    known.unwrap_or_else(|| {
+        let takes = css_wide_keyword(value).is_some() || supports_declaration(property, value);
+        KNOWN.with_borrow_mut(|known| {
+            if COUNT.get() >= MOST {
+                known.clear();
+                COUNT.set(0);
+            }
+            COUNT.set(COUNT.get() + 1);
+            let values = known.entry(property.to_string()).or_default();
+            values.insert(value.to_string(), takes);
+        });
+        takes
+    })
 }
 
 fn substituted(value: &str, properties: CustomPropsRef<'_>) -> Option<String> {

@@ -29842,6 +29842,43 @@ rustup</i></span></p>
     }
 
     #[test]
+    fn a_variable_that_comes_to_nothing_unsets_what_a_weaker_shorthand_says() {
+        let declared = [
+            ("margin-top: var(--none)", "0 20 10 20"),
+            ("margin-block-start: var(--none)", "0 20 10 20"),
+            (
+                "margin-top: 7px; margin-block-start: var(--none)",
+                "0 20 10 20",
+            ),
+            ("margin-inline-start: var(--none)", "10 20 10 0"),
+            ("margin-block: var(--none)", "0 20 0 20"),
+            ("margin: var(--none)", "0 0 0 0"),
+            ("margin-top: var(--color)", "0 20 10 20"),
+            ("margin-top: var(--none, 4px)", "4 20 10 20"),
+            ("margin-top: var(--blank)", "0 20 10 20"),
+            ("margin-top: 7px; margin-top: nonsense", "7 20 10 20"),
+        ];
+        let rules: String = declared
+            .iter()
+            .enumerate()
+            .map(|(index, (style, _))| format!("#p{index} {{ {style} }}"))
+            .collect();
+        let mut browser = Browser::new(bundle(&format!(
+            "<style>p {{ margin: 10px 20px; --color: red; --blank: ; }} {rules}</style><p></p>"
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        for (index, (style, expected)) in declared.iter().enumerate() {
+            let read = browser.evaluate_script(&format!(
+                "{{ const p = document.querySelector('p'), style = getComputedStyle(p); p.id = 'p{index}';
+                ['Top', 'Right', 'Bottom', 'Left'].map((side) => parseFloat(style['margin' + side])).join(' ') }}"
+            ));
+            assert_eq!(read.as_deref(), Ok(*expected), "{style}");
+        }
+    }
+
+    #[test]
     fn an_element_loses_the_focus_in_the_frame_after_it_can_no_longer_have_it() {
         let mut browser = Browser::new(bundle(
             r#"<body><p><button>x</button></p><script>
