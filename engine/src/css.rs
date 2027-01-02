@@ -4761,6 +4761,8 @@ pub(crate) struct InheritedText {
     // -webkit-text-fill-color, which paints glyphs in place of color; none is currentcolor
     pub(crate) text_fill: Option<Color>,
     pub(crate) page_color: Option<Color>,
+    // how the blocks in an element are lined up in their rows, none where it lays out items
+    pub(crate) block_items: Option<Alignment>,
     pub(crate) text_align: TextAlign,
     pub(crate) text_align_last: Option<TextAlign>,
     // a factor of the font size, or a length an ancestor already turned into pixels
@@ -4822,6 +4824,7 @@ impl Default for InheritedText {
             scrollbar_color: None,
             text_fill: None,
             page_color: None,
+            block_items: None,
             text_align: TextAlign::Start,
             text_align_last: None,
             line_height: Length::Auto,
@@ -4930,6 +4933,7 @@ impl InheritedText {
             scrollbar_color,
             text_fill,
             page_color,
+            block_items,
             text_align,
             text_align_last,
             line_height,
@@ -4957,6 +4961,7 @@ impl InheritedText {
         } = self;
         *text_align == style.text_align
             && *text_align_last == style.text_align_last
+            && *block_items == (!style.display.holds_items()).then_some(style.justify_items)
             && *line_height == style.line_height
             && *cursor == style.cursor
             && *letter_spacing == style.letter_spacing
@@ -5292,6 +5297,7 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         scrollbar_color: style.scrollbar_color,
         text_fill: style.text_fill,
         page_color: style.page_color,
+        block_items: (!style.display.holds_items()).then_some(style.justify_items),
         text_align: style.text_align,
         text_align_last: style.text_align_last,
         line_height: style.line_height,
@@ -5558,6 +5564,10 @@ impl Alignment {
         let mut words = lower.split_ascii_whitespace();
         let first = words.next()?;
         let (safety, pos) = match first {
+            "legacy" => match words.next() {
+                Some(word) => (OverflowAlignment::Default, word),
+                None => return Some(Self::Normal),
+            },
             "safe" => (OverflowAlignment::Safe, words.next()?),
             "unsafe" => (OverflowAlignment::Unsafe, words.next()?),
             "first" if words.next() == Some("baseline") => return Some(Self::Baseline),

@@ -13032,6 +13032,7 @@ impl LineFit {
             && !style.writing_mode.is_vertical()
             && !input.parent.text.rtl
             && !input.parent.text.text_align.moves_blocks()
+            && row_alignment(input, style).is_none()
             && style.aspect_ratio.is_none()
             && style.container_type.is_none()
             && style.text_indent == Length::px(0.0)
@@ -13905,6 +13906,20 @@ fn layout_element_with_bars(
     layout_element_with_clamp(input, style, bars, scroll_override, cut, None)
 }
 
+// how a block is lined up in the row it has for itself, none where it fills that
+fn row_alignment(input: &ElementLayoutInput<'_, '_>, style: &Style) -> Option<Alignment> {
+    if input.context.mode != LayoutMode::Flow
+        || input.size_override.0.is_some()
+        || style.display.is_inline_level()
+        || style.float != Float::None
+    {
+        return None;
+    }
+    let items = input.parent.text.block_items?;
+    let alignment = style.justify_self.unwrap_or(items);
+    (!alignment.stretches()).then_some(alignment)
+}
+
 fn layout_element_with_clamp(
     input: ElementLayoutInput<'_, '_>,
     style: &Style,
@@ -13913,6 +13928,7 @@ fn layout_element_with_clamp(
     own_clamp: Option<Rc<LineClamp>>,
     fit: Option<&mut LineFit>,
 ) -> Option<LayoutBox> {
+    let in_row = row_alignment(&input, style);
     // how tall the content makes the box, where a limit of its height goes by that
     let limits = [style.min_content_size[1], style.max_content_size[1]];
     let has_height = style.height != Length::Auto || input.size_override.1.is_some();
@@ -14281,6 +14297,7 @@ fn layout_element_with_clamp(
             // as fit-content and a button do in flow
             let shrinks = mode != LayoutMode::Flow
                 || style.content_size[0] != ContentSize::None
+                || in_row.is_some()
                 || (name == "button" && size_override.0.is_none() && floats.is_some());
             (shrinks && !style.writing_mode.is_vertical()).then(|| {
                 if skip_contents {
@@ -14328,6 +14345,10 @@ fn layout_element_with_clamp(
             }
             (true, false) => margin.left = free.max(0.0),
             (false, true) => margin.right = free.max(0.0),
+            (false, false) if let Some(alignment) = in_row => {
+                let start = align_offset(alignment.along_row(parent.text.rtl), free, 0.0);
+                margin.left += if parent.text.rtl { free - start } else { start };
+            }
             (false, false) if !style.display.is_inline_level() && style.float == Float::None => {
                 margin.left += (free * parent.text.text_align.block_share()).max(0.0);
             }
@@ -14338,6 +14359,7 @@ fn layout_element_with_clamp(
             && !style.display.is_inline_level()
             && style.float == Float::None
             && !parent.text.text_align.moves_blocks()
+            && in_row.is_none()
         {
             start_shift =
                 containing_width - content_width - horizontal_inner - margin.left - margin.right;

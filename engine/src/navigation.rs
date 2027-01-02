@@ -18575,6 +18575,26 @@ hello</textarea><textarea id="narrow">hello hello hello</textarea><input id="fix
     }
 
     #[test]
+    fn blocks_are_lined_up_by_justify_self() {
+        let page = "<section><p></p><p style='justify-self: start'></p><p style='width: 50px'></p>
+            <p style='margin-left: auto'></p></section>
+            <section style='direction: rtl'><p></p></section>
+            <section style='display: flex; justify-items: center'><p></p></section>";
+        let mut browser = Browser::new(bundle(&format!(
+            "<style>body, p {{ margin: 0 }} section {{ width: 200px; justify-items: end }}
+            p::before {{ content: ''; display: inline-block; width: 20px }}</style>{page}"
+        )));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let read = browser.evaluate_script(
+            "[...document.querySelectorAll('p')].map((e) => e.offsetLeft + ' ' + e.offsetWidth).join()",
+        );
+        let expected = "180 20,0 20,150 50,180 20,0 20,0 20";
+        assert_eq!(read.as_deref(), Ok(expected));
+    }
+
+    #[test]
     fn a_fixed_box_is_where_it_belongs_whatever_box_around_it_is_moved() {
         let around = [
             "position: fixed; right: 0; bottom: 0; width: 1px",
