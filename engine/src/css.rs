@@ -17,6 +17,7 @@ mod grammar;
 mod has_search;
 mod kept_styles;
 mod lookup;
+pub(crate) mod math;
 mod names_above;
 #[cfg(test)]
 pub(crate) mod random_pages;
@@ -11393,11 +11394,10 @@ fn validate_syntax_component(
     if trimmed.is_empty() {
         return None;
     }
+    let of_kind =
+        |kinds: u8| math::registered(trimmed, kinds, (!require_independent).then_some(font_size));
     match comp {
-        SyntaxComponent::Number => {
-            let v = parse_registered_number(trimmed)?;
-            Some(format_clean_number(v))
-        }
+        SyntaxComponent::Number => of_kind(grammar::NUMBER),
         SyntaxComponent::Integer => {
             if let Ok(v) = trimmed.parse::<i64>() {
                 return Some(format!("{v}"));
@@ -11405,95 +11405,16 @@ fn validate_syntax_component(
             if !math::starts_with_math_fn(trimmed) {
                 return None;
             }
-            math::eval_integer(trimmed).map(|v| v.to_string())
+            let text = of_kind(grammar::NUMBER)?;
+            Some(match text.parse::<f64>() {
+                Ok(number) => (number + 0.5).floor().to_string(),
+                Err(_) => text,
+            })
         }
-        SyntaxComponent::Percentage => {
-            let v = parse_registered_percentage(trimmed)?;
-            Some(format!("{}%", format_clean_number(v)))
-        }
-        SyntaxComponent::Angle => {
-            let deg = parse_registered_angle_deg(trimmed)?;
-            Some(format!("{}deg", format_clean_number(deg)))
-        }
-        SyntaxComponent::Length => {
-            let len = parse_length(trimmed)?;
-            if len.has_percent() {
-                return None;
-            }
-            if require_independent {
-                let terms = len.as_terms()?;
-                if terms.relative() {
-                    return None;
-                }
-                return Some(format!("{}px", format_clean_number(terms.px)));
-            }
-            let px = len.resolve(0.0, font_size)?;
-            Some(format!("{}px", format_clean_number(px)))
-        }
-        SyntaxComponent::LengthPercentage => {
-            let len = parse_length(trimmed)?;
-            if require_independent {
-                let terms = len.as_terms()?;
-                if terms.relative() {
-                    return None;
-                }
-                let px = terms.px;
-                let pct = terms.percent;
-                if pct.abs() < 1e-6 {
-                    return Some(format!("{}px", format_clean_number(px)));
-                }
-                if px.abs() < 1e-6 {
-                    return Some(format!("{}%", format_clean_number(pct)));
-                }
-                return Some(if pct < 0.0 {
-                    format!(
-                        "calc({}px - {}%)",
-                        format_clean_number(px),
-                        format_clean_number(-pct)
-                    )
-                } else {
-                    format!(
-                        "calc({}px + {}%)",
-                        format_clean_number(px),
-                        format_clean_number(pct)
-                    )
-                });
-            }
-            if let Some(terms) = len.as_terms() {
-                let px = Length::from_terms(LengthTerms {
-                    percent: 0.0,
-                    ..terms
-                })
-                .resolve(0.0, font_size)
-                .unwrap_or(terms.px);
-                let pct = terms.percent;
-                if pct.abs() < 1e-6 {
-                    return Some(format!("{}px", format_clean_number(px)));
-                }
-                if px.abs() < 1e-6 {
-                    return Some(format!("{}%", format_clean_number(pct)));
-                }
-                return Some(if pct < 0.0 {
-                    format!(
-                        "calc({}px - {}%)",
-                        format_clean_number(px),
-                        format_clean_number(-pct)
-                    )
-                } else {
-                    format!(
-                        "calc({}px + {}%)",
-                        format_clean_number(px),
-                        format_clean_number(pct)
-                    )
-                });
-            }
-            if !len.has_percent()
-                && let Some(px) = len.resolve(0.0, font_size)
-            {
-                return Some(format!("{}px", format_clean_number(px)));
-            }
-            Some(trimmed.to_string())
-        }
+        SyntaxComponent::Percentage => of_kind(grammar::PERCENT),
+        SyntaxComponent::Angle => of_kind(grammar::ANGLE),
+        SyntaxComponent::Length => of_kind(grammar::LENGTH),
+        SyntaxComponent::LengthPercentage => of_kind(grammar::LENGTH | grammar::PERCENT),
         SyntaxComponent::Color => {
             if trimmed.eq_ignore_ascii_case("currentcolor") {
                 return Some("currentcolor".to_string());
@@ -11504,13 +11425,13 @@ fn validate_syntax_component(
                 color.red, color.green, color.blue, color.alpha
             ))
         }
-        SyntaxComponent::Time => {
-            let ms = parse_registered_time_ms(trimmed)?;
-            Some(format!("{}ms", format_clean_number(ms)))
-        }
+        SyntaxComponent::Time => of_kind(grammar::TIME),
         SyntaxComponent::TransformFunction => {
-            crate::transform::parse_transform_list(trimmed)?;
-            Some(trimmed.to_string())
+            let number = |value: f64| format_clean_number(value as f32);
+            let computed = math::computed("transform", trimmed, font_size, &number);
+            let text = computed.unwrap_or_else(|| trimmed.to_string());
+            crate::transform::parse_transform_list(&text)?;
+            Some(text)
         }
         SyntaxComponent::CustomIdent => {
             if !trimmed.chars().any(char::is_whitespace)
@@ -13475,6 +13396,8 @@ impl Stylesheet {
             let Some(resolved) = resolve_custom_value(&declaration.value, props) else {
                 continue;
             };
+            let font_size = style.font_size.resolve(16.0, 16.0).unwrap_or(16.0);
+            let resolved = math::settled(&declaration.property, resolved, &|| font_size);
             let value = resolved.as_ref();
             if let Some(physical) =
                 map_logical_single(&declaration.property, style.writing_mode, rtl)
@@ -13967,7 +13890,7 @@ impl Stylesheet {
                     self.registered_property(document, name)
                         .map(|registered| &registered.syntax)
                 },
-                substitute: &|value| substituted(value, CustomPropsRef::Props(custom_props)),
+                substitute: &|_, value| substituted(value, CustomPropsRef::Props(custom_props)),
             };
             for (name, value) in effect.values(state.clock, true, &underlying) {
                 out.get_or_insert_with(BTreeMap::new)
@@ -14196,6 +14119,8 @@ impl Stylesheet {
                 };
                 resolved = attr_resolved;
             }
+            let font_size = style.font_size.resolve(parent_font_size, parent_font_size);
+            let resolved = math::settled(property, resolved, &|| font_size.unwrap_or(16.0));
             apply_zoomed(style, property, &resolved);
             if property == "color-scheme" {
                 scheme_scope.sync(style.color_scheme.resolve(host_scheme));
@@ -14524,6 +14449,7 @@ impl Stylesheet {
             };
             // of what all resets only the font counts here
             let property = if property == "all" { "font" } else { property };
+            let value = math::settled(property, value, &|| parent_font_size);
             if let Some(keyword) = css_wide_keyword(&value) {
                 self.apply_css_wide_keyword(&mut style, name, false, &context, property, keyword);
             } else {
@@ -15324,6 +15250,7 @@ impl Stylesheet {
             ) else {
                 continue;
             };
+            let resolved = math::settled(prop, resolved, &|| parent_font_size);
             if let Some(keyword) = css_wide_keyword(&resolved) {
                 self.apply_css_wide_keyword(&mut probe, "", false, context, prop, keyword);
             } else {
@@ -15540,7 +15467,7 @@ impl Stylesheet {
                 })
             });
         let quirks = pseudo.is_none() && document.quirks();
-        for (_, rank, _, property, declared) in values {
+        for &(_, rank, _, property, declared) in &values {
             if quirks {
                 let margins = style.default_margins.iter_mut();
                 for (own, _) in margins
@@ -15567,6 +15494,15 @@ impl Stylesheet {
             let value = resolved
                 .filter(|value| written(value) || takes_substituted(property, value))
                 .unwrap_or(Cow::Borrowed("unset"));
+            // a number may hang on the font size, as sign(1em - 20px) does, which is not known yet
+            // where it says what the font is
+            let value = math::settled(property, value, &|| {
+                if property.starts_with("font") {
+                    return parent_font_size;
+                }
+                let mut alone = true;
+                self.resolve_attr_font_size(context, &style, &values, custom_props_ref, &mut alone)
+            });
             if let Some(keyword) = css_wide_keyword(&value) {
                 // one that comes out of a variable is not seen by `takes_from_parent`
                 if keyword == "inherit" && css_wide_keyword(declared).is_none() {
@@ -15692,7 +15628,7 @@ impl Stylesheet {
             let underlying = Underlying {
                 value: &|property| custom_properties.get(property).map(str::to_string),
                 syntax: &syntax,
-                substitute: &|value| substituted(value, custom_props_ref),
+                substitute: &|_, value| substituted(value, custom_props_ref),
             };
             for (property, value) in effect.values(state.clock, true, &underlying) {
                 custom_overrides
@@ -15746,6 +15682,7 @@ impl Stylesheet {
             }
         };
         let color = style.color;
+        let font_size = style.font_size.resolve(parent_font_size, parent_font_size);
         for effect in effects {
             let underlying = Underlying {
                 value: &|property| {
@@ -15758,7 +15695,11 @@ impl Stylesheet {
                         })
                 },
                 syntax: &syntax,
-                substitute: &|value| substituted(value, custom_properties),
+                substitute: &|property, value| {
+                    let value = resolve_custom_value(value, custom_properties)?;
+                    let value = math::settled(property, value, &|| font_size.unwrap_or(16.0));
+                    Some(value.into_owned())
+                },
             };
             for (property, value) in effect.values(state.clock, false, &underlying) {
                 if important.iter().any(|name| name == property) {
@@ -16597,6 +16538,14 @@ impl Stylesheet {
         });
         let custom_properties =
             CustomPropsRef::Props(own.as_deref().or(inherited).unwrap_or(&EMPTY_PROPS));
+        let font_size = || {
+            let (document, node, state) = (context.document, context.node, context.state);
+            let computed = match context.pseudo {
+                Some(pseudo) => self.computed_pseudo_style(document, node, pseudo, state),
+                None => self.computed_style(document, node, state),
+            };
+            computed.map_or(16.0, |(_, font_size)| font_size)
+        };
         let mut declared: BTreeMap<String, String> = values
             .iter()
             .filter_map(|(property, (_, _, raw))| {
@@ -16605,6 +16554,7 @@ impl Stylesheet {
                 if !std::ptr::eq(&*value, raw.as_str()) && !takes_substituted(property, &value) {
                     return None;
                 }
+                let value = math::settled(property, value, &font_size);
                 Some((property.clone(), value.into_owned()))
             })
             .collect();
@@ -26127,7 +26077,7 @@ pub(crate) fn absolutize_urls(source: &str, resolve: &dyn Fn(&str) -> Option<Str
     output
 }
 
-fn find_matching_paren_quote_aware(bytes: &[u8], open_paren: usize) -> Option<usize> {
+pub(crate) fn find_matching_paren_quote_aware(bytes: &[u8], open_paren: usize) -> Option<usize> {
     let mut depth = 0_usize;
     let mut quote: Option<u8> = None;
     let mut i = open_paren;
@@ -29919,7 +29869,7 @@ fn parse_font_variant_shorthand(value: &str) -> Option<(u8, u8, crate::font::Cap
 fn apply_font_shorthand(style: &mut Style, value: &str) -> bool {
     let words = split_words(value);
     let Some(size_index) = words.iter().position(|word| {
-        let size = word.split('/').next().unwrap_or(word);
+        let size = crate::grid::split_top_level_slash(word).map_or(*word, |(size, _)| size);
         // a number of more than nothing is a weight
         let number = word.bytes().all(|byte| byte.is_ascii_digit());
         parse_length(size).is_some() && (!number || word.bytes().all(|byte| byte == b'0'))
@@ -29970,11 +29920,12 @@ fn apply_font_shorthand(style: &mut Style, value: &str) -> bool {
             }
         }
     }
-    let mut size = size_text.splitn(2, '/');
-    if let Some(font_size) = size.next() {
-        apply_declaration(style, "font-size", font_size);
-    }
-    if let Some((height, absolute)) = size.next().and_then(parse_line_height) {
+    let (font_size, height) = match crate::grid::split_top_level_slash(&size_text) {
+        Some((size, height)) => (size, Some(height)),
+        None => (size_text.as_str(), None),
+    };
+    apply_declaration(style, "font-size", font_size);
+    if let Some((height, absolute)) = height.and_then(parse_line_height) {
         style.line_height = height;
         style.line_height_absolute = absolute;
     }
@@ -30542,7 +30493,8 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
         return true;
     }
     let property = property.to_ascii_lowercase();
-    is_supported_property(&property) && takes_value(&property, &closed(value), false)
+    let value = without_comments(value);
+    is_supported_property(&property) && takes_value(&property, &closed(&value), false)
 }
 
 // whether a page's declaration stands, or is dropped for a value its property does not take
@@ -30881,6 +30833,15 @@ fn holds_value(property: &str, value: &str, lenient: bool, bare_lengths: bool) -
     if let Some(accepted) = grammar::accepts(property, value, bare_lengths) {
         return accepted;
     }
+    if grammar::refuses(property, value) {
+        return false;
+    }
+    // any font size will do, as only what kind of value math comes to counts here
+    let settled = math::settled(property, Cow::Borrowed(value), &|| 16.0);
+    let (value, lower) = match &settled {
+        Cow::Borrowed(_) => (value, lower),
+        Cow::Owned(value) => (value.as_str(), value.to_ascii_lowercase()),
+    };
     match property {
         "scroll-snap-type" => ScrollSnapType::parse(value).is_some(),
         "scroll-snap-align" => ScrollSnapAlignPair::parse(value).is_some(),
@@ -31005,7 +30966,6 @@ fn holds_value(property: &str, value: &str, lenient: bool, bare_lengths: bool) -
         "break-before" | "break-after" => BreakEdge::parse(&lower).is_some(),
         "orphans" | "widows" => parse_positive_u16(value).is_some(),
         "break-inside" => BreakInside::parse(&lower).is_some(),
-        "page" => lower == "auto" || is_valid_custom_ident(value.trim()),
         "scroll-timeline" | "view-timeline" => parse_named_timeline_shorthand(value).is_some(),
         "scroll-timeline-name" | "view-timeline-name" => {
             lower == "none" || parse_dashed_ident(first_top_level_item(value)).is_some()
@@ -33788,18 +33748,10 @@ pub(crate) fn split_selector_list(source: &str) -> Result<Vec<&str>, String> {
 fn parse_length_sum(expression: &str) -> Option<LengthTerms> {
     let tokens = calc_tokens(expression)?;
     let mut cursor = 0;
-    let value = calc_sum(&tokens, &mut cursor)?;
-    if cursor != tokens.len() {
-        return None;
+    match calc_sum(&tokens, &mut cursor)? {
+        CalcValue::Length(terms) if cursor == tokens.len() && terms.is_finite() => Some(terms),
+        _ => None,
     }
-    let terms = match value {
-        CalcValue::Number(number) => LengthTerms {
-            px: number,
-            ..LengthTerms::default()
-        },
-        CalcValue::Length(terms) => terms,
-    };
-    terms.is_finite().then_some(terms)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33907,10 +33859,10 @@ fn calc_sum(tokens: &[CalcToken], cursor: &mut usize) -> Option<CalcValue> {
             (CalcValue::Number(left), CalcValue::Number(right)) => {
                 CalcValue::Number(left + sign * right)
             }
-            (left, right) => {
-                let (left, right) = (calc_terms(left), calc_terms(right).scaled(sign));
-                CalcValue::Length(left.plus(right))
+            (CalcValue::Length(left), CalcValue::Length(right)) => {
+                CalcValue::Length(left.plus(right.scaled(sign)))
             }
+            _ => return None,
         };
     }
     Some(total)
@@ -33954,16 +33906,6 @@ fn calc_factor(tokens: &[CalcToken], cursor: &mut usize) -> Option<CalcValue> {
             })
         }
         _ => None,
-    }
-}
-
-fn calc_terms(value: CalcValue) -> LengthTerms {
-    match value {
-        CalcValue::Number(number) => LengthTerms {
-            px: number,
-            ..LengthTerms::default()
-        },
-        CalcValue::Length(terms) => terms,
     }
 }
 
@@ -34374,6 +34316,9 @@ fn split_quote_aware(source: &str, on_comma: bool) -> Vec<&str> {
 }
 
 pub(crate) fn parse_resolution(token: &str) -> Option<f32> {
+    if math::starts_with_math_fn(token) {
+        return math::eval_resolution(token);
+    }
     let lower = token.trim().to_ascii_lowercase();
     let (num_str, factor) = if let Some(n) = lower.strip_suffix("dppx") {
         (n, 1.0_f32)
@@ -35026,7 +34971,7 @@ fn expand_four_side_words(value: &str) -> Option<[&str; 4]> {
 }
 
 fn expand_radius_corners(value: &str) -> Option<[String; 4]> {
-    let (h_raw, v_raw) = match value.split_once('/') {
+    let (h_raw, v_raw) = match crate::grid::split_top_level_slash(value) {
         Some((h, v)) => (h, Some(v)),
         None => (value, None),
     };
@@ -36585,6 +36530,7 @@ impl CascadeIdentity {
             raw,
             CustomPropsRef::Props(custom_properties.unwrap_or(&EMPTY_PROPS)),
         )?;
+        let resolved = math::settled(property, resolved, &|| 16.0);
         Some((*rank, *order, resolved))
     }
 
@@ -39237,8 +39183,16 @@ fn parse_position_axis(words: &[&str], [start, end]: [&str; 2]) -> Option<Length
         [word] if is(word, "center") => Some(Length::percent(50.0)),
         [word] => parse_length(word),
         [word, offset] if is(word, start) => parse_length(offset),
-        [word, offset] if is(word, end) => parse_length(&format!("calc(100% - {offset})")),
+        [word, offset] if is(word, end) => from_end(offset),
         _ => None,
+    }
+}
+
+// how far along an axis a place is that is given by how far in from its end it is
+pub(crate) fn from_end(offset: &str) -> Option<Length> {
+    match parse_length(offset)? {
+        Length::Px(0.0) => Some(Length::percent(100.0)),
+        _ => parse_length(&format!("calc(100% - {offset})")),
     }
 }
 
@@ -39564,1234 +39518,6 @@ fn unshift_rules(rules: &mut [Rule], shifts: &[(usize, usize)]) {
     for rule in rules {
         rule.header = shifted(rule.header.start, true)..shifted(rule.header.end, false);
         rule.block = shifted(rule.block.start, false)..shifted(rule.block.end, true);
-    }
-}
-
-pub(crate) mod math {
-    use super::{
-        Length, MOST_LENGTH, active_container_axes, font_height, grammar, layout_environment,
-        line_height, read_viewport, zero_advance,
-    };
-    use crate::hashing::HashMap;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    const MAX_MATH_DEPTH: usize = 100;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub(crate) struct MathId(pub(crate) u32);
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum RoundMode {
-        Nearest,
-        Up,
-        Down,
-        ToZero,
-    }
-
-    // how often each kind of unit is multiplied into a quantity, as it is once in 1px * 1s / 1ms
-    #[derive(Clone, Copy, Debug)]
-    struct ValueKind {
-        length: i8,
-        percent: i8,
-        angle: i8,
-        time: i8,
-        // percentages were added to lengths in it, and so stand for lengths
-        mixed: bool,
-    }
-
-    impl ValueKind {
-        const NUMBER: Self = Self {
-            length: 0,
-            percent: 0,
-            angle: 0,
-            time: 0,
-            mixed: false,
-        };
-        const LENGTH: Self = Self {
-            length: 1,
-            ..Self::NUMBER
-        };
-        const PERCENT: Self = Self {
-            percent: 1,
-            ..Self::NUMBER
-        };
-        const ANGLE: Self = Self {
-            angle: 1,
-            ..Self::NUMBER
-        };
-        const TIME: Self = Self {
-            time: 1,
-            ..Self::NUMBER
-        };
-
-        fn powers(self) -> [i8; 4] {
-            [self.length, self.percent, self.angle, self.time]
-        }
-
-        fn is_number(self) -> bool {
-            self.powers() == [0; 4]
-        }
-
-        fn added(self, other: Self) -> Option<Self> {
-            let mixed = self.mixed || other.mixed;
-            if self.powers() == other.powers() {
-                return Some(Self { mixed, ..self });
-            }
-            let as_length = |kind: Self| Self {
-                length: kind.length + kind.percent,
-                percent: 0,
-                mixed: true,
-                ..kind
-            };
-            let (one, two) = (as_length(self), as_length(other));
-            (one.powers() == two.powers()).then_some(one)
-        }
-
-        fn multiplied(self, other: Self, times: i8) -> Option<Self> {
-            let power = |mine: i8, theirs: i8| {
-                let sum = mine.checked_add(theirs * times)?;
-                (sum.abs() < 32).then_some(sum)
-            };
-            Some(Self {
-                length: power(self.length, other.length)?,
-                percent: power(self.percent, other.percent)?,
-                angle: power(self.angle, other.angle)?,
-                time: power(self.time, other.time)?,
-                mixed: self.mixed || other.mixed,
-            })
-        }
-
-        // the bits a grammar compares, none for what is no value by itself
-        fn bits(self) -> Option<u8> {
-            Some(match self.powers() {
-                [0, 0, 0, 0] if !self.mixed => grammar::NUMBER,
-                [0, 1, 0, 0] => grammar::PERCENT,
-                [1, 0, 0, 0] if !self.mixed => grammar::LENGTH,
-                [length, percent, 0, 0] if length + percent == 1 => {
-                    grammar::LENGTH | grammar::PERCENT
-                }
-                [0, 0, 1, 0] => grammar::ANGLE,
-                [0, 0, 0, 1] => grammar::TIME,
-                _ => return None,
-            })
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum BinOp {
-        Add,
-        Sub,
-        Mul,
-        Div,
-        Mod,
-        Rem,
-        Pow,
-        Atan2,
-        Log,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum UnaryOp {
-        Abs,
-        Sign,
-        Sin,
-        Cos,
-        Tan,
-        Asin,
-        Acos,
-        Atan,
-        Sqrt,
-        Exp,
-        Ln,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum UnitVal {
-        Const(f64),
-        Em(f64),
-        Rem(f64),
-        Percent(f64),
-        Vw(f64),
-        Vh(f64),
-        Vmin(f64),
-        Vmax(f64),
-        Ch(f64),
-        Ex(f64),
-        Cap(f64),
-        Lh(f64),
-        Rlh(f64),
-        Cqw(f64),
-        Cqh(f64),
-        Cqi(f64),
-        Cqb(f64),
-        Cqmin(f64),
-        Cqmax(f64),
-    }
-
-    #[derive(Clone, Debug)]
-    enum MathNode {
-        Leaf(UnitVal),
-        Unary(UnaryOp, Box<MathNode>),
-        Binary(BinOp, Box<MathNode>, Box<MathNode>),
-        Round(RoundMode, Box<MathNode>, Box<MathNode>),
-        Min(Vec<MathNode>),
-        Max(Vec<MathNode>),
-        Clamp(Box<MathNode>, Box<MathNode>, Box<MathNode>),
-        Hypot(Vec<MathNode>),
-    }
-
-    #[derive(Default)]
-    struct MathTable {
-        entries: Vec<Rc<MathNode>>,
-        index: HashMap<String, u32>,
-    }
-
-    thread_local! {
-        static MATH_EXPRS: RefCell<MathTable> = RefCell::new(MathTable::default());
-    }
-
-    const MATH_HAS_PERCENT_BIT: u32 = 0x8000_0000;
-
-    impl MathId {
-        fn intern(node: MathNode) -> Self {
-            let key = format!("{node:?}");
-            let has_percent = node.has_percent();
-            let flag = if has_percent { MATH_HAS_PERCENT_BIT } else { 0 };
-            MATH_EXPRS.with(|table| {
-                let mut table = table.borrow_mut();
-                if let Some(&id) = table.index.get(&key) {
-                    return Self(id | flag);
-                }
-                let id = table.entries.len() as u32;
-                table.entries.push(Rc::new(node));
-                table.index.insert(key, id);
-                Self(id | flag)
-            })
-        }
-
-        #[inline(always)]
-        pub(crate) fn has_percent(self) -> bool {
-            (self.0 & MATH_HAS_PERCENT_BIT) != 0
-        }
-
-        pub(crate) fn resolve(self, containing: f32, font_size: f32) -> Option<f32> {
-            let idx = (self.0 & !MATH_HAS_PERCENT_BIT) as usize;
-            let stored = MATH_EXPRS.with(|table| table.borrow().entries.get(idx).cloned())?;
-            let value = stored.eval(f64::from(containing), f64::from(font_size));
-            (value.is_finite()).then_some(value as f32)
-        }
-    }
-
-    impl MathNode {
-        fn as_const(&self) -> Option<f64> {
-            match self {
-                Self::Leaf(UnitVal::Const(v)) => Some(*v),
-                _ => None,
-            }
-        }
-
-        fn has_percent(&self) -> bool {
-            match self {
-                Self::Leaf(UnitVal::Percent(v)) => *v != 0.0,
-                Self::Leaf(_) => false,
-                Self::Unary(_, a) => a.has_percent(),
-                Self::Binary(_, a, b) | Self::Round(_, a, b) => a.has_percent() || b.has_percent(),
-                Self::Min(items) | Self::Max(items) | Self::Hypot(items) => {
-                    items.iter().any(Self::has_percent)
-                }
-                Self::Clamp(lo, v, hi) => lo.has_percent() || v.has_percent() || hi.has_percent(),
-            }
-        }
-
-        fn eval(&self, containing: f64, font_size: f64) -> f64 {
-            match self {
-                Self::Leaf(unit) => eval_unit(*unit, containing, font_size),
-                Self::Unary(op, inner) => eval_unary(*op, inner.eval(containing, font_size)),
-                Self::Binary(op, left, right) => eval_binary(
-                    *op,
-                    left.eval(containing, font_size),
-                    right.eval(containing, font_size),
-                ),
-                Self::Round(mode, a, b) => eval_round(
-                    *mode,
-                    a.eval(containing, font_size),
-                    b.eval(containing, font_size),
-                ),
-                Self::Min(items) => {
-                    let mut out = f64::INFINITY;
-                    for item in items {
-                        let v = item.eval(containing, font_size);
-                        if v.is_nan() {
-                            return f64::NAN;
-                        }
-                        if v < out {
-                            out = v;
-                        }
-                    }
-                    out
-                }
-                Self::Max(items) => {
-                    let mut out = f64::NEG_INFINITY;
-                    for item in items {
-                        let v = item.eval(containing, font_size);
-                        if v.is_nan() {
-                            return f64::NAN;
-                        }
-                        if v > out {
-                            out = v;
-                        }
-                    }
-                    out
-                }
-                Self::Clamp(lo, v, hi) => {
-                    let lo = lo.eval(containing, font_size);
-                    let v = v.eval(containing, font_size);
-                    let hi = hi.eval(containing, font_size);
-                    if lo.is_nan() || v.is_nan() || hi.is_nan() {
-                        return f64::NAN;
-                    }
-                    lo.max(v.min(hi))
-                }
-                Self::Hypot(items) => {
-                    let mut sum = 0.0;
-                    for item in items {
-                        let v = item.eval(containing, font_size);
-                        if v.is_nan() {
-                            return f64::NAN;
-                        }
-                        sum += v * v;
-                    }
-                    sum.sqrt()
-                }
-            }
-        }
-    }
-
-    fn eval_unit(unit: UnitVal, containing: f64, font_size: f64) -> f64 {
-        match unit {
-            UnitVal::Const(v) => v,
-            UnitVal::Em(v) => v * font_size,
-            UnitVal::Percent(v) => v * containing / 100.0,
-            UnitVal::Rem(v) => v * f64::from(layout_environment().root_font_size),
-            UnitVal::Vw(v) => v * f64::from(read_viewport().width) / 100.0,
-            UnitVal::Vh(v) => v * f64::from(read_viewport().height) / 100.0,
-            UnitVal::Vmin(v) => {
-                let vp = read_viewport();
-                v * f64::from(vp.width.min(vp.height)) / 100.0
-            }
-            UnitVal::Vmax(v) => {
-                let vp = read_viewport();
-                v * f64::from(vp.width.max(vp.height)) / 100.0
-            }
-            UnitVal::Ch(v) => v * f64::from(zero_advance(font_size as f32)),
-            UnitVal::Ex(v) => v * f64::from(font_height(font_size as f32, false)),
-            UnitVal::Cap(v) => v * f64::from(font_height(font_size as f32, true)),
-            UnitVal::Lh(v) => v * f64::from(line_height()),
-            UnitVal::Rlh(v) => v * f64::from(layout_environment().root_line_height),
-            UnitVal::Cqw(v) => {
-                let (w, _, _, _) = active_container_axes(layout_environment());
-                v * f64::from(w) / 100.0
-            }
-            UnitVal::Cqh(v) => {
-                let (_, h, _, _) = active_container_axes(layout_environment());
-                v * f64::from(h) / 100.0
-            }
-            UnitVal::Cqi(v) => {
-                let (_, _, i, _) = active_container_axes(layout_environment());
-                v * f64::from(i) / 100.0
-            }
-            UnitVal::Cqb(v) => {
-                let (_, _, _, b) = active_container_axes(layout_environment());
-                v * f64::from(b) / 100.0
-            }
-            UnitVal::Cqmin(v) => {
-                let (_, _, i, b) = active_container_axes(layout_environment());
-                v * f64::from(i.min(b)) / 100.0
-            }
-            UnitVal::Cqmax(v) => {
-                let (_, _, i, b) = active_container_axes(layout_environment());
-                v * f64::from(i.max(b)) / 100.0
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn clean_trig(v: f64) -> f64 {
-        if v.abs() < 1e-14 {
-            0.0
-        } else if (v - 1.0).abs() < 1e-14 {
-            1.0
-        } else if (v + 1.0).abs() < 1e-14 {
-            -1.0
-        } else {
-            v
-        }
-    }
-
-    // css values 4 stepped rounding with nearest ties broken toward positive infinity
-    pub(crate) fn eval_round(mode: RoundMode, a: f64, b: f64) -> f64 {
-        if a.is_nan() || b.is_nan() || b == 0.0 || (a.is_infinite() && b.is_infinite()) {
-            return f64::NAN;
-        }
-        if a.is_infinite() {
-            return a;
-        }
-        if b.is_infinite() {
-            return match mode {
-                RoundMode::Nearest | RoundMode::ToZero => {
-                    if a.is_sign_negative() {
-                        -0.0
-                    } else {
-                        0.0
-                    }
-                }
-                RoundMode::Up => {
-                    if a > 0.0 {
-                        f64::INFINITY
-                    } else if a == 0.0 {
-                        a
-                    } else {
-                        -0.0
-                    }
-                }
-                RoundMode::Down => {
-                    if a < 0.0 {
-                        f64::NEG_INFINITY
-                    } else if a == 0.0 {
-                        a
-                    } else {
-                        0.0
-                    }
-                }
-            };
-        }
-        let step = b.abs();
-        let q = a / step;
-        let out = match mode {
-            RoundMode::Nearest => (q + 0.5).floor() * step,
-            RoundMode::Up => q.ceil() * step,
-            RoundMode::Down => q.floor() * step,
-            RoundMode::ToZero => q.trunc() * step,
-        };
-        if out == 0.0 { 0.0 } else { out }
-    }
-
-    // css values 4 floored modulus keeping the sign of the divisor
-    pub(crate) fn eval_mod(a: f64, b: f64) -> f64 {
-        if a.is_nan() || b.is_nan() || b == 0.0 || a.is_infinite() {
-            return f64::NAN;
-        }
-        if b.is_infinite() {
-            return if a.is_sign_negative() == b.is_sign_negative() {
-                a
-            } else {
-                f64::NAN
-            };
-        }
-        let r = a - b * (a / b).floor();
-        if r == 0.0 { 0.0 } else { r }
-    }
-
-    // css values 4 truncated remainder keeping the sign of the dividend
-    pub(crate) fn eval_rem(a: f64, b: f64) -> f64 {
-        if a.is_nan() || b.is_nan() || b == 0.0 || a.is_infinite() {
-            return f64::NAN;
-        }
-        if b.is_infinite() {
-            return a;
-        }
-        let r = a % b;
-        if r == 0.0 { 0.0 } else { r }
-    }
-
-    fn eval_unary(op: UnaryOp, v: f64) -> f64 {
-        match op {
-            UnaryOp::Abs => v.abs(),
-            UnaryOp::Sign => {
-                if v.is_nan() {
-                    f64::NAN
-                } else if v > 0.0 {
-                    1.0
-                } else if v < 0.0 {
-                    -1.0
-                } else {
-                    0.0
-                }
-            }
-            UnaryOp::Sin => clean_trig(v.sin()),
-            UnaryOp::Cos => clean_trig(v.cos()),
-            UnaryOp::Tan => {
-                let c = v.cos();
-                if c.abs() < 1e-15 {
-                    if v.sin().is_sign_negative() {
-                        f64::NEG_INFINITY
-                    } else {
-                        f64::INFINITY
-                    }
-                } else {
-                    clean_trig(v.tan())
-                }
-            }
-            UnaryOp::Asin => v.asin(),
-            UnaryOp::Acos => v.acos(),
-            UnaryOp::Atan => v.atan(),
-            UnaryOp::Sqrt => v.sqrt(),
-            UnaryOp::Exp => v.exp(),
-            UnaryOp::Ln => v.ln(),
-        }
-    }
-
-    fn eval_binary(op: BinOp, a: f64, b: f64) -> f64 {
-        match op {
-            BinOp::Add => a + b,
-            BinOp::Sub => a - b,
-            BinOp::Mul => a * b,
-            BinOp::Div => a / b,
-            BinOp::Mod => eval_mod(a, b),
-            BinOp::Rem => eval_rem(a, b),
-            BinOp::Pow => a.powf(b),
-            BinOp::Atan2 => a.atan2(b),
-            BinOp::Log => a.ln() / b.ln(),
-        }
-    }
-
-    fn fold_unary(op: UnaryOp, node: MathNode) -> MathNode {
-        if let Some(v) = node.as_const() {
-            MathNode::Leaf(UnitVal::Const(eval_unary(op, v)))
-        } else {
-            MathNode::Unary(op, Box::new(node))
-        }
-    }
-
-    fn fold_binary(op: BinOp, left: MathNode, right: MathNode) -> MathNode {
-        if let (Some(a), Some(b)) = (left.as_const(), right.as_const()) {
-            MathNode::Leaf(UnitVal::Const(eval_binary(op, a, b)))
-        } else if op == BinOp::Div
-            && let MathNode::Leaf(a) = left
-            && let MathNode::Leaf(b) = right
-            && let Some(ratio) = ratio(a, b)
-        {
-            MathNode::Leaf(UnitVal::Const(ratio))
-        } else {
-            MathNode::Binary(op, Box::new(left), Box::new(right))
-        }
-    }
-
-    // how many times one goes into the other, where that hangs on nothing around them
-    fn ratio(one: UnitVal, other: UnitVal) -> Option<f64> {
-        use UnitVal::{Em, Percent, Rem, Vh, Vw};
-        match (one, other) {
-            (Percent(a), Percent(b))
-            | (Em(a), Em(b))
-            | (Rem(a), Rem(b))
-            | (Vw(a), Vw(b))
-            | (Vh(a), Vh(b)) => Some(a / b),
-            _ => None,
-        }
-    }
-
-    fn fold_round(mode: RoundMode, a: MathNode, b: MathNode) -> MathNode {
-        if let (Some(av), Some(bv)) = (a.as_const(), b.as_const()) {
-            MathNode::Leaf(UnitVal::Const(eval_round(mode, av, bv)))
-        } else {
-            MathNode::Round(mode, Box::new(a), Box::new(b))
-        }
-    }
-
-    struct TypedNode {
-        kind: ValueKind,
-        node: MathNode,
-    }
-
-    struct Parser<'a> {
-        src: &'a str,
-        pos: usize,
-        depth: usize,
-    }
-
-    impl<'a> Parser<'a> {
-        fn skip_ws(&mut self) -> bool {
-            let start = self.pos;
-            let b = self.src.as_bytes();
-            while self.pos < b.len() && b[self.pos].is_ascii_whitespace() {
-                self.pos += 1;
-            }
-            self.pos > start
-        }
-
-        fn peek(&mut self) -> Option<u8> {
-            self.skip_ws();
-            self.src.as_bytes().get(self.pos).copied()
-        }
-
-        fn parse_expr(&mut self) -> Option<TypedNode> {
-            if self.depth >= MAX_MATH_DEPTH {
-                return None;
-            }
-            self.depth += 1;
-            let res = self.parse_expr_inner();
-            self.depth -= 1;
-            res
-        }
-
-        fn parse_expr_inner(&mut self) -> Option<TypedNode> {
-            let mut left = self.parse_term()?;
-            loop {
-                let ws_before = self.skip_ws();
-                let b = self.src.as_bytes();
-                let Some(&op) = b.get(self.pos) else {
-                    break;
-                };
-                if !matches!(op, b'+' | b'-') {
-                    break;
-                }
-                let ws_after = b.get(self.pos + 1).is_some_and(u8::is_ascii_whitespace);
-                // css values 4 requires whitespace around binary + and -
-                if !ws_before || !ws_after {
-                    return None;
-                }
-                self.pos += 1;
-                let right = self.parse_term()?;
-                let kind = left.kind.added(right.kind)?;
-                let bin = if op == b'+' { BinOp::Add } else { BinOp::Sub };
-                left = TypedNode {
-                    kind,
-                    node: fold_binary(bin, left.node, right.node),
-                };
-            }
-            Some(left)
-        }
-
-        fn parse_term(&mut self) -> Option<TypedNode> {
-            let mut left = self.parse_primary()?;
-            loop {
-                // restore pos on miss so parse_expr_inner still sees whitespace before + and -
-                let saved = self.pos;
-                match self.peek() {
-                    Some(b'*') => {
-                        self.pos += 1;
-                        let right = self.parse_primary()?;
-                        let kind = left.kind.multiplied(right.kind, 1)?;
-                        left = TypedNode {
-                            kind,
-                            node: fold_binary(BinOp::Mul, left.node, right.node),
-                        };
-                    }
-                    Some(b'/') => {
-                        self.pos += 1;
-                        let right = self.parse_primary()?;
-                        let kind = left.kind.multiplied(right.kind, -1)?;
-                        left = TypedNode {
-                            kind,
-                            node: fold_binary(BinOp::Div, left.node, right.node),
-                        };
-                    }
-                    _ => {
-                        self.pos = saved;
-                        break;
-                    }
-                }
-            }
-            Some(left)
-        }
-
-        fn number(value: f64) -> TypedNode {
-            TypedNode {
-                kind: ValueKind::NUMBER,
-                node: MathNode::Leaf(UnitVal::Const(value)),
-            }
-        }
-
-        // the end of the text closes what is still open
-        fn close(&mut self) -> Option<()> {
-            match self.peek() {
-                Some(b')') => self.pos += 1,
-                Some(_) => return None,
-                None => {}
-            }
-            Some(())
-        }
-
-        fn parse_primary(&mut self) -> Option<TypedNode> {
-            if self.peek()? == b'(' {
-                self.pos += 1;
-                let inner = self.parse_expr()?;
-                self.close()?;
-                return Some(inner);
-            }
-            let rest = &self.src.as_bytes()[self.pos..];
-            let digits = grammar::number_length(rest);
-            if digits > 0 {
-                return self.parse_number_or_dim(digits);
-            }
-            let word = grammar::word_length(rest);
-            let name = self
-                .src
-                .get(self.pos..self.pos + word)?
-                .to_ascii_lowercase();
-            self.pos += word;
-            if self.src.as_bytes().get(self.pos) == Some(&b'(') {
-                return self.parse_fn(&name);
-            }
-            Some(Self::number(match name.as_str() {
-                "pi" => std::f64::consts::PI,
-                "e" => std::f64::consts::E,
-                "infinity" => f64::INFINITY,
-                "-infinity" => f64::NEG_INFINITY,
-                "nan" => f64::NAN,
-                _ => return None,
-            }))
-        }
-
-        fn parse_number_or_dim(&mut self, digits: usize) -> Option<TypedNode> {
-            let rest = &self.src[self.pos..];
-            let num = rest[..digits].parse::<f64>().ok()?;
-            let unit = match rest.as_bytes().get(digits) {
-                Some(b'%') => 1,
-                _ => grammar::word_length(&rest.as_bytes()[digits..]),
-            };
-            let name = rest.get(digits..digits + unit)?.to_ascii_lowercase();
-            self.pos += digits + unit;
-            let (kind, leaf) = match crate::css::viewport_unit(&name) {
-                "" => return Some(Self::number(num)),
-                "%" => (ValueKind::PERCENT, UnitVal::Percent(num)),
-                "deg" => (ValueKind::ANGLE, UnitVal::Const(num.to_radians())),
-                "grad" => (
-                    ValueKind::ANGLE,
-                    UnitVal::Const(num * std::f64::consts::PI / 200.0),
-                ),
-                "rad" => (ValueKind::ANGLE, UnitVal::Const(num)),
-                "turn" => (
-                    ValueKind::ANGLE,
-                    UnitVal::Const(num * std::f64::consts::TAU),
-                ),
-                "s" => (ValueKind::TIME, UnitVal::Const(num * 1000.0)),
-                "ms" => (ValueKind::TIME, UnitVal::Const(num)),
-                unit => (
-                    ValueKind::LENGTH,
-                    match unit {
-                        "px" => UnitVal::Const(num),
-                        "in" => UnitVal::Const(num * 96.0),
-                        "cm" => UnitVal::Const(num * (96.0 / 2.54)),
-                        "mm" => UnitVal::Const(num * (96.0 / 25.4)),
-                        "q" => UnitVal::Const(num * (96.0 / 101.6)),
-                        "pt" => UnitVal::Const(num * (96.0 / 72.0)),
-                        "pc" => UnitVal::Const(num * 16.0),
-                        "em" | "ic" => UnitVal::Em(num),
-                        "rem" | "ric" => UnitVal::Rem(num),
-                        "vw" => UnitVal::Vw(num),
-                        "vh" => UnitVal::Vh(num),
-                        "vmin" => UnitVal::Vmin(num),
-                        "vmax" => UnitVal::Vmax(num),
-                        "ch" => UnitVal::Ch(num),
-                        "ex" => UnitVal::Ex(num),
-                        "cap" => UnitVal::Cap(num),
-                        "lh" => UnitVal::Lh(num),
-                        "rlh" => UnitVal::Rlh(num),
-                        "cqw" => UnitVal::Cqw(num),
-                        "cqh" => UnitVal::Cqh(num),
-                        "cqi" => UnitVal::Cqi(num),
-                        "cqb" => UnitVal::Cqb(num),
-                        "cqmin" => UnitVal::Cqmin(num),
-                        "cqmax" => UnitVal::Cqmax(num),
-                        _ => return None,
-                    },
-                ),
-            };
-            Some(TypedNode {
-                kind,
-                node: MathNode::Leaf(leaf),
-            })
-        }
-
-        fn parse_arg_list(&mut self) -> Option<Vec<TypedNode>> {
-            if self.peek() != Some(b'(') {
-                return None;
-            }
-            self.pos += 1;
-            let mut args = Vec::new();
-            args.push(self.parse_expr()?);
-            while self.peek() == Some(b',') {
-                self.pos += 1;
-                args.push(self.parse_expr()?);
-            }
-            self.close()?;
-            Some(args)
-        }
-
-        // a bound may be left out by the word none
-        #[cfg_attr(debug_assertions, inline(never))]
-        fn parse_clamp(&mut self) -> Option<TypedNode> {
-            let mut parts = Vec::with_capacity(3);
-            for mark in *b"(,," {
-                if self.peek() != Some(mark) {
-                    return None;
-                }
-                self.pos += 1;
-                self.skip_ws();
-                let rest = &self.src.as_bytes()[self.pos..];
-                let word = grammar::word_length(rest);
-                parts.push(if rest[..word].eq_ignore_ascii_case(b"none") {
-                    self.pos += word;
-                    None
-                } else {
-                    Some(self.parse_expr()?)
-                });
-            }
-            self.close()?;
-            let (high, value, low) = (parts.pop()?, parts.pop()??, parts.pop()?);
-            let mut kind = value.kind;
-            for bound in [&low, &high].into_iter().flatten() {
-                kind = kind.added(bound.kind)?;
-            }
-            kind.bits()?;
-            let bound = |bound: Option<TypedNode>, open: f64| {
-                bound.map_or(MathNode::Leaf(UnitVal::Const(open)), |bound| bound.node)
-            };
-            let low = bound(low, f64::NEG_INFINITY);
-            let high = bound(high, f64::INFINITY);
-            let node = match (low.as_const(), value.node.as_const(), high.as_const()) {
-                (Some(low), Some(value), Some(high)) => {
-                    let wrong = low.is_nan() || value.is_nan() || high.is_nan();
-                    MathNode::Leaf(UnitVal::Const(match wrong {
-                        true => f64::NAN,
-                        false => low.max(value.min(high)),
-                    }))
-                }
-                _ => MathNode::Clamp(Box::new(low), Box::new(value.node), Box::new(high)),
-            };
-            Some(TypedNode { kind, node })
-        }
-
-        #[cfg_attr(debug_assertions, inline(never))]
-        fn parse_round_fn(&mut self) -> Option<TypedNode> {
-            if self.peek() != Some(b'(') {
-                return None;
-            }
-            self.pos += 1;
-            self.skip_ws();
-            let saved = self.pos;
-            let b = self.src.as_bytes();
-            let mut mode = RoundMode::Nearest;
-            if b.get(self.pos).is_some_and(u8::is_ascii_alphabetic) {
-                let start = self.pos;
-                while self.pos < b.len()
-                    && (b[self.pos].is_ascii_alphanumeric() || b[self.pos] == b'-')
-                {
-                    self.pos += 1;
-                }
-                let word = self.src[start..self.pos].to_ascii_lowercase();
-                let parsed = match word.as_str() {
-                    "nearest" => Some(RoundMode::Nearest),
-                    "up" => Some(RoundMode::Up),
-                    "down" => Some(RoundMode::Down),
-                    "to-zero" => Some(RoundMode::ToZero),
-                    _ => None,
-                };
-                if let Some(m) = parsed
-                    && self.peek() == Some(b',')
-                {
-                    self.pos += 1;
-                    mode = m;
-                } else {
-                    self.pos = saved;
-                }
-            }
-            let a = self.parse_expr()?;
-            let b_val = if self.peek() == Some(b',') {
-                self.pos += 1;
-                Some(self.parse_expr()?)
-            } else {
-                None
-            };
-            self.close()?;
-            match b_val {
-                Some(step) => {
-                    let kind = a.kind.added(step.kind)?;
-                    kind.bits()?;
-                    Some(TypedNode {
-                        kind,
-                        node: fold_round(mode, a.node, step.node),
-                    })
-                }
-                None => {
-                    if !a.kind.is_number() {
-                        return None;
-                    }
-                    Some(TypedNode {
-                        kind: a.kind,
-                        node: fold_round(mode, a.node, MathNode::Leaf(UnitVal::Const(1.0))),
-                    })
-                }
-            }
-        }
-
-        #[cfg_attr(debug_assertions, inline(never))]
-        fn parse_fn(&mut self, name: &str) -> Option<TypedNode> {
-            match name {
-                "round" => return self.parse_round_fn(),
-                "clamp" => return self.parse_clamp(),
-                _ => {}
-            }
-            let mut args = self.parse_arg_list()?;
-            // products and the like are for calc alone
-            if name != "calc" && args.iter().any(|arg| arg.kind.bits().is_none()) {
-                return None;
-            }
-            match name {
-                "calc" if args.len() == 1 => args.pop(),
-                "min" | "max" if !args.is_empty() => {
-                    let mut kind = args[0].kind;
-                    for arg in &args[1..] {
-                        kind = kind.added(arg.kind)?;
-                    }
-                    let all_const = args.iter().all(|a| a.node.as_const().is_some());
-                    if all_const {
-                        let mut acc = args[0].node.as_const()?;
-                        for arg in &args[1..] {
-                            let v = arg.node.as_const()?;
-                            if acc.is_nan() || v.is_nan() {
-                                acc = f64::NAN;
-                                break;
-                            }
-                            acc = if name == "min" {
-                                acc.min(v)
-                            } else {
-                                acc.max(v)
-                            };
-                        }
-                        return Some(TypedNode {
-                            kind,
-                            node: MathNode::Leaf(UnitVal::Const(acc)),
-                        });
-                    }
-                    let nodes: Vec<MathNode> = args.into_iter().map(|a| a.node).collect();
-                    Some(TypedNode {
-                        kind,
-                        node: if name == "min" {
-                            MathNode::Min(nodes)
-                        } else {
-                            MathNode::Max(nodes)
-                        },
-                    })
-                }
-                "mod" | "rem" if args.len() == 2 => {
-                    let b = args.pop()?;
-                    let a = args.pop()?;
-                    let kind = a.kind.added(b.kind)?;
-                    let op = if name == "mod" {
-                        BinOp::Mod
-                    } else {
-                        BinOp::Rem
-                    };
-                    Some(TypedNode {
-                        kind,
-                        node: fold_binary(op, a.node, b.node),
-                    })
-                }
-                "abs" if args.len() == 1 => {
-                    let a = args.pop()?;
-                    Some(TypedNode {
-                        kind: a.kind,
-                        node: fold_unary(UnaryOp::Abs, a.node),
-                    })
-                }
-                "sign" if args.len() == 1 => {
-                    let a = args.pop()?;
-                    Some(TypedNode {
-                        kind: ValueKind::NUMBER,
-                        node: fold_unary(UnaryOp::Sign, a.node),
-                    })
-                }
-                "sin" | "cos" | "tan" if args.len() == 1 => {
-                    let a = args.pop()?;
-                    if !matches!(a.kind.bits()?, grammar::ANGLE | grammar::NUMBER) {
-                        return None;
-                    }
-                    let op = match name {
-                        "sin" => UnaryOp::Sin,
-                        "cos" => UnaryOp::Cos,
-                        _ => UnaryOp::Tan,
-                    };
-                    Some(TypedNode {
-                        kind: ValueKind::NUMBER,
-                        node: fold_unary(op, a.node),
-                    })
-                }
-                "asin" | "acos" | "atan" if args.len() == 1 => {
-                    let a = args.pop()?;
-                    if !a.kind.is_number() {
-                        return None;
-                    }
-                    let op = match name {
-                        "asin" => UnaryOp::Asin,
-                        "acos" => UnaryOp::Acos,
-                        _ => UnaryOp::Atan,
-                    };
-                    Some(TypedNode {
-                        kind: ValueKind::ANGLE,
-                        node: fold_unary(op, a.node),
-                    })
-                }
-                "atan2" if args.len() == 2 => {
-                    let x = args.pop()?;
-                    let y = args.pop()?;
-                    y.kind.added(x.kind)?;
-                    let node = match (&y.node, &x.node) {
-                        (
-                            MathNode::Leaf(UnitVal::Percent(a)),
-                            MathNode::Leaf(UnitVal::Percent(b)),
-                        ) => MathNode::Leaf(UnitVal::Const(a.atan2(*b))),
-                        _ => fold_binary(BinOp::Atan2, y.node, x.node),
-                    };
-                    Some(TypedNode {
-                        kind: ValueKind::ANGLE,
-                        node,
-                    })
-                }
-                "pow" if args.len() == 2 => {
-                    let b = args.pop()?;
-                    let a = args.pop()?;
-                    if !a.kind.is_number() || !b.kind.is_number() {
-                        return None;
-                    }
-                    Some(TypedNode {
-                        kind: ValueKind::NUMBER,
-                        node: fold_binary(BinOp::Pow, a.node, b.node),
-                    })
-                }
-                "sqrt" | "exp" if args.len() == 1 => {
-                    let a = args.pop()?;
-                    if !a.kind.is_number() {
-                        return None;
-                    }
-                    let op = if name == "sqrt" {
-                        UnaryOp::Sqrt
-                    } else {
-                        UnaryOp::Exp
-                    };
-                    Some(TypedNode {
-                        kind: ValueKind::NUMBER,
-                        node: fold_unary(op, a.node),
-                    })
-                }
-                "log" if args.len() == 1 || args.len() == 2 => {
-                    if args.len() == 1 {
-                        let a = args.pop()?;
-                        if !a.kind.is_number() {
-                            return None;
-                        }
-                        Some(TypedNode {
-                            kind: ValueKind::NUMBER,
-                            node: fold_unary(UnaryOp::Ln, a.node),
-                        })
-                    } else {
-                        let base = args.pop()?;
-                        let a = args.pop()?;
-                        if !a.kind.is_number() || !base.kind.is_number() {
-                            return None;
-                        }
-                        Some(TypedNode {
-                            kind: ValueKind::NUMBER,
-                            node: fold_binary(BinOp::Log, a.node, base.node),
-                        })
-                    }
-                }
-                "hypot" if !args.is_empty() => {
-                    let mut kind = args[0].kind;
-                    for arg in &args[1..] {
-                        kind = kind.added(arg.kind)?;
-                    }
-                    if args.iter().all(|a| a.node.as_const().is_some()) {
-                        let mut sum = 0.0;
-                        for arg in &args {
-                            let v = arg.node.as_const()?;
-                            sum += v * v;
-                        }
-                        return Some(TypedNode {
-                            kind,
-                            node: MathNode::Leaf(UnitVal::Const(sum.sqrt())),
-                        });
-                    }
-                    let nodes: Vec<MathNode> = args.into_iter().map(|a| a.node).collect();
-                    Some(TypedNode {
-                        kind,
-                        node: MathNode::Hypot(nodes),
-                    })
-                }
-                _ => None,
-            }
-        }
-    }
-
-    pub(crate) fn starts_with_math_fn(s: &str) -> bool {
-        let s = s.trim_start();
-        let Some(open) = s.as_bytes().iter().position(|&b| b == b'(') else {
-            return false;
-        };
-        let name = &s[..open];
-        matches!(
-            name.to_ascii_lowercase().as_str(),
-            "calc"
-                | "min"
-                | "max"
-                | "clamp"
-                | "round"
-                | "mod"
-                | "rem"
-                | "sin"
-                | "cos"
-                | "tan"
-                | "asin"
-                | "acos"
-                | "atan"
-                | "atan2"
-                | "pow"
-                | "sqrt"
-                | "hypot"
-                | "log"
-                | "exp"
-                | "abs"
-                | "sign"
-        )
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    fn parse_top_math_fn(value: &str) -> Option<TypedNode> {
-        let trimmed = value.trim();
-        if !starts_with_math_fn(trimmed) {
-            return None;
-        }
-        let mut parser = Parser {
-            src: trimmed,
-            pos: 0,
-            depth: 0,
-        };
-        let node = parser.parse_primary()?;
-        parser.skip_ws();
-        (parser.pos == parser.src.len()).then_some(node)
-    }
-
-    // a page may divide by zero or ask for infinity, as a fully round corner does
-    fn finite(value: f64) -> f32 {
-        if value.is_nan() {
-            0.0
-        } else {
-            value.clamp(-f64::from(MOST_LENGTH), f64::from(MOST_LENGTH)) as f32
-        }
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    pub(crate) fn eval_length(value: &str) -> Option<Length> {
-        let typed = parse_top_math_fn(value)?;
-        if typed.kind.bits()? & !(grammar::LENGTH | grammar::PERCENT) != 0 {
-            return None;
-        }
-        match typed.node {
-            MathNode::Leaf(UnitVal::Const(px)) => Some(Length::Px(finite(px))),
-            MathNode::Leaf(UnitVal::Percent(p)) => Some(Length::percent(finite(p))),
-            MathNode::Leaf(UnitVal::Em(e)) => Some(Length::em(finite(e))),
-            MathNode::Leaf(UnitVal::Rem(r)) => Some(Length::Rem(finite(r))),
-            MathNode::Leaf(UnitVal::Vw(v)) => Some(Length::Vw(finite(v))),
-            MathNode::Leaf(UnitVal::Vh(v)) => Some(Length::Vh(finite(v))),
-            MathNode::Leaf(UnitVal::Ch(v)) => Some(Length::Ch(finite(v))),
-            MathNode::Leaf(UnitVal::Cqw(v)) => Some(Length::Cqw(finite(v))),
-            MathNode::Leaf(UnitVal::Cqh(v)) => Some(Length::Cqh(finite(v))),
-            MathNode::Leaf(UnitVal::Cqi(v)) => Some(Length::Cqi(finite(v))),
-            MathNode::Leaf(UnitVal::Cqb(v)) => Some(Length::Cqb(finite(v))),
-            MathNode::Leaf(UnitVal::Cqmin(v)) => Some(Length::Cqmin(finite(v))),
-            MathNode::Leaf(UnitVal::Cqmax(v)) => Some(Length::Cqmax(finite(v))),
-            other => Some(Length::Math(MathId::intern(other))),
-        }
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    pub(crate) fn eval_number(value: &str) -> Option<f32> {
-        let trimmed = value.trim();
-        if let Ok(v) = trimmed.parse::<f32>() {
-            return v.is_finite().then_some(v);
-        }
-        let typed = parse_top_math_fn(trimmed)?;
-        if !typed.kind.is_number() {
-            return None;
-        }
-        let v = typed.node.as_const()?;
-        v.is_finite().then_some(v as f32)
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    pub(crate) fn eval_integer(value: &str) -> Option<i32> {
-        let trimmed = value.trim();
-        if let Ok(v) = trimmed.parse::<i32>() {
-            return Some(v);
-        }
-        let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
-        if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) {
-            return Some(if trimmed.starts_with('-') {
-                i32::MIN
-            } else {
-                i32::MAX
-            });
-        }
-        let typed = parse_top_math_fn(trimmed)?;
-        if !typed.kind.is_number() {
-            return None;
-        }
-        // the integer cast clamps infinities to the endpoints and maps nan to zero
-        Some(eval_round(RoundMode::Nearest, typed.node.as_const()?, 1.0) as i32)
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    pub(crate) fn eval_percentage(value: &str) -> Option<f32> {
-        let trimmed = value.trim();
-        if let Some(raw) = trimmed.strip_suffix('%') {
-            let v = raw.trim().parse::<f32>().ok()?;
-            return v.is_finite().then_some(v);
-        }
-        let typed = parse_top_math_fn(trimmed)?;
-        if typed.kind.bits()? != grammar::PERCENT {
-            return None;
-        }
-        match typed.node {
-            MathNode::Leaf(UnitVal::Percent(p)) | MathNode::Leaf(UnitVal::Const(p)) => {
-                p.is_finite().then_some(p as f32)
-            }
-            other => {
-                let p = other.eval(100.0, 16.0);
-                p.is_finite().then_some(p as f32)
-            }
-        }
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    pub(crate) fn eval_angle_rad(value: &str) -> Option<f32> {
-        let typed = parse_top_math_fn(value)?;
-        if typed.kind.bits()? != grammar::ANGLE {
-            return None;
-        }
-        let v = typed.node.as_const()?;
-        v.is_finite().then_some(v as f32)
-    }
-
-    #[cfg_attr(debug_assertions, inline(never))]
-    pub(crate) fn eval_angle_deg(value: &str) -> Option<f32> {
-        eval_angle_rad(value).map(f32::to_degrees)
-    }
-
-    // in milliseconds
-    #[cfg_attr(debug_assertions, inline(never))]
-    pub(crate) fn eval_time(value: &str) -> Option<f64> {
-        let typed = parse_top_math_fn(value)?;
-        if typed.kind.bits()? != grammar::TIME {
-            return None;
-        }
-        typed.node.as_const().filter(|time| time.is_finite())
-    }
-
-    // what a function comes to, as the bits a grammar compares
-    pub(super) fn kind_of(value: &str) -> Option<u8> {
-        parse_top_math_fn(value)?.kind.bits()
     }
 }
 
@@ -41704,312 +40430,6 @@ mod color5 {
         Some(out)
     }
 
-    const MAX_MATH_DEPTH: usize = 64;
-
-    struct MathParser<'a> {
-        src: &'a str,
-        pos: usize,
-        depth: usize,
-        vars: &'a [(&'static str, f64)],
-        percent_basis: Option<f64>,
-        allow_angles: bool,
-        in_trig_rad: bool,
-    }
-
-    impl<'a> MathParser<'a> {
-        fn skip_ws(&mut self) {
-            let b = self.src.as_bytes();
-            while self.pos < b.len() && b[self.pos].is_ascii_whitespace() {
-                self.pos += 1;
-            }
-        }
-
-        fn peek(&mut self) -> Option<u8> {
-            self.skip_ws();
-            self.src.as_bytes().get(self.pos).copied()
-        }
-
-        fn parse_expr(&mut self) -> Option<f64> {
-            if self.depth >= MAX_MATH_DEPTH {
-                return None;
-            }
-            self.depth += 1;
-            let out = self.parse_expr_inner();
-            self.depth -= 1;
-            out
-        }
-
-        fn parse_expr_inner(&mut self) -> Option<f64> {
-            let mut left = self.parse_term()?;
-            loop {
-                match self.peek() {
-                    Some(b'+') => {
-                        self.pos += 1;
-                        left += self.parse_term()?;
-                    }
-                    Some(b'-') => {
-                        self.pos += 1;
-                        left -= self.parse_term()?;
-                    }
-                    _ => break,
-                }
-            }
-            left.is_finite().then_some(left)
-        }
-
-        fn parse_term(&mut self) -> Option<f64> {
-            let mut left = self.parse_unary()?;
-            loop {
-                match self.peek() {
-                    Some(b'*') => {
-                        self.pos += 1;
-                        left *= self.parse_unary()?;
-                    }
-                    Some(b'/') => {
-                        self.pos += 1;
-                        let right = self.parse_unary()?;
-                        if right == 0.0 {
-                            return None;
-                        }
-                        left /= right;
-                    }
-                    _ => break,
-                }
-            }
-            left.is_finite().then_some(left)
-        }
-
-        fn parse_unary(&mut self) -> Option<f64> {
-            let mut sign = 1.0;
-            while let Some(b) = self.peek() {
-                match b {
-                    b'+' => self.pos += 1,
-                    b'-' => {
-                        self.pos += 1;
-                        sign = -sign;
-                    }
-                    _ => break,
-                }
-            }
-            self.parse_primary().map(|v| v * sign)
-        }
-
-        fn parse_fn_args(&mut self) -> Option<Vec<f64>> {
-            if self.peek() != Some(b'(') {
-                return None;
-            }
-            self.pos += 1;
-            let mut args = Vec::new();
-            args.push(self.parse_expr()?);
-            while self.peek() == Some(b',') {
-                self.pos += 1;
-                args.push(self.parse_expr()?);
-            }
-            if self.peek() != Some(b')') {
-                return None;
-            }
-            self.pos += 1;
-            Some(args)
-        }
-
-        fn parse_primary(&mut self) -> Option<f64> {
-            let ch = self.peek()?;
-            if ch == b'(' {
-                self.pos += 1;
-                let v = self.parse_expr()?;
-                if self.peek() != Some(b')') {
-                    return None;
-                }
-                self.pos += 1;
-                return Some(v);
-            }
-            let b = self.src.as_bytes();
-            if ch.is_ascii_digit() || ch == b'.' {
-                let start = self.pos;
-                while self.pos < b.len() && (b[self.pos].is_ascii_digit() || b[self.pos] == b'.') {
-                    self.pos += 1;
-                }
-                if self.pos + 1 < b.len()
-                    && matches!(b[self.pos], b'e' | b'E')
-                    && (b[self.pos + 1].is_ascii_digit()
-                        || (matches!(b[self.pos + 1], b'+' | b'-')
-                            && b.get(self.pos + 2).is_some_and(u8::is_ascii_digit)))
-                {
-                    self.pos += 2;
-                    while self.pos < b.len() && b[self.pos].is_ascii_digit() {
-                        self.pos += 1;
-                    }
-                }
-                let num = self.src[start..self.pos].parse::<f64>().ok()?;
-                let ustart = self.pos;
-                while self.pos < b.len()
-                    && (b[self.pos].is_ascii_alphabetic() || b[self.pos] == b'%')
-                {
-                    self.pos += 1;
-                }
-                let unit = &self.src[ustart..self.pos];
-                return match unit {
-                    "" => Some(num),
-                    "%" => self.percent_basis.map(|basis| num / 100.0 * basis),
-                    _ if self.in_trig_rad && unit.eq_ignore_ascii_case("deg") => {
-                        Some(num.to_radians())
-                    }
-                    _ if self.in_trig_rad && unit.eq_ignore_ascii_case("grad") => {
-                        Some(num * std::f64::consts::PI / 200.0)
-                    }
-                    _ if self.in_trig_rad && unit.eq_ignore_ascii_case("rad") => Some(num),
-                    _ if self.in_trig_rad && unit.eq_ignore_ascii_case("turn") => {
-                        Some(num * std::f64::consts::TAU)
-                    }
-                    _ if self.allow_angles && unit.eq_ignore_ascii_case("deg") => Some(num),
-                    _ if self.allow_angles && unit.eq_ignore_ascii_case("grad") => Some(num * 0.9),
-                    _ if self.allow_angles && unit.eq_ignore_ascii_case("rad") => {
-                        Some(num * 180.0 / std::f64::consts::PI)
-                    }
-                    _ if self.allow_angles && unit.eq_ignore_ascii_case("turn") => {
-                        Some(num * 360.0)
-                    }
-                    _ => None,
-                };
-            }
-            if ch.is_ascii_alphabetic() {
-                let start = self.pos;
-                while self.pos < b.len()
-                    && (b[self.pos].is_ascii_alphanumeric() || b[self.pos] == b'-')
-                {
-                    self.pos += 1;
-                }
-                let ident = self.src[start..self.pos].to_ascii_lowercase();
-                if self.peek() == Some(b'(') {
-                    if ident == "round" {
-                        return self.parse_round_args();
-                    }
-                    let prev_trig = self.in_trig_rad;
-                    if matches!(ident.as_str(), "sin" | "cos" | "tan") {
-                        self.in_trig_rad = true;
-                    }
-                    let args = self.parse_fn_args();
-                    self.in_trig_rad = prev_trig;
-                    let args = args?;
-                    return eval_color_math_fn(&ident, &args, self.allow_angles);
-                }
-                return match ident.as_str() {
-                    "pi" => Some(std::f64::consts::PI),
-                    "e" => Some(std::f64::consts::E),
-                    "infinity" => Some(f64::INFINITY),
-                    "nan" => Some(f64::NAN),
-                    _ => self.vars.iter().find(|(k, _)| *k == ident).map(|(_, v)| *v),
-                };
-            }
-            None
-        }
-
-        fn parse_round_args(&mut self) -> Option<f64> {
-            if self.peek() != Some(b'(') {
-                return None;
-            }
-            self.pos += 1;
-            self.skip_ws();
-            let saved = self.pos;
-            let b = self.src.as_bytes();
-            let mut mode = super::math::RoundMode::Nearest;
-            if b.get(self.pos).is_some_and(u8::is_ascii_alphabetic) {
-                let start = self.pos;
-                while self.pos < b.len()
-                    && (b[self.pos].is_ascii_alphanumeric() || b[self.pos] == b'-')
-                {
-                    self.pos += 1;
-                }
-                let word = self.src[start..self.pos].to_ascii_lowercase();
-                let parsed = match word.as_str() {
-                    "nearest" => Some(super::math::RoundMode::Nearest),
-                    "up" => Some(super::math::RoundMode::Up),
-                    "down" => Some(super::math::RoundMode::Down),
-                    "to-zero" => Some(super::math::RoundMode::ToZero),
-                    _ => None,
-                };
-                if let Some(m) = parsed
-                    && self.peek() == Some(b',')
-                {
-                    self.pos += 1;
-                    mode = m;
-                } else {
-                    self.pos = saved;
-                }
-            }
-            let a = self.parse_expr()?;
-            let step = if self.peek() == Some(b',') {
-                self.pos += 1;
-                self.parse_expr()?
-            } else {
-                1.0
-            };
-            if self.peek() != Some(b')') {
-                return None;
-            }
-            self.pos += 1;
-            let out = super::math::eval_round(mode, a, step);
-            out.is_finite().then_some(out)
-        }
-    }
-
-    fn eval_color_math_fn(ident: &str, args: &[f64], allow_angles: bool) -> Option<f64> {
-        let out = match (ident, args) {
-            ("calc", [v]) => *v,
-            ("min", list) if !list.is_empty() => list.iter().copied().reduce(f64::min)?,
-            ("max", list) if !list.is_empty() => list.iter().copied().reduce(f64::max)?,
-            // css values 4 defines clamp(min, val, max) as max(min, min(val, max))
-            ("clamp", [lo, v, hi]) => lo.max(v.min(*hi)),
-            ("abs", [v]) => v.abs(),
-            ("sign", [v]) => {
-                if *v > 0.0 {
-                    1.0
-                } else if *v < 0.0 {
-                    -1.0
-                } else {
-                    0.0
-                }
-            }
-            ("sqrt", [v]) if *v >= 0.0 => v.sqrt(),
-            ("pow", [a, b]) => a.powf(*b),
-            ("hypot", list) if !list.is_empty() => list.iter().map(|v| v * v).sum::<f64>().sqrt(),
-            ("log", [v]) if *v > 0.0 => v.ln(),
-            ("log", [v, base]) if *v > 0.0 && *base > 0.0 && *base != 1.0 => v.ln() / base.ln(),
-            ("exp", [v]) => v.exp(),
-            ("mod", [a, b]) if *b != 0.0 => super::math::eval_mod(*a, *b),
-            ("rem", [a, b]) if *b != 0.0 => super::math::eval_rem(*a, *b),
-            ("sin", [v]) => super::math::clean_trig(v.sin()),
-            ("cos", [v]) => super::math::clean_trig(v.cos()),
-            ("tan", [v]) => super::math::clean_trig(v.tan()),
-            ("asin", [v]) if allow_angles => v.asin().to_degrees(),
-            ("acos", [v]) if allow_angles => v.acos().to_degrees(),
-            ("atan", [v]) if allow_angles => v.atan().to_degrees(),
-            ("atan2", [y, x]) if allow_angles => y.atan2(*x).to_degrees(),
-            _ => return None,
-        };
-        out.is_finite().then_some(out)
-    }
-
-    fn eval_math(
-        text: &str,
-        vars: &[(&'static str, f64)],
-        percent_basis: Option<f64>,
-        allow_angles: bool,
-    ) -> Option<f64> {
-        let mut parser = MathParser {
-            src: text.trim(),
-            pos: 0,
-            depth: 0,
-            vars,
-            percent_basis,
-            allow_angles,
-            in_trig_rad: false,
-        };
-        let value = parser.parse_expr()?;
-        parser.skip_ws();
-        (parser.pos == parser.src.len() && value.is_finite()).then_some(value)
-    }
-
     fn parse_channel(
         token: &str,
         vars: &[(&'static str, f64)],
@@ -42027,23 +40447,15 @@ mod color5 {
                 return Some(None);
             }
         }
-        // forbid bare unparenthesized expressions outside math functions
-        if !trimmed.contains('(') && trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        // brackets are for the inside of a math function
+        if trimmed.starts_with('(') {
             return None;
         }
-        eval_math(trimmed, vars, percent_basis, allow_angles).map(Some)
+        super::math::eval_channel(trimmed, vars, percent_basis, allow_angles).map(Some)
     }
 
     fn parse_percent_value(token: &str) -> Option<f64> {
-        let trimmed = token.trim();
-        if let Some(raw) = trimmed.strip_suffix('%') {
-            let v = raw.trim().parse::<f64>().ok()?;
-            return v.is_finite().then_some(v / 100.0);
-        }
-        if super::math::starts_with_math_fn(trimmed) {
-            return eval_math(trimmed, &[], Some(1.0), false);
-        }
-        None
+        super::math::eval_percentage(token).map(|percent| f64::from(percent) / 100.0)
     }
 
     fn split_channels_and_alpha<'a>(
@@ -44653,6 +43065,7 @@ mod tests {
         for (property, stands) in [
             ("width", "calc(infinity * 1px)"),
             ("width", "-0"),
+            ("width", "-webkit-calc(100% - 10px)"),
             ("width", "attr(data-w)"),
             ("width", "var(--w)"),
             ("max-width", "-webkit-fill-available"),
@@ -44667,6 +43080,12 @@ mod tests {
             ("filter", "url(#shade)"),
             ("aspect-ratio", "3 / 2 auto"),
             ("vertical-align", "-0.125em"),
+            ("grid-template", "\"a\" calc(100% - 10px) / calc(10px)"),
+            ("transform", "rotate(0) translate(calc(1px * sign(10%)), 0)"),
+            (
+                "filter",
+                "invert(2) hue-rotate(0) drop-shadow(0 0 calc(1px * 2) rgb(0 0 0 / calc(1 / 2)))",
+            ),
             ("border-color", "red currentColor"),
             ("an-unknown-property", "anything"),
         ] {
@@ -44686,6 +43105,10 @@ mod tests {
             ("color", "notacolor"),
             ("transition-duration", "0"),
             ("transform", "translate(10)"),
+            ("grid-template-columns", "calc(2 * 3)"),
+            ("transform", "translateX(calc(2 * 3))"),
+            ("transform", "rotate(calc(1deg * sign(10%)))"),
+            ("opacity", "calc(100% * sqrt(100% / 1px))"),
         ] {
             assert!(
                 !takes_declaration(property, dropped),

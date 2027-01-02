@@ -1,10 +1,12 @@
 use super::{css_wide_keyword, is_color, is_image, is_valid_anchor_expr, math, math_unit};
 use crate::hashing::HashMap;
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 // what properties take, in the value definition syntax the specifications write it in. a line
 // names the properties, or a type others refer to, and what they take; a plus inside a type's
-// brackets leaves negative numbers out
+// brackets leaves negative numbers out. whether a property marked with a tilde takes a value is for
+// its parser to say, and its line is asked about values with math in them alone
 static GRAMMAR: &str = include_str!("grammar.txt");
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,11 +27,15 @@ enum Type {
     Integer,
     // from one up
     Count,
-    // from zero to one
+    // from zero to one, which math has to come to by itself
+    Fraction,
+    // the same, which math is brought to
     Share,
     // from one to a thousand
     Weight,
     Number,
+    // a zero, which needs no unit
+    Zero,
     Quantity(u8),
 }
 
@@ -39,6 +45,7 @@ pub(super) const PERCENT: u8 = 4;
 pub(super) const ANGLE: u8 = 8;
 pub(super) const TIME: u8 = 16;
 pub(super) const FLEX: u8 = 32;
+pub(super) const RESOLUTION: u8 = 64;
 
 #[derive(Debug)]
 enum Node {
@@ -63,6 +70,7 @@ enum Node {
 
 struct Grammar {
     properties: HashMap<&'static str, usize>,
+    marked: HashMap<&'static str, usize>,
     rules: Vec<Node>,
 }
 
@@ -70,14 +78,20 @@ fn grammar() -> &'static Grammar {
     static TABLE: OnceLock<Grammar> = OnceLock::new();
     TABLE.get_or_init(|| {
         let lines = || GRAMMAR.lines().filter_map(|line| line.split_once(": "));
-        let mut properties = HashMap::default();
+        let (mut properties, mut marked) = (HashMap::default(), HashMap::default());
         for (index, (names, _)) in lines().enumerate() {
-            properties.extend(names.split(' ').map(|name| (name, index)));
+            for name in names.split(' ') {
+                match name.strip_prefix('~') {
+                    Some(name) => marked.insert(name, index),
+                    None => properties.insert(name, index),
+                };
+            }
         }
         let rules = lines().map(|(_, text)| Reader::read(text, &properties));
         Grammar {
             rules: rules.collect(),
             properties,
+            marked,
         }
     })
 }
@@ -133,8 +147,8 @@ impl Reader<'_> {
             let close = self.words.next().unwrap_or(")");
             return repeated(Node::Function(name, Box::new(inner)), &close[1..]);
         }
-        if matches!(word, "," | "/") {
-            return Node::Mark(word.as_bytes()[0]);
+        if matches!(word, "," | "/" | "'['" | "']'") {
+            return Node::Mark(word.trim_matches('\'').as_bytes()[0]);
         }
         if let Some(end) = word.find('>') {
             let (name, times) = word.split_at(end + 1);
@@ -163,9 +177,11 @@ impl Reader<'_> {
             "anchor" => Type::Anchored(true),
             "integer" => Type::Integer,
             "integer1" => Type::Count,
-            "unit-number" => Type::Share,
+            "fraction" => Type::Fraction,
+            "share" => Type::Share,
             "weight" => Type::Weight,
             "number" => Type::Number,
+            "zero" => Type::Zero,
             "length" => Type::Quantity(LENGTH),
             "percentage" => Type::Quantity(PERCENT),
             "lp" => Type::Quantity(LENGTH | PERCENT),
@@ -318,6 +334,34 @@ fn tokens(text: &str) -> Option<Vec<Token<'_>>> {
     Some(found)
 }
 
+// a math function in a value, and what its property's grammar has it stand for
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Place {
+    pub(super) start: usize,
+    kind: Type,
+    positive: bool,
+}
+
+impl Place {
+    pub(super) fn takes_lengths(&self) -> bool {
+        matches!(self.kind, Type::Quantity(taken) if taken & LENGTH != 0)
+    }
+
+    // what a function comes to, brought into the range a value written out has to be in
+    pub(super) fn fit(&self, value: f64) -> f64 {
+        let whole = (value + 0.5).floor();
+        match self.kind {
+            Type::Integer if self.positive => whole.clamp(0.0, i32::MAX.into()),
+            Type::Integer | Type::LineNumber => whole.clamp(i32::MIN.into(), i32::MAX.into()),
+            Type::Count => whole.clamp(1.0, i32::MAX.into()),
+            Type::Share => value.clamp(0.0, 1.0),
+            Type::Weight => value.clamp(1.0, 1000.0),
+            _ if self.positive => value.max(0.0),
+            _ => value,
+        }
+    }
+}
+
 fn takes(kind: Type, positive: bool, token: &Token<'_>, bare_lengths: bool) -> bool {
     let text = token.text;
     let number = match token.kind {
@@ -351,15 +395,29 @@ fn takes(kind: Type, positive: bool, token: &Token<'_>, bare_lengths: bool) -> b
         Type::Ident => names(&[]),
         Type::Name => names(&["none"]),
         Type::LineName => names(&["auto", "span"]),
-        Type::LineNumber => number.is_some_and(|(_, value)| value != Some(0.0)) && integer(),
+        Type::LineNumber => {
+            let zero = match token.kind {
+                Kind::Function(_) => math::eval_integer(text) == Some(0),
+                kind => kind == Kind::Number(0.0),
+            };
+            !zero && integer()
+        }
         Type::Integer => integer(),
         Type::Count => within(1.0, f64::MAX) && integer(),
         Type::Share => within(0.0, 1.0),
+        Type::Fraction => {
+            let known = match token.kind {
+                Kind::Function(_) => math::eval_number(text),
+                _ => None,
+            };
+            within(0.0, 1.0) && known.is_none_or(|share| (0.0..=1.0).contains(&share))
+        }
         Type::Weight => within(1.0, 1000.0),
         Type::Number => within(if positive { 0.0 } else { f64::MIN }, f64::MAX),
+        Type::Zero => token.kind == Kind::Number(0.0),
         Type::Quantity(taken) => number.is_some_and(|(kind, value)| {
-            let zero =
-                taken & LENGTH != 0 && kind == NUMBER && (value == Some(0.0) || bare_lengths);
+            let bare = value.is_some_and(|value| value == 0.0 || bare_lengths);
+            let zero = taken & LENGTH != 0 && kind == NUMBER && bare;
             (zero || kind & !taken == 0) && !(positive && value.is_some_and(|value| value < 0.0))
         }),
     }
@@ -369,6 +427,35 @@ struct Matcher<'a> {
     rules: &'static [Node],
     tokens: &'a [Token<'a>],
     bare_lengths: bool,
+    places: Option<&'a Places>,
+}
+
+// what math functions are taken for while a value is matched
+struct Places {
+    // where the value is in memory, which the texts of its tokens are parts of
+    value: usize,
+    // the one thing a function may be taken for
+    only: Option<Place>,
+    found: RefCell<Vec<Place>>,
+}
+
+impl Places {
+    fn takes(&self, token: &Token<'_>, kind: Type, positive: bool) -> bool {
+        let start = token.text.as_ptr() as usize - self.value;
+        let place = Place {
+            start,
+            kind,
+            positive,
+        };
+        if (self.only).is_some_and(|only| only.start == start && only != place) {
+            return false;
+        }
+        let mut found = self.found.borrow_mut();
+        if !found.contains(&place) {
+            found.push(place);
+        }
+        true
+    }
 }
 
 fn add(ends: &mut Vec<usize>, end: usize) {
@@ -387,9 +474,11 @@ impl Matcher<'_> {
                 token.kind == Kind::Word && token.text.eq_ignore_ascii_case(word)
             })),
             Node::Mark(mark) => one(token.is_some_and(|token| token.kind == Kind::Mark(*mark))),
-            Node::Type(kind, positive) => {
-                one(token.is_some_and(|token| takes(*kind, *positive, token, self.bare_lengths)))
-            }
+            Node::Type(kind, positive) => one(token.is_some_and(|token| {
+                takes(*kind, *positive, token, self.bare_lengths)
+                    && (!matches!(token.kind, Kind::Function(_))
+                        || (self.places).is_none_or(|places| places.takes(token, *kind, *positive)))
+            })),
             Node::Rule(rule) => self.ends(&self.rules[*rule], at),
             Node::Function(name, inner) => {
                 one(token
@@ -401,6 +490,7 @@ impl Matcher<'_> {
                                     rules: self.rules,
                                     tokens: &tokens,
                                     bare_lengths: false,
+                                    places: self.places,
                                 }
                                 .whole(inner)
                             })
@@ -493,20 +583,65 @@ impl Matcher<'_> {
     }
 }
 
+fn holds(rule: usize, value: &str, bare_lengths: bool) -> bool {
+    let rules = &grammar().rules;
+    tokens(value).is_some_and(|tokens| {
+        Matcher {
+            rules,
+            tokens: &tokens,
+            bare_lengths,
+            places: None,
+        }
+        .whole(&rules[rule])
+    })
+}
+
 // whether a value is one its property takes, none for a property whose values are not written
 // down here; bare lengths are the numbers quirks mode reads as pixels
 pub(super) fn accepts(property: &str, value: &str, bare_lengths: bool) -> Option<bool> {
+    let rule = *grammar().properties.get(property)?;
+    Some(holds(rule, value, bare_lengths))
+}
+
+// whether a value has math where the line of a marked property has no place for it
+pub(super) fn refuses(property: &str, value: &str) -> bool {
+    let marked = grammar().marked.get(property);
+    marked.is_some_and(|&rule| math::holds_function(value) && !holds(rule, value, false))
+}
+
+// what the math functions of a value stand for in the grammar of its property, none where that is
+// not written down here
+pub(super) fn places(property: &str, value: &str) -> Option<Vec<Place>> {
     let grammar = grammar();
-    let rule = &grammar.rules[*grammar.properties.get(property)?];
-    let matched = tokens(value).is_some_and(|tokens| {
-        Matcher {
+    let rule = (grammar.properties.get(property)).or_else(|| grammar.marked.get(property))?;
+    let tokens = tokens(value).unwrap_or_default();
+    let taken = |only: Option<Place>| {
+        let places = Places {
+            value: value.as_ptr() as usize,
+            only,
+            found: RefCell::default(),
+        };
+        let matcher = Matcher {
             rules: &grammar.rules,
             tokens: &tokens,
-            bare_lengths,
+            bare_lengths: true,
+            places: Some(&places),
+        };
+        let matched = matcher.whole(&grammar.rules[*rule]);
+        matched.then(|| places.found.into_inner())
+    };
+    let found = taken(None).unwrap_or_default();
+    let mut places: Vec<Place> = Vec::new();
+    for place in &found {
+        let same = |other: &&Place| other.start == place.start;
+        // one that was taken for several things is the first of them that the whole value allows
+        if !places.iter().any(|known| same(&known))
+            && (found.iter().filter(same).count() == 1 || taken(Some(*place)).is_some())
+        {
+            places.push(*place);
         }
-        .whole(rule)
-    });
-    Some(matched)
+    }
+    Some(places)
 }
 
 #[cfg(test)]
@@ -515,7 +650,8 @@ mod tests {
 
     #[test]
     fn every_property_with_a_grammar_is_known() {
-        for name in grammar().properties.keys() {
+        let grammar = grammar();
+        for name in grammar.properties.keys().chain(grammar.marked.keys()) {
             assert!(
                 name.starts_with('<') || crate::properties::find(name).is_some(),
                 "{name}"

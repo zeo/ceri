@@ -1,7 +1,7 @@
 // how cssom writes the value a declaration was given: numbers without needless digits, a length
 // for a bare zero, legacy colors as rgb(), and shorthands without the parts that repeat
 use super::geometry::{color_text, css_number, shortest_sides};
-use crate::css::{parse_color, split_top_level, split_words};
+use crate::css::{math, parse_color, split_top_level, split_words};
 
 struct Function<'a> {
     name: &'a str,
@@ -10,23 +10,84 @@ struct Function<'a> {
     commas: usize,
 }
 
-pub(super) fn value_text(property: &str, value: &str) -> String {
-    let lower = value.to_ascii_lowercase();
-    if property.starts_with("--")
+// what the numbers of a value are written for
+#[derive(Clone, Copy)]
+enum Stage {
+    // a declaration, with all digits where a style read back and laid out again would move
+    Kept,
+    // a script that reads it
+    Read,
+    // the same, of what it computes to for an element of this font size
+    Computed(f32),
+}
+
+impl Stage {
+    fn number(self, value: f64) -> String {
+        let short = css_number(value);
+        match self {
+            Self::Kept if short.parse() != Ok(value) => value.to_string(),
+            _ => short,
+        }
+    }
+}
+
+// whether a value stays as an author wrote it
+fn stays(property: &str, value: &str) -> bool {
+    let holds = |name: &str| {
+        (value.as_bytes().windows(name.len())).any(|at| at.eq_ignore_ascii_case(name.as_bytes()))
+    };
+    property.starts_with("--")
         || property == "unicode-range"
-        || ["var(", "env(", "attr("]
-            .iter()
-            .any(|substituted| lower.contains(substituted))
-    {
+        || value.contains('(') && ["var(", "env(", "attr("].into_iter().any(holds)
+}
+
+// a declaration's value as script reads it, with no more digits in a number than browsers give
+pub(super) fn read_text(property: &str, value: String) -> String {
+    let in_number = |byte: &u8| byte.is_ascii_digit() || *byte == b'.';
+    let mut numbers = value.as_bytes().split(|byte| !in_number(byte));
+    match numbers.any(|number| number.len() > 6) && !stays(property, &value) {
+        true => tokens(property, &value, Stage::Read),
+        false => value,
+    }
+}
+
+// whether a value may hold a unit that hangs on the element it is for or on what is around that
+pub(super) fn hangs_on_element(value: &str) -> bool {
+    let in_number = |letter: char| letter.is_ascii_digit() || letter == '.';
+    let mut words = value.split(|letter: char| !letter.is_ascii_alphabetic() && !in_number(letter));
+    words.any(|word| {
+        let unit = word.trim_start_matches(in_number);
+        unit.len() < word.len() && !matches!(unit, "" | "px" | "s" | "ms" | "deg" | "fr")
+    })
+}
+
+// a cascaded value with its units, its percentages that stand for numbers and its math worked out
+pub(super) fn computed_text(property: &str, value: &str, font_size: f32) -> String {
+    let plain = |byte: u8| !byte.is_ascii_digit() && !b"(,'\"".contains(&byte);
+    // a transform is worked out as a whole later, with all its digits
+    if property.starts_with("--") || property == "transform" || value.bytes().all(plain) {
         return value.to_string();
     }
-    let text = tokens(property, value);
+    // the cascade has it as its sheet does
+    let value = crate::css::specified_text(property, value);
+    let value = math::computed(property, &value, font_size, &css_number).unwrap_or(value);
+    shaped(
+        property,
+        tokens(property, &value, Stage::Computed(font_size)),
+    )
+}
+
+pub(super) fn value_text(property: &str, value: &str) -> String {
+    if stays(property, value) {
+        return value.to_string();
+    }
+    shaped(property, tokens(property, value, Stage::Kept))
+}
+
+// a value in the order cssom gives its parts, without those that go without saying
+fn shaped(property: &str, text: String) -> String {
     match property {
         "flex" => flex(&text).unwrap_or(text),
-        "opacity" => match text.strip_suffix('%').map(str::parse::<f64>) {
-            Some(Ok(percent)) => number_text(percent / 100.0),
-            _ => text,
-        },
         "box-shadow" | "text-shadow" => layers(&text, shadow),
         "background-size" | "mask-size" => layers(&text, |layer| match layer {
             "auto" | "cover" | "contain" => layer.to_string(),
@@ -42,9 +103,29 @@ pub(super) fn value_text(property: &str, value: &str) -> String {
             _ if one_word(layer) => format!("{layer} center"),
             _ => layer.to_string(),
         }),
-        "border-radius" if text.contains('(') => text,
+        "aspect-ratio" => {
+            let mut words = split_words(&text);
+            words.sort_by_key(|word| !word.eq_ignore_ascii_case("auto"));
+            let number = words.last().is_some_and(|word| math::is_number(word));
+            let over = if number && !words.contains(&"/") {
+                " / 1"
+            } else {
+                ""
+            };
+            words.join(" ") + over
+        }
+        // what is not moved along the last axes is left out
+        "translate" => {
+            let mut words = split_words(&text);
+            while words.len() > 1 && matches!(words.last(), Some(&"0px" | &"calc(0px)")) {
+                words.pop();
+            }
+            words.join(" ")
+        }
         "border-radius" => {
-            let halves: Vec<String> = text.split(" / ").map(without_repeats).collect();
+            let words = split_words(&text);
+            let halves = words.split(|word| *word == "/").map(|half| half.join(" "));
+            let halves: Vec<String> = halves.map(|half| without_repeats(&half)).collect();
             match &halves[..] {
                 [across, down] if across == down => across.clone(),
                 _ => halves.join(" / "),
@@ -83,7 +164,7 @@ fn is_color(word: &str) -> bool {
 }
 
 fn flex(text: &str) -> Option<String> {
-    let number = |word: &str| word.parse::<f64>().is_ok();
+    let number = |word: &str| math::is_number(word);
     Some(match split_words(text)[..] {
         ["none"] => "0 0 auto".to_string(),
         [grow] if number(grow) => format!("{grow} 1 0%"),
@@ -122,18 +203,15 @@ fn without_repeats(text: &str) -> String {
     shortest_sides(split_words(text).into_iter().map(str::to_string).collect())
 }
 
-// six digits as browsers print them, or all of them where a style read back and laid out again
-// would move
-fn number_text(value: f64) -> String {
-    let short = css_number(value);
-    if short.parse() == Ok(value) {
-        short
-    } else {
-        value.to_string()
+// the most that a percentage may be where it is a number written another way
+fn most_share(property: &str) -> Option<f64> {
+    match property {
+        "scale" => Some(f64::INFINITY),
+        _ => property.ends_with("opacity").then_some(1.0),
     }
 }
 
-fn tokens(property: &str, text: &str) -> String {
+fn tokens(property: &str, text: &str, stage: Stage) -> String {
     let bytes = text.as_bytes();
     let is_name = |byte: u8| byte.is_ascii_alphanumeric() || b"-_\\".contains(&byte) || byte >= 128;
     let name_end = |mut at: usize| {
@@ -177,10 +255,34 @@ fn tokens(property: &str, text: &str) -> String {
                 };
                 let unit = text[unit_start..at].to_ascii_lowercase();
                 let value = number.parse::<f64>().unwrap_or_default();
+                let most = most_share(property).filter(|_| functions.is_empty());
+                let computed = matches!(stage, Stage::Computed(_));
+                // a slice is cut at whole pixels
+                if computed && property == "border-image-slice" && unit.is_empty() {
+                    out.push_str(&stage.number((value + 0.5).floor()));
+                    continue;
+                }
+                if let (Some(most), "" | "%") = (most, unit.as_str()) {
+                    let value = if unit == "%" { value / 100.0 } else { value };
+                    let value = match computed && most == 1.0 {
+                        true => value.clamp(0.0, most),
+                        false => value,
+                    };
+                    out.push_str(&stage.number(value));
+                    continue;
+                }
                 let whole = !number.contains(['.', 'e', 'E']) && unit.is_empty();
+                if let Stage::Computed(font_size) = stage
+                    && let Some((value, unit)) = math::computed_unit(value, &unit, font_size)
+                    && !unit.is_empty()
+                {
+                    out.push_str(&stage.number(value));
+                    out.push_str(unit);
+                    continue;
+                }
                 match number.parse::<i64>() {
                     Ok(value) if whole => out.push_str(&value.to_string()),
-                    _ => out.push_str(&number_text(value)),
+                    _ => out.push_str(&stage.number(value)),
                 }
                 out.push_str(if unit.is_empty() && value == 0.0 {
                     zero_unit(property, functions.last(), &out)
@@ -199,18 +301,43 @@ fn tokens(property: &str, text: &str) -> String {
                     }
                     continue;
                 }
+                let close = || crate::css::find_matching_paren_quote_aware(bytes, at);
+                let end = || close().map_or(text.len(), |close| close + 1);
+                if name.eq_ignore_ascii_case("url") {
+                    at = end();
+                    out.push_str(&text[start..at]);
+                    continue;
+                }
+                if math::is_function(name) {
+                    let end = end();
+                    let outer = functions.last().map_or("", |function| function.name);
+                    let number = |value| stage.number(value);
+                    // an easing keeps what math comes to
+                    let written = match outer.to_ascii_lowercase().as_str() {
+                        "cubic-bezier" | "linear" => {
+                            math::computed(property, &text[start..end], 16.0, &number)
+                        }
+                        _ => math::written(&text[start..end], holds_channels(outer), &number),
+                    };
+                    if let Some(written) = written {
+                        out.push_str(&written);
+                        at = end;
+                        continue;
+                    }
+                }
                 if matches!(
                     name.to_ascii_lowercase().as_str(),
                     "rgb" | "rgba" | "hsl" | "hsla" | "hwb"
-                ) && let Some(length) = text[at..].find(')')
-                {
-                    let end = at + length + 1;
-                    let body = text[at + 1..end - 1].to_ascii_lowercase();
-                    if !body.contains(['(', '#'])
+                ) {
+                    let end = end();
+                    let body = text[at + 1..end].to_ascii_lowercase();
+                    if !body.contains('#')
                         && !body.contains("from")
                         && !body.contains("none")
+                        && let Some(fixed) = math::fixed(&text[start..end])
+                        && let Some(color) = parse_color(&fixed)
                     {
-                        push_color(&mut out, &text[start..end]);
+                        out.push_str(&color_text(color));
                         at = end;
                         continue;
                     }
@@ -289,6 +416,15 @@ fn number_end(bytes: &[u8]) -> usize {
         }
     }
     end
+}
+
+// whether math in a function may name the channels of the color another one starts from
+fn holds_channels(function: &str) -> bool {
+    [
+        "rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color",
+    ]
+    .iter()
+    .any(|name| function.eq_ignore_ascii_case(name))
 }
 
 fn push_color(out: &mut String, text: &str) {
@@ -396,7 +532,17 @@ mod tests {
             ("top", "1.50em", "1.5em"),
             ("width", "123456789.50px", "123456789.5px"),
             ("width", "5e6px", "5e+06px"),
-            ("border-radius", "calc(1px / 2) 0", "calc(1px / 2) 0px"),
+            ("border-radius", "calc(1px / 2) 0", "calc(0.5px) 0px"),
+            ("width", "calc(100% / 3)", "calc(33.333333333333336%)"),
+            ("grid-area", "calc(4 / 2) / a", "calc(2) / a"),
+            ("aspect-ratio", "3.7 auto", "auto 3.7 / 1"),
+            ("translate", "8px 0", "8px"),
+            ("margin", "calc(1px + 2px) calc(3px)", "calc(3px)"),
+            (
+                "color",
+                "rgb(from red calc(r / 2) g b)",
+                "rgb(from red calc(0.5 * r) g b)",
+            ),
             ("z-index", "2147483647", "2147483647"),
             ("line-height", "0", "0"),
             ("margin", "0 5px 0 5px", "0px 5px"),

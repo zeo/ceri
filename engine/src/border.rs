@@ -490,7 +490,7 @@ fn parse_each<T>(value: &str, parse: impl Fn(&str) -> Option<T>) -> Option<Vec<T
 }
 
 pub(crate) fn parse_radii(value: &str) -> Option<CornerLengths> {
-    let (horizontal, vertical) = match value.split_once('/') {
+    let (horizontal, vertical) = match crate::grid::split_top_level_slash(value) {
         Some((horizontal, vertical)) => (horizontal, Some(vertical)),
         None => (value, None),
     };

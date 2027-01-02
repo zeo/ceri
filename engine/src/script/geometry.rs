@@ -5,6 +5,7 @@ use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_obj
 use super::operations::{is_callable, is_primitive, number_to_string, plain_object};
 use super::realm::Native;
 use super::reflect::{ProxyData, key_value, proxy_of};
+use super::specified::{computed_text, hangs_on_element};
 use super::*;
 use crate::css::{
     Alignment, FlexDirection, FontWeight, Position, Style, StyleState, Stylesheet, TextAlign,
@@ -996,8 +997,11 @@ fn derived_shorthand(shorthand: &str, parts: Vec<String>) -> String {
         "border-radius" => {
             let (across, down): (Vec<_>, Vec<_>) = parts
                 .iter()
-                .map(|corner| corner.split_once(' ').unwrap_or((corner, corner)))
-                .map(|(across, down)| (across.to_string(), down.to_string()))
+                .map(|corner| {
+                    let words = crate::css::split_words(corner);
+                    let down = words.get(1).unwrap_or(&words[0]);
+                    (words[0].to_string(), down.to_string())
+                })
                 .unzip();
             let (across, down) = (shortest_sides(across), shortest_sides(down));
             match across == down {
@@ -1256,15 +1260,6 @@ fn cascaded<'a>(
     initial.to_string()
 }
 
-// a min() or max() bound with no percentage in it computes to its length
-fn bound_size(value: &str, font_size: f32) -> Option<String> {
-    let length = crate::css::parse_length(value).filter(|_| value.contains('('))?;
-    (!length.has_percent())
-        .then(|| length.resolve(0.0, font_size))
-        .flatten()
-        .map(|size| px(size.max(0.0)))
-}
-
 // an aspect ratio as it computes: auto first, and both numbers of the ratio around a spaced slash
 fn aspect_ratio_text(value: &str) -> String {
     let lower = value.trim().to_ascii_lowercase();
@@ -1475,52 +1470,17 @@ fn legacy_colors_resolved(value: &str, current: crate::Color) -> String {
     out
 }
 
-// properties whose lengths compute to pixels from the cascaded text, percentages kept
-const CASCADED_LENGTHS: &[&str] = &[
-    "vertical-align",
-    "outline-offset",
-    "border-spacing",
-    "column-rule-width",
-    "column-width",
-    "text-underline-offset",
-    "text-decoration-thickness",
-    "shape-margin",
-    "perspective",
-    "flex-basis",
-    "min-width",
-    "min-height",
-    "max-width",
-    "max-height",
-];
-
-fn resolved_lengths(property: &str, value: &str, font_size: f32) -> Option<String> {
-    if !CASCADED_LENGTHS.contains(&property) {
-        return None;
-    }
-    let words = crate::css::split_words(value.trim());
-    let resolved = words
-        .iter()
-        .map(|word| match crate::css::parse_length(word) {
-            Some(length @ crate::css::Length::Calc(_)) => computed_length(length, font_size),
-            Some(crate::css::Length::Auto | crate::css::Length::Percent(_)) | None => {
-                word.to_string()
-            }
-            // min(), max() and clamp() keep their percentages, and size bounds resolve elsewhere
-            Some(_) if word.contains('(') || word.ends_with('%') => word.to_string(),
-            Some(length) => length
-                .resolve(0.0, font_size)
-                .map_or_else(|| word.to_string(), px),
-        })
-        .collect::<Vec<_>>();
-    resolved
-        .iter()
-        .zip(&words)
-        .any(|(resolved, word)| resolved != word)
-        .then(|| resolved.join(" "))
-}
-
 // the svg lengths that take a bare number as pixels
 fn svg_length(property: &str, value: &str) -> Option<String> {
+    if property == "stroke-dasharray" && value != "none" && !value.contains('(') {
+        let dashes = value.split(|letter: char| letter == ',' || letter.is_whitespace());
+        let dashes = dashes.filter(|dash| !dash.is_empty());
+        let dashes = dashes.map(|dash| match dash.parse::<f64>() {
+            Ok(number) => format!("{number}px"),
+            Err(_) => dash.to_string(),
+        });
+        return Some(dashes.collect::<Vec<_>>().join(", "));
+    }
     matches!(
         property,
         "x" | "y" | "cx" | "cy" | "r" | "rx" | "ry" | "stroke-width" | "stroke-dashoffset"
@@ -1783,31 +1743,6 @@ pub(super) fn css_number(value: f64) -> String {
         format!("{}.{}", &digits[..point], &digits[point..])
     };
     format!("{sign}{}", trim(text))
-}
-
-// a list of times as their computed value gives them, in seconds
-fn seconds_list(value: &str) -> String {
-    value
-        .split(',')
-        .map(|item| {
-            let item = item.trim();
-            let seconds = match item.to_ascii_lowercase().strip_suffix("ms") {
-                Some(milliseconds) => milliseconds
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .map(|ms| ms / 1000.0),
-                None => item
-                    .strip_suffix(['s', 'S'])
-                    .and_then(|seconds| seconds.trim().parse::<f64>().ok()),
-            };
-            seconds.map_or_else(
-                || item.to_string(),
-                |seconds| format!("{}s", css_number(seconds)),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 // url() references made absolute and quoted, as computed values carry them
@@ -3691,6 +3626,7 @@ impl ScriptRuntime {
         let mut state = self.layout_state(&inputs);
         let document = self.document.borrow();
         let _environment = self.use_viewport_environment(INITIAL_ROOT);
+        let _fonts = self.viewport_fonts();
         inputs
             .stylesheet
             .populate_custom_properties(&document, &mut state);
@@ -4029,6 +3965,7 @@ impl ScriptRuntime {
         work: impl FnOnce(&Stylesheet, &Document, &StyleState) -> Option<R>,
     ) -> Option<R> {
         let inputs_cell = self.layout_inputs.clone()?;
+        let _fonts = self.viewport_fonts();
         let mut state = self.layout_state(&inputs_cell.borrow());
         let sheet = crate::navigation::SheetIdentity::of(&inputs_cell.borrow().stylesheet);
         let version = computed_style_version(sheet.sheet(), &self.document.borrow());
@@ -4220,9 +4157,9 @@ impl ScriptRuntime {
             return values;
         }
         let mut values = BTreeMap::new();
-        let Some(inputs) = self.layout_inputs.clone() else {
+        if self.layout_inputs.is_none() {
             return values;
-        };
+        }
         let worked_out = self.with_computed_styles(Some(node), |stylesheet, document, state| {
             let (style, font_size) = unzoomed_style(|| match pseudo {
                 Some(pseudo) => stylesheet.computed_pseudo_style(document, node, pseudo, state),
@@ -4290,6 +4227,7 @@ impl ScriptRuntime {
         let geometry = geometry.map(BoxGeometry::unzoomed);
         let _environment = self.use_viewport_environment(self.kept_root());
         let _containers = self.use_container_environment(node);
+        let _fonts = self.viewport_fonts();
         let _unit_font = use_unit_font(&style, font_size);
         let (padding, margin) = used_edges(&style, geometry, font_size);
         let computed = ComputedInputs {
@@ -4305,16 +4243,11 @@ impl ScriptRuntime {
             sized: pseudo.is_some()
                 || takes_size(&self.document.borrow(), node, &style, blockified),
         };
-        // a box that is not laid out still snaps its border widths to device pixels
-        let fonts = crate::font::use_fonts(
-            inputs.borrow().fonts.clone(),
-            self.viewport.device_pixel_ratio,
-        );
         for &property in COMPUTED {
             let value = computed_value(property, &computed);
             values.insert(property.to_string(), value);
         }
-        drop(fonts);
+        let computed = |property: &str, value: &str| computed_text(property, value, font_size);
         for &(property, initial) in PLAIN {
             let value = cascaded(
                 std::iter::once(&own).chain(&ancestors).map(Rc::as_ref),
@@ -4322,7 +4255,7 @@ impl ScriptRuntime {
                 false,
                 initial,
             );
-            values.insert(property.to_string(), value);
+            values.insert(property.to_string(), computed(property, &value));
         }
         for &(property, initial) in INHERITED {
             let value = cascaded(
@@ -4331,12 +4264,12 @@ impl ScriptRuntime {
                 true,
                 initial,
             );
-            values.insert(property.to_string(), value);
+            values.insert(property.to_string(), computed(property, &value));
         }
         for (property, value) in own.iter() {
             values
                 .entry(property.clone())
-                .or_insert_with(|| value.clone());
+                .or_insert_with(|| computed(property, value));
         }
         for (property, value) in custom {
             values.entry(property).or_insert(value);
@@ -4347,7 +4280,6 @@ impl ScriptRuntime {
                 .or_else(|| zoom_factor(property, value))
                 .or_else(|| crate::css::keyword_case(property, value))
                 .or_else(|| resolved_colors_in(property, value, style.color))
-                .or_else(|| resolved_lengths(property, value, font_size))
             {
                 *value = resolved;
             }
@@ -4355,16 +4287,6 @@ impl ScriptRuntime {
         insert_logical_values(&mut values, &style);
         if let Some(content) = values.get_mut("content") {
             *content = crate::css::computed_content(content, self.document.borrow().element(node));
-        }
-        for property in [
-            "transition-duration",
-            "transition-delay",
-            "animation-duration",
-            "animation-delay",
-        ] {
-            if let Some(value) = values.get_mut(property) {
-                *value = seconds_list(value);
-            }
         }
         if let Some(base) = self.base_url.clone() {
             for property in [
@@ -4432,12 +4354,10 @@ impl ScriptRuntime {
             return values;
         }
         for property in ["min-width", "min-height", "max-width", "max-height"] {
-            if let Some(value) = values.get_mut(property) {
-                if let Some(plain) = unprefixed_size(value) {
-                    *value = plain.to_string();
-                } else if let Some(size) = bound_size(value, font_size) {
-                    *value = size;
-                }
+            if let Some(value) = values.get_mut(property)
+                && let Some(plain) = unprefixed_size(value)
+            {
+                *value = plain.to_string();
             }
         }
         if !self.min_size_stays_auto(node, pseudo.is_some()) {
@@ -4526,11 +4446,27 @@ impl ScriptRuntime {
         let document = self.document.borrow();
         document.element(node)?;
         let _environment = self.use_viewport_environment(self.kept_root());
+        let _fonts = self.viewport_fonts();
         let _scrolled = crate::layout::last_scroll_progress(&document)
             .map(crate::css::ScrollTimelineGuard::install);
         inputs
             .stylesheet
             .custom_property_value(&document, node, name, &state)
+    }
+
+    // a cascaded value that holds units of the element's font or of what is around it
+    fn sized_text(&mut self, node: NodeId, property: &str, value: &str) -> String {
+        let sized = self.with_computed_styles(Some(node), |stylesheet, document, state| {
+            unzoomed_style(|| stylesheet.computed_style(document, node, state)).map(Box::new)
+        });
+        let Some((style, font_size)) = sized.as_deref() else {
+            return value.to_string();
+        };
+        let _environment = self.use_viewport_environment(self.kept_root());
+        let _containers = self.use_container_environment(node);
+        let _fonts = self.viewport_fonts();
+        let _unit_font = use_unit_font(style, *font_size);
+        computed_text(property, value, *font_size)
     }
 
     fn computed_single_property(&mut self, node: NodeId, property: &str) -> Option<String> {
@@ -4655,6 +4591,8 @@ impl ScriptRuntime {
             let geometry = geometry.map(BoxGeometry::unzoomed);
             let _environment = self.use_viewport_environment(self.kept_root());
             let _containers = self.use_container_environment(node);
+            // a box that is not laid out still snaps its border widths to device pixels
+            let _fonts = self.viewport_fonts();
             let _unit_font = use_unit_font(&style, font_size);
             let (padding, margin) = if needs_edges {
                 used_edges(&style, geometry, font_size)
@@ -4673,10 +4611,6 @@ impl ScriptRuntime {
                 undisplayed: undisplayed || self.frame_unrendered,
                 sized: takes_size(&self.document.borrow(), node, &style, blockified),
             };
-            let _fonts = crate::font::use_fonts(
-                self.layout_inputs.as_ref()?.borrow().fonts.clone(),
-                self.viewport.device_pixel_ratio,
-            );
             computed_value(property, &computed)
         } else if let Some(initial) = plain_initial {
             cascaded(
@@ -4695,11 +4629,11 @@ impl ScriptRuntime {
         } else {
             own.get(property).cloned()?
         };
-        if matches!(
-            property,
-            "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay"
-        ) {
-            value = seconds_list(&value);
+        if !is_computed {
+            value = match hangs_on_element(&value) {
+                true => self.sized_text(node, property, &value),
+                false => computed_text(property, &value, 16.0),
+            };
         }
         if RESOLVED_COLORS.contains(&property) || property == "accent-color" {
             let color = self
@@ -4719,17 +4653,6 @@ impl ScriptRuntime {
                 value = resolved;
             }
         }
-        if CASCADED_LENGTHS.contains(&property) {
-            let font_size = self
-                .computed_single_property(node, "font-size")
-                .and_then(|size| size.strip_suffix("px")?.parse::<f32>().ok())
-                .unwrap_or(16.0);
-            let _environment = self.use_viewport_environment(self.kept_root());
-            let _containers = self.use_container_environment(node);
-            if let Some(resolved) = resolved_lengths(property, &value, font_size) {
-                value = resolved;
-            }
-        }
         if let Some(pixels) = svg_length(property, &value).or_else(|| zoom_factor(property, &value))
         {
             value = pixels;
@@ -4743,20 +4666,9 @@ impl ScriptRuntime {
         if matches!(
             property,
             "min-width" | "min-height" | "max-width" | "max-height"
-        ) {
-            if let Some(plain) = unprefixed_size(&value) {
-                value = plain.to_string();
-            } else if value.contains('(') {
-                let font_size = self
-                    .computed_single_property(node, "font-size")
-                    .and_then(|size| size.strip_suffix("px")?.parse::<f32>().ok())
-                    .unwrap_or(16.0);
-                let _environment = self.use_viewport_environment(self.kept_root());
-                let _containers = self.use_container_environment(node);
-                if let Some(size) = bound_size(&value, font_size) {
-                    value = size;
-                }
-            }
+        ) && let Some(plain) = unprefixed_size(&value)
+        {
+            value = plain.to_string();
         }
         if matches!(property, "min-width" | "min-height")
             && value == "auto"
@@ -5944,33 +5856,19 @@ fn used_edges(
     )
 }
 
-// a length as computed, where a percentage stays one, alone or in a calc() with the rest
+// a length as computed, where a percentage stays one, alone or in a function with the rest
 fn computed_length(length: crate::css::Length, font_size: f32) -> String {
-    match length {
-        crate::css::Length::Percent(percent) => format!("{}%", css_number(f64::from(percent))),
-        length @ crate::css::Length::Calc(_)
-            if let Some(terms) = length.as_terms()
-                && terms.percent != 0.0 =>
-        {
-            let rest = crate::css::Length::from_terms(crate::css::LengthTerms {
-                percent: 0.0,
-                ..terms
-            })
-            .resolve(0.0, font_size)
-            .unwrap_or(terms.px);
-            let percent = css_number(f64::from(terms.percent));
-            if rest == 0.0 {
-                format!("{percent}%")
-            } else if rest < 0.0 {
-                format!("calc({percent}% - {})", px(-rest))
-            } else {
-                format!("calc({percent}% + {})", px(rest))
-            }
-        }
-        length => length
-            .resolve(0.0, font_size)
-            .map_or_else(|| "auto".to_string(), px),
+    crate::css::math::length_text(length, font_size, &css_number)
+        .unwrap_or_else(|| "auto".to_string())
+}
+
+// a length that is never below zero. one with a percentage in it is only known once there is a box
+// to take the percentage of
+fn computed_size(length: crate::css::Length, font_size: f32) -> String {
+    if length.has_percent() {
+        return computed_length(length, font_size);
     }
+    (length.resolve(0.0, font_size)).map_or_else(|| "auto".to_string(), |size| px(size.max(0.0)))
 }
 
 fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
@@ -6137,7 +6035,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         "line-height" => style
             .line_height
             .resolve(font_size, font_size)
-            .map_or_else(|| "normal".to_string(), px),
+            .map_or_else(|| "normal".to_string(), |height| px(height.max(0.0))),
         "width" | "height" => match geometry.filter(|_| sized) {
             Some(geometry) => {
                 let padding = if style.used_padding() == style.padding {
@@ -6191,16 +6089,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                     crate::css::Length::Percent(percent) => {
                         format!("{}%", css_number(f64::from(percent.max(0.0))))
                     }
-                    // a percentage mixed with a length stays a calc() until there is a box to
-                    // take the percentage of
-                    size @ crate::css::Length::Calc(_)
-                        if size.as_terms().is_some_and(|terms| terms.percent != 0.0) =>
-                    {
-                        computed_length(size, font_size)
-                    }
-                    size => size
-                        .resolve(0.0, font_size)
-                        .map_or_else(|| "auto".to_string(), |size| px(size.max(0.0))),
+                    size => computed_size(size, font_size),
                 },
             },
         },
@@ -6230,18 +6119,9 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                 _ => 3,
             };
             let (horizontal, vertical) = style.border_radius[index];
-            let rect = geometry.map(|geometry| geometry.rect).unwrap_or_default();
             // a percentage computes to itself, whatever it comes to on this box
-            let radius = |value: crate::css::Length, basis: f32| match value {
-                crate::css::Length::Percent(percent) => {
-                    format!("{}%", css_number(f64::from(percent)))
-                }
-                value => length(value, basis),
-            };
-            let (horizontal, vertical) = (
-                radius(horizontal, rect.width),
-                radius(vertical, rect.height),
-            );
+            let horizontal = computed_size(horizontal, font_size);
+            let vertical = computed_size(vertical, font_size);
             if horizontal == vertical {
                 horizontal
             } else {
@@ -6262,10 +6142,7 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                 Some("bottom") => edges.bottom,
                 _ => edges.left,
             };
-            match value {
-                crate::css::Length::Percent(percent) => format!("{percent}%"),
-                value => length(value, 0.0),
-            }
+            computed_length(value, font_size)
         }
         // an origin resolves against the border box, which an inline box has none of
         "transform-origin" | "perspective-origin" => {
@@ -6425,14 +6302,16 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
                 align.map_or_else(|| "auto".to_string(), Alignment::name)
             }
         }
-        "row-gap" => style
-            .row_gap
-            .resolve(0.0, font_size)
-            .map_or_else(|| "normal".to_string(), px),
-        "column-gap" => style
-            .gap
-            .resolve(0.0, font_size)
-            .map_or_else(|| "normal".to_string(), px),
+        "row-gap" | "column-gap" => {
+            let gap = match property {
+                "row-gap" => style.row_gap,
+                _ => style.gap,
+            };
+            match gap {
+                crate::css::Length::Auto => "normal".to_string(),
+                gap => computed_size(gap, font_size),
+            }
+        }
         "text-align" => match style.text_align {
             TextAlign::Start => "start".to_string(),
             TextAlign::Justify => "justify".to_string(),
@@ -6457,11 +6336,10 @@ fn computed_value(property: &str, inputs: &ComputedInputs<'_>) -> String {
         }
         .to_string(),
         "word-spacing" => computed_length(style.word_spacing, font_size),
-        _ => style
-            .letter_spacing
-            .resolve(0.0, font_size)
-            .filter(|spacing| *spacing != 0.0)
-            .map_or_else(|| "normal".to_string(), px),
+        _ => match style.letter_spacing.resolve(0.0, font_size) {
+            Some(0.0) | None if !style.letter_spacing.has_percent() => "normal".to_string(),
+            _ => computed_length(style.letter_spacing, font_size),
+        },
     }
 }
 
@@ -7658,6 +7536,229 @@ mod tests {
             )
             .expect("script should succeed");
         assert_eq!(read, "35.2px,10px,35.2px");
+    }
+
+    // the answers are chromium's
+    #[test]
+    fn math_is_written_simplified_and_computes_to_plain_values() {
+        let document = Rc::new(RefCell::new(
+            Document::parse_markup("<div id=\"box\"></div><p id=\"sheet\"></p>").unwrap(),
+        ));
+        let face = crate::font::FontFace::parse(
+            include_bytes!("../../tests/fixtures/fonts/ceri-test.ttf").to_vec(),
+        )
+        .unwrap();
+        let sheet = "#sheet { font-size: 20px; transition-delay: .25s,500ms; \
+            grid-template-columns: repeat(2,1fr); background-size: 1.5em,10% 2em; \
+            font-variation-settings: 'wght' 1 }";
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime.layout_inputs = Some(Rc::new(RefCell::new(LayoutInputs {
+            stylesheet: Rc::new(Stylesheet::parse(sheet).unwrap()),
+            sheets: Vec::new(),
+            sheets_version: document.borrow().sheets_version(),
+            unparsed_sheets: None,
+            notes: Vec::new(),
+            fonts: Rc::new(crate::font::FontSet::new(Rc::new(face), None)),
+            fonts_stamp: 0,
+            extras: crate::css::StyleState::default(),
+            motion: crate::motion::Motion::default(),
+        })));
+        for (property, value, written, computed) in [
+            (
+                "transition-duration",
+                "calc(0.3s * 2), max(1s, 200ms)",
+                "calc(0.6s), calc(1s)",
+                "0.6s, 1s",
+            ),
+            ("animation-iteration-count", "calc(-1)", "calc(-1)", "0"),
+            ("order", "calc(2.5)", "calc(2.5)", "3"),
+            ("order", "calc(-1.5)", "calc(-1.5)", "-1"),
+            ("z-index", "calc(infinity)", "calc(infinity)", "2147483647"),
+            (
+                "flex",
+                "calc(1 + 1) calc(-1)",
+                "calc(2) calc(-1) 0%",
+                "2 0 0%",
+            ),
+            ("line-height", "calc(-1)", "calc(-1)", "0px"),
+            ("opacity", "calc(1 / 3)", "calc(0.333333)", "0.333333"),
+            ("fill-opacity", "calc(1 + 1)", "calc(2)", "1"),
+            (
+                "scale",
+                "calc(1 + .5) calc(50% * 1)",
+                "calc(1.5) calc(50%)",
+                "1.5 0.5",
+            ),
+            (
+                "rotate",
+                "atan2(1em, 20px)",
+                "calc(atan2(1em, 20px))",
+                "45deg",
+            ),
+            (
+                "translate",
+                "calc(1em + 10% - 2px)",
+                "calc(10% + 1em - 2px)",
+                "calc(10% + 18px)",
+            ),
+            ("aspect-ratio", "calc(3 / 2)", "calc(1.5) / 1", "1.5 / 1"),
+            (
+                "grid-row",
+                "calc(1 + 1) / span calc(1 - 4)",
+                "calc(2) / span calc(-3)",
+                "2 / span 1",
+            ),
+            (
+                "grid-template-columns",
+                "repeat(calc(1 + 1), minmax(calc(1em * 2), 1fr))",
+                "repeat(calc(2), minmax(calc(2em), 1fr))",
+                "repeat(2, minmax(40px, 1fr))",
+            ),
+            (
+                "filter",
+                "brightness(calc(1 + .5)) opacity(calc(2)) blur(max(1px, 1em))",
+                "brightness(calc(1.5)) opacity(calc(2)) blur(max(1px, 1em))",
+                "brightness(1.5) opacity(1) blur(20px)",
+            ),
+            (
+                "border-radius",
+                "calc(10px / 3) calc((100% - 2em) / 2)",
+                "calc(3.33333px) calc(50% - 1em)",
+                "3.33333px calc(50% - 20px)",
+            ),
+            (
+                "background-position",
+                "calc(1em + 5px) calc(10% * 2), calc(100% - 1em) calc(10px * 2)",
+                "calc(1em + 5px) calc(20%), calc(100% - 1em) calc(20px)",
+                "25px 20%, calc(100% - 20px) 20px",
+            ),
+            (
+                "background-image",
+                "linear-gradient(calc(1turn / 4), red calc(10% + 5%), blue calc(1em * 2))",
+                "linear-gradient(calc(90deg), red calc(15%), blue calc(2em))",
+                "linear-gradient(90deg, rgb(255, 0, 0) 15%, rgb(0, 0, 255) 40px)",
+            ),
+            (
+                "text-shadow",
+                "calc(1px + 1px) calc(1em * 2) red",
+                "red calc(2px) calc(2em)",
+                "rgb(255, 0, 0) 2px 40px 0px",
+            ),
+            (
+                "counter-increment",
+                "a calc(1 + 1) b calc(-3)",
+                "a calc(2) b calc(-3)",
+                "a 2 b -3",
+            ),
+            (
+                "transition-timing-function",
+                "cubic-bezier(calc(.1 * 2), calc(1 + 1), .5, 0)",
+                "cubic-bezier(0.2, 2, 0.5, 0)",
+                "cubic-bezier(0.2, 2, 0.5, 0)",
+            ),
+            (
+                "transition-timing-function",
+                "steps(calc(1 + 2), start)",
+                "steps(calc(3), start)",
+                "steps(3, start)",
+            ),
+            (
+                "color",
+                "rgb(calc(10 * 40) 0 0 / calc(1 / 2))",
+                "rgba(255, 0, 0, 0.5)",
+                "rgba(255, 0, 0, 0.5)",
+            ),
+            (
+                "font-variation-settings",
+                "\"wght\" calc(100 * 7)",
+                "\"wght\" calc(700)",
+                "\"wght\" 700",
+            ),
+            (
+                "letter-spacing",
+                "min(10%, 1em)",
+                "min(10%, 1em)",
+                "min(10%, 20px)",
+            ),
+            ("stroke-miterlimit", "calc(2 * 3)", "calc(6)", "6"),
+            ("column-count", "calc(1 / 3)", "calc(0.333333)", "1"),
+            ("orphans", "max(2, 3)", "calc(3)", "3"),
+            ("min-width", "max(1em, 30px)", "max(1em, 30px)", "30px"),
+            (
+                "font",
+                "calc(100 * 7) calc(1px * (100vw / 80px)) / calc(1 + 1) serif",
+                "calc(700) calc(1px * (100vw / 80px)) / calc(2) serif",
+                "700 10px / 20px serif",
+            ),
+            (
+                "border-width",
+                "calc(-1px) calc(1em / 4)",
+                "calc(-1px) calc(0.25em)",
+                "0px 5px",
+            ),
+            (
+                "clip-path",
+                "inset(calc(1px * 2) calc(10% + 3px) round calc(3px * 2))",
+                "inset(calc(2px) calc(10% + 3px) round calc(6px))",
+                "inset(2px calc(10% + 3px) round 6px)",
+            ),
+            (
+                "border-radius",
+                "calc(1px * (100vw / 80px)) / 5px",
+                "calc(1px * (100vw / 80px)) / 5px",
+                "10px / 5px",
+            ),
+            (
+                "gap",
+                "calc(10px - 1em) calc(10% + 0px)",
+                "calc(-1em + 10px) calc(10% + 0px)",
+                "0px 10%",
+            ),
+            ("scale", "calc(100% / 400px)", "calc(100% / 400px)", "0.25"),
+            (
+                "text-indent",
+                "-webkit-calc(10% - 1em)",
+                "calc(10% - 1em)",
+                "calc(10% - 20px)",
+            ),
+            ("background-size", "1.5em", "1.5em auto", "30px auto"),
+            (
+                "max-width",
+                "min(100%, calc(100vw - 80px))",
+                "min(100%, -80px + 100vw)",
+                "min(100%, 720px)",
+            ),
+            // these are measured in the font of the page
+            ("max-width", "10cap", "10cap", "160px"),
+            ("min-height", "calc(2lh + 1px)", "calc(2lh + 1px)", "41px"),
+        ] {
+            let read = runtime
+                .evaluate_script(&format!(
+                    "{{ const box = document.getElementById('box'), style = getComputedStyle(box);
+                    box.style.cssText = 'font-size: 20px; border: 3px solid';
+                    box.style.setProperty('{property}', `{value}`);
+                    [box.style.getPropertyValue('{property}'), style.getPropertyValue('{property}')].join(' | ') }}"
+                ))
+                .expect("script should succeed");
+            assert_eq!(
+                read,
+                format!("{written} | {computed}"),
+                "{property}: {value}"
+            );
+        }
+        for (property, computed) in [
+            ("transition-delay", "0.25s, 0.5s"),
+            ("grid-template-columns", "repeat(2, 1fr)"),
+            ("background-size", "30px auto, 10% 40px"),
+            ("font-variation-settings", "\"wght\" 1"),
+        ] {
+            let read = runtime
+                .evaluate_script(&format!(
+                    "getComputedStyle(document.getElementById('sheet')).getPropertyValue('{property}')"
+                ))
+                .expect("script should succeed");
+            assert_eq!(read, computed, "{property}");
+        }
     }
 
     #[test]

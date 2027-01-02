@@ -1914,7 +1914,7 @@ impl ScriptRuntime {
                     let underlying = Underlying {
                         value: &|_| None,
                         syntax: &|_| None,
-                        substitute: &|value| Some(value.to_string()),
+                        substitute: &|_, value| Some(value.to_string()),
                     };
                     for custom in [true, false] {
                         for (property, value) in effect.values(self.clock, custom, &underlying) {

@@ -112,7 +112,7 @@ impl ScriptRuntime {
             "setProperty" => return method(StyleMethod::Set),
             "removeProperty" => return method(StyleMethod::Remove),
             "item" => return method(StyleMethod::Item),
-            "cssText" => Value::String(self.read_block(&handle, DeclarationBlock::text).into()),
+            "cssText" => Value::String(self.read_block(&handle, DeclarationBlock::read).into()),
             "length" => Value::Number(self.read_block(&handle, |block| block.names().len()) as f64),
             "parentRule" if Self::css_rule(&handle.object).is_some() => {
                 Value::Object(handle.object.clone())

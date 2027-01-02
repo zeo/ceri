@@ -347,7 +347,7 @@ pub(crate) fn parse_line(value: &str) -> Option<GridLine> {
     })
 }
 
-fn split_top_level_slash(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_top_level_slash(text: &str) -> Option<(&str, &str)> {
     let mut depth = 0_usize;
     for (index, character) in text.char_indices() {
         match character {

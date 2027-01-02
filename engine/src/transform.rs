@@ -1221,9 +1221,7 @@ pub(crate) fn parse_css_position(value: &str) -> Option<(Length, Length)> {
         let len = motion_length(offset)?;
         match edge {
             "left" | "top" => Some(len),
-            "right" | "bottom" => {
-                parse_length(&format!("calc(100% - ({offset}))")).filter(|v| *v != Length::Auto)
-            }
+            "right" | "bottom" => crate::css::from_end(offset),
             _ => None,
         }
     };

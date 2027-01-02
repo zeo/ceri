@@ -1,7 +1,8 @@
 use super::geometry::shortest_sides;
-use super::specified::value_text;
+use super::specified::{read_text, value_text};
 use crate::css::Declaration;
 use crate::properties;
+use std::borrow::Cow;
 
 // the declarations of a style attribute, as script reads and edits them
 #[derive(Debug, Default, PartialEq)]
@@ -142,7 +143,17 @@ impl DeclarationBlock {
         true
     }
 
+    // the text the style is read from again
     pub(super) fn text(&self) -> String {
+        self.written(|held| Cow::Borrowed(&held.value))
+    }
+
+    // the text script reads
+    pub(super) fn read(&self) -> String {
+        self.written(|held| Cow::Owned(read_text(&held.property, held.value.clone())))
+    }
+
+    fn written(&self, value: impl Fn(&Declaration) -> Cow<'_, str>) -> String {
         let mut text = String::new();
         for declaration in &self.0 {
             if !text.is_empty() {
@@ -150,7 +161,7 @@ impl DeclarationBlock {
             }
             text.push_str(&declaration.property);
             text.push_str(": ");
-            text.push_str(&declaration.value);
+            text.push_str(&value(declaration));
             if declaration.important {
                 text.push_str(" !important");
             }
@@ -176,8 +187,13 @@ impl DeclarationBlock {
         names
     }
 
-    // a property's value, and whether it is important
+    // a property's value as script reads it, and whether it is important
     pub(super) fn get(&self, name: &str) -> Option<(String, bool)> {
+        let (value, important) = self.held(name)?;
+        Some((read_text(name, value), important))
+    }
+
+    fn held(&self, name: &str) -> Option<(String, bool)> {
         let setter = |important: bool| {
             self.0
                 .iter()
@@ -203,7 +219,7 @@ impl DeclarationBlock {
         }
         let parts = longhands(name)
             .into_iter()
-            .map(|longhand| self.get(longhand))
+            .map(|longhand| self.held(longhand))
             .collect::<Option<Vec<_>>>()?;
         let important = parts[0].1;
         if parts.iter().any(|part| part.1 != important) {

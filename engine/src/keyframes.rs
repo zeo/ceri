@@ -276,8 +276,9 @@ pub(crate) struct Underlying<'a, 's> {
     // the value a property has without the effect
     pub(crate) value: &'a dyn Fn(&str) -> Option<String>,
     pub(crate) syntax: &'a dyn Fn(&str) -> Option<&'s PropertySyntax>,
-    // a keyframe's value with its var() functions replaced, none where one has no value
-    pub(crate) substitute: &'a dyn Fn(&str) -> Option<String>,
+    // what a property's value in a keyframe is once its var() functions are replaced, none where
+    // one has no value
+    pub(crate) substitute: &'a dyn Fn(&str, &str) -> Option<String>,
 }
 
 impl Effect {
@@ -356,7 +357,8 @@ impl Effect {
             0.0
         };
         let resolve = |side: &Side<'_>| -> Option<String> {
-            let Some(value) = side.value.and_then(underlying.substitute) else {
+            let substitute = |value| (underlying.substitute)(property, value);
+            let Some(value) = side.value.and_then(substitute) else {
                 return (underlying.value)(property);
             };
             if side.composite == Composite::Replace {
@@ -492,7 +494,7 @@ mod tests {
         let underlying = Underlying {
             value: &|_| Some("100px".to_string()),
             syntax: &|_| None,
-            substitute: &|value| Some(value.to_string()),
+            substitute: &|_, value| Some(value.to_string()),
         };
         effect
             .values(now, false, &underlying)

@@ -10826,12 +10826,17 @@ mod css_color_5_and_gamut_mapping {
         // hsl hue rotation and saturation/lightness shift
         let rot = Color::parse("hsl(from red calc(h + 120) s l)").expect("hsl +120");
         assert_eq!(rot, Color::opaque(0, 255, 0));
-        let rot_turn = Color::parse("hsl(from red calc(h + 0.5turn) s l)").expect("hsl +0.5turn");
+        let rot_turn =
+            Color::parse("hsl(from red calc(h * 1deg + 0.5turn) s l)").expect("hsl +0.5turn");
         assert_eq!(rot_turn, Color::opaque(0, 255, 255));
-        let shifted = Color::parse("hsl(from hsl(200 40% 50%) h calc(s + 20%) calc(l - 10%))")
+        let shifted = Color::parse("hsl(from hsl(200 40% 50%) h calc(s + 20) calc(l - 10))")
             .expect("hsl shift");
         let expected = Color::parse("hsl(200 60% 40%)").expect("hsl expected");
         assert_eq!(shifted, expected);
+        // the channels are numbers, which add up with no angle or percentage
+        for mixed in ["calc(h + 0.5turn) s l", "h calc(s + 20%) l"] {
+            assert!(Color::parse(&format!("hsl(from red {mixed})")).is_none());
+        }
 
         // hwb relative color
         let hwb_rot = Color::parse("hwb(from red calc(h + 240) w b)").expect("hwb +240");

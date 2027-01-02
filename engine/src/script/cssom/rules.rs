@@ -365,7 +365,7 @@ impl Parts {
 
     // the rule as cssText gives it
     pub(super) fn text(&self, kind: &RuleKind, context: Context) -> String {
-        let own = kind.block(&self.own).text();
+        let own = kind.block(&self.own).read();
         let header = match kind.interface {
             "CSSNestedDeclarations" => return own,
             "CSSStyleRule" => selector_text(&self.header, context == Context::Nested),

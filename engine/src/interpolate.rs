@@ -124,10 +124,10 @@ pub(crate) fn interpolate_value(
         return Some(blended);
     }
     if let Some(blended) = interpolate_tokens(from, to, progress) {
-        return Some(if property == "z-index" {
+        return Some(if matches!(property, "z-index" | "order") {
             blended
                 .parse::<f32>()
-                .map_or(blended, |value| format!("{}", value.round() as i32))
+                .map_or(blended, |value| format!("{}", (value + 0.5).floor() as i32))
         } else {
             blended
         });
@@ -619,7 +619,7 @@ fn expand_four_tokens<'a>(words: &[&'a str]) -> Option<[(f32, &'a str); 4]> {
 fn interpolate_border_radius(from: &str, to: &str, progress: f32) -> Option<String> {
     type RadiusAxes<'a> = ([(f32, &'a str); 4], [(f32, &'a str); 4]);
     fn parse_axes(value: &str) -> Option<RadiusAxes<'_>> {
-        let (h_raw, v_raw) = match value.split_once('/') {
+        let (h_raw, v_raw) = match crate::grid::split_top_level_slash(value) {
             Some((h, v)) => (h, Some(v)),
             None => (value, None),
         };
@@ -1519,10 +1519,10 @@ fn format_length_pct_terms(px: f32, pct: f32) -> String {
         format!("{px}px")
     } else if px.abs() < 1e-6 {
         format!("{pct}%")
-    } else if pct < 0.0 {
-        format!("calc({px}px - {}%)", -pct)
+    } else if px < 0.0 {
+        format!("calc({pct}% - {}px)", -px)
     } else {
-        format!("calc({px}px + {pct}%)")
+        format!("calc({pct}% + {px}px)")
     }
 }
 
@@ -1671,6 +1671,7 @@ mod tests {
         assert_eq!(at("display", "block", "flex", 0.4), "block");
         assert_eq!(at("display", "block", "flex", 0.6), "flex");
         assert_eq!(at("z-index", "1", "4", 0.5), "3");
+        assert_eq!(at("order", "-2", "-1", 0.5), "-1");
     }
 
     #[test]
@@ -1837,7 +1838,7 @@ mod tests {
     #[test]
     fn motion_path_properties_interpolate_smoothly() {
         assert_eq!(at("offset-distance", "0%", "100%", 0.25), "25%");
-        assert_eq!(at("offset-distance", "10px", "50%", 0.5), "calc(5px + 25%)");
+        assert_eq!(at("offset-distance", "10px", "50%", 0.5), "calc(25% + 5px)");
         assert_eq!(at("offset-rotate", "auto", "auto 90deg", 0.5), "auto 45deg");
         assert_eq!(at("offset-rotate", "0deg", "180deg", 0.5), "90deg");
         assert_eq!(at("offset-rotate", "auto", "reverse", 0.5), "auto 90deg");

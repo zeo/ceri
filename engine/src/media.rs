@@ -1,6 +1,6 @@
 // conditions that decide whether rules apply: media queries, container queries and @supports
 
-use crate::css::{ColorScheme, StyleState};
+use crate::css::{ColorScheme, LayoutEnvironment, Length, StyleState};
 use crate::dom::{Document, NodeId};
 
 // a boolean combination of leaf tests, as media, container and supports conditions share it
@@ -163,26 +163,28 @@ fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
     (head.eq_ignore_ascii_case(keyword) && rest.starts_with([' ', '('])).then_some(rest)
 }
 
-// a closed or open bound on a size
+// closed or open bounds on a size, or on a number that stands for so many pixels
 #[derive(Clone, Copy, Debug, Default)]
 struct Range {
-    min: Option<(f32, bool)>,
-    max: Option<(f32, bool)>,
+    min: Option<(Length, bool)>,
+    max: Option<(Length, bool)>,
 }
 
 impl Range {
     fn contains(&self, value: f32) -> bool {
+        // no element is asked about, so an em is one of the initial font size
+        let size = |bound: Length| bound.resolve(0.0, 16.0).unwrap_or(f32::NAN);
         self.min.is_none_or(|(bound, inclusive)| {
             if inclusive {
-                value >= bound
+                value >= size(bound)
             } else {
-                value > bound
+                value > size(bound)
             }
         }) && self.max.is_none_or(|(bound, inclusive)| {
             if inclusive {
-                value <= bound
+                value <= size(bound)
             } else {
-                value < bound
+                value < size(bound)
             }
         })
     }
@@ -216,41 +218,14 @@ enum Feature {
     Always(bool),
 }
 
-// a length in a media feature, with calc(), min(), max() and clamp() too; em and rem take the
-// initial font size, and units that need an element or the viewport don't parse
-fn parse_dimension(value: &str) -> Option<f32> {
-    use crate::css::{Length, LengthTerms};
-    let value = value.trim();
-    if value.parse::<f32>().is_ok_and(|number| number != 0.0) {
-        return None;
+// a length in a media feature, which is kept as it is for a viewport of any size
+fn parse_dimension(value: &str) -> Option<Length> {
+    if let Ok(number) = value.parse::<f32>() {
+        return (number == 0.0).then_some(Length::Px(0.0));
     }
-    let px = |terms: LengthTerms| {
-        let LengthTerms { px, em, rem, .. } = terms;
-        (terms
-            == LengthTerms {
-                px,
-                em,
-                rem,
-                ..LengthTerms::default()
-            })
-        .then_some(px + (em + rem) * 16.0)
-    };
-    let size = match crate::css::parse_length(value)? {
-        Length::Clamp(list) => match *list.terms() {
-            [minimum, preferred, maximum] => px(minimum)?.max(px(preferred)?.min(px(maximum)?)),
-            _ => return None,
-        },
-        Length::Smallest(list) => match *list.terms() {
-            [first, second] => px(first)?.min(px(second)?),
-            _ => return None,
-        },
-        Length::Largest(list) => match *list.terms() {
-            [first, second] => px(first)?.max(px(second)?),
-            _ => return None,
-        },
-        length => px(length.as_terms()?)?,
-    };
-    size.is_finite().then_some(size)
+    let alone = crate::css::split_words(value).len() == 1;
+    let length = crate::css::math::eval_length(&format!("calc({value})"))?;
+    (alone && !length.has_percent()).then_some(length)
 }
 
 fn parse_ratio(value: &str) -> Option<f32> {
@@ -282,20 +257,16 @@ fn size_feature(name: &str, range: Range) -> Option<Feature> {
 }
 
 // the value a size feature is compared with, in the unit the feature is measured in
-fn parse_bound(name: &str, value: &str) -> Option<f32> {
+fn parse_bound(name: &str, value: &str) -> Option<Length> {
     let value = value.trim();
-    match name {
+    let number = match name {
         "aspect-ratio" | "device-aspect-ratio" => parse_ratio(value),
-        "resolution" => crate::css::parse_resolution(
-            value
-                .strip_prefix("calc(")
-                .and_then(|inner| inner.strip_suffix(')'))
-                .map_or(value, str::trim),
-        ),
+        "resolution" => crate::css::parse_resolution(value),
         "-webkit-device-pixel-ratio" => value.parse().ok(),
         "color" | "color-index" | "monochrome" => value.parse::<u32>().ok().map(|n| n as f32),
-        _ => parse_dimension(value),
-    }
+        _ => return parse_dimension(value),
+    };
+    number.map(Length::Px)
 }
 
 fn parse_feature(text: &str) -> Option<Feature> {
@@ -305,7 +276,7 @@ fn parse_feature(text: &str) -> Option<Feature> {
     }
     let Some((name, value)) = text.split_once(':') else {
         let above_zero = Range {
-            min: Some((0.0, false)),
+            min: Some((Length::Px(0.0), false)),
             max: None,
         };
         return size_feature(&text, above_zero).or_else(|| {
@@ -438,7 +409,7 @@ fn parse_range_feature(text: &str) -> Option<Feature> {
     }
     let mut range = Range::default();
     let mut name = None;
-    let mut apply = |operator: &str, value: f32| match operator {
+    let mut apply = |operator: &str, value: Length| match operator {
         "<" => range.max = Some((value, false)),
         "<=" => range.max = Some((value, true)),
         ">" => range.min = Some((value, false)),
@@ -517,6 +488,13 @@ impl MediaQueryList {
 
     pub(crate) fn matches(&self, state: &StyleState) -> bool {
         let viewport = (state.viewport_width, state.viewport_height);
+        let _environment = crate::css::use_layout_environment(LayoutEnvironment {
+            viewport: crate::layout::Size {
+                width: viewport.0,
+                height: viewport.1,
+            },
+            ..LayoutEnvironment::default()
+        });
         self.0.iter().any(|query| {
             let condition = query.condition.as_ref().map_or(Some(true), |condition| {
                 condition.evaluate(&|feature| media_feature(feature, viewport, state))
